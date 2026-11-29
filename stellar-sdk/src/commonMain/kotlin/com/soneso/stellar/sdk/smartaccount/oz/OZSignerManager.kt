@@ -143,6 +143,7 @@ class OZSignerManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [AddPasskeySignerResult] containing the credential ID, public key, and transaction result
      * @throws WebAuthnException.NotSupported if no WebAuthnProvider is configured
      * @throws WalletException.NotConnected if no wallet is connected
@@ -164,7 +165,8 @@ class OZSignerManager internal constructor(
         contextRuleId: UInt,
         userName: String,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): AddPasskeySignerResult {
         // Step 1: Validate wallet is connected
         val (_, contractId) = kit.requireConnected()
@@ -216,7 +218,8 @@ class OZSignerManager internal constructor(
             publicKey = registrationResult.publicKey,
             credentialId = registrationResult.credentialId,
             selectedSigners = selectedSigners,
-            forceMethod = forceMethod
+            forceMethod = forceMethod,
+            resolveContextRuleIds = resolveContextRuleIds
         )
 
         // Step 9: Return combined result
@@ -249,6 +252,7 @@ class OZSignerManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
      * @throws SmartAccountException if validation fails or transaction fails
      *
@@ -272,7 +276,8 @@ class OZSignerManager internal constructor(
         publicKey: ByteArray,
         credentialId: ByteArray,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
         // Validate inputs
         kit.requireConnected()
@@ -304,7 +309,7 @@ class OZSignerManager internal constructor(
         )
 
         // Add signer via contract invocation
-        return addSigner(contextRuleId = contextRuleId, signer = signer, selectedSigners = selectedSigners, forceMethod = forceMethod)
+        return addSigner(contextRuleId = contextRuleId, signer = signer, selectedSigners = selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
     }
 
     /**
@@ -332,6 +337,7 @@ class OZSignerManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
      * @throws ValidationException.InvalidAddress if the address is not a G-address
      * @throws ValidationException.InvalidInput if the address is the shared default deployer
@@ -360,7 +366,8 @@ class OZSignerManager internal constructor(
         contextRuleId: UInt,
         address: String,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
         // Validate inputs
         kit.requireConnected()
@@ -369,7 +376,7 @@ class OZSignerManager internal constructor(
         val signer = DelegatedSigner(address = address)
 
         // Add signer via contract invocation
-        return addSigner(contextRuleId = contextRuleId, signer = signer, selectedSigners = selectedSigners, forceMethod = forceMethod)
+        return addSigner(contextRuleId = contextRuleId, signer = signer, selectedSigners = selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
     }
 
     /**
@@ -396,6 +403,7 @@ class OZSignerManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
      * @throws SmartAccountException if validation fails or transaction fails
      *
@@ -417,7 +425,8 @@ class OZSignerManager internal constructor(
         verifierAddress: String,
         publicKey: ByteArray,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
         // Validate inputs
         kit.requireConnected()
@@ -429,7 +438,7 @@ class OZSignerManager internal constructor(
         )
 
         // Add signer via contract invocation
-        return addSigner(contextRuleId = contextRuleId, signer = signer, selectedSigners = selectedSigners, forceMethod = forceMethod)
+        return addSigner(contextRuleId = contextRuleId, signer = signer, selectedSigners = selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
     }
 
     // MARK: - Remove Signer
@@ -457,6 +466,7 @@ class OZSignerManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
      * @throws WalletException.NotConnected if no wallet is connected
      * @throws TransactionException if simulation, signing, or submission fails
@@ -479,7 +489,8 @@ class OZSignerManager internal constructor(
         contextRuleId: UInt,
         signerId: UInt,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
         // Validate inputs
         val (_, contractId) = kit.requireConnected()
@@ -500,9 +511,9 @@ class OZSignerManager internal constructor(
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod)
+            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod)
+            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
         }
     }
 
@@ -518,6 +529,7 @@ class OZSignerManager internal constructor(
      * @param signer The signer to remove (matched by equality against the rule's signers)
      * @param selectedSigners Optional list of [SelectedSigner] for multi-signer authorization.
      * @param forceMethod Optional submission method override.
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
      * @throws WalletException.NotConnected if no wallet is connected
      * @throws ValidationException if the signer is not found on the context rule
@@ -536,7 +548,8 @@ class OZSignerManager internal constructor(
         contextRuleId: UInt,
         signer: SmartAccountSigner,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
         // Fetch only the target context rule (single RPC call) and parse it
         val ruleScVal = kit.contextRuleManager.getContextRule(contextRuleId)
@@ -560,7 +573,7 @@ class OZSignerManager internal constructor(
         }
 
         val signerId = rule.signerIds[signerIndex]
-        return removeSigner(contextRuleId, signerId, selectedSigners, forceMethod)
+        return removeSigner(contextRuleId, signerId, selectedSigners, forceMethod, resolveContextRuleIds = resolveContextRuleIds)
     }
 
     // MARK: - Private Helpers
@@ -581,6 +594,7 @@ class OZSignerManager internal constructor(
      * @param selectedSigners List of signers for multi-signer authorization (empty for single-signer)
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
      * @throws SmartAccountException if the operation fails
      */
@@ -588,7 +602,8 @@ class OZSignerManager internal constructor(
         contextRuleId: UInt,
         signer: SmartAccountSigner,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
         val (_, contractId) = kit.requireConnected()
 
@@ -612,9 +627,9 @@ class OZSignerManager internal constructor(
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod)
+            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod)
+            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
         }
     }
 }

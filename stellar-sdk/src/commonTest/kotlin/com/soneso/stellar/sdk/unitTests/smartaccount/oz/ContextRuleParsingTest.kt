@@ -1395,11 +1395,11 @@ class ContextRuleParsingTest {
         )
 
         val ex = assertFailsWith<ValidationException.InvalidInput> {
-            manager.resolveContextRuleIdsForEntry(entry, emptyList(), emptyList())
+            manager.resolveContextRuleIdsForEntry(entry, emptyList(), emptyList(), latestLedger = null)
         }
         assertTrue(
             ex.message.contains(
-                "No context rule matches CreateContractExternalRef(owner=$validContractAddress2, tag=my-tag)"
+                "No context rule matches CreateContractExternalRef:$validContractAddress2:my-tag"
             ),
             "Exception message should name the executable reference context; got: ${ex.message}"
         )

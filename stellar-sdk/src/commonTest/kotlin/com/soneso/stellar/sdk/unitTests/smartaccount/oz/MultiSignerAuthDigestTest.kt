@@ -15,6 +15,7 @@ import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.rpc.exception.SorobanRpcException
 import com.soneso.stellar.sdk.scval.Scv
+import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountAuth
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectedWallet
@@ -23,9 +24,11 @@ import com.soneso.stellar.sdk.smartaccount.oz.ExternalWalletAdapter
 import com.soneso.stellar.sdk.smartaccount.oz.OZExternalEd25519SignerAdapter
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
+import com.soneso.stellar.sdk.smartaccount.oz.ResolveContextRuleIds
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
 import com.soneso.stellar.sdk.smartaccount.oz.SignAuthEntryOptions
 import com.soneso.stellar.sdk.smartaccount.oz.SignAuthEntryResult
+import com.soneso.stellar.sdk.smartaccount.oz.TransactionResult
 import com.soneso.stellar.sdk.unitTests.smartaccount.IndependentAuthDigest
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountEntryXdr
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAuthEntry
@@ -46,6 +49,7 @@ import com.soneso.stellar.sdk.xdr.InvokeContractArgsXdr
 import com.soneso.stellar.sdk.xdr.LedgerKeyXdr
 import com.soneso.stellar.sdk.xdr.MuxedContractXdr
 import com.soneso.stellar.sdk.xdr.SCAddressXdr
+import com.soneso.stellar.sdk.xdr.SCMapEntryXdr
 import com.soneso.stellar.sdk.xdr.SCMapXdr
 import com.soneso.stellar.sdk.xdr.SCSymbolXdr
 import com.soneso.stellar.sdk.xdr.SCValXdr
@@ -283,6 +287,127 @@ class MultiSignerAuthDigestTest {
     fun ed25519Signer_legacyWallet_signsTheLegacyDigest() = runTest {
         val (digest, entry) = ed25519Digest(legacyExecutable)
         assertContentEquals(IndependentAuthDigest.legacyDigest(payload(entry), listOf(0u)), digest)
+    }
+
+    private fun defaultContextRuleScVal(
+        id: UInt,
+        validUntil: UInt? = null
+    ): SCValXdr {
+        val fields = listOf(
+            "context_type" to Scv.toVec(listOf(Scv.toSymbol("Default"))),
+            "id" to Scv.toUint32(id),
+            "name" to Scv.toString("Default rule"),
+            "policies" to Scv.toVec(emptyList()),
+            "policy_ids" to Scv.toVec(emptyList()),
+            "signer_ids" to Scv.toVec(emptyList()),
+            "signers" to Scv.toVec(emptyList()),
+            "valid_until" to (validUntil?.let { Scv.toUint32(it) } ?: Scv.toVoid())
+        )
+        return SCValXdr.Map(
+            SCMapXdr(fields.map { (key, value) -> SCMapEntryXdr(key = Scv.toSymbol(key), `val` = value) })
+        )
+    }
+
+    @Test
+    fun ed25519Signer_withoutResolver_expiredRuleOnChain_signsWithTheRuleValidAtTheLatestLedger() = runTest {
+        val deployer = KeyPair.random()
+        val rawSeed = Random.nextBytes(32)
+        val adapter = RecordingEd25519Adapter(KeyPair.fromSecretSeed(rawSeed))
+        val entry = buildAuthEntry(wallet)
+        val account = ledgerEntriesResponseJson(buildAccountEntryXdr(deployer).toXdrBase64())
+        val simulation = simulateJson(listOf(entry))
+        val sorobanData = buildMinimalSorobanData().toXdrBase64()
+        val expiredRule = defaultContextRuleScVal(id = 0u, validUntil = (signingLedger - 1).toUInt())
+        val validRule = defaultContextRuleScVal(id = 1u, validUntil = signingLedger.toUInt())
+        val script = listOf(
+            account,
+            simulation,
+            instanceRead(v08Executable),
+            account,
+            simulateCountResponseJson(SCValXdr.U32(Uint32Xdr(2u)).toXdrBase64(), sorobanData),
+            account,
+            simulateCountResponseJson(expiredRule.toXdrBase64(), sorobanData),
+            account,
+            simulateCountResponseJson(validRule.toXdrBase64(), sorobanData),
+            account,
+            simulation,
+            sendTransactionPendingResponseJson(txHash)
+        )
+        val rpc = RecordingRpc(script, getTransactionSuccessResponseJson(txHash))
+        val kit = kit(rpc, deployer, ed25519Adapter = adapter)
+        val publicKey = kit.externalSigners.addEd25519FromRawKey(rawSeed, ed25519Verifier)
+        kit.setConnectedState(null, wallet)
+
+        val result = kit.multiSignerManager.submitWithMultipleSigners(
+            hostFunction = stubHostFunction(wallet),
+            selectedSigners = listOf(SelectedSigner.Ed25519(verifierAddress = ed25519Verifier, publicKey = publicKey))
+        )
+        assertTrue(result.success, "error=${result.error}")
+        assertEquals(1, rpc.instanceReads(), "One instance read per operation")
+        assertTrue("getLatestLedger" !in rpc.methods, "The instance read sets the expiration")
+        assertContentEquals(
+            IndependentAuthDigest.preimageDigest(wallet, payload(entry), listOf(1u)),
+            adapter.digests.single()
+        )
+    }
+
+    @Test
+    fun managerMethods_selectedSignersAndResolver_signTheCallbackRuleIds() = runTest {
+        val account = KeyPair.random().getAccountId()
+        val resolver: ResolveContextRuleIds = { _, _ -> listOf(42u) }
+        val cases: List<Pair<String, suspend (OZSmartAccountKit, List<SelectedSigner>, ResolveContextRuleIds) -> TransactionResult>> = listOf(
+            "removeSigner(signerId)" to { kit, signers, r ->
+                kit.signerManager.removeSigner(contextRuleId = 0u, signerId = 1u, selectedSigners = signers, resolveContextRuleIds = r)
+            },
+            "addDelegated" to { kit, signers, r ->
+                kit.signerManager.addDelegated(contextRuleId = 0u, address = account, selectedSigners = signers, resolveContextRuleIds = r)
+            },
+            "removePolicy(policyId)" to { kit, signers, r ->
+                kit.policyManager.removePolicy(contextRuleId = 0u, policyId = 1u, selectedSigners = signers, resolveContextRuleIds = r)
+            },
+            "addPolicy(SCValXdr)" to { kit, signers, r ->
+                kit.policyManager.addPolicy(contextRuleId = 0u, policyAddress = ed25519Verifier, installParams = Scv.toVoid(), selectedSigners = signers, resolveContextRuleIds = r)
+            },
+            "addContextRule" to { kit, signers, r ->
+                kit.contextRuleManager.addContextRule(contextType = ContextRuleType.Default, name = "rule", signers = listOf(DelegatedSigner(account)), selectedSigners = signers, resolveContextRuleIds = r)
+            },
+            "updateName" to { kit, signers, r ->
+                kit.contextRuleManager.updateName(id = 1u, name = "rule", selectedSigners = signers, resolveContextRuleIds = r)
+            },
+            "updateValidUntil" to { kit, signers, r ->
+                kit.contextRuleManager.updateValidUntil(id = 1u, validUntil = 2000u, selectedSigners = signers, resolveContextRuleIds = r)
+            },
+            "removeContextRule" to { kit, signers, r ->
+                kit.contextRuleManager.removeContextRule(id = 1u, selectedSigners = signers, resolveContextRuleIds = r)
+            }
+        )
+
+        val failures = mutableListOf<String>()
+        for ((name, call) in cases) {
+            try {
+                val deployer = KeyPair.random()
+                val rawSeed = Random.nextBytes(32)
+                val adapter = RecordingEd25519Adapter(KeyPair.fromSecretSeed(rawSeed))
+                val entry = buildAuthEntry(wallet)
+                val rpc = RecordingRpc(submissionScript(deployer, listOf(entry), instanceRead(v08Executable)), getTransactionSuccessResponseJson(txHash))
+                val kit = kit(rpc, deployer, ed25519Adapter = adapter)
+                val publicKey = kit.externalSigners.addEd25519FromRawKey(rawSeed, ed25519Verifier)
+                kit.setConnectedState(null, wallet)
+
+                val selectedSigners = listOf(SelectedSigner.Ed25519(verifierAddress = ed25519Verifier, publicKey = publicKey))
+                val result = call(kit, selectedSigners, resolver)
+                assertTrue(result.success, "error=${result.error}")
+                assertEquals(1, rpc.instanceReads(), "One instance read per operation")
+                assertTrue("getLatestLedger" !in rpc.methods, "The instance read sets the expiration")
+                assertContentEquals(
+                    IndependentAuthDigest.preimageDigest(wallet, payload(entry), listOf(42u)),
+                    adapter.digests.single()
+                )
+            } catch (e: Throwable) {
+                failures.add("$name: ${e.message}")
+            }
+        }
+        assertEquals(emptyList<String>(), failures, "Every multi-signer branch must pass the callback on")
     }
 
     // MARK: - Raw signer additions the contract accepts

@@ -395,8 +395,8 @@ class OZSmartAccountKit private constructor(
      *
      * @param contractId The connected smart account (C-address)
      * @param authEntries The auth entries the simulation returned
-     * @return The digest scheme of the wallet (null without a smart account entry) and the
-     *   ledger at which the signatures expire
+     * @return The digest scheme of the wallet (null without a smart account entry), the latest
+     *   ledger the read reported, and the ledger at which the signatures expire
      * @throws ValidationException if an added signer is refused
      * @throws TransactionException.SigningFailed if an added signer is malformed or the
      *   instance entry cannot be read as a contract instance
@@ -422,7 +422,8 @@ class OZSmartAccountKit private constructor(
         }
         return SigningOperationState(
             authDigestScheme = scheme,
-            expirationLedger = latestLedger.toUInt() + config.signatureExpirationLedgers.toUInt()
+            expirationLedger = latestLedger.toUInt() + config.signatureExpirationLedgers.toUInt(),
+            latestLedger = latestLedger.toUInt()
         )
     }
 
@@ -593,10 +594,12 @@ class OZSmartAccountKit private constructor(
  * @property authDigestScheme The digest scheme of the wallet's code, or null when no auth entry
  *   belongs to the wallet and no instance read was made
  * @property expirationLedger The ledger at which the signatures expire
+ * @property latestLedger The latest ledger the signing read reported; expired context rules are judged against it
  */
 internal data class SigningOperationState(
     val authDigestScheme: AuthDigestScheme?,
-    val expirationLedger: UInt
+    val expirationLedger: UInt,
+    val latestLedger: UInt
 ) {
     /**
      * The digest scheme an auth entry of the smart account [contractId] signs with.

@@ -342,13 +342,13 @@ class AuthDigestSchemeSelectionTest {
 
     @Test
     fun signingOperationState_schemeForWalletEntry_returnsTheReadScheme() {
-        val state = SigningOperationState(AuthDigestScheme.PREIMAGE_V1, 10u)
+        val state = SigningOperationState(AuthDigestScheme.PREIMAGE_V1, 10u, 9u)
         assertEquals(AuthDigestScheme.PREIMAGE_V1, state.schemeForWalletEntry(wallet))
     }
 
     @Test
     fun signingOperationState_withoutScheme_refusesAWalletEntryNamingTheWallet() {
-        val state = SigningOperationState(authDigestScheme = null, expirationLedger = 10u)
+        val state = SigningOperationState(authDigestScheme = null, expirationLedger = 10u, latestLedger = 9u)
         val ex = assertFailsWith<IllegalStateException> { state.schemeForWalletEntry(wallet) }
         assertEquals("No digest scheme was resolved for the auth entry of $wallet", ex.message)
     }

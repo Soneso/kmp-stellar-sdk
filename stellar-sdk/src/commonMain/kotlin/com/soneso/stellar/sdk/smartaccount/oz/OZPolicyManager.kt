@@ -317,6 +317,7 @@ class OZPolicyManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure
      * @throws ValidationException if validation fails
      * @throws TransactionException if transaction submission fails
@@ -342,10 +343,11 @@ class OZPolicyManager internal constructor(
         policyAddress: String,
         threshold: UInt,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
         val params = PolicyInstallParams.SimpleThreshold(threshold)
-        return addPolicy(contextRuleId, policyAddress, params.toScVal(), selectedSigners, forceMethod)
+        return addPolicy(contextRuleId, policyAddress, params.toScVal(), selectedSigners, forceMethod, resolveContextRuleIds = resolveContextRuleIds)
     }
 
     // MARK: - Add Weighted Threshold Policy
@@ -377,6 +379,7 @@ class OZPolicyManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure
      * @throws ValidationException if validation fails
      * @throws TransactionException if transaction submission fails
@@ -408,10 +411,11 @@ class OZPolicyManager internal constructor(
         signerWeights: Map<SmartAccountSigner, UInt>,
         threshold: UInt,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
         val params = PolicyInstallParams.WeightedThreshold(signerWeights, threshold)
-        return addPolicy(contextRuleId, policyAddress, params.toScVal(), selectedSigners, forceMethod)
+        return addPolicy(contextRuleId, policyAddress, params.toScVal(), selectedSigners, forceMethod, resolveContextRuleIds = resolveContextRuleIds)
     }
 
     // MARK: - Add Spending Limit Policy
@@ -451,6 +455,7 @@ class OZPolicyManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure
      * @throws ValidationException if validation fails
      * @throws TransactionException if transaction submission fails
@@ -479,7 +484,8 @@ class OZPolicyManager internal constructor(
         periodLedgers: UInt,
         decimals: Int = 7,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
         val baseUnits = try {
             OZTransactionOperations.amountToBaseUnits(spendingLimit, decimals)
@@ -493,7 +499,7 @@ class OZPolicyManager internal constructor(
             )
         }
         val params = PolicyInstallParams.SpendingLimit(baseUnits, periodLedgers)
-        return addPolicy(contextRuleId, policyAddress, params.toScVal(), selectedSigners, forceMethod)
+        return addPolicy(contextRuleId, policyAddress, params.toScVal(), selectedSigners, forceMethod, resolveContextRuleIds = resolveContextRuleIds)
     }
 
     // MARK: - Remove Policy
@@ -522,6 +528,7 @@ class OZPolicyManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure
      * @throws WalletException.NotConnected if no wallet is connected
      * @throws TransactionException if simulation, signing, or submission fails
@@ -550,7 +557,8 @@ class OZPolicyManager internal constructor(
         contextRuleId: UInt,
         policyId: UInt,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
         // Validate wallet is connected
         val (_, contractId) = kit.requireConnected()
@@ -564,9 +572,9 @@ class OZPolicyManager internal constructor(
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod)
+            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod)
+            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
         }
     }
 
@@ -584,6 +592,7 @@ class OZPolicyManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
      * @throws WalletException.NotConnected if no wallet is connected
      * @throws ValidationException if the policy address is not found on the context rule
@@ -602,7 +611,8 @@ class OZPolicyManager internal constructor(
         contextRuleId: UInt,
         policyAddress: String,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
         requireContractAddress(policyAddress, "policyAddress")
 
@@ -628,7 +638,7 @@ class OZPolicyManager internal constructor(
         }
 
         val policyId = rule.policyIds[policyIndex]
-        return removePolicy(contextRuleId, policyId, selectedSigners, forceMethod)
+        return removePolicy(contextRuleId, policyId, selectedSigners, forceMethod, resolveContextRuleIds = resolveContextRuleIds)
     }
 
     // MARK: - Add Generic Policy
@@ -669,6 +679,7 @@ class OZPolicyManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure
      * @throws ValidationException if validation fails
      * @throws TransactionException if transaction submission fails
@@ -701,7 +712,8 @@ class OZPolicyManager internal constructor(
         policyAddress: String,
         installParams: SCValXdr,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
         // Validate wallet is connected
         val (_, contractId) = kit.requireConnected()
@@ -719,9 +731,9 @@ class OZPolicyManager internal constructor(
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod)
+            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod)
+            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
         }
     }
 
@@ -741,6 +753,7 @@ class OZPolicyManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure
      * @throws ValidationException if validation fails or the parameters are invalid
      * @throws TransactionException if transaction submission fails
@@ -759,14 +772,16 @@ class OZPolicyManager internal constructor(
         policyAddress: String,
         installParams: PolicyInstallParams,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
         return addPolicy(
             contextRuleId = contextRuleId,
             policyAddress = policyAddress,
             installParams = installParams.toScVal(),
             selectedSigners = selectedSigners,
-            forceMethod = forceMethod
+            forceMethod = forceMethod,
+            resolveContextRuleIds = resolveContextRuleIds
         )
     }
 

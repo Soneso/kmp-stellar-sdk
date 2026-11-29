@@ -34,8 +34,10 @@ import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.rpc.responses.SimulateTransactionResponse
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.core.CredentialException
+import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountAuth
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountConstants
+import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
 import com.soneso.stellar.sdk.smartaccount.core.SubmissionMethod
 import com.soneso.stellar.sdk.smartaccount.core.TransactionException
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
@@ -46,6 +48,7 @@ import com.soneso.stellar.sdk.smartaccount.oz.OZConstants
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
 import com.soneso.stellar.sdk.smartaccount.oz.OZRelayerClient
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
+import com.soneso.stellar.sdk.smartaccount.oz.PolicyInstallParams
 import com.soneso.stellar.sdk.smartaccount.oz.RelayerErrorCodes
 import com.soneso.stellar.sdk.smartaccount.oz.ResolveContextRuleIds
 import com.soneso.stellar.sdk.smartaccount.oz.SmartAccountEvent
@@ -54,6 +57,7 @@ import com.soneso.stellar.sdk.smartaccount.oz.StoredCredential
 import com.soneso.stellar.sdk.smartaccount.oz.TransactionResult
 import com.soneso.stellar.sdk.smartaccount.oz.WebAuthnAuthenticationResult
 import com.soneso.stellar.sdk.smartaccount.oz.WebAuthnProvider
+import com.soneso.stellar.sdk.smartaccount.oz.WebAuthnRegistrationResult
 import com.soneso.stellar.sdk.xdr.ContractExecutableXdr
 import com.soneso.stellar.sdk.xdr.ContractIDPreimageFromAddressXdr
 import com.soneso.stellar.sdk.xdr.ContractIDPreimageXdr
@@ -1299,17 +1303,21 @@ class TransactionOperationsValidationTest {
     private fun defaultContextRuleScVal(
         id: UInt,
         signers: List<SCValXdr> = emptyList(),
-        contextType: SCValXdr = Scv.toVec(listOf(Scv.toSymbol("Default")))
+        contextType: SCValXdr = Scv.toVec(listOf(Scv.toSymbol("Default"))),
+        validUntil: UInt? = null,
+        signerIds: List<UInt> = emptyList(),
+        policies: List<String> = emptyList(),
+        policyIds: List<UInt> = emptyList()
     ): SCValXdr {
         val fields = listOf(
             "context_type" to contextType,
             "id" to Scv.toUint32(id),
             "name" to Scv.toString("Default rule"),
-            "policies" to Scv.toVec(emptyList()),
-            "policy_ids" to Scv.toVec(emptyList()),
-            "signer_ids" to Scv.toVec(emptyList()),
+            "policies" to Scv.toVec(policies.map { Scv.toAddress(Address(it).toSCAddress()) }),
+            "policy_ids" to Scv.toVec(policyIds.map { Scv.toUint32(it) }),
+            "signer_ids" to Scv.toVec(signerIds.map { Scv.toUint32(it) }),
             "signers" to Scv.toVec(signers),
-            "valid_until" to Scv.toVoid()
+            "valid_until" to (validUntil?.let { Scv.toUint32(it) } ?: Scv.toVoid())
         )
         return SCValXdr.Map(
             SCMapXdr(fields.map { (key, value) -> SCMapEntryXdr(key = Scv.toSymbol(key), `val` = value) })
@@ -1486,6 +1494,230 @@ class TransactionOperationsValidationTest {
             IndependentAuthDigest.legacyDigest(payload, listOf(0u)).contentEquals(provider.lastAuthenticateChallenge!!),
             "A 0.8.0 wallet must not be asked to sign the legacy digest"
         )
+    }
+
+    /** One submitting method of the forwarding test: its name, the rule its lookup reads, and the call. */
+    private class ForwardingCase(
+        val name: String,
+        val lookupRule: SCValXdr? = null,
+        val call: suspend (OZSmartAccountKit, ResolveContextRuleIds) -> TransactionResult
+    )
+
+    /**
+     * Runs [case] on a kit whose scripted wallet lists zero context rules, so only the callback
+     * can supply rule IDs, and asserts that the passkey challenge binds the IDs of the callback.
+     */
+    private suspend fun assertChallengeBindsCallbackRuleIds(case: ForwardingCase) {
+        val deployer = KeyPair.random()
+        val accountJson = ledgerEntriesResponseJson(buildAccountEntryXdr(deployer).toXdrBase64())
+        val sorobanData = buildMinimalSorobanData().toXdrBase64()
+        val authEntry = buildAuthEntry(validContractAddress2)
+        val simulateAuth = simulateAuthResponseJson(listOf(authEntry.toXdrBase64()), sorobanData)
+        val countZero = simulateValueResponseJson(SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64(), sorobanData)
+        val txHash = "a2b2c3d4e5f60718293a4b5c6d7e8f900112233445566778899aabbccddeeff0"
+
+        val responses = buildList {
+            if (case.lookupRule != null) {
+                add(accountJson)
+                add(simulateValueResponseJson(case.lookupRule.toXdrBase64(), sorobanData))
+            }
+            add(accountJson)
+            add(simulateAuth)
+            add(walletInstanceResponse(v08Executable))
+            add(accountJson)
+            add(countZero)
+            add(accountJson)
+            add(simulateAuth)
+            add(sendTransactionResponseJson("PENDING", hash = txHash))
+        }
+
+        val provider = passkeyProvider()
+        // addNewPasskeySigner registers a passkey before it submits.
+        provider.registrationResult = WebAuthnRegistrationResult(
+            credentialId = MockWebAuthnProvider.testCredentialId(seed = 9),
+            publicKey = MockWebAuthnProvider.testPublicKey(seed = 9),
+            attestationObject = MockWebAuthnProvider.testAttestationObject(seed = 9),
+            transports = listOf("internal"),
+            deviceType = "multiDevice",
+            backedUp = true
+        )
+        val kit = createSigningKit(
+            deployer = deployer,
+            responses = responses,
+            trailingResponse = getTransactionResponseJson("SUCCESS", ledger = 1001L),
+            webauthnProvider = provider,
+            withStoredCredential = true
+        )
+
+        val result = case.call(kit) { _, _ -> listOf(42u) }
+
+        assertTrue(result.success, "${case.name}: Submission must succeed; error=${result.error}")
+        assertContentEquals(
+            IndependentAuthDigest.preimageDigest(validContractAddress2, signaturePayload(authEntry), listOf(42u)),
+            provider.lastAuthenticateChallenge,
+            "${case.name}: Challenge must bind the rule IDs of the callback"
+        )
+    }
+
+    @Test
+    fun submittingMethods_withResolver_challengeBindsTheCallbackRuleIds() = runTest {
+        val delegated = DelegatedSigner(validAccountAddress)
+        val lookupRule = defaultContextRuleScVal(
+            id = 0u,
+            signers = listOf(delegated.toScVal()),
+            signerIds = listOf(7u),
+            policies = listOf(validContractAddress),
+            policyIds = listOf(9u)
+        )
+        val cases = listOf(
+            ForwardingCase("transfer") { kit, r ->
+                kit.transactionOperations.transfer(
+                    tokenContract = validContractAddress,
+                    recipient = validAccountAddress,
+                    amount = "10.5",
+                    decimals = 7,
+                    resolveContextRuleIds = r
+                )
+            },
+            ForwardingCase("addNewPasskeySigner") { kit, r ->
+                kit.signerManager.addNewPasskeySigner(
+                    contextRuleId = 0u,
+                    userName = "user",
+                    resolveContextRuleIds = r
+                ).transactionResult
+            },
+            ForwardingCase("addPasskey") { kit, r ->
+                kit.signerManager.addPasskey(
+                    contextRuleId = 0u,
+                    publicKey = storedPublicKey,
+                    credentialId = credentialIdBytes,
+                    resolveContextRuleIds = r
+                )
+            },
+            ForwardingCase("addDelegated") { kit, r ->
+                kit.signerManager.addDelegated(
+                    contextRuleId = 0u,
+                    address = validAccountAddress,
+                    resolveContextRuleIds = r
+                )
+            },
+            ForwardingCase("addEd25519") { kit, r ->
+                kit.signerManager.addEd25519(
+                    contextRuleId = 0u,
+                    verifierAddress = validContractAddress,
+                    publicKey = ByteArray(32) { 1 },
+                    resolveContextRuleIds = r
+                )
+            },
+            ForwardingCase("removeSigner(signerId)") { kit, r ->
+                kit.signerManager.removeSigner(
+                    contextRuleId = 0u,
+                    signerId = 1u,
+                    resolveContextRuleIds = r
+                )
+            },
+            ForwardingCase("removeSigner(signer)", lookupRule) { kit, r ->
+                kit.signerManager.removeSigner(
+                    contextRuleId = 0u,
+                    signer = delegated,
+                    resolveContextRuleIds = r
+                )
+            },
+            ForwardingCase("addSimpleThreshold") { kit, r ->
+                kit.policyManager.addSimpleThreshold(
+                    contextRuleId = 0u,
+                    policyAddress = validContractAddress,
+                    threshold = 1u,
+                    resolveContextRuleIds = r
+                )
+            },
+            ForwardingCase("addWeightedThreshold") { kit, r ->
+                kit.policyManager.addWeightedThreshold(
+                    contextRuleId = 0u,
+                    policyAddress = validContractAddress,
+                    signerWeights = mapOf<SmartAccountSigner, UInt>(delegated to 1u),
+                    threshold = 1u,
+                    resolveContextRuleIds = r
+                )
+            },
+            ForwardingCase("addSpendingLimit") { kit, r ->
+                kit.policyManager.addSpendingLimit(
+                    contextRuleId = 0u,
+                    policyAddress = validContractAddress,
+                    spendingLimit = "10",
+                    periodLedgers = 100u,
+                    resolveContextRuleIds = r
+                )
+            },
+            ForwardingCase("removePolicy(policyId)") { kit, r ->
+                kit.policyManager.removePolicy(
+                    contextRuleId = 0u,
+                    policyId = 1u,
+                    resolveContextRuleIds = r
+                )
+            },
+            ForwardingCase("removePolicy(policyAddress)", lookupRule) { kit, r ->
+                kit.policyManager.removePolicy(
+                    contextRuleId = 0u,
+                    policyAddress = validContractAddress,
+                    resolveContextRuleIds = r
+                )
+            },
+            ForwardingCase("addPolicy(SCValXdr)") { kit, r ->
+                kit.policyManager.addPolicy(
+                    contextRuleId = 0u,
+                    policyAddress = validContractAddress,
+                    installParams = Scv.toVoid(),
+                    resolveContextRuleIds = r
+                )
+            },
+            ForwardingCase("addPolicy(PolicyInstallParams)") { kit, r ->
+                kit.policyManager.addPolicy(
+                    contextRuleId = 0u,
+                    policyAddress = validContractAddress,
+                    installParams = PolicyInstallParams.SimpleThreshold(1u),
+                    resolveContextRuleIds = r
+                )
+            },
+            ForwardingCase("addContextRule") { kit, r ->
+                kit.contextRuleManager.addContextRule(
+                    contextType = ContextRuleType.Default,
+                    name = "rule",
+                    signers = listOf(delegated),
+                    resolveContextRuleIds = r
+                )
+            },
+            ForwardingCase("updateName") { kit, r ->
+                kit.contextRuleManager.updateName(
+                    id = 1u,
+                    name = "rule",
+                    resolveContextRuleIds = r
+                )
+            },
+            ForwardingCase("updateValidUntil") { kit, r ->
+                kit.contextRuleManager.updateValidUntil(
+                    id = 1u,
+                    validUntil = 2000u,
+                    resolveContextRuleIds = r
+                )
+            },
+            ForwardingCase("removeContextRule") { kit, r ->
+                kit.contextRuleManager.removeContextRule(
+                    id = 1u,
+                    resolveContextRuleIds = r
+                )
+            }
+        )
+
+        val failures = mutableListOf<String>()
+        for (case in cases) {
+            try {
+                assertChallengeBindsCallbackRuleIds(case)
+            } catch (e: Throwable) {
+                failures.add("${case.name}: ${e.message}")
+            }
+        }
+        assertEquals(emptyList<String>(), failures, "Every submitting method must pass the callback on")
     }
 
     /** A simulated wallet entry whose root invocation is [functionName] on [validContractAddress2]. */
@@ -2204,6 +2436,56 @@ class TransactionOperationsValidationTest {
             IndependentAuthDigest.preimageDigest(validContractAddress2, signaturePayload(authEntry), listOf(1u)),
             provider.lastAuthenticateChallenge,
             "The call context matches the Default rule 1, not the executable reference rule 0"
+        )
+    }
+
+    @Test
+    fun contractCall_withoutResolver_expiredRuleOnChain_signsWithTheRuleValidAtTheLatestLedger() = runTest {
+        val deployer = KeyPair.random()
+        val accountJson = ledgerEntriesResponseJson(buildAccountEntryXdr(deployer).toXdrBase64())
+        val sorobanData = buildMinimalSorobanData().toXdrBase64()
+        val authEntry = buildAuthEntry(validContractAddress2)
+        val simulateAuth = simulateAuthResponseJson(listOf(authEntry.toXdrBase64()), sorobanData)
+        val countTwo = simulateValueResponseJson(SCValXdr.U32(Uint32Xdr(2u)).toXdrBase64(), sorobanData)
+        val expiredRule = simulateValueResponseJson(
+            defaultContextRuleScVal(id = 0u, validUntil = (latestLedgerSequence - 1).toUInt()).toXdrBase64(),
+            sorobanData
+        )
+        val validRule = simulateValueResponseJson(
+            defaultContextRuleScVal(id = 1u, validUntil = latestLedgerSequence.toUInt()).toXdrBase64(),
+            sorobanData
+        )
+        val txHash = "c4b2c3d4e5f60718293a4b5c6d7e8f900112233445566778899aabbccddeeff0"
+
+        val provider = passkeyProvider()
+        val kit = createSigningKit(
+            deployer = deployer,
+            responses = listOf(
+                accountJson,
+                simulateAuth,
+                walletInstanceResponse(v08Executable),
+                accountJson,
+                countTwo,
+                accountJson,
+                expiredRule,
+                accountJson,
+                validRule,
+                accountJson,
+                simulateAuth,
+                sendTransactionResponseJson("PENDING", hash = txHash)
+            ),
+            trailingResponse = getTransactionResponseJson("SUCCESS", ledger = 1001L),
+            webauthnProvider = provider,
+            withStoredCredential = true
+        )
+
+        val result = kit.transactionOperations.contractCall(target = validContractAddress, targetFn = "increment")
+
+        assertTrue(result.success, "Submission must succeed; error=${result.error}")
+        assertContentEquals(
+            IndependentAuthDigest.preimageDigest(validContractAddress2, signaturePayload(authEntry), listOf(1u)),
+            provider.lastAuthenticateChallenge,
+            "Rule 0 expired one ledger before the signing read, rule 1 is valid at it"
         )
     }
 

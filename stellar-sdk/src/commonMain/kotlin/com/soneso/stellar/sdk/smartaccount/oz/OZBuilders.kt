@@ -28,8 +28,8 @@ object OZBuilders {
     /**
      * Creates a Default context rule type.
      *
-     * Default rules apply to any operation that does not match a more specific
-     * CallContract, CreateContract or CreateContractExternalRef rule.
+     * Default rules match any operation. When a specific rule and a Default rule qualify
+     * equally, automatic resolution prefers the specific rule.
      *
      * @return A [ContextRuleType.Default] for default authorization
      *

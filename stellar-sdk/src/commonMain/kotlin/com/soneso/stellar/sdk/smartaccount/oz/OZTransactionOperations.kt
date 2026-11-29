@@ -86,8 +86,8 @@ data class TransactionResult(
  * and returns the context rule IDs to use for that entry's invocation tree.
  *
  * When not provided, the SDK resolves rule IDs automatically from the connected signer
- * and available context rules. Provide a callback when automatic resolution fails due
- * to ambiguity (selected signers match multiple rules) or to bypass auto-resolution.
+ * and available context rules. Provide a callback when automatic resolution cannot choose
+ * one rule or to bypass auto-resolution.
  *
  * Example:
  * ```kotlin
@@ -187,6 +187,7 @@ class OZTransactionOperations internal constructor(
      *   [fetchTokenDecimals]. Supply it to skip the extra simulation round-trip
      *   (XLM and SAC-wrapped classic assets use 7).
      * @param forceMethod Optional override to force relayer or RPC submission (default: auto-detect)
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
      * @throws WalletException.NotConnected if no wallet is connected
      * @throws ValidationException.InvalidAddress if recipient address is invalid
@@ -216,7 +217,8 @@ class OZTransactionOperations internal constructor(
         recipient: String,
         amount: String,
         decimals: Int? = null,
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
         val (_, contractId) = kit.requireConnected()
 
@@ -242,7 +244,8 @@ class OZTransactionOperations internal constructor(
             target = tokenContract,
             targetFn = "transfer",
             targetArgs = targetArgs,
-            forceMethod = forceMethod
+            forceMethod = forceMethod,
+            resolveContextRuleIds = resolveContextRuleIds
         )
     }
 
@@ -347,7 +350,7 @@ class OZTransactionOperations internal constructor(
      * @param forceMethod Optional override to force relayer or RPC submission
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      *   When null, rule IDs are resolved automatically from the connected signer and available
-     *   context rules. Provide a callback when automatic resolution fails due to ambiguity or to
+     *   context rules. Provide a callback when automatic resolution cannot choose one rule or to
      *   bypass auto-resolution.
      * @return TransactionResult indicating success or failure
      * @throws SmartAccountException if submission fails
@@ -445,8 +448,8 @@ class OZTransactionOperations internal constructor(
      * @param forceMethod Optional override to force relayer or RPC submission (default: auto-detect)
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      *   When null (default), rule IDs are resolved automatically from the connected signer and
-     *   available context rules. Provide a callback when automatic resolution is ambiguous or to
-     *   bypass auto-resolution entirely.
+     *   available context rules. Provide a callback when automatic resolution cannot choose one
+     *   rule or to bypass auto-resolution entirely.
      * @return TransactionResult indicating success or failure
      * @throws WalletException.NotConnected if no wallet is connected
      * @throws WalletException.HeadlessConnection if the kit is connected headlessly (no passkey
@@ -589,7 +592,7 @@ class OZTransactionOperations internal constructor(
                     resolveContextRuleIds(entry, entryIndex)
                 } else {
                     kit.contextRuleManager.resolveContextRuleIdsForEntry(
-                        entry, listOf(signer), contextRules
+                        entry, listOf(signer), contextRules, signingState.latestLedger
                     )
                 }
 

@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - A security policy (`SECURITY.md`): vulnerabilities are reported through GitHub's private vulnerability reporting, and only the latest stable release receives security fixes.
+- `OZTransactionOperations.transfer` and the methods of `OZSignerManager`, `OZPolicyManager` and `OZContextRuleManager` that submit a transaction take the optional `resolveContextRuleIds` callback that `contractCall` takes. The callback supplies the context rule IDs for each auth entry and replaces the automatic resolution. Kotlin calls compile unchanged.
+
+### Changed
+- Breaking: among several context rules for one context, automatic resolution no longer picks a rule because it holds every selected signer. A sole rule for the context is selected whatever its signers. With several rules for the context, two tiers decide: first a rule whose signers are exactly the selected signers, then a rule without policies whose signers are all selected. When neither tier leaves exactly one rule, the call throws `ValidationException.InvalidInput` with "Unable to resolve a unique context rule" and the IDs of the rules for the context. An account with a threshold rule that is signed by some of its signers, beside another rule for the same context, can be affected on `transfer`, `contractCall`, `executeAndSubmit`, `submit`, the multi-signer methods and the signer, policy and context rule methods. Pass the rule IDs through `resolveContextRuleIds`.
+- Breaking: the `resolveContextRuleIds` parameter changes the signatures of `OZTransactionOperations.transfer` and of the submitting methods of `OZSignerManager`, `OZPolicyManager` and `OZContextRuleManager`. Swift and Objective-C code that calls one of these methods on the Apple framework must pass the new argument, `nil` for automatic resolution, because the framework exports one signature per method. JVM code compiled against an earlier version must be recompiled.
+- `ContextRuleType` values print as `Default`, `CallContract:<contract address>`, `CreateContract:<WASM hash in lowercase hex>` and `CreateContractExternalRef:<owner>:<tag>`. The context rule resolution errors name the context in this form.
+
+### Fixed
+- Automatic context rule resolution prefers a rule for the invoked contract or the deployed code over a Default rule when both match the selected signers in the same tier, so the policies of the specific rule, such as a spending limit, are checked. The preference holds within a tier: when several specific rules tie in the first tier, the second tier can still select a Default rule.
+- Automatic context rule resolution leaves out a context rule whose `validUntil` lies before the latest ledger, so a signature does not name a rule that has already expired. `listContextRules` returns expired rules as before. When every rule for a context is left out this way, the error names their IDs.
 
 ## [1.19.0] - 2026-11-26
 

@@ -45,18 +45,26 @@ import com.soneso.stellar.sdk.xdr.SorobanAuthorizedInvocationXdr
  * // Rule for deploying contracts from an executable reference
  * val refRule = ContextRuleType.CreateContractExternalRef(owner = "CDEF5678...", tag = "account-v1")
  * ```
+ *
+ * `toString` returns a short key that error messages use to name a context: `Default`,
+ * `CallContract:<contract address>`, `CreateContract:<WASM hash in lowercase hex>` and
+ * `CreateContractExternalRef:<owner>:<tag>`.
  */
 sealed class ContextRuleType {
     /**
      * Matches any operation (fallback/default rule).
      */
-    object Default : ContextRuleType()
+    object Default : ContextRuleType() {
+        override fun toString(): String = "Default"
+    }
 
     /**
      * Matches invocations to a specific contract address.
      * @property contractAddress Contract address (C-address, 56 characters)
      */
-    data class CallContract(val contractAddress: String) : ContextRuleType()
+    data class CallContract(val contractAddress: String) : ContextRuleType() {
+        override fun toString(): String = "CallContract:$contractAddress"
+    }
 
     /**
      * Matches contract deployments using a specific WASM hash.
@@ -75,6 +83,8 @@ sealed class ContextRuleType {
         override fun hashCode(): Int {
             return wasmHash.contentHashCode()
         }
+
+        override fun toString(): String = "CreateContract:${Util.bytesToHex(wasmHash)}"
     }
 
     /**
@@ -88,7 +98,9 @@ sealed class ContextRuleType {
      * @property owner Contract address (C-address) that stores the executable reference
      * @property tag The tag the reference is stored under
      */
-    data class CreateContractExternalRef(val owner: String, val tag: String) : ContextRuleType()
+    data class CreateContractExternalRef(val owner: String, val tag: String) : ContextRuleType() {
+        override fun toString(): String = "CreateContractExternalRef:$owner:$tag"
+    }
 
     /**
      * Converts the context rule type to its on-chain ScVal representation.
@@ -162,7 +174,7 @@ sealed class ContextRuleType {
  * @property signerIds Positionally-aligned signer IDs corresponding to [signers]
  * @property policies List of policy contract addresses that constrain operations
  * @property policyIds Positionally-aligned policy IDs corresponding to [policies]
- * @property validUntil Optional ledger number when this rule expires (null = no expiration)
+ * @property validUntil The last ledger at which the rule applies (null = no expiration)
  */
 data class ParsedContextRule(
     val id: UInt,
@@ -184,7 +196,7 @@ data class ParsedContextRule(
  * - Name: A human-readable identifier for the rule
  * - Signers: Who can authorize operations matching this context
  * - Policies: What constraints apply (spending limits, time locks, multi-sig thresholds, etc.)
- * - Valid until: Optional expiration ledger number
+ * - Valid until: Optional last ledger at which the rule applies
  *
  * The smart account evaluates transactions against context rules to determine:
  * 1. Which signers are required to authorize the transaction
@@ -254,7 +266,7 @@ class OZContextRuleManager internal constructor(
      *
      * @param contextType The type of context this rule applies to
      * @param name A human-readable name for the rule (e.g., "DefaultRule", "TokenTransfers")
-     * @param validUntil Optional ledger number when this rule expires (null = no expiration)
+     * @param validUntil The last ledger at which the rule applies (null = no expiration)
      * @param signers List of signers who can authorize operations matching this context.
      *   Delegated signers must be G-addresses other than the shared default deployer.
      * @param policies Map of policy contract addresses to their installation parameters
@@ -263,6 +275,7 @@ class OZContextRuleManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
      * @throws ValidationException if validation fails
      * @throws TransactionException if transaction submission fails
@@ -291,7 +304,8 @@ class OZContextRuleManager internal constructor(
         signers: List<SmartAccountSigner>,
         policies: Map<String, SCValXdr> = emptyMap(),
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
         val (_, contractId) = kit.requireConnected()
 
@@ -357,9 +371,9 @@ class OZContextRuleManager internal constructor(
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod)
+            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod)
+            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
         }
     }
 
@@ -717,56 +731,49 @@ class OZContextRuleManager internal constructor(
     // MARK: - Resolve Context Rule IDs
 
     /**
-     * Resolves context rule IDs for a given auth entry.
+     * Resolves context rule IDs for a given auth entry against a pre-fetched rules list.
      *
      * Analyzes the auth entry's invocations to determine which context types are needed,
-     * then matches those against the account's active rules. The resolution algorithm:
-     * 1. Filter rules by context type match
-     * 2. If 1 candidate: use it
-     * 3. Tier 1 — Exact signer match: same signers and same count in both directions
-     * 4. If 1 match: use it
-     * 5. Tier 2 — Rule subset: all rule signers appear in selected signers, no policies
-     * 6. If 1 match: use it
-     * 7. Tier 3 — Selected subset: all selected signers appear in the rule (handles
-     *    threshold scenarios where the user picks fewer signers than the rule has)
-     * 8. If 1 match: use it
-     * 9. Otherwise: throw error (no match, or ambiguous multi-match)
+     * then matches those against [rules]. Fetch the rules once via [listContextRules] and
+     * pass them here for every auth entry of the transaction. The resolution algorithm:
+     * 1. With [latestLedger], drop every rule whose `validUntil` lies before that ledger.
+     *    A rule whose `validUntil` equals the latest ledger is still valid, as the contract
+     *    judges it. Without [latestLedger] no rule is dropped.
+     * 2. Filter rules by context type match
+     * 3. If 1 candidate: use it, whatever its signers
+     * 4. Tier 1, exact signer match: same signers and same count in both directions
+     * 5. Tier 2, rule subset: all rule signers appear in selected signers, no policies
+     * 6. Within a tier, when its matches hold a rule whose context type is not
+     *    [ContextRuleType.Default], the Default rules are dropped from that tier's matches.
+     *    A rule for the exact context is preferred over a Default rule that matches
+     *    equally, so the policies of the specific rule are checked.
+     * 7. The first tier with exactly 1 remaining match decides. The preference holds per
+     *    tier: when the specific rules of tier 1 tie, tier 2 can still choose a Default rule.
+     * 8. Otherwise: throw an error. With several candidates it lists them and asks the
+     *    caller to pass the rule IDs. Without a candidate it names the rules step 1 dropped
+     *    for the context.
      *
      * @param entry The auth entry to resolve rules for
      * @param selectedSigners The signers that will sign this entry
-     * @return Ordered list of context rule IDs, one per invocation context
-     * @throws ValidationException if no unique context rule can be resolved for any context
-     * @throws TransactionException if simulation fails while fetching rules
-     */
-    internal suspend fun resolveContextRuleIdsForEntry(
-        entry: SorobanAuthorizationEntryXdr,
-        selectedSigners: List<SmartAccountSigner>
-    ): List<UInt> {
-        val rules = listContextRules()
-        return resolveContextRuleIdsForEntry(entry, selectedSigners, rules)
-    }
-
-    /**
-     * Resolves context rule IDs using a pre-fetched rules list.
-     *
-     * Use this overload to avoid redundant RPC calls when resolving multiple auth entries
-     * in the same transaction. Fetch rules once via [listContextRules] and pass them here.
-     *
-     * @param entry The auth entry to resolve rules for
-     * @param selectedSigners The signers that will sign this entry
-     * @param rules Pre-fetched list of active context rules
+     * @param rules Pre-fetched list of context rules
+     * @param latestLedger The latest ledger of the signing operation, or null to keep expired rules
      * @return Ordered list of context rule IDs, one per invocation context
      * @throws ValidationException if no unique context rule can be resolved for any context
      */
     internal fun resolveContextRuleIdsForEntry(
         entry: SorobanAuthorizationEntryXdr,
         selectedSigners: List<SmartAccountSigner>,
-        rules: List<ParsedContextRule>
+        rules: List<ParsedContextRule>,
+        latestLedger: UInt?
     ): List<UInt> {
         val contexts = buildInvocationContextTypes(entry)
+        val (activeRules, expiredRules) = rules.partition { rule ->
+            val validUntil = rule.validUntil
+            latestLedger == null || validUntil == null || validUntil >= latestLedger
+        }
 
         return contexts.map { contextType ->
-            val candidates = rules.filter { rule ->
+            val candidates = activeRules.filter { rule ->
                 contextRuleTypeMatches(rule.contextType, contextType)
             }
 
@@ -774,8 +781,8 @@ class OZContextRuleManager internal constructor(
                 return@map candidates[0].id
             }
 
-            // Tier 1: Exact signer match — same number of signers and all match bidirectionally
-            val exactSignerMatches = candidates.filter { rule ->
+            // Tier 1: exact signer match, the same number of signers and all match in both directions
+            val exactSignerMatches = preferSpecificRules(candidates.filter { rule ->
                 if (rule.signers.size != selectedSigners.size) return@filter false
 
                 selectedSigners.all { selected ->
@@ -787,14 +794,13 @@ class OZContextRuleManager internal constructor(
                         SmartAccountBuilders.signersEqual(ruleSigner, selected)
                     }
                 }
-            }
-
+            })
             if (exactSignerMatches.size == 1) {
                 return@map exactSignerMatches[0].id
             }
 
             // Tier 2: Rule signers subset of selected (all rule signers in selectedSigners, no policies)
-            val signerSubsetMatches = candidates.filter { rule ->
+            val signerSubsetMatches = preferSpecificRules(candidates.filter { rule ->
                 if (rule.policies.isNotEmpty()) return@filter false
 
                 rule.signers.all { ruleSigner ->
@@ -802,53 +808,33 @@ class OZContextRuleManager internal constructor(
                         SmartAccountBuilders.signersEqual(ruleSigner, selected)
                     }
                 }
-            }
-
+            })
             if (signerSubsetMatches.size == 1) {
                 return@map signerSubsetMatches[0].id
             }
 
-            // Tier 3: Selected signers subset of rule (all selected signers exist in the rule).
-            // Handles threshold scenarios where the user picks fewer signers than the rule has.
-            val selectedSubsetMatches = candidates.filter { rule ->
-                selectedSigners.all { selected ->
-                    rule.signers.any { ruleSigner ->
-                        SmartAccountBuilders.signersEqual(ruleSigner, selected)
-                    }
-                }
-            }
-
-            if (selectedSubsetMatches.size == 1) {
-                return@map selectedSubsetMatches[0].id
-            }
-
             if (candidates.isEmpty()) {
-                throw ValidationException.invalidInput(
-                    "contextRuleIds",
-                    "No context rule matches $contextType. Add a rule for this context type or a Default rule."
-                )
-            }
-
-            // Collect all rules that contain ALL selected signers (from tiers 1-3)
-            val allMatchingRules = candidates.filter { rule ->
-                selectedSigners.all { selected ->
-                    rule.signers.any { ruleSigner ->
-                        SmartAccountBuilders.signersEqual(ruleSigner, selected)
-                    }
+                val expiredIds = expiredRules
+                    .filter { rule -> contextRuleTypeMatches(rule.contextType, contextType) }
+                    .joinToString(", ") { it.id.toString() }
+                // The public listing still returns expired rules, so the error says why they did not count.
+                val expiredNote = if (expiredIds.isEmpty()) {
+                    ""
+                } else {
+                    " Automatic resolution left out the rules that expired before ledger $latestLedger: $expiredIds."
                 }
-            }
-
-            if (allMatchingRules.size > 1) {
-                val ids = allMatchingRules.joinToString(", ") { it.id.toString() }
                 throw ValidationException.invalidInput(
                     "contextRuleIds",
-                    "Selected signers match multiple context rules: $ids."
+                    "No context rule matches $contextType. Add a rule for this context type or a Default rule.$expiredNote"
                 )
             }
 
+            val ids = candidates.joinToString(", ") { it.id.toString() }
             throw ValidationException.invalidInput(
                 "contextRuleIds",
-                "No context rule contains all selected signers."
+                "Unable to resolve a unique context rule for $contextType. " +
+                    "Pass the rule IDs through resolveContextRuleIds. " +
+                    "Matched ${candidates.size} rules: $ids."
             )
         }
     }
@@ -950,6 +936,19 @@ class OZContextRuleManager internal constructor(
         return ruleType == requiredType
     }
 
+    /**
+     * Drops the Default rules from [matches], the matches of one tier, when they hold a rule
+     * for the exact context.
+     *
+     * Within a tier a rule for the exact context is preferred over a Default rule that matches
+     * equally, so the policies of the specific rule are checked. A later tier can still choose
+     * a Default rule.
+     */
+    private fun preferSpecificRules(matches: List<ParsedContextRule>): List<ParsedContextRule> {
+        val specific = matches.filter { it.contextType !is ContextRuleType.Default }
+        return specific.ifEmpty { matches }
+    }
+
     // MARK: - Update Context Rule Name
 
     /**
@@ -976,6 +975,7 @@ class OZContextRuleManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
      * @throws ValidationException if validation fails
      * @throws TransactionException if transaction submission fails
@@ -995,7 +995,8 @@ class OZContextRuleManager internal constructor(
         id: UInt,
         name: String,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
         val (_, contractId) = kit.requireConnected()
 
@@ -1018,19 +1019,19 @@ class OZContextRuleManager internal constructor(
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod)
+            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod)
+            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
         }
     }
 
     // MARK: - Update Context Rule Valid Until
 
     /**
-     * Updates the expiration ledger of an existing context rule.
+     * Updates the last ledger at which an existing context rule applies.
      *
-     * Changes the ledger number at which the context rule expires. After expiration,
-     * the rule will no longer apply to transactions. Pass null to remove the expiration.
+     * After that ledger the rule no longer applies to transactions. Pass null to remove the
+     * expiration.
      *
      * Flow:
      * 1. Builds contract invocation for update_context_rule_valid_until
@@ -1043,19 +1044,20 @@ class OZContextRuleManager internal constructor(
      * The user will be prompted for biometric authentication.
      *
      * @param id The ID of the context rule to update
-     * @param validUntil The new expiration ledger number, or null for no expiration
+     * @param validUntil The last ledger at which the rule applies, or null for no expiration
      * @param selectedSigners Optional list of signers for multi-signer authorization.
      *   When empty (default), uses single-signer auth with the connected passkey.
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
      * @throws ValidationException if the wallet is not connected
      * @throws TransactionException if transaction submission fails
      *
      * Example:
      * ```kotlin
-     * // Set expiration to ledger 12345678
+     * // The rule applies through ledger 12345678
      * val result = contextMgr.updateValidUntil(
      *     id = 2u,
      *     validUntil = 12345678u
@@ -1072,7 +1074,8 @@ class OZContextRuleManager internal constructor(
         id: UInt,
         validUntil: UInt?,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
         val (_, contractId) = kit.requireConnected()
 
@@ -1099,9 +1102,9 @@ class OZContextRuleManager internal constructor(
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod)
+            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod)
+            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
         }
     }
 
@@ -1130,6 +1133,7 @@ class OZContextRuleManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
      * @throws TransactionException if the rule doesn't exist or transaction submission fails
      *
@@ -1144,7 +1148,8 @@ class OZContextRuleManager internal constructor(
     suspend fun removeContextRule(
         id: UInt,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
         val (_, contractId) = kit.requireConnected()
 
@@ -1161,9 +1166,9 @@ class OZContextRuleManager internal constructor(
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod)
+            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod)
+            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
         }
     }
 }

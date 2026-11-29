@@ -215,8 +215,8 @@ class OZMultiSignerManager internal constructor(
      *   the SDK auto-detects whether to use the relayer or direct submission.
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      *   When null (default), the SDK resolves the rule IDs automatically from the selected signers
-     *   and available context rules. Provide a callback when automatic resolution fails due to
-     *   ambiguity (selected signers match multiple rules) or to bypass auto-resolution.
+     *   and available context rules. Provide a callback when automatic resolution cannot choose
+     *   one rule or to bypass auto-resolution.
      * @return TransactionResult indicating success or failure
      * @throws SmartAccountException if validation fails, signing fails, or submission fails
      *
@@ -507,7 +507,9 @@ class OZMultiSignerManager internal constructor(
             val resolvedContextRuleIds = if (resolveContextRuleIds != null) {
                 resolveContextRuleIds(signedEntry, entryIndex)
             } else {
-                kit.contextRuleManager.resolveContextRuleIdsForEntry(signedEntry, smartAccountSigners, contextRules)
+                kit.contextRuleManager.resolveContextRuleIdsForEntry(
+                    signedEntry, smartAccountSigners, contextRules, signingState.latestLedger
+                )
             }
 
             // prepareSigningOperation sets the scheme whenever an entry belongs to the wallet
