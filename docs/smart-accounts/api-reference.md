@@ -871,7 +871,7 @@ suspend fun contractCall(
 ): TransactionResult
 ```
 
-Calls an arbitrary function on an external contract directly from the smart account. The host function invokes `target.targetFn(targetArgs)` without going through the smart account's `execute()` entry point. Context rules of type `CallContract(target)` are matched for authorization.
+Calls an arbitrary function on an external contract directly from the smart account. The host function invokes `target.targetFn(targetArgs)` without going through the smart account's `execute()` entry point. Context rules of type `CallContract(target)` and Default rules are matched for authorization.
 
 Use this for external contract interactions (e.g., token approve, DeFi protocol calls) where the smart account is the authorized party. For multi-signer authorization, see [multiSignerContractCall](#multisignercontractcall).
 
@@ -2023,7 +2023,7 @@ Retrieves all context rules as raw ScVal objects. Iterates rule IDs from 0 upwar
 suspend fun listContextRules(maxScanId: UInt = config.maxContextRuleScanId): List<ParsedContextRule>
 ```
 
-Lists all context rules as parsed objects, including expired ones. This is the primary method for rule discovery.
+Lists the context rules with an ID lower than `maxScanId` as parsed objects, including expired ones. This is the primary method for rule discovery.
 
 **Parameters**:
 - `maxScanId`: Upper bound on rule IDs to scan. Defaults to `OZSmartAccountConfig.maxContextRuleScanId`.
@@ -2484,7 +2484,7 @@ suspend fun multiSignerContractCall(
 ): TransactionResult
 ```
 
-Calls an arbitrary function on an external contract directly with multi-signer authorization. The host function invokes `target.targetFn(targetArgs)` without going through the smart account's `execute()` entry point. Context rules of type `CallContract(target)` are matched, allowing contract-specific multi-signer rules to apply.
+Calls an arbitrary function on an external contract directly with multi-signer authorization. The host function invokes `target.targetFn(targetArgs)` without going through the smart account's `execute()` entry point. Context rules of type `CallContract(target)` and Default rules are matched, allowing contract-specific multi-signer rules to apply.
 
 This is the multi-signer counterpart to [contractCall](#contractcall).
 
@@ -4351,7 +4351,7 @@ typealias ResolveContextRuleIds = suspend (
 ) -> List<UInt>
 ```
 
-Callback that resolves context rule IDs for a given authorization entry during transaction signing. Called once per entry. The `entry` is the authorization entry being signed, and `index` is its position in the authorization list. Return the list of context rule IDs the contract should evaluate for that entry.
+Callback that resolves context rule IDs for a given authorization entry during transaction signing. Called once for each entry that matches the connected smart account. The `entry` is the authorization entry being signed, and `index` is its position in the authorization list. Return the list of context rule IDs the contract should evaluate for that entry.
 
 `transfer`, `contractCall`, `executeAndSubmit`, `submit`, and the multi-signer methods take the callback as the optional `resolveContextRuleIds` parameter, default `null`. The submitting methods of the signer, policy, and context rule managers take it too. Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution.
 

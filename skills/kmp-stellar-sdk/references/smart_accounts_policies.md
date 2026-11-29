@@ -67,7 +67,7 @@ Rule limits: 15 signers, 5 policies, 20-byte name. Full `OZConstants` table: [sm
 
 ## Signer Management
 
-`kit.signerManager` (type `OZSignerManager`) adds or removes signers on a specific context rule. Every state-changing method accepts an optional `selectedSigners: List<SelectedSigner>` parameter; when empty (the default), the operation is authorized by the connected passkey alone. When non-empty, the operation routes through the multi-signer pipeline — see [Multi-Signer Operations](#multi-signer-operations).
+`kit.signerManager` (type `OZSignerManager`) adds or removes signers on a specific context rule. Every state-changing method accepts an optional `selectedSigners: List<SelectedSigner>` parameter. When it is empty (the default), only the connected passkey signs. The context rule decides whether that signature authorizes the operation. When non-empty, the operation routes through the multi-signer pipeline (see [Multi-Signer Operations](#multi-signer-operations)).
 
 ### addNewPasskeySigner — register and add in one step
 
@@ -368,7 +368,7 @@ if (result.success) println("Rule added, tx ${result.hash}")
 
 // WRONG: addContextRule(validUntil = 123u) where ledger 123 is already past
 //        — contract error 3005 PastValidUntil at submission time
-// CORRECT: validUntil must be a future ledger (or null for no expiration)
+// CORRECT: validUntil must not lie before the ledger that executes the call (or null for no expiration)
 ```
 
 The `policies` map key is the policy contract address (C-address). The value is the install-param `SCValXdr`. For the three built-in policy types, prefer the convenience methods on `kit.policyManager` ([Policies](#policies)) — they encode the install params for you.
@@ -758,7 +758,7 @@ Throws `ValidationException.InvalidInput` if the policy is not on the rule.
 
 - **Any state-changing kit method with `selectedSigners` set** — signer/policy/context-rule edits, single-rule token transfers.
 - **`multiSignerTransfer`** — token transfer (SEP-41 `transfer` on a token contract) authorized by multiple signers.
-- **`multiSignerContractCall`** — arbitrary contract call authorized directly under a `CallContract(target)` rule.
+- **`multiSignerContractCall`**: arbitrary contract call authorized directly under a `CallContract(target)` rule or a Default rule.
 - **`multiSignerExecuteAndSubmit`** — arbitrary contract call routed through the smart account's own `execute(target, target_fn, target_args)` entry point; the target contract sees the smart account as the invoker.
 
 ### SelectedSigner
@@ -892,7 +892,7 @@ if (result.success) println("Multi-sig transfer ok: ${result.hash}")
 
 ### multiSignerContractCall
 
-Direct call to an external contract (authorized under a `CallContract` rule on the target).
+Direct call to an external contract (authorized under a `CallContract` rule on the target or a Default rule).
 
 ```kotlin
 suspend fun multiSignerContractCall(
@@ -973,7 +973,7 @@ Without the callback, the SDK resolves one rule ID for each invocation context o
 `transfer`, `contractCall`, `executeAndSubmit`, `submit`, and the multi-signer methods take the callback as the optional `resolveContextRuleIds` parameter, default `null`. The submitting methods of the signer, policy, and context rule managers take it too. Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution.
 
 ```kotlin
-// Force all auth entries to use rule 2
+// Use rule 2 for every auth entry of the smart account
 val forceRule2: ResolveContextRuleIds = { _, _ -> listOf(2u) }
 kit.multiSignerManager.multiSignerTransfer(
     tokenContract = tokenSac,
@@ -1253,7 +1253,7 @@ When the smart account contract rejects a call, the on-chain error code is surfa
 | 3002 | UnvalidatedContext | The rule named for a context has expired or does not match the context type. Or it has no policies, and one of its signers did not sign. | Sign with every signer of a rule without policies. Or pass through `resolveContextRuleIds` a rule that matches the context and has not expired. When no rule matches, automatic resolution throws `ValidationException.InvalidInput` during signing, before submission ([ResolveContextRuleIds (advanced)](#resolvecontextruleids-advanced)). |
 | 3003 | ExternalVerificationFailed | Verifier contract rejected the signature | Signature or key data is wrong, or the verifier contract was upgraded. |
 | 3004 | NoSignersAndPolicies | Tried to create or reduce a rule to 0 signers and 0 policies | Supply at least one signer or one policy. |
-| 3005 | PastValidUntil | `validUntil` is <= current ledger | Compute `validUntil` from a future ledger sequence. |
+| 3005 | PastValidUntil | `validUntil` is before the current ledger | Compute `validUntil` from a future ledger sequence. |
 | 3006 | SignerNotFound | `signerId` not present on the rule | Use `ParsedContextRule.signerIds` to pick a valid ID. |
 | 3007 | DuplicateSigner | Signer already on the rule | Each signer (by `uniqueKey`) can appear at most once per rule. |
 | 3008 | PolicyNotFound | `policyId` not present on the rule | Use `ParsedContextRule.policyIds`. |

@@ -107,7 +107,7 @@ This SDK provides an implementation of the Stellar protocol with:
 ### Smart Accounts (OpenZeppelin)
 - WebAuthn passkey authentication (Android, iOS, macOS, Web)
 - Multi-signer authorization (passkey + delegated Ed25519 signers)
-- Context rules (Default, CallContract, CreateContract)
+- Context rules (Default, CallContract, CreateContract, CreateContractExternalRef)
 - Policies (simple threshold, weighted threshold, spending limit)
 - Relayer integration for fee-sponsored transactions
 - Indexer integration for credential discovery

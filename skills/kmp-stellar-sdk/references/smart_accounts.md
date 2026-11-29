@@ -802,7 +802,7 @@ To fetch a token's scale once and reuse it: `kit.transactionOperations.fetchToke
 
 ### contractCall
 
-Calls an arbitrary function on an external contract, authorized by the smart account (context rule type `CallContract(target)`).
+Calls an arbitrary function on an external contract, authorized by the smart account. The auth context is `CallContract(target)`, which a rule for the target or a Default rule matches.
 
 ```kotlin
 suspend fun contractCall(
