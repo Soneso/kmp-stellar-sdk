@@ -766,7 +766,8 @@ suspend fun transfer(
     recipient: String,           // G-address or C-address
     amount: String,              // decimal string — converted to the token's base units
     decimals: Int? = null,       // token scale; null fetches the token's decimals() on-chain
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 

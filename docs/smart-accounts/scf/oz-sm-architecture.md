@@ -113,7 +113,7 @@ Both WebAuthnProvider and StorageAdapter are defined as interfaces, so developer
 
 **Signer management**: The on-chain contract has two signer types: `Delegated` (a Stellar account address, verified via `require_auth`) and `External` (a verifier contract address plus key data). The KMP SDK exposes these as passkey signers (External with WebAuthn verifier, secp256r1), Ed25519 signers (External with Ed25519 verifier), and delegated signers (Delegated with a G-address).
 
-**Context rules**: Create, update, and remove context rules per operation type. Context types: Default (fallback), CallContract (specific contract address), CreateContract (specific WASM hash). The contract evaluates specific rules first, then falls back to Default.
+**Context rules**: Create, update, and remove context rules per operation type. Context types: Default (fallback), CallContract (specific contract address), CreateContract (specific WASM hash). The KMP SDK names one rule for each context in the signature. When a specific rule and a Default rule qualify equally, it prefers the specific rule.
 
 **Policy enforcement**: Attach and remove policy contracts on context rules. Built-in policy types: simple threshold (M-of-N), weighted threshold (per-signer weights), spending limit (rolling window). Custom policy contracts supported via generic install parameters. The on-chain contract enforces limits: 15 context rules, 15 signers per rule, 5 policies per rule. The KMP SDK validates these before submission.
 

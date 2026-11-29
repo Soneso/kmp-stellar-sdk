@@ -785,7 +785,8 @@ suspend fun transfer(
     recipient: String,
     amount: String,
     decimals: Int? = null,
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -797,6 +798,7 @@ Transfers tokens from the smart account to a recipient. The amount is a decimal 
 - `amount`: Decimal amount string (e.g., "10", "100.5")
 - `decimals`: Token decimal scale used to convert `amount`. When null (default), the token's on-chain `decimals()` is fetched automatically. Supply it to skip the extra simulation round-trip (XLM and SAC-wrapped classic assets use 7).
 - `forceMethod`: Optional override to force RELAYER or RPC submission
+- `resolveContextRuleIds`: Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids).
 
 **Returns**: `TransactionResult` with success status, hash, ledger, and optional error
 
@@ -1309,7 +1311,8 @@ suspend fun addNewPasskeySigner(
     contextRuleId: UInt,
     userName: String,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): AddPasskeySignerResult
 ```
 
@@ -1322,6 +1325,7 @@ Internally calls the WebAuthn provider's `register()` method, stores the credent
 - `userName`: Display name shown during the WebAuthn registration ceremony
 - `selectedSigners`: Optional multi-signer authorization (default: single-signer with the connected passkey).
 - `forceMethod`: Optional override to force relayer or RPC submission (default: auto-detect based on config).
+- `resolveContextRuleIds`: Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids).
 
 **Returns**: `AddPasskeySignerResult` with the new credential ID, public key, and transaction result
 
@@ -1354,7 +1358,8 @@ suspend fun addPasskey(
     publicKey: ByteArray,
     credentialId: ByteArray,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -1366,6 +1371,7 @@ Low-level method that adds a pre-registered WebAuthn passkey signer to a context
 - `credentialId`: WebAuthn credential ID
 - `selectedSigners`: Optional multi-signer authorization (default: single-signer with the connected passkey).
 - `forceMethod`: Optional override to force relayer or RPC submission (default: auto-detect based on config).
+- `resolveContextRuleIds`: Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids).
 
 **Contract limit**: Signer key data (`publicKey` + `credentialId` combined) max 256 bytes.
 
@@ -1396,7 +1402,8 @@ suspend fun addDelegated(
     contextRuleId: UInt,
     address: String,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -1407,6 +1414,7 @@ Adds a delegated signer (a Stellar account) to a context rule.
 - `address`: Stellar account address (G...)
 - `selectedSigners`: Optional multi-signer authorization (default: single-signer with the connected passkey).
 - `forceMethod`: Optional override to force relayer or RPC submission (default: auto-detect based on config).
+- `resolveContextRuleIds`: Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids).
 
 **Returns**: `TransactionResult`
 
@@ -1447,7 +1455,8 @@ suspend fun addEd25519(
     verifierAddress: String,
     publicKey: ByteArray,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -1459,6 +1468,7 @@ Adds an Ed25519 signer to a context rule.
 - `publicKey`: Ed25519 public key (32 bytes)
 - `selectedSigners`: Optional multi-signer authorization (default: single-signer with the connected passkey).
 - `forceMethod`: Optional override to force relayer or RPC submission (default: auto-detect based on config).
+- `resolveContextRuleIds`: Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids).
 
 **Returns**: `TransactionResult`
 
@@ -1487,7 +1497,8 @@ suspend fun removeSigner(
     contextRuleId: UInt,
     signerId: UInt,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -1500,6 +1511,7 @@ Removes a signer from a context rule by its on-chain signer ID.
 - `signerId`: The on-chain ID of the signer to remove
 - `selectedSigners`: Optional multi-signer authorization (default: single-signer with the connected passkey).
 - `forceMethod`: Optional override to force relayer or RPC submission (default: auto-detect based on config).
+- `resolveContextRuleIds`: Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids).
 
 **Returns**: `TransactionResult`
 
@@ -1531,7 +1543,8 @@ suspend fun removeSigner(
     contextRuleId: UInt,
     signer: SmartAccountSigner,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -1542,6 +1555,7 @@ Convenience overload that resolves the on-chain signer ID internally. Fetches th
 - `signer`: The signer to remove (matched by equality against the rule's signers)
 - `selectedSigners`: Optional list of `SelectedSigner` for multi-signer authorization
 - `forceMethod`: Optional submission method override
+- `resolveContextRuleIds`: Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids).
 
 **Returns**: `TransactionResult`
 
@@ -1600,7 +1614,8 @@ suspend fun addPolicy(
     policyAddress: String,
     installParams: SCValXdr,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 
 suspend fun addPolicy(
@@ -1608,7 +1623,8 @@ suspend fun addPolicy(
     policyAddress: String,
     installParams: PolicyInstallParams,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -1625,6 +1641,7 @@ The typed overload accepts a `PolicyInstallParams` variant and encodes it via `P
 | `installParams` | `SCValXdr` | Policy-specific installation parameters |
 | `selectedSigners` | `List<SelectedSigner>` | Optional signers for multi-signer auth (default: empty) |
 | `forceMethod` | `SubmissionMethod?` | Optional submission method override (default: null, auto-detect) |
+| `resolveContextRuleIds` | `ResolveContextRuleIds?` | Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids). |
 
 **Returns**: `TransactionResult`
 
@@ -1666,7 +1683,8 @@ suspend fun addSimpleThreshold(
     policyAddress: String,
     threshold: UInt,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -1678,6 +1696,7 @@ Adds a simple threshold policy (M-of-N signers).
 - `threshold`: Number of signers required
 - `selectedSigners`: Optional multi-signer authorization (default: single-signer with the connected passkey).
 - `forceMethod`: Optional override to force relayer or RPC submission (default: auto-detect based on config).
+- `resolveContextRuleIds`: Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids).
 
 **Returns**: `TransactionResult`
 
@@ -1708,7 +1727,8 @@ suspend fun addWeightedThreshold(
     signerWeights: Map<SmartAccountSigner, UInt>,
     threshold: UInt,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -1721,6 +1741,7 @@ Adds a weighted threshold policy with configurable signer weights.
 - `threshold`: Minimum total weight required
 - `selectedSigners`: Optional multi-signer authorization (default: single-signer with the connected passkey).
 - `forceMethod`: Optional override to force relayer or RPC submission (default: auto-detect based on config).
+- `resolveContextRuleIds`: Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids).
 
 **Returns**: `TransactionResult`
 
@@ -1756,7 +1777,8 @@ suspend fun addSpendingLimit(
     periodLedgers: UInt,
     decimals: Int = 7,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -1770,6 +1792,7 @@ Adds a spending limit policy. The amount is supplied as a positive decimal strin
 - `decimals`: Token decimal scale used to convert `spendingLimit` to base units. Defaults to 7 (XLM and SAC-wrapped classic assets). Pass the token's `decimals()` value for tokens with a different scale (see `OZTransactionOperations.fetchTokenDecimals`).
 - `selectedSigners`: Optional multi-signer authorization (default: single-signer with the connected passkey).
 - `forceMethod`: Optional override to force relayer or RPC submission (default: auto-detect based on config).
+- `resolveContextRuleIds`: Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids).
 
 **Returns**: `TransactionResult`
 
@@ -1800,7 +1823,8 @@ suspend fun removePolicy(
     contextRuleId: UInt,
     policyId: UInt,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -1811,6 +1835,7 @@ Removes a policy from a context rule by its on-chain policy ID.
 - `policyId`: The on-chain ID of the policy to remove
 - `selectedSigners`: Optional multi-signer authorization (default: single-signer with the connected passkey).
 - `forceMethod`: Optional override to force relayer or RPC submission (default: auto-detect based on config).
+- `resolveContextRuleIds`: Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids).
 
 **Returns**: `TransactionResult`
 
@@ -1842,7 +1867,8 @@ suspend fun removePolicy(
     contextRuleId: UInt,
     policyAddress: String,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -1853,6 +1879,7 @@ Convenience overload that resolves the on-chain policy ID internally. Fetches th
 - `policyAddress`: The policy contract address (C-address) to remove
 - `selectedSigners`: Optional list of `SelectedSigner` for multi-signer authorization
 - `forceMethod`: Optional submission method override
+- `resolveContextRuleIds`: Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids).
 
 **Returns**: `TransactionResult`
 
@@ -1895,7 +1922,8 @@ suspend fun addContextRule(
     signers: List<SmartAccountSigner>,
     policies: Map<String, SCValXdr> = emptyMap(),
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -1908,6 +1936,7 @@ suspend fun addContextRule(
 | `policies` | `Map<String, SCValXdr>` | Policy contract addresses mapped to their installation parameters |
 | `selectedSigners` | `List<SelectedSigner>` | Optional signers for multi-signer authorization. When empty (default), uses single-signer auth with the connected passkey. |
 | `forceMethod` | `SubmissionMethod?` | Optional submission method override (default: null, auto-detect) |
+| `resolveContextRuleIds` | `ResolveContextRuleIds?` | Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids). |
 
 **Validation**: At least one signer or one policy is required.
 
@@ -1994,7 +2023,7 @@ Retrieves all context rules as raw ScVal objects. Iterates rule IDs from 0 upwar
 suspend fun listContextRules(maxScanId: UInt = config.maxContextRuleScanId): List<ParsedContextRule>
 ```
 
-Lists all active context rules as parsed objects. This is the primary method for rule discovery.
+Lists all context rules as parsed objects, including expired ones. This is the primary method for rule discovery.
 
 **Parameters**:
 - `maxScanId`: Upper bound on rule IDs to scan. Defaults to `OZSmartAccountConfig.maxContextRuleScanId`.
@@ -2021,7 +2050,8 @@ suspend fun updateName(
     id: UInt,
     name: String,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -2032,6 +2062,7 @@ Updates the name of a context rule.
 - `name`: New rule name (must not be empty; max 20 UTF-8 bytes)
 - `selectedSigners`: Optional multi-signer authorization (default: single-signer with the connected passkey).
 - `forceMethod`: Optional override to force relayer or RPC submission (default: auto-detect based on config).
+- `resolveContextRuleIds`: Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids).
 
 **Returns**: `TransactionResult`
 
@@ -2044,7 +2075,8 @@ suspend fun updateValidUntil(
     id: UInt,
     validUntil: UInt?,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -2055,6 +2087,7 @@ Updates the expiration ledger of a context rule.
 - `validUntil`: New expiration ledger, or null to remove expiration
 - `selectedSigners`: Optional multi-signer authorization (default: single-signer with the connected passkey).
 - `forceMethod`: Optional override to force relayer or RPC submission (default: auto-detect based on config).
+- `resolveContextRuleIds`: Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids).
 
 **Returns**: `TransactionResult`
 
@@ -2066,7 +2099,8 @@ Updates the expiration ledger of a context rule.
 suspend fun removeContextRule(
     id: UInt,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -2076,6 +2110,7 @@ Removes a context rule.
 - `id`: Context rule ID
 - `selectedSigners`: Optional multi-signer authorization (default: single-signer with the connected passkey).
 - `forceMethod`: Optional override to force relayer or RPC submission (default: auto-detect based on config).
+- `resolveContextRuleIds`: Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids).
 
 **Returns**: `TransactionResult`
 
@@ -2134,6 +2169,8 @@ ContextRuleType.CallContract("CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2H
 // Deployment: applies to contract deployments with this WASM hash
 ContextRuleType.CreateContract(wasmHashBytes)
 ```
+
+A `ContextRuleType` value prints as `Default`, `CallContract:<contract address>`, `CreateContract:<WASM hash in lowercase hex>`, or `CreateContractExternalRef:<owner>:<tag>`. The [resolution errors](#resolvecontextruleids) name the context in this form.
 
 Automatic context-rule resolution matches a create-contract invocation whose executable is a CAP-85 external reference to a `CreateContractExternalRef` rule with the same owner and tag, or to a Default rule. It throws a `ValidationException` for a Stellar Asset Contract executable, which carries neither a WASM hash nor a reference to match. Authorize such deployments by supplying explicit rule IDs through the [`resolveContextRuleIds`](#resolvecontextruleids) callback.
 
@@ -4315,6 +4352,29 @@ typealias ResolveContextRuleIds = suspend (
 ```
 
 Callback that resolves context rule IDs for a given authorization entry during transaction signing. Called once per entry. The `entry` is the authorization entry being signed, and `index` is its position in the authorization list. Return the list of context rule IDs the contract should evaluate for that entry.
+
+`transfer`, `contractCall`, `executeAndSubmit`, `submit`, and the multi-signer methods take the callback as the optional `resolveContextRuleIds` parameter, default `null`. The submitting methods of the signer, policy, and context rule managers take it too. Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution.
+
+Without a callback, the SDK resolves one rule for each invocation context of the entry. The contexts are listed root first, then depth-first through the sub-invocations. A context that occurs twice is listed twice. A callback returns one ID per context in this order. The signers that sign are the connected passkey, or the `selectedSigners` of a multi-signer call.
+
+- The SDK leaves out every rule whose `validUntil` lies before the latest ledger. `listContextRules` still returns such rules, and a call that names one through the callback fails in the contract with 3002 `UnvalidatedContext`.
+- When exactly one rule for the context remains, the SDK uses it, whatever its signers.
+- With several rules for the context, two steps compare the rules with the signers that sign. First, a rule whose signers are exactly those signers. Second, a rule without policies whose signers are all among those signers. Within a step, a rule for the specific context (a contract call or a contract creation) is preferred over a Default rule. The first step that leaves exactly one rule decides.
+
+Rule matching fails in two ways, both with `ValidationException.InvalidInput`. The message names the context in the printed form of [ContextRuleType](#contextruletype).
+
+- Several rules remain and no step leaves exactly one. Pass the rule IDs through `resolveContextRuleIds`.
+
+  ```text
+  Invalid input for contextRuleIds: Unable to resolve a unique context rule for <context>. Pass the rule IDs through resolveContextRuleIds. Matched <n> rules: <ids>.
+  ```
+
+- No rule for the context remains. The SDK scans only rule IDs lower than `maxContextRuleScanId` of the configuration, 50 by default. For a rule at or above the bound, raise the bound or pass the rule ID through `resolveContextRuleIds`. Otherwise the callback does not help. When rules for the context were left out as expired, the message names them, as in the second line.
+
+  ```text
+  Invalid input for contextRuleIds: No context rule matches <context>. Add a rule for this context type or a Default rule.
+  Invalid input for contextRuleIds: No context rule matches <context>. Add a rule for this context type or a Default rule. Automatic resolution left out the rules that expired before ledger <ledger>: <ids>.
+  ```
 
 **Usage**:
 

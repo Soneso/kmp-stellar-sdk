@@ -38,7 +38,7 @@ Smart Account (C-address)
         +-- Policies: [WeightedThreshold(weights, 80u)]
 ```
 
-When a transaction runs, the contract picks rules whose `contextType` matches the invocation: specific-type rules (`CallContract`, `CreateContract`) are evaluated first, and the `Default` rule is the fallback. A rule passes when its signers have signed and every one of its policies returns `true`. See the [onboarding guide](https://github.com/Soneso/kmp-stellar-sdk/blob/main/docs/smart-accounts/onboarding.md) for the full evaluation algorithm.
+For each context of a transaction, the signature names one rule, and the contract checks only that rule. The rule must not have expired, and its `contextType` must match the invocation or be `Default`. The SDK chooses that rule. It prefers a specific rule over the `Default` rule when both qualify equally (see [ResolveContextRuleIds (advanced)](#resolvecontextruleids-advanced)). A rule without policies passes when all of its signers have signed. A rule with policies passes when each of its policies accepts the signers that signed. See the [onboarding guide](https://github.com/Soneso/kmp-stellar-sdk/blob/main/docs/smart-accounts/onboarding.md) for the full evaluation algorithm.
 
 Typical use cases:
 
@@ -78,7 +78,8 @@ suspend fun addNewPasskeySigner(
     contextRuleId: UInt,
     userName: String,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): AddPasskeySignerResult
 
 data class AddPasskeySignerResult(
@@ -123,7 +124,8 @@ suspend fun addPasskey(
     publicKey: ByteArray,                 // 65 bytes, 0x04 prefix
     credentialId: ByteArray,              // raw bytes, NOT Base64URL
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -153,7 +155,8 @@ suspend fun addDelegated(
     contextRuleId: UInt,
     address: String,                      // G-address of an account; a C-address is refused
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -177,7 +180,8 @@ suspend fun addEd25519(
     verifierAddress: String,              // C-address of the Ed25519 verifier
     publicKey: ByteArray,                 // 32 bytes
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -203,7 +207,8 @@ suspend fun removeSigner(
     contextRuleId: UInt,
     signerId: UInt,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -237,7 +242,8 @@ suspend fun removeSigner(
     contextRuleId: UInt,
     signer: SmartAccountSigner,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -326,7 +332,8 @@ suspend fun addContextRule(
     signers: List<SmartAccountSigner>,
     policies: Map<String, SCValXdr> = emptyMap(),    // C-address -> install params
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -395,7 +402,7 @@ val rules = kit.contextRuleManager.listContextRules()
 for (rule in rules) {
     println("Rule #${rule.id}: ${rule.name} (${rule.contextType})")
     println("  signers: ${rule.signers.size}  policies: ${rule.policies.size}")
-    rule.validUntil?.let { println("  expires at ledger $it") }
+    rule.validUntil?.let { println("  valid until ledger $it") }
 }
 ```
 
@@ -410,7 +417,8 @@ suspend fun updateName(
     id: UInt,
     name: String,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -432,7 +440,8 @@ suspend fun updateValidUntil(
     id: UInt,
     validUntil: UInt?,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -449,7 +458,7 @@ kit.contextRuleManager.updateValidUntil(id = 1u, validUntil = inAWeek)
 kit.contextRuleManager.updateValidUntil(id = 1u, validUntil = null)
 ```
 
-The contract skips a rule once its `validUntil` is past — evaluation falls back to matching non-expired rules (and Default). Expired rules still exist on-chain until `removeContextRule`.
+`validUntil` is the last ledger at which the rule applies. Automatic resolution leaves out a rule whose `validUntil` lies before the latest ledger. A call that names such a rule through `resolveContextRuleIds` fails in the contract with 3002 `UnvalidatedContext` (see [ResolveContextRuleIds (advanced)](#resolvecontextruleids-advanced)). Expired rules stay on-chain, and in `listContextRules`, until `removeContextRule`.
 
 ### removeContextRule
 
@@ -457,7 +466,8 @@ The contract skips a rule once its `validUntil` is past — evaluation falls bac
 suspend fun removeContextRule(
     id: UInt,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -504,7 +514,8 @@ suspend fun addSimpleThreshold(
     policyAddress: String,                 // C-address of the SimpleThreshold policy contract
     threshold: UInt,                       // >= 1
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -535,7 +546,8 @@ suspend fun addWeightedThreshold(
     signerWeights: Map<SmartAccountSigner, UInt>,   // keys are SmartAccountSigner, not String
     threshold: UInt,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -583,7 +595,8 @@ suspend fun addSpendingLimit(
     periodLedgers: UInt,                   // window in ledgers (~5 s each)
     decimals: Int = 7,                     // token scale for the conversion (no on-chain fetch here)
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -644,7 +657,8 @@ suspend fun addPolicy(
     policyAddress: String,
     installParams: SCValXdr,              // SCVal map with policy-specific keys
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -697,7 +711,8 @@ suspend fun removePolicy(
     contextRuleId: UInt,
     policyId: UInt,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -719,7 +734,8 @@ suspend fun removePolicy(
     contextRuleId: UInt,
     policyAddress: String,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -948,7 +964,13 @@ typealias ResolveContextRuleIds = suspend (
 ) -> List<UInt>
 ```
 
-The SDK automatically picks which rule IDs each auth entry should invoke, using a three-tier match against `selectedSigners` (exact match, rule-subset, selected-subset — see `OZContextRuleManager.resolveContextRuleIdsForEntry`). Provide this callback when auto-resolution is ambiguous, or to force a specific choice.
+Without the callback, the SDK resolves one rule ID for each invocation context of an auth entry. The contexts are listed root first, then depth-first through the sub-invocations. A context that occurs twice is listed twice. A callback returns one ID per context in this order. The signers that sign are the connected passkey, or the `selectedSigners` of a multi-signer call.
+
+- The SDK leaves out every rule whose `validUntil` lies before the latest ledger. `listContextRules` still returns such rules, and a call that names one through the callback fails in the contract with 3002 `UnvalidatedContext`.
+- When exactly one rule for the context remains, the SDK uses it, whatever its signers.
+- With several rules for the context, two steps compare the rules with the signers that sign. First, a rule whose signers are exactly those signers. Second, a rule without policies whose signers are all among those signers. Within a step, a rule for the specific context (`CallContract`, `CreateContract`, `CreateContractExternalRef`) is preferred over a `Default` rule. The first step that leaves exactly one rule decides.
+
+`transfer`, `contractCall`, `executeAndSubmit`, `submit`, and the multi-signer methods take the callback as the optional `resolveContextRuleIds` parameter, default `null`. The submitting methods of the signer, policy, and context rule managers take it too. Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution.
 
 ```kotlin
 // Force all auth entries to use rule 2
@@ -962,11 +984,20 @@ kit.multiSignerManager.multiSignerTransfer(
 )
 ```
 
-If the automatic resolver cannot find a unique rule, it throws `ValidationException.InvalidInput` with one of:
+When automatic resolution cannot choose one rule for a context, it throws `ValidationException.InvalidInput`. The message names the context as `ContextRuleType` prints it: `Default`, `CallContract:<contract address>`, `CreateContract:<WASM hash in lowercase hex>`, or `CreateContractExternalRef:<owner>:<tag>`.
 
-- `"No context rule matches <contextType>..."` — add a matching rule (or a Default).
-- `"Selected signers match multiple context rules: 1, 3, ..."` — use `resolveContextRuleIds` to disambiguate.
-- `"No context rule contains all selected signers."` — the selected signer set crosses rules; either restrict the selection to one rule's signers or pass `resolveContextRuleIds`.
+- No rule for the context remains. The SDK scans only rule IDs lower than `maxContextRuleScanId` of the configuration, 50 by default. For a rule at or above the bound, raise the bound or pass the rule ID through `resolveContextRuleIds`. Otherwise add a rule for the context, or a Default rule. When rules for the context were left out as expired, the message names them, as in the second line.
+
+  ```text
+  Invalid input for contextRuleIds: No context rule matches <context>. Add a rule for this context type or a Default rule.
+  Invalid input for contextRuleIds: No context rule matches <context>. Add a rule for this context type or a Default rule. Automatic resolution left out the rules that expired before ledger <ledger>: <ids>.
+  ```
+
+- Several rules remain and no step leaves exactly one. Pass the ID of the intended rule for each invocation context through `resolveContextRuleIds`.
+
+  ```text
+  Invalid input for contextRuleIds: Unable to resolve a unique context rule for <context>. Pass the rule IDs through resolveContextRuleIds. Matched <n> rules: <ids>.
+  ```
 
 A create-contract auth entry whose executable is a CAP-85 external reference matches a `CreateContractExternalRef` rule with the same owner and tag, or a Default rule. Before matching, the automatic resolver throws `ValidationException` for a Stellar Asset Contract executable (`"CreateContract invocation references a Stellar Asset Contract, not a WASM contract"`), which carries neither a WASM hash nor a reference. Such deployments always need explicit rule IDs through `resolveContextRuleIds`.
 
@@ -1219,7 +1250,7 @@ When the smart account contract rejects a call, the on-chain error code is surfa
 | Code | Symbol | Meaning | Fix |
 |------|--------|---------|-----|
 | 3000 | ContextRuleNotFound | `contextRuleId` does not exist | Pass a valid ID from `listContextRules()`. IDs are never reused once removed. |
-| 3002 | UnvalidatedContext | No rule matches this operation's context type | Add a `CallContract` / `CreateContract` rule, or a `Default` rule. |
+| 3002 | UnvalidatedContext | The rule named for a context has expired or does not match the context type. Or it has no policies, and one of its signers did not sign. | Sign with every signer of a rule without policies. Or pass through `resolveContextRuleIds` a rule that matches the context and has not expired. When no rule matches, automatic resolution throws `ValidationException.InvalidInput` during signing, before submission ([ResolveContextRuleIds (advanced)](#resolvecontextruleids-advanced)). |
 | 3003 | ExternalVerificationFailed | Verifier contract rejected the signature | Signature or key data is wrong, or the verifier contract was upgraded. |
 | 3004 | NoSignersAndPolicies | Tried to create or reduce a rule to 0 signers and 0 policies | Supply at least one signer or one policy. |
 | 3005 | PastValidUntil | `validUntil` is <= current ledger | Compute `validUntil` from a future ledger sequence. |
