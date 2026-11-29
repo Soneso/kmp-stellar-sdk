@@ -294,7 +294,7 @@ class OZMultiSignerManager internal constructor(
      *
      * Builds a host function that invokes `target.targetFn(targetArgs)` directly (not through
      * the smart account's `execute()` entry point). Context rules of type `CallContract(target)`
-     * are matched for authorization, allowing contract-specific multi-signer rules to apply.
+     * and Default rules are matched for authorization, so contract-specific multi-signer rules can apply.
      *
      * This is the multi-signer counterpart to [OZTransactionOperations.contractCall].
      *

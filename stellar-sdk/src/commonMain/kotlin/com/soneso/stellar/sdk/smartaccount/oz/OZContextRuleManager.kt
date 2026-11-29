@@ -468,16 +468,16 @@ class OZContextRuleManager internal constructor(
     // MARK: - Get All Context Rules
 
     /**
-     * Retrieves all active context rules as raw ScVal objects.
+     * Retrieves the context rules with an ID lower than [maxScanId], expired ones included, as raw ScVal objects.
      *
      * The contract uses monotonically increasing IDs. When a rule is removed, its
      * ID slot becomes empty but is never reused, creating gaps. This method iterates
-     * IDs from 0 upward until all active rules (per [getContextRulesCount]) have been
+     * IDs from 0 upward until all existing rules (per [getContextRulesCount]) have been
      * found, with [maxScanId] as a safety bound.
      *
      * @param maxScanId Upper bound on rule IDs to scan. Defaults to
      *   [OZSmartAccountConfig.maxContextRuleScanId].
-     * @return List of raw ScVal objects, one per active context rule.
+     * @return List of raw ScVal objects, one per context rule found.
      * @throws TransactionException if simulation fails
      * @throws ValidationException if the count result cannot be parsed
      */
@@ -504,7 +504,7 @@ class OZContextRuleManager internal constructor(
     // MARK: - List Context Rules
 
     /**
-     * Lists all active context rules as parsed objects.
+     * Lists the context rules with an ID lower than [maxScanId] as parsed objects, expired ones included.
      *
      * Fetches all raw ScVal rules via [getAllContextRules] and parses each one.
      * This is the primary method for rule discovery.

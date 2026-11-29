@@ -286,7 +286,7 @@ class OZTransactionOperations internal constructor(
      * Builds a host function that invokes `target.targetFn(targetArgs)` directly (not through
      * the smart account's `execute()` entry point). The smart account authorizes the call via
      * `require_auth` triggered by the target contract. Context rules of type
-     * `CallContract(target)` are matched for authorization.
+     * `CallContract(target)` and Default rules are matched for authorization.
      *
      * Use this for any external contract interaction (e.g., token approve, token transfer,
      * DeFi protocol calls) where the smart account is the authorized party.
@@ -1246,7 +1246,7 @@ class OZTransactionOperations internal constructor(
     /**
      * Looks up key data for a credential ID from on-chain context rules.
      *
-     * Uses [OZContextRuleManager.getAllContextRules] to search all active rules
+     * Uses [OZContextRuleManager.getAllContextRules] to search the scanned rules, expired ones included,
      * for a WebAuthn signer whose key data suffix matches the given credential ID.
      *
      * @param credentialIdBytes Raw credential ID bytes to search for
