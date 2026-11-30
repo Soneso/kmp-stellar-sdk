@@ -31,7 +31,9 @@ import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
 import com.soneso.stellar.sdk.smartaccount.core.ExternalSigner
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountAuth
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountAuthPayloadCodec
+import com.soneso.stellar.sdk.smartaccount.core.SmartAccountErrorCode
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
+import com.soneso.stellar.sdk.smartaccount.core.ValidationException
 import com.soneso.stellar.sdk.smartaccount.core.WalletException
 import com.soneso.stellar.sdk.smartaccount.oz.AllowCredential
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectedWallet
@@ -215,6 +217,48 @@ class OZAuthDigestLiveIntegrationTest {
             assertEquals(walletId, acceptingKit.contractId)
         } finally {
             acceptingKit.close()
+        }
+    }
+
+    @Test
+    fun testAdminCall_refusesGenericMutation_thenRenamesRuleOnAdminPath() = live {
+        val deployer = fundedAccount()
+        val kit = kit(v080, deployer)
+        try {
+            val publicKey = kit.externalSigners.addEd25519FromRawKey(secureRandomBytes(32), ed25519Verifier)
+            val walletId = deployWallet(deployer, v080, listOf(ExternalSigner(ed25519Verifier, publicKey)))
+            kit.walletOperations.connectToContract(walletId)
+
+            val ruleId = kit.contextRuleManager.listContextRules().first().id
+            val args = listOf(Scv.toUint32(ruleId), Scv.toString("Renamed"))
+            val signers = listOf(SelectedSigner.Ed25519(ed25519Verifier, publicKey))
+
+            val ex = assertFailsWith<ValidationException.InvalidInput> {
+                kit.multiSignerManager.multiSignerContractCall(
+                    target = walletId,
+                    targetFn = "update_context_rule_name",
+                    targetArgs = args,
+                    selectedSigners = signers
+                )
+            }
+            assertEquals(SmartAccountErrorCode.INVALID_INPUT, ex.code)
+            assertEquals(
+                "Refusing a smart-account mutation on a generic signing path. Use the dedicated admin signing method.",
+                ex.message
+            )
+
+            val outcome = kit.multiSignerManager.multiSignerAdminContractCall(
+                target = walletId,
+                targetFn = "update_context_rule_name",
+                targetArgs = args,
+                selectedSigners = signers
+            )
+            requireSuccess("admin-rename", v080, walletId, outcome)
+
+            val renamed = kit.contextRuleManager.listContextRules().single { it.id == ruleId }
+            assertEquals("Renamed", renamed.name)
+        } finally {
+            kit.close()
         }
     }
 

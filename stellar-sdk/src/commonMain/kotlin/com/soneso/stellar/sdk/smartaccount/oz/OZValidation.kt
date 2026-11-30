@@ -9,18 +9,25 @@ package com.soneso.stellar.sdk.smartaccount.oz
 
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.StrKey
+import com.soneso.stellar.sdk.Util
+import com.soneso.stellar.sdk.addressCredentials
 import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
 import com.soneso.stellar.sdk.smartaccount.core.ExternalSigner
 import com.soneso.stellar.sdk.smartaccount.core.SignerScValFields
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountAuthPayloadCodec
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
+import com.soneso.stellar.sdk.xdr.HostFunctionXdr
+import com.soneso.stellar.sdk.xdr.InvokeContractArgsXdr
 import com.soneso.stellar.sdk.xdr.SCAddressTypeXdr
+import com.soneso.stellar.sdk.xdr.SCAddressXdr
 import com.soneso.stellar.sdk.xdr.SCSymbolXdr
 import com.soneso.stellar.sdk.xdr.SCValXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizationEntryXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizedFunctionXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizedInvocationXdr
+import com.soneso.stellar.sdk.xdr.XdrReader
+import com.soneso.stellar.sdk.xdr.XdrWriter
 
 /**
  * Validates that the given string is a valid Stellar contract address (C...).
@@ -179,6 +186,189 @@ private fun requireValidDelegatedSigner(address: String, walletContractId: Strin
 }
 
 /**
+ * Whether a signing pipeline is submitting a generic operation or a dedicated wallet admin call.
+ */
+internal enum class OZMutationIntent {
+    GENERIC,
+    ADMIN
+}
+
+private val UPGRADE_FUNCTION: SCSymbolXdr = SCSymbolXdr("upgrade")
+
+/**
+ * Smart-account contract functions that change wallet state (signers, policies, context rules,
+ * code, or mediated execution). Looked up by raw symbol bytes so non-UTF-8 symbols match none.
+ */
+private val WALLET_MUTATION_FUNCTIONS: Set<SCSymbolXdr> = setOf(
+    SCSymbolXdr("execute"),
+    UPGRADE_FUNCTION,
+    SCSymbolXdr("add_policy"),
+    SCSymbolXdr("remove_policy"),
+    SCSymbolXdr("add_signer"),
+    SCSymbolXdr("remove_signer"),
+    SCSymbolXdr("add_context_rule"),
+    SCSymbolXdr("remove_context_rule"),
+    SCSymbolXdr("batch_add_signer"),
+    SCSymbolXdr("update_context_rule_name"),
+    SCSymbolXdr("update_context_rule_valid_until")
+)
+
+/**
+ * Returns the strkey of an account or contract [SCAddressXdr], and refuses every other arm.
+ *
+ * Decides by union arm rather than [Address.fromSCAddress] because that conversion also accepts
+ * muxed contracts, which are invalid here.
+ */
+internal fun requireAccountOrContractAddress(address: SCAddressXdr, field: String): String = when (address) {
+    is SCAddressXdr.AccountId, is SCAddressXdr.ContractId -> Address.fromSCAddress(address).toString()
+    is SCAddressXdr.MuxedAccount ->
+        throw ValidationException.InvalidInput("$field has an unsupported address type: scAddressTypeMuxedAccount")
+    is SCAddressXdr.ClaimableBalanceId ->
+        throw ValidationException.InvalidInput("$field has an unsupported address type: scAddressTypeClaimableBalance")
+    is SCAddressXdr.LiquidityPoolId ->
+        throw ValidationException.InvalidInput("$field has an unsupported address type: scAddressTypeLiquidityPool")
+    is SCAddressXdr.MuxedContract ->
+        throw ValidationException.InvalidInput("$field has an unsupported address type: scAddressTypeMuxedContract")
+}
+
+private data class WalletMutationMatch(
+    val depth: Int,
+    val call: InvokeContractArgsXdr
+)
+
+/**
+ * Validates that [entry] for [walletContractId] invokes wallet mutation functions only when
+ * [adminHostFunction] is present, and then only as the sole mutation at the root matching the
+ * submitted host function (with an accepted upgrade target and self operator for `upgrade`).
+ * On both paths it refuses an invocation target anywhere in the tree that is neither an account
+ * nor a contract address.
+ *
+ * @throws ValidationException.InvalidInput if an invocation target has an unsupported address
+ *   type, a wallet mutation appears on a generic path, is nested or repeated, differs from
+ *   [adminHostFunction], or is an `upgrade` with a refused hash or operator.
+ */
+internal fun requireWalletMutationIntent(
+    entry: SorobanAuthorizationEntryXdr,
+    walletContractId: String,
+    adminHostFunction: HostFunctionXdr?,
+    acceptedWasmHashes: Set<String>
+) {
+    val matches = mutableListOf<WalletMutationMatch>()
+    val stack = ArrayDeque<Pair<SorobanAuthorizedInvocationXdr, Int>>()
+    stack.addLast(entry.rootInvocation to 0)
+    while (stack.isNotEmpty()) {
+        val (invocation, depth) = stack.removeLast()
+        if (invocation.function is SorobanAuthorizedFunctionXdr.ContractFn) {
+            val call = invocation.function.value
+            val target = requireAccountOrContractAddress(call.contractAddress, "Authorized invocation target")
+            if (target == walletContractId && call.functionName in WALLET_MUTATION_FUNCTIONS) {
+                matches.add(WalletMutationMatch(depth, call))
+            }
+        }
+        // Push sub-invocations in reverse so the stack visits each child subtree in list order.
+        for (i in invocation.subInvocations.lastIndex downTo 0) {
+            stack.addLast(invocation.subInvocations[i] to (depth + 1))
+        }
+    }
+
+    if (matches.isEmpty()) return
+
+    if (adminHostFunction == null) {
+        throw ValidationException.InvalidInput(
+            "Refusing a smart-account mutation on a generic signing path. Use the dedicated admin signing method."
+        )
+    }
+
+    val mutation = matches.singleOrNull()?.takeIf { it.depth == 0 }
+        ?: throw ValidationException.InvalidInput(
+            "Refusing nested or multiple smart-account mutations in one authorization tree."
+        )
+
+    val hostCall = (adminHostFunction as? HostFunctionXdr.InvokeContract)?.value
+        ?: throw ValidationException.InvalidInput(
+            "The admin authorization root does not match an invokeContract transaction."
+        )
+
+    val rootBytes = XdrWriter().also { mutation.call.encode(it) }.toByteArray()
+    val hostBytes = XdrWriter().also { hostCall.encode(it) }.toByteArray()
+    if (!rootBytes.contentEquals(hostBytes)) {
+        throw ValidationException.InvalidInput(
+            "The admin authorization root does not match the transaction host function."
+        )
+    }
+
+    if (mutation.call.functionName == UPGRADE_FUNCTION) {
+        requireValidUpgradeTarget(mutation.call, walletContractId, acceptedWasmHashes)
+    }
+}
+
+private fun requireValidUpgradeTarget(
+    call: InvokeContractArgsXdr,
+    walletContractId: String,
+    acceptedWasmHashes: Set<String>
+) {
+    val wasmHashArg = call.args.getOrNull(0) as? SCValXdr.Bytes
+        ?: throw ValidationException.InvalidInput("The upgrade target must be a 32-byte WASM hash.")
+    val wasmHashBytes = wasmHashArg.value.value
+    if (wasmHashBytes.size != 32) {
+        throw ValidationException.InvalidInput(
+            "newWasmHash must be a 32-byte hash (got ${wasmHashBytes.size} bytes)"
+        )
+    }
+    val wasmHashHex = Util.bytesToHex(wasmHashBytes)
+    // Every accepted hash has a digest scheme; the config requires it.
+    if (wasmHashHex !in acceptedWasmHashes) {
+        throw ValidationException.InvalidInput(
+            "newWasmHash $wasmHashHex is not in `acceptedWasmHashes`, so the SDK would refuse to connect to the wallet after the upgrade"
+        )
+    }
+    val operatorArg = call.args.getOrNull(1) as? SCValXdr.Address
+        ?: throw ValidationException.InvalidInput("The upgrade operator must be the wallet itself.")
+    val operator = requireAccountOrContractAddress(operatorArg.value, "Upgrade operator")
+    if (operator != walletContractId) {
+        throw ValidationException.InvalidInput("The upgrade operator must be the wallet itself.")
+    }
+}
+
+/**
+ * Checks every address-bearing credential address in [authEntries], then runs
+ * [requireWalletMutationIntent] and [requireValidAddedSigners] in list order on every entry
+ * whose credential address is [walletContractId].
+ *
+ * @return The entries whose credential address is [walletContractId], in list order
+ */
+internal suspend fun requireValidAuthEntries(
+    authEntries: List<SorobanAuthorizationEntryXdr>,
+    walletContractId: String,
+    adminHostFunction: HostFunctionXdr?,
+    acceptedWasmHashes: Set<String>
+): List<SorobanAuthorizationEntryXdr> {
+    val walletEntries = authEntries.filter { entry ->
+        val credentials = entry.credentials.addressCredentials() ?: return@filter false
+        requireAccountOrContractAddress(credentials.address, "Auth entry credential address") == walletContractId
+    }
+    for (entry in walletEntries) {
+        requireWalletMutationIntent(entry, walletContractId, adminHostFunction, acceptedWasmHashes)
+        requireValidAddedSigners(entry, walletContractId)
+    }
+    return walletEntries
+}
+
+/** Returns an independent copy of [hostFunction] via XDR round-trip so caller mutations cannot affect it. */
+internal fun cloneHostFunction(hostFunction: HostFunctionXdr): HostFunctionXdr {
+    val writer = XdrWriter()
+    hostFunction.encode(writer)
+    return HostFunctionXdr.decode(XdrReader(writer.toByteArray()))
+}
+
+/** Returns an independent copy of [entry] via XDR round-trip so callback mutations cannot affect it. */
+internal fun cloneAuthEntry(entry: SorobanAuthorizationEntryXdr): SorobanAuthorizationEntryXdr {
+    val writer = XdrWriter()
+    entry.encode(writer)
+    return SorobanAuthorizationEntryXdr.decode(XdrReader(writer.toByteArray()))
+}
+
+/**
  * Wallet functions that add signers, with the index of the argument that holds them and
  * whether that argument is a `Vec` of signers (stellar-accounts 0.8.0 signatures:
  * `add_signer(context_rule_id, signer)`, `batch_add_signer(context_rule_id, signers)`,
@@ -194,14 +384,16 @@ private val SIGNER_ADDING_FUNCTIONS: Map<SCSymbolXdr, Pair<Int, Boolean>> = mapO
 /**
  * Validates, with the rules of [requireValidSigners], every signer that an `add_signer`,
  * `batch_add_signer` or `add_context_rule` call on the smart account [walletContractId] adds,
- * anywhere in the invocation tree of [entry].
+ * as the root call of [entry]. The mutation guard runs first, so a signer-adding call on the
+ * smart account is the root.
  *
  * The signing pipelines run this over each smart account entry before they ask any signer,
  * so a transaction built from raw contract calls cannot add a Delegated signer that
  * `OZSignerManager.addDelegated` or `OZContextRuleManager.addContextRule` refuses. The rules
  * apply to the fields of each signer value, without the checks of [DelegatedSigner] and
  * [ExternalSigner]: an External signer with empty key data or with a verifier that is no
- * contract passes, as the contract and the smart-account-kit accept it, while a muxed contract
+ * contract passes, as the contract accepts it (the smart-account-kit accepts an account or a
+ * contract as verifier and refuses the other address types), while a muxed contract
  * address (W...) fails as the kit refuses it. A call without the signer argument is left to the
  * contract, which rejects it.
  *
@@ -213,31 +405,24 @@ private val SIGNER_ADDING_FUNCTIONS: Map<SCSymbolXdr, Pair<Int, Boolean>> = mapO
  *   added signer is not a valid signer ScVal.
  */
 internal suspend fun requireValidAddedSigners(entry: SorobanAuthorizationEntryXdr, walletContractId: String) {
-    val pending = ArrayDeque<SorobanAuthorizedInvocationXdr>()
-    pending.addLast(entry.rootInvocation)
-    while (pending.isNotEmpty()) {
-        val invocation = pending.removeFirst()
-        pending.addAll(invocation.subInvocations)
-        val contractFn = invocation.function as? SorobanAuthorizedFunctionXdr.ContractFn ?: continue
-        val call = contractFn.value
-        val (argumentIndex, isList) = SIGNER_ADDING_FUNCTIONS[call.functionName] ?: continue
-        val functionName = call.functionName.value
-        val target = try { Address.fromSCAddress(call.contractAddress).toString() } catch (_: Exception) { null }
-        if (target != walletContractId) continue
-        val argument = call.args.getOrNull(argumentIndex) ?: continue
-        val signerValues = if (isList) {
-            val vector = argument as? SCValXdr.Vec
-                ?: throw ValidationException.invalidInput(
-                    "signers",
-                    "$functionName on $walletContractId carries ${argument.discriminant} at argument " +
-                        "$argumentIndex, where a Vec of signers is expected"
-                )
-            vector.value?.value.orEmpty()
-        } else {
-            listOf(argument)
-        }
-        requireValidSignerFields(signerValues.map { SmartAccountAuthPayloadCodec.signerFieldsFromScVal(it) }, walletContractId)
+    val contractFn = entry.rootInvocation.function as? SorobanAuthorizedFunctionXdr.ContractFn ?: return
+    val call = contractFn.value
+    val (argumentIndex, isList) = SIGNER_ADDING_FUNCTIONS[call.functionName] ?: return
+    val functionName = call.functionName.value
+    if (Address.fromSCAddress(call.contractAddress).toString() != walletContractId) return
+    val argument = call.args.getOrNull(argumentIndex) ?: return
+    val signerValues = if (isList) {
+        val vector = argument as? SCValXdr.Vec
+            ?: throw ValidationException.invalidInput(
+                "signers",
+                "$functionName on $walletContractId carries ${argument.discriminant} at argument " +
+                    "$argumentIndex, where a Vec of signers is expected"
+            )
+        vector.value?.value.orEmpty()
+    } else {
+        listOf(argument)
     }
+    requireValidSignerFields(signerValues.map { SmartAccountAuthPayloadCodec.signerFieldsFromScVal(it) }, walletContractId)
 }
 
 /**

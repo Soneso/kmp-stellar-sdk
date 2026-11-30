@@ -8,13 +8,18 @@
 package com.soneso.stellar.sdk.unitTests.smartaccount
 
 import com.soneso.stellar.sdk.Address
+import com.soneso.stellar.sdk.InvokeHostFunctionOperation
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Network
+import com.soneso.stellar.sdk.Transaction
 import com.soneso.stellar.sdk.Util
+import com.soneso.stellar.sdk.addressCredentials
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountConstants
 import com.soneso.stellar.sdk.scval.compareScValHostOrder
+import com.soneso.stellar.sdk.smartaccount.oz.OZExternalEd25519SignerAdapter
+import com.soneso.stellar.sdk.smartaccount.oz.OZRelayerClient
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
 import com.soneso.stellar.sdk.xdr.AccountEntryExtXdr
 import com.soneso.stellar.sdk.xdr.AccountEntryXdr
@@ -32,6 +37,7 @@ import com.soneso.stellar.sdk.xdr.LedgerKeyXdr
 import com.soneso.stellar.sdk.xdr.SCContractInstanceXdr
 import com.soneso.stellar.sdk.xdr.LedgerFootprintXdr
 import com.soneso.stellar.sdk.xdr.PublicKeyXdr
+import com.soneso.stellar.sdk.xdr.SCAddressXdr
 import com.soneso.stellar.sdk.xdr.SCMapEntryXdr
 import com.soneso.stellar.sdk.xdr.SCSymbolXdr
 import com.soneso.stellar.sdk.xdr.SCValTypeXdr
@@ -68,7 +74,11 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 // ---------------------------------------------------------------------------
@@ -577,6 +587,166 @@ internal fun buildConfig(): OZSmartAccountConfig = OZSmartAccountConfig(
 
 internal fun relayerSuccessWithoutHashJson(): String =
     """{"success":true,"data":{"transactionId":"relayer-tx-1","status":"PENDING"}}"""
+
+internal fun relayerSuccessJson(hash: String): String =
+    """{"success":true,"data":{"transactionId":"relayer-tx-1","hash":"$hash","status":"PENDING"}}"""
+
+
+/** An Ed25519 adapter over a run-time key that records the digests it signs. */
+internal class RecordingEd25519Adapter(private val keypair: KeyPair) : OZExternalEd25519SignerAdapter {
+    val digests = mutableListOf<ByteArray>()
+
+    override fun canSignFor(verifierAddress: String, publicKey: ByteArray): Boolean =
+        publicKey.contentEquals(keypair.getPublicKey())
+
+    override suspend fun signAuthDigest(authDigest: ByteArray, publicKey: ByteArray): ByteArray {
+        digests.add(authDigest)
+        return keypair.sign(authDigest)
+    }
+}
+
+/**
+ * An [OZRelayerClient] over a Ktor [MockEngine] that answers every submission with
+ * [responseBody]. Request payloads are recorded so tests can assert which relayer mode the
+ * submission used and what it carried.
+ */
+internal class MockRelayer(responseBody: String) {
+    val requestBodies = mutableListOf<String>()
+
+    val client: OZRelayerClient
+
+    init {
+        val engine = MockEngine { request ->
+            requestBodies.add(request.body.toByteArray().decodeToString())
+            respond(
+                content = ByteReadChannel(responseBody),
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "application/json")
+            )
+        }
+        client = OZRelayerClient(
+            relayerUrl = "https://relayer.example.com",
+            injectedClient = HttpClient(engine) {
+                install(ContentNegotiation) {
+                    json(Json { ignoreUnknownKeys = true; isLenient = true })
+                }
+            }
+        )
+    }
+
+    /** The single recorded payload, parsed as a JSON object. */
+    fun singleRequestJson() = Json.parseToJsonElement(requestBodies.single()).jsonObject
+
+    /** Whether the single submission used the envelope mode (`xdr`) rather than the host-function mode. */
+    fun usedEnvelopeMode(): Boolean = singleRequestJson()["xdr"] != null
+
+    /** The auth entries (base64 XDR) of the single submission, in either relayer mode. */
+    fun submittedAuthXdr(): List<String> {
+        val payload = singleRequestJson()
+        val envelope = payload["xdr"]?.jsonPrimitive?.content
+            ?: return payload["auth"]!!.jsonArray.map { it.jsonPrimitive.content }
+        return envelopeAuthXdr(envelope)
+    }
+}
+
+/** The auth entries (base64 XDR) of the single invoke operation in a testnet transaction envelope. */
+internal fun envelopeAuthXdr(envelopeXdr: String): List<String> =
+    (Transaction.fromEnvelopeXdr(envelopeXdr, Network.TESTNET).operations.single() as InvokeHostFunctionOperation)
+        .auth.map { it.toXdrBase64() }
+
+/** The auth entries (base64 XDR) of the transaction in a `simulateTransaction` or `sendTransaction` request body. */
+internal fun requestAuthXdr(requestBody: String): List<String> =
+    envelopeAuthXdr(Json.parseToJsonElement(requestBody).jsonObject["params"]!!.jsonObject["transaction"]!!.jsonPrimitive.content)
+
+/**
+ * Asserts that [signedXdr] holds [original] signed, entry by entry: a source-account entry
+ * unchanged, and an address entry with its address, nonce and invocation, a signature and the
+ * expiration [expirationLedger].
+ */
+internal fun assertSignedInOrder(
+    original: List<SorobanAuthorizationEntryXdr>,
+    signedXdr: List<String>,
+    expirationLedger: UInt
+) {
+    assertEquals(original.size, signedXdr.size, "One signed entry per simulated entry")
+    for ((entry, signedBase64) in original.zip(signedXdr)) {
+        val originalCredentials = entry.credentials.addressCredentials()
+        if (originalCredentials == null) {
+            assertEquals(entry.toXdrBase64(), signedBase64, "A source-account entry passes unchanged")
+            continue
+        }
+        val signed = SorobanAuthorizationEntryXdr.fromXdrBase64(signedBase64)
+        val credentials = assertNotNull(signed.credentials.addressCredentials())
+        assertEquals(Address.fromSCAddress(originalCredentials.address).toString(), Address.fromSCAddress(credentials.address).toString())
+        assertEquals(originalCredentials.nonce, credentials.nonce)
+        assertContentEquals(invocationXdr(entry.rootInvocation), invocationXdr(signed.rootInvocation))
+        assertEquals(expirationLedger, credentials.signatureExpirationLedger.value)
+        assertNotEquals<SCValXdr>(SCValXdr.Void(SCValTypeXdr.SCV_VOID), credentials.signature)
+    }
+}
+
+/**
+ * Runs [submit] for each first simulation of [firstAuths] and each re-simulation of
+ * [reSimAuths], over the RPC and over a relayer, and asserts that the submission carries exactly
+ * the entries the re-simulation received, which [assertSigned] checks against the first
+ * simulation. [submit] records every RPC request body in the list it receives. The relayer uses
+ * the envelope mode exactly when a signed entry keeps source-account credentials.
+ */
+internal suspend fun assertSubmitsSignedEntries(
+    firstAuths: Map<String, List<SorobanAuthorizationEntryXdr>>,
+    reSimAuths: Map<String, List<SorobanAuthorizationEntryXdr>>,
+    submit: suspend (
+        firstAuth: List<SorobanAuthorizationEntryXdr>,
+        reSimAuth: List<SorobanAuthorizationEntryXdr>,
+        relayer: MockRelayer?,
+        bodies: MutableList<String>
+    ) -> Unit,
+    assertSigned: (firstAuth: List<SorobanAuthorizationEntryXdr>, signed: List<String>) -> Unit
+) {
+    val failures = mutableListOf<String>()
+    for ((firstName, firstAuth) in firstAuths) {
+        for ((reSimName, reSimAuth) in reSimAuths) {
+            for (viaRelayer in listOf(false, true)) {
+                try {
+                    val relayer = if (viaRelayer) {
+                        MockRelayer(relayerSuccessJson("e7f8091a2b3c4d5e6f708192a3b4c5d6e7f80910a1b2c3d4e5f60718293a4b5c"))
+                    } else {
+                        null
+                    }
+                    val bodies = mutableListOf<String>()
+                    submit(firstAuth, reSimAuth, relayer, bodies)
+                    val signed = requestAuthXdr(bodies.last { rpcRequestMethod(it) == "simulateTransaction" })
+                    assertSigned(firstAuth, signed)
+                    val submitted = relayer?.submittedAuthXdr()
+                        ?: requestAuthXdr(bodies.last { rpcRequestMethod(it) == "sendTransaction" })
+                    assertEquals(signed, submitted, "The submission carries exactly the signed entries")
+                    if (relayer != null) {
+                        assertEquals(
+                            signed.any { SorobanAuthorizationEntryXdr.fromXdrBase64(it).credentials is SorobanCredentialsXdr.Void },
+                            relayer.usedEnvelopeMode(),
+                            "Envelope mode exactly when a signed entry keeps source-account credentials"
+                        )
+                    }
+                } catch (e: Throwable) {
+                    failures.add("$firstName, re-simulation with $reSimName, ${if (viaRelayer) "relayer" else "RPC"}: ${e.message}")
+                }
+            }
+        }
+    }
+    assertEquals(emptyList<String>(), failures)
+}
+
+/** The XDR bytes of [invocation], for comparing invocation trees. */
+internal fun invocationXdr(invocation: SorobanAuthorizedInvocationXdr): ByteArray =
+    XdrWriter().also { invocation.encode(it) }.toByteArray()
+
+/** [this] entry with its address credential carrying [nonce]. */
+internal fun SorobanAuthorizationEntryXdr.withNonce(nonce: Long): SorobanAuthorizationEntryXdr =
+    copy(credentials = SorobanCredentialsXdr.Address((credentials as SorobanCredentialsXdr.Address).value.copy(nonce = Int64Xdr(nonce))))
+
+/** [this] entry with its address credential naming [address]. */
+internal fun SorobanAuthorizationEntryXdr.withCredentialAddress(address: SCAddressXdr): SorobanAuthorizationEntryXdr =
+    copy(credentials = SorobanCredentialsXdr.Address((credentials as SorobanCredentialsXdr.Address).value.copy(address = address)))
 
 // ---------------------------------------------------------------------------
 // Mock HTTP client builders

@@ -9,7 +9,10 @@ package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
 import com.soneso.stellar.sdk.unitTests.smartaccount.DEFAULT_TEST_ACCOUNT_EXECUTABLE
 import com.soneso.stellar.sdk.unitTests.smartaccount.IndependentAuthDigest
+import com.soneso.stellar.sdk.unitTests.smartaccount.MockRelayer
 import com.soneso.stellar.sdk.unitTests.smartaccount.MockWebAuthnProvider
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertSignedInOrder
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertSubmitsSignedEntries
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountEntryXdr
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAuthEntry
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildConfig
@@ -17,10 +20,15 @@ import com.soneso.stellar.sdk.unitTests.smartaccount.buildMinimalSorobanData
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildNoRpcMockServer
 import com.soneso.stellar.sdk.unitTests.smartaccount.contractInstanceEntriesResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.invalidUtf8AccountEntryXdrBase64
+import com.soneso.stellar.sdk.unitTests.smartaccount.invocationXdr
 import com.soneso.stellar.sdk.unitTests.smartaccount.latestLedgerResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.ledgerEntriesResponseJson
+import com.soneso.stellar.sdk.unitTests.smartaccount.relayerSuccessJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.relayerSuccessWithoutHashJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.simulateErrorResponseJson
+import com.soneso.stellar.sdk.unitTests.smartaccount.stubHostFunction
+import com.soneso.stellar.sdk.unitTests.smartaccount.withCredentialAddress
+import com.soneso.stellar.sdk.unitTests.smartaccount.withNonce
 import com.soneso.stellar.sdk.AbstractTransaction
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.FriendBot
@@ -1115,42 +1123,6 @@ class TransactionOperationsValidationTest {
         return kit
     }
 
-    /**
-     * An [OZRelayerClient] over a Ktor [MockEngine] that answers every submission with
-     * [responseBody]. Request payloads are recorded so tests can assert which relayer mode the
-     * submission used and what it carried.
-     */
-    private class MockRelayer(responseBody: String) {
-        val requestBodies = mutableListOf<String>()
-
-        val client: OZRelayerClient
-
-        init {
-            val engine = MockEngine { request ->
-                requestBodies.add(request.body.toByteArray().decodeToString())
-                respond(
-                    content = ByteReadChannel(responseBody),
-                    status = HttpStatusCode.OK,
-                    headers = headersOf(HttpHeaders.ContentType, "application/json")
-                )
-            }
-            client = OZRelayerClient(
-                relayerUrl = "https://relayer.example.com",
-                injectedClient = HttpClient(engine) {
-                    install(ContentNegotiation) {
-                        json(Json { ignoreUnknownKeys = true; isLenient = true })
-                    }
-                }
-            )
-        }
-
-        /** The single recorded payload, parsed as a JSON object. */
-        fun singleRequestJson() = Json.parseToJsonElement(requestBodies.single()).jsonObject
-    }
-
-    private fun relayerSuccessJson(hash: String): String =
-        """{"success":true,"data":{"transactionId":"relayer-tx-1","hash":"$hash","status":"PENDING"}}"""
-
     private fun relayerErrorJson(error: String, code: String): String =
         """{"success":false,"error":"$error","code":"$code"}"""
 
@@ -1794,37 +1766,56 @@ class TransactionOperationsValidationTest {
             )
         )
 
-    /** Runs a contract call whose simulation returns [entry] for a 0.8.0 wallet; the passkey signs its preimage digest. */
-    private suspend fun assertContractCallSigns(entry: SorobanAuthorizationEntryXdr) {
+    /**
+     * A kit connected to the 0.8.0 wallet [validContractAddress2] whose RPC scripts one
+     * successful submission: the simulation returns [entries], the re-simulation [reSimEntries],
+     * and without [relayer] the RPC accepts the send. [onRequest] sees every RPC request.
+     */
+    private suspend fun createSubmittingKit(
+        entries: List<SorobanAuthorizationEntryXdr>,
+        provider: WebAuthnProvider = passkeyProvider(),
+        reSimEntries: List<SorobanAuthorizationEntryXdr> = entries,
+        relayer: MockRelayer? = null,
+        onRequest: ((index: Int, body: String) -> Unit)? = null
+    ): OZSmartAccountKit {
         val deployer = KeyPair.random()
         val accountJson = ledgerEntriesResponseJson(buildAccountEntryXdr(deployer).toXdrBase64())
         val sorobanData = buildMinimalSorobanData().toXdrBase64()
-        val simulateAuth = simulateAuthResponseJson(listOf(entry.toXdrBase64()), sorobanData)
-        val countZero = simulateValueResponseJson(SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64(), sorobanData)
-        val txHash = "b3c4d5e6f708192a3b4c5d6e7f80910a1b2c3d4e5f60718293a4b5c6d7e8f901"
-
-        val provider = passkeyProvider()
-        val kit = createSigningKit(
+        val signingReads = if (entries.isEmpty()) emptyList() else listOf(
+            walletInstanceResponse(v08Executable),
+            accountJson,
+            simulateValueResponseJson(SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64(), sorobanData)
+        )
+        return createSigningKit(
             deployer = deployer,
-            responses = listOf(
-                accountJson,
-                simulateAuth,
-                walletInstanceResponse(v08Executable),
-                accountJson,
-                countZero,
-                accountJson,
-                simulateAuth,
-                sendTransactionResponseJson("PENDING", hash = txHash)
-            ),
+            responses = listOf(accountJson, simulateAuthResponseJson(entries.map { it.toXdrBase64() }, sorobanData)) +
+                signingReads +
+                listOf(accountJson, simulateAuthResponseJson(reSimEntries.map { it.toXdrBase64() }, sorobanData)) +
+                listOfNotNull(sendTransactionResponseJson("PENDING", hash = submittedTxHash).takeIf { relayer == null }),
             trailingResponse = getTransactionResponseJson("SUCCESS", ledger = 1001L),
             webauthnProvider = provider,
             withStoredCredential = true,
-            acceptedWasmHashes = listOf(defaultTestWasmHash, v08WasmHash)
+            relayerClient = relayer?.client,
+            acceptedWasmHashes = listOf(defaultTestWasmHash, v08WasmHash),
+            onRequest = onRequest
         )
+    }
 
-        val result = kit.transactionOperations.contractCall(
+    private val submittedTxHash = "b3c4d5e6f708192a3b4c5d6e7f80910a1b2c3d4e5f60718293a4b5c6d7e8f901"
+
+    /** The body of the last `sendTransaction` request among [bodies]. */
+    private fun sendBody(bodies: List<String>): String = bodies.last { rpcMethodOf(it) == "sendTransaction" }
+
+    /** Runs an admin contract call whose simulation returns [entry] for a 0.8.0 wallet; the passkey signs its preimage digest. */
+    private suspend fun assertContractCallSigns(entry: SorobanAuthorizationEntryXdr) {
+        val provider = passkeyProvider()
+        val kit = createSubmittingKit(listOf(entry), provider)
+
+        val rootCall = (entry.rootInvocation.function as SorobanAuthorizedFunctionXdr.ContractFn).value
+        val result = kit.transactionOperations.adminContractCall(
             target = validContractAddress2,
-            targetFn = (entry.rootInvocation.function as SorobanAuthorizedFunctionXdr.ContractFn).value.functionName.value,
+            targetFn = rootCall.functionName.value,
+            targetArgs = rootCall.args,
             resolveContextRuleIds = { _, _ -> listOf(0u) }
         )
 
@@ -1881,7 +1872,7 @@ class TransactionOperationsValidationTest {
         MuxedContractXdr(Uint64Xdr(42uL), ContractIDXdr(HashXdr(ByteArray(32) { 7 })))
     )
 
-    /** Runs a contract call whose simulation returns [entry] and expects the refusal naming [field] before any passkey. */
+    /** Runs an admin contract call whose simulation returns [entry] and expects the refusal naming [field] before any passkey. */
     private suspend fun assertContractCallRefusesMuxedContract(entry: SorobanAuthorizationEntryXdr, field: String) {
         val deployer = KeyPair.random()
         val accountJson = ledgerEntriesResponseJson(buildAccountEntryXdr(deployer).toXdrBase64())
@@ -1896,10 +1887,12 @@ class TransactionOperationsValidationTest {
             onRequest = { _, body -> methods.add(rpcMethodOf(body)) }
         )
 
+        val rootCall = (entry.rootInvocation.function as SorobanAuthorizedFunctionXdr.ContractFn).value
         val ex = assertFailsWith<ValidationException.InvalidInput> {
-            kit.transactionOperations.contractCall(
+            kit.transactionOperations.adminContractCall(
                 target = validContractAddress2,
-                targetFn = "add_signer",
+                targetFn = rootCall.functionName.value,
+                targetArgs = rootCall.args,
                 resolveContextRuleIds = { _, _ -> listOf(0u) }
             )
         }
@@ -2012,16 +2005,17 @@ class TransactionOperationsValidationTest {
         val accountJson = ledgerEntriesResponseJson(buildAccountEntryXdr(deployer).toXdrBase64())
         val sorobanData = buildMinimalSorobanData().toXdrBase64()
         val walletAddress = Address(validContractAddress2).toSCAddress()
+        val addSignerArgs = listOf(
+            Scv.toUint32(0u),
+            Scv.toVec(listOf(Scv.toSymbol("Delegated"), Scv.toAddress(Address(validContractAddress).toSCAddress())))
+        )
         val addSignerEntry = buildAuthEntry(validContractAddress2).copy(
             rootInvocation = SorobanAuthorizedInvocationXdr(
                 function = SorobanAuthorizedFunctionXdr.ContractFn(
                     InvokeContractArgsXdr(
                         contractAddress = walletAddress,
                         functionName = SCSymbolXdr("add_signer"),
-                        args = listOf(
-                            Scv.toUint32(0u),
-                            Scv.toVec(listOf(Scv.toSymbol("Delegated"), Scv.toAddress(Address(validContractAddress).toSCAddress())))
-                        )
+                        args = addSignerArgs
                     )
                 ),
                 subInvocations = emptyList()
@@ -2040,9 +2034,10 @@ class TransactionOperationsValidationTest {
         )
 
         val ex = assertFailsWith<ValidationException.InvalidAddress> {
-            kit.transactionOperations.contractCall(
+            kit.transactionOperations.adminContractCall(
                 target = validContractAddress2,
                 targetFn = "add_signer",
+                targetArgs = addSignerArgs,
                 resolveContextRuleIds = { _, _ -> listOf(0u) }
             )
         }
@@ -4339,6 +4334,384 @@ class TransactionOperationsValidationTest {
         assertTrue(
             ex.message.contains("Funding transaction failed") && ex.message.contains("fee limit exceeded"),
             "a relayed funding failure must name the relayer's reason; got: ${ex.message}"
+        )
+    }
+
+    // ========================================================================
+    // Wallet Mutation Guard
+    // ========================================================================
+
+    private val genericPathRefusal =
+        "Refusing a smart-account mutation on a generic signing path. Use the dedicated admin signing method."
+
+    /**
+     * Runs [call] on a kit whose simulation returns [entry] and asserts the refusal [message]
+     * before any passkey prompt and before any request after the simulation.
+     */
+    private suspend fun assertRefusedBeforePasskey(
+        entry: SorobanAuthorizationEntryXdr,
+        message: String,
+        call: suspend (OZSmartAccountKit) -> Unit
+    ) {
+        val methods = mutableListOf<String>()
+        val provider = passkeyProvider()
+        val kit = createSubmittingKit(listOf(entry), provider, onRequest = { _, body -> methods.add(rpcMethodOf(body)) })
+
+        val thrown = runCatching { call(kit) }.exceptionOrNull()
+
+        assertEquals(0, provider.authenticateCallCount, "No passkey prompt before the refusal")
+        assertEquals(listOf("getLedgerEntries", "simulateTransaction"), methods, "No instance read, re-simulation or send after the refusal")
+        val ex = assertIs<ValidationException.InvalidInput>(thrown)
+        assertEquals(SmartAccountErrorCode.INVALID_INPUT, ex.code)
+        assertEquals(message, ex.message)
+    }
+
+    @Test
+    fun contractCall_walletMutationRoot_refusedBeforePasskeyOrSend() = runTest {
+        val args = listOf(
+            Scv.toUint32(0u),
+            Scv.toVec(listOf(Scv.toSymbol("Delegated"), Scv.toAddress(Address(validAccountAddress).toSCAddress())))
+        )
+        assertRefusedBeforePasskey(rawWalletCallEntry("add_signer", args), genericPathRefusal) { kit ->
+            kit.transactionOperations.contractCall(
+                target = validContractAddress2,
+                targetFn = "add_signer",
+                targetArgs = args,
+                resolveContextRuleIds = { _, _ -> listOf(0u) }
+            )
+        }
+    }
+
+    /**
+     * A fundWallet() kit whose transfer simulation returns [transferAuth] and whose
+     * re-simulation returns [reSimAuth]; without [relayer] the RPC also accepts the send.
+     */
+    private suspend fun createFundingKit(
+        transferAuth: List<SorobanAuthorizationEntryXdr>,
+        reSimAuth: List<SorobanAuthorizationEntryXdr> = emptyList(),
+        relayer: MockRelayer? = null,
+        onRequest: ((index: Int, body: String) -> Unit)? = null
+    ): OZSmartAccountKit {
+        FriendBot.httpClientOverride = buildFriendbotSuccessClient()
+        val deployer = KeyPair.random()
+        val tempAccountJson = ledgerEntriesResponseJson(buildAccountEntryXdr(KeyPair.random()).toXdrBase64())
+        val sorobanData = buildMinimalSorobanData().toXdrBase64()
+        val balanceJson = simulateValueResponseJson(
+            Scv.toInt128(BigInteger.fromLong(1_005L * Util.STROOPS_PER_XLM)).toXdrBase64(),
+            sorobanData
+        )
+        return createFundWalletKit(
+            deployer = deployer,
+            responses = listOf(
+                tempAccountJson,
+                tempAccountJson,
+                ledgerEntriesResponseJson(buildAccountEntryXdr(deployer).toXdrBase64()),
+                balanceJson,
+                simulateAuthResponseJson(transferAuth.map { it.toXdrBase64() }, sorobanData),
+                latestLedgerResponseJson(latestLedgerSequence),
+                tempAccountJson,
+                simulateAuthResponseJson(reSimAuth.map { it.toXdrBase64() }, sorobanData)
+            ) + listOfNotNull(sendTransactionResponseJson("PENDING", hash = submittedTxHash).takeIf { relayer == null }),
+            trailingResponse = getTransactionResponseJson("SUCCESS", ledger = 1001L),
+            relayerClient = relayer?.client,
+            onRequest = onRequest
+        )
+    }
+
+    /** Funds through a transfer simulation that returns [entry] and asserts the refusal [message] before the re-simulation. */
+    private suspend fun assertFundingRefused(entry: SorobanAuthorizationEntryXdr, message: String) {
+        val methods = mutableListOf<String>()
+        val kit = createFundingKit(listOf(entry), onRequest = { _, body -> methods.add(rpcMethodOf(body)) })
+
+        val thrown = runCatching { kit.transactionOperations.fundWallet(nativeTokenContract = validContractAddress) }.exceptionOrNull()
+
+        assertFalse(methods.contains("sendTransaction"), "No send request before refusal; saw $methods")
+        assertEquals(2, methods.count { it == "simulateTransaction" }, "No re-simulation after refusal; saw $methods")
+        val ex = assertIs<ValidationException.InvalidInput>(thrown)
+        assertEquals(SmartAccountErrorCode.INVALID_INPUT, ex.code)
+        assertEquals(message, ex.message)
+    }
+
+    @Test
+    fun fundWallet_walletMutationEntry_refusedBeforeSend() = runTest {
+        val args = listOf(
+            Scv.toUint32(0u),
+            Scv.toVec(listOf(Scv.toSymbol("Delegated"), Scv.toAddress(Address(validAccountAddress).toSCAddress())))
+        )
+        assertFundingRefused(rawWalletCallEntry("add_signer", args), genericPathRefusal)
+    }
+
+    @Test
+    fun fundWallet_muxedContractCredentialAddress_refusedBeforeSend() = runTest {
+        assertFundingRefused(
+            buildAuthEntry(validContractAddress).withCredentialAddress(muxedContractAddress),
+            "Auth entry credential address has an unsupported address type: scAddressTypeMuxedContract"
+        )
+    }
+
+    @Test
+    fun submit_nestedMutationBelowOtherContract_refusedBeforePasskey() = runTest {
+        val routeCall = InvokeContractArgsXdr(Address(validContractAddress).toSCAddress(), SCSymbolXdr("route"), emptyList())
+        val nestedMutationEntry = buildAuthEntry(validContractAddress2).copy(
+            rootInvocation = SorobanAuthorizedInvocationXdr(
+                function = SorobanAuthorizedFunctionXdr.ContractFn(routeCall),
+                subInvocations = listOf(
+                    rawWalletCallEntry("remove_policy", listOf(Scv.toUint32(0u), Scv.toUint32(1u))).rootInvocation
+                )
+            )
+        )
+        assertRefusedBeforePasskey(nestedMutationEntry, genericPathRefusal) { kit ->
+            kit.transactionOperations.submit(
+                hostFunction = HostFunctionXdr.InvokeContract(routeCall),
+                auth = emptyList(),
+                resolveContextRuleIds = { _, _ -> listOf(0u) }
+            )
+        }
+    }
+
+    @Test
+    fun adminContractCall_matchingRenameOrUpgradeRoot_signsAndSubmits() = runTest {
+        assertContractCallSigns(rawWalletCallEntry("update_context_rule_name", listOf(Scv.toUint32(0u), Scv.toString("Renamed"))))
+        assertContractCallSigns(
+            rawWalletCallEntry(
+                "upgrade",
+                listOf(Scv.toBytes(hexToBytes(v08WasmHash)), Scv.toAddress(Address(validContractAddress2).toSCAddress()))
+            )
+        )
+    }
+
+    @Test
+    fun adminContractCall_simulatedRootArgumentDiffers_refusedBeforePasskey() = runTest {
+        assertRefusedBeforePasskey(
+            rawWalletCallEntry("update_context_rule_name", listOf(Scv.toUint32(0u), Scv.toString("Tampered"))),
+            "The admin authorization root does not match the transaction host function."
+        ) { kit ->
+            kit.transactionOperations.adminContractCall(
+                target = validContractAddress2,
+                targetFn = "update_context_rule_name",
+                targetArgs = listOf(Scv.toUint32(0u), Scv.toString("Renamed")),
+                resolveContextRuleIds = { _, _ -> listOf(0u) }
+            )
+        }
+    }
+
+    @Test
+    fun adminContractCall_twoSmartAccountEntries_signsBothForHarmlessPlusMutationAndForTwoMatchingRoots() = runTest {
+        val args = listOf(Scv.toUint32(0u), Scv.toString("Renamed"))
+        val mutationEntry = rawWalletCallEntry("update_context_rule_name", args)
+        val harmlessEntry = buildAuthEntry(validContractAddress2).withNonce(101L)
+
+        for (entries in listOf(listOf(harmlessEntry, mutationEntry), listOf(mutationEntry, mutationEntry.withNonce(202L)))) {
+            val provider = passkeyProvider()
+            val result = createSubmittingKit(entries, provider).transactionOperations.adminContractCall(
+                target = validContractAddress2,
+                targetFn = "update_context_rule_name",
+                targetArgs = args,
+                resolveContextRuleIds = { _, _ -> listOf(0u) }
+            )
+            assertTrue(result.success, "error=${result.error}")
+            assertEquals(2, provider.authenticateCallCount, "Both smart account entries must be signed")
+        }
+    }
+
+    @Test
+    fun submit_muxedContractCredentialAddress_refusedBeforePasskey() = runTest {
+        assertRefusedBeforePasskey(
+            buildAuthEntry(validContractAddress).withCredentialAddress(muxedContractAddress),
+            "Auth entry credential address has an unsupported address type: scAddressTypeMuxedContract"
+        ) { kit ->
+            kit.transactionOperations.contractCall(
+                target = validContractAddress,
+                targetFn = "increment",
+                resolveContextRuleIds = { _, _ -> listOf(0u) }
+            )
+        }
+    }
+
+    @Test
+    fun submit_sourceAccountEntryBesideValidSmartAccountEntry_passesSourceAccountThroughUnchanged() = runTest {
+        val sourceEntry = sourceAccountAuthEntry()
+        val bodies = mutableListOf<String>()
+        val provider = passkeyProvider()
+        val kit = createSubmittingKit(
+            listOf(sourceEntry, buildAuthEntry(validContractAddress2)),
+            provider,
+            onRequest = { _, body -> bodies.add(body) }
+        )
+
+        val result = kit.transactionOperations.contractCall(
+            target = validContractAddress,
+            targetFn = "increment",
+            resolveContextRuleIds = { _, _ -> listOf(0u) }
+        )
+        assertTrue(result.success, "error=${result.error}")
+        assertEquals(1, provider.authenticateCallCount)
+        val submitted = submittedAuthEntries(sendBody(bodies))
+        assertEquals(2, submitted.size)
+        assertEquals(sourceEntry.toXdrBase64(), submitted[0].toXdrBase64())
+        val signedCreds = assertIs<SorobanCredentialsXdr.Address>(submitted[1].credentials).value
+        assertEquals(expirationLedger, signedCreds.signatureExpirationLedger.value)
+        assertNotEquals(SCValXdr.Void(SCValTypeXdr.SCV_VOID), signedCreds.signature)
+    }
+
+    @Test
+    fun executeAndSubmit_matchingExecuteRoot_signsAndSubmits_mismatchedTargetRefused() = runTest {
+        val targetArgs = listOf(Scv.toUint32(7u))
+        fun executeEntry(target: String) = rawWalletCallEntry(
+            "execute",
+            listOf(Scv.toAddress(Address(target).toSCAddress()), Scv.toSymbol("vote"), Scv.toVec(targetArgs))
+        )
+        val execute: suspend (OZSmartAccountKit) -> TransactionResult = { kit ->
+            kit.transactionOperations.executeAndSubmit(
+                target = validContractAddress,
+                targetFn = "vote",
+                targetArgs = targetArgs,
+                resolveContextRuleIds = { _, _ -> listOf(0u) }
+            )
+        }
+
+        val provider = passkeyProvider()
+        val result = execute(createSubmittingKit(listOf(executeEntry(validContractAddress)), provider))
+        assertTrue(result.success, "error=${result.error}")
+        assertEquals(1, provider.authenticateCallCount)
+
+        // A simulated root with another target argument is refused before any passkey prompt.
+        assertRefusedBeforePasskey(
+            executeEntry(validContractAddress2),
+            "The admin authorization root does not match the transaction host function."
+        ) { kit -> execute(kit) }
+    }
+
+    @Test
+    fun submit_resolverMutatesReceivedEntry_submittedEntryUnchanged() = runTest {
+        val originalEntry = buildAuthEntry(validContractAddress2).copy(
+            rootInvocation = SorobanAuthorizedInvocationXdr(
+                function = SorobanAuthorizedFunctionXdr.ContractFn(
+                    InvokeContractArgsXdr(
+                        contractAddress = Address(validContractAddress).toSCAddress(),
+                        functionName = SCSymbolXdr("pay"),
+                        args = listOf(Scv.toUint32(10u), Scv.toBytes(byteArrayOf(1, 2, 3, 4)))
+                    )
+                ),
+                subInvocations = emptyList()
+            )
+        )
+        val originalRootXdr = XdrWriter().apply { originalEntry.rootInvocation.encode(this) }.toByteArray()
+        val originalCreds = (originalEntry.credentials as SorobanCredentialsXdr.Address).value
+        val bodies = mutableListOf<String>()
+        val provider = passkeyProvider()
+        val kit = createSubmittingKit(listOf(originalEntry), provider, onRequest = { _, body -> bodies.add(body) })
+
+        val result = kit.transactionOperations.contractCall(
+            target = validContractAddress,
+            targetFn = "pay",
+            targetArgs = listOf(Scv.toUint32(10u), Scv.toBytes(byteArrayOf(1, 2, 3, 4))),
+            resolveContextRuleIds = { receivedEntry, _ ->
+                ((receivedEntry.credentials as SorobanCredentialsXdr.Address).value.address as SCAddressXdr.ContractId)
+                    .value.value.value.fill(0xAA.toByte())
+                val call = (receivedEntry.rootInvocation.function as SorobanAuthorizedFunctionXdr.ContractFn).value
+                @Suppress("UNCHECKED_CAST")
+                (call.args as MutableList<SCValXdr>)[0] = Scv.toUint32(999u)
+                (call.args[1] as SCValXdr.Bytes).value.value.fill(0xFF.toByte())
+                listOf(0u)
+            }
+        )
+        assertTrue(result.success, "error=${result.error}")
+
+        val submitted = submittedAuthEntries(sendBody(bodies)).single()
+        val submittedCreds = assertIs<SorobanCredentialsXdr.Address>(submitted.credentials).value
+        assertEquals(validContractAddress2, Address.fromSCAddress(submittedCreds.address).toString())
+        assertEquals(originalCreds.nonce, submittedCreds.nonce)
+        assertContentEquals(originalRootXdr, XdrWriter().apply { submitted.rootInvocation.encode(this) }.toByteArray())
+        assertEquals(expirationLedger, submittedCreds.signatureExpirationLedger.value)
+        assertNotEquals(SCValXdr.Void(SCValTypeXdr.SCV_VOID), submittedCreds.signature)
+        assertContentEquals(
+            IndependentAuthDigest.preimageDigest(validContractAddress2, signaturePayload(originalEntry), listOf(0u)),
+            provider.lastAuthenticateChallenge
+        )
+    }
+
+    @Test
+    fun submit_resolverMutatesCallerHostFunction_submittedOperationKeepsOriginalHostFunction() = runTest {
+        val mutableBytes = byteArrayOf(1, 2, 3, 4)
+        val mutableArgs = mutableListOf<SCValXdr>(Scv.toUint32(10u), Scv.toBytes(mutableBytes))
+        val hostFunction = HostFunctionXdr.InvokeContract(
+            InvokeContractArgsXdr(Address(validContractAddress).toSCAddress(), SCSymbolXdr("pay"), mutableArgs)
+        )
+        val originalHostFunctionXdr = hostFunction.toXdrBase64()
+        val bodies = mutableListOf<String>()
+        val kit = createSubmittingKit(listOf(buildAuthEntry(validContractAddress2)), onRequest = { _, body -> bodies.add(body) })
+
+        val result = kit.transactionOperations.submit(
+            hostFunction = hostFunction,
+            auth = emptyList(),
+            resolveContextRuleIds = { _, _ ->
+                mutableArgs[0] = Scv.toUint32(999u)
+                mutableBytes.fill(0x7F.toByte())
+                listOf(0u)
+            }
+        )
+        assertTrue(result.success, "error=${result.error}")
+        assertEquals(originalHostFunctionXdr, submittedHostFunction(sendBody(bodies)).toXdrBase64())
+    }
+
+    // ========================================================================
+    // Submitted auth entries
+    //
+    // The submission carries exactly the entries the pipeline checked and signed, whatever the
+    // re-simulation returns, over the RPC and both relayer modes.
+    // ========================================================================
+
+    /** Re-simulation answers: an entry of another contract, no entry, and a smart account entry that changes the wallet. */
+    private val reSimulationAuthCases: Map<String, List<SorobanAuthorizationEntryXdr>> = mapOf(
+        "another contract's entry" to listOf(buildAuthEntry(validContractAddress).withNonce(99999L)),
+        "no entry" to emptyList(),
+        "a wallet mutation entry" to listOf(rawWalletCallEntry("remove_context_rule", listOf(Scv.toUint32(1u))))
+    )
+
+    @Test
+    fun submit_reSimulationReturnsOtherAuth_submitsExactlyTheSignedEntries() = runTest {
+        val walletEntry = buildAuthEntry(validContractAddress2)
+        assertSubmitsSignedEntries(
+            reSimAuths = reSimulationAuthCases,
+            firstAuths = mapOf(
+                "a smart account entry" to listOf(walletEntry),
+                "no entry" to emptyList(),
+                "a source-account and a smart account entry" to listOf(sourceAccountAuthEntry(), walletEntry)
+            ),
+            submit = { firstAuth, reSimAuth, relayer, bodies ->
+                val kit = createSubmittingKit(firstAuth, reSimEntries = reSimAuth, relayer = relayer, onRequest = { _, body -> bodies.add(body) })
+                val result = kit.transactionOperations.submit(
+                    hostFunction = stubHostFunction(validContractAddress),
+                    auth = emptyList(),
+                    resolveContextRuleIds = { _, _ -> listOf(0u) }
+                )
+                assertTrue(result.success, "error=${result.error}")
+            },
+            assertSigned = { firstAuth, signed -> assertSignedInOrder(firstAuth, signed, expirationLedger) }
+        )
+    }
+
+    @Test
+    fun fundWallet_reSimulationReturnsOtherAuth_submitsExactlyTheSignedEntries() = runTest {
+        assertSubmitsSignedEntries(
+            reSimAuths = reSimulationAuthCases,
+            firstAuths = mapOf("a source-account entry" to listOf(sourceAccountAuthEntry()), "no entry" to emptyList()),
+            submit = { firstAuth, reSimAuth, relayer, bodies ->
+                val kit = createFundingKit(firstAuth, reSimAuth, relayer, onRequest = { _, body -> bodies.add(body) })
+                assertEquals("1000", kit.transactionOperations.fundWallet(nativeTokenContract = validContractAddress))
+            },
+            assertSigned = { firstAuth, signed ->
+                // Funding converts each source-account entry to an ADDRESS_V2 entry of the temporary account.
+                assertEquals(firstAuth.size, signed.size)
+                for ((entry, signedBase64) in firstAuth.zip(signed)) {
+                    val signedEntry = SorobanAuthorizationEntryXdr.fromXdrBase64(signedBase64)
+                    val creds = assertIs<SorobanCredentialsXdr.AddressV2>(signedEntry.credentials).value
+                    assertEquals(expirationLedger, creds.signatureExpirationLedger.value)
+                    assertContentEquals(invocationXdr(entry.rootInvocation), invocationXdr(signedEntry.rootInvocation))
+                    assertNotEquals(SCValXdr.Void(SCValTypeXdr.SCV_VOID), creds.signature)
+                }
+            }
         )
     }
 }

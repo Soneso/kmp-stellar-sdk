@@ -17,6 +17,8 @@ import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.Transaction
 import com.soneso.stellar.sdk.scval.Scv
+import com.soneso.stellar.sdk.smartaccount.core.SmartAccountErrorCode
+import com.soneso.stellar.sdk.smartaccount.core.ValidationException
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectedWallet
 import com.soneso.stellar.sdk.smartaccount.oz.ExternalWalletAdapter
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
@@ -26,6 +28,7 @@ import com.soneso.stellar.sdk.smartaccount.oz.SignAuthEntryOptions
 import com.soneso.stellar.sdk.smartaccount.oz.SignAuthEntryResult
 import com.soneso.stellar.sdk.xdr.SCValXdr
 import com.soneso.stellar.sdk.xdr.SorobanAddressCredentialsXdr
+import com.soneso.stellar.sdk.xdr.SorobanAddressCredentialsWithDelegatesXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizationEntryXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizedFunctionXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizedInvocationXdr
@@ -43,6 +46,7 @@ import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -276,6 +280,98 @@ class OZMultiSignerWalletAuthP27Test {
         assertTrue(
             passedCreds.signature is SCValXdr.Void,
             "pass-through entry must keep its original void signature"
+        )
+    }
+
+    @Test
+    fun test_addressWithDelegatesSmartAccountEntry_rootMutationOnGenericPath_isRefused() = runTest {
+        walletKeyPair = KeyPair.fromSecretSeed("SDJHRQF4GCMIIKAAAQ6IHY42X73FQFLHUULAPSKKD4DFDM7UXWWCRHBE")
+        val deployer = KeyPair.random()
+        val adapter = SigningWalletAdapter()
+
+        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
+        val withDelegatesMutationEntry = SorobanAuthorizationEntryXdr(
+            credentials = SorobanCredentialsXdr.AddressWithDelegates(
+                SorobanAddressCredentialsWithDelegatesXdr(
+                    addressCredentials = SorobanAddressCredentialsXdr(
+                        address = Address(VERIFIER_B).toSCAddress(),
+                        nonce = Int64Xdr(123456L),
+                        signatureExpirationLedger = Uint32Xdr(0u),
+                        signature = Scv.toVoid()
+                    ),
+                    delegates = emptyList()
+                )
+            ),
+            rootInvocation = SorobanAuthorizedInvocationXdr(
+                function = SorobanAuthorizedFunctionXdr.ContractFn(
+                    InvokeContractArgsXdr(
+                        contractAddress = Address(VERIFIER_B).toSCAddress(),
+                        functionName = SCSymbolXdr("add_signer"),
+                        args = listOf(
+                            Scv.toUint32(0u),
+                            Scv.toVec(listOf(Scv.toSymbol("Delegated"), Scv.toAddress(Address(walletAddress).toSCAddress())))
+                        )
+                    )
+                ),
+                subInvocations = emptyList()
+            )
+        )
+        val authEntryXdr = withDelegatesMutationEntry.toXdrBase64()
+        val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
+        val countZeroXdr = SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64()
+        val txHash = "e4721e2a61e9a6b3c6c2e5c0d4c0a5f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7"
+
+        val multiSignerServer = buildSequentialMockServerWithSubmission(
+            accountXdrBase64 = accountXdr,
+            authEntryBase64 = authEntryXdr,
+            sorobanDataBase64 = sorobanDataXdr,
+            countXdrBase64 = countZeroXdr,
+            txHash = txHash
+        )
+        val multiKit = OZSmartAccountKit.createWithServer(
+            config = buildConfig(deployer = deployer, adapter = adapter),
+            sorobanServer = multiSignerServer
+        )
+        multiKit.setConnectedState("test-credential-id", VERIFIER_B)
+
+        val multiEx = assertFailsWith<ValidationException.InvalidInput> {
+            multiKit.multiSignerManager.submitWithMultipleSigners(
+                hostFunction = stubHostFunction(VERIFIER_B),
+                selectedSigners = listOf(SelectedSigner.Wallet(address = walletAddress)),
+                resolveContextRuleIds = { _, _ -> listOf(0u) }
+            )
+        }
+        assertEquals(SmartAccountErrorCode.INVALID_INPUT, multiEx.code)
+        assertEquals(
+            "Refusing a smart-account mutation on a generic signing path. Use the dedicated admin signing method.",
+            multiEx.message
+        )
+        assertEquals(0, adapter.signCallCount, "No signer must be asked")
+
+        val singleSignerServer = buildSequentialMockServerWithSubmission(
+            accountXdrBase64 = accountXdr,
+            authEntryBase64 = authEntryXdr,
+            sorobanDataBase64 = sorobanDataXdr,
+            countXdrBase64 = countZeroXdr,
+            txHash = txHash
+        )
+        val singleKit = OZSmartAccountKit.createWithServer(
+            config = buildConfig(deployer = deployer, adapter = adapter),
+            sorobanServer = singleSignerServer
+        )
+        singleKit.setConnectedState("test-credential-id", VERIFIER_B)
+
+        val singleEx = assertFailsWith<ValidationException.InvalidInput> {
+            singleKit.transactionOperations.submit(
+                hostFunction = stubHostFunction(VERIFIER_B),
+                auth = emptyList(),
+                resolveContextRuleIds = { _, _ -> listOf(0u) }
+            )
+        }
+        assertEquals(SmartAccountErrorCode.INVALID_INPUT, singleEx.code)
+        assertEquals(
+            "Refusing a smart-account mutation on a generic signing path. Use the dedicated admin signing method.",
+            singleEx.message
         )
     }
 }

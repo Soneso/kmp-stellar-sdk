@@ -9,16 +9,20 @@ package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.KeyPair
+import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
 import com.soneso.stellar.sdk.smartaccount.core.ExternalSigner
+import com.soneso.stellar.sdk.smartaccount.core.SmartAccountErrorCode
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
 import com.soneso.stellar.sdk.smartaccount.core.TransactionException
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
 import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
+import com.soneso.stellar.sdk.smartaccount.oz.requireAccountOrContractAddress
 import com.soneso.stellar.sdk.smartaccount.oz.requireValidAddedSigners
+import com.soneso.stellar.sdk.smartaccount.oz.requireWalletMutationIntent
 import com.soneso.stellar.sdk.unitTests.smartaccount.SIMULATION_REACHED_SENTINEL
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountEntryXdr
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountThenSimulationErrorMockServer
@@ -30,7 +34,9 @@ import com.soneso.stellar.sdk.xdr.ContractIDPreimageFromAddressXdr
 import com.soneso.stellar.sdk.xdr.ContractIDPreimageXdr
 import com.soneso.stellar.sdk.xdr.ContractIDXdr
 import com.soneso.stellar.sdk.xdr.CreateContractArgsV2Xdr
+import com.soneso.stellar.sdk.xdr.CreateContractArgsXdr
 import com.soneso.stellar.sdk.xdr.HashXdr
+import com.soneso.stellar.sdk.xdr.HostFunctionXdr
 import com.soneso.stellar.sdk.xdr.Int64Xdr
 import com.soneso.stellar.sdk.xdr.InvokeContractArgsXdr
 import com.soneso.stellar.sdk.xdr.MuxedContractXdr
@@ -264,24 +270,28 @@ class DelegatedSignerGuardTest {
             call(otherContract, "route", emptyList()),
             listOf(SorobanAuthorizedInvocationXdr(addSigner(delegated(otherContract)), emptyList()))
         )
-        assertFailsWith<ValidationException.InvalidAddress> {
-            requireValidAddedSigners(entry(root, listOf(nested)), wallet)
+        assertInvalidInput(
+            "Refusing a smart-account mutation on a generic signing path. Use the dedicated admin signing method."
+        ) {
+            requireWalletMutationIntent(entry(root, listOf(nested)), wallet, adminHostFunction = null, acceptedWasmHashes = emptySet())
         }
     }
 
     @Test
     fun rawAddSigner_underACreateContractInvocation_isRefused() = runTest {
-        val deploy = SorobanAuthorizedFunctionXdr.CreateContractV2HostFn(
-            CreateContractArgsV2Xdr(
-                ContractIDPreimageXdr.FromAddress(ContractIDPreimageFromAddressXdr(Address(wallet).toSCAddress(), Uint256Xdr(ByteArray(32)))),
-                ContractExecutableXdr.WasmHash(HashXdr(ByteArray(32) { 1 })),
-                emptyList()
-            )
-        )
+        val preimage = ContractIDPreimageXdr.FromAddress(ContractIDPreimageFromAddressXdr(Address(wallet).toSCAddress(), Uint256Xdr(ByteArray(32))))
+        val executable = ContractExecutableXdr.WasmHash(HashXdr(ByteArray(32) { 1 }))
         val nested = SorobanAuthorizedInvocationXdr(addSigner(delegated(otherContract)), emptyList())
-        requireValidAddedSigners(entry(deploy), wallet)
-        assertFailsWith<ValidationException.InvalidAddress> {
-            requireValidAddedSigners(entry(deploy, listOf(nested)), wallet)
+        for (deploy in listOf(
+            SorobanAuthorizedFunctionXdr.CreateContractHostFn(CreateContractArgsXdr(preimage, executable)),
+            SorobanAuthorizedFunctionXdr.CreateContractV2HostFn(CreateContractArgsV2Xdr(preimage, executable, emptyList()))
+        )) {
+            requireValidAddedSigners(entry(deploy), wallet)
+            assertInvalidInput(
+                "Refusing a smart-account mutation on a generic signing path. Use the dedicated admin signing method."
+            ) {
+                requireWalletMutationIntent(entry(deploy, listOf(nested)), wallet, adminHostFunction = null, acceptedWasmHashes = emptySet())
+            }
         }
     }
 
@@ -408,5 +418,287 @@ class DelegatedSignerGuardTest {
     @Test
     fun delegatedSignerType_holdsAContractAddress() {
         assertEquals(otherContract, DelegatedSigner(otherContract).address)
+    }
+
+    // MARK: - requireAccountOrContractAddress and requireWalletMutationIntent
+
+    private val acceptedWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
+    private val acceptedWasmBytes = Util.hexToBytes(acceptedWasmHash)
+    private val claimableBalance: SCAddressXdr = SCAddressXdr.ClaimableBalanceId(
+        ClaimableBalanceIDXdr.V0(HashXdr(ByteArray(32) { 3 }))
+    )
+    private val liquidityPool: SCAddressXdr = SCAddressXdr.LiquidityPoolId(
+        PoolIDXdr(HashXdr(ByteArray(32) { 5 }))
+    )
+
+    private fun assertInvalidInput(expectedMessage: String, block: () -> Unit) {
+        val ex = assertFailsWith<ValidationException.InvalidInput> { block() }
+        assertEquals(SmartAccountErrorCode.INVALID_INPUT, ex.code)
+        assertEquals(expectedMessage, ex.message)
+    }
+
+    private fun invokeHostFunction(target: String, functionName: String, args: List<SCValXdr> = emptyList()): HostFunctionXdr =
+        HostFunctionXdr.InvokeContract(InvokeContractArgsXdr(Address(target).toSCAddress(), SCSymbolXdr(functionName), args))
+
+    private fun upgradeEntryAndHost(args: List<SCValXdr>): Pair<SorobanAuthorizationEntryXdr, HostFunctionXdr> =
+        entry(call(wallet, "upgrade", args)) to invokeHostFunction(wallet, "upgrade", args)
+
+    @Test
+    fun requireAccountOrContractAddress_acceptsAccountAndContract_refusesAllOtherArms() {
+        assertEquals(account, requireAccountOrContractAddress(Address(account).toSCAddress(), "Field"))
+        assertEquals(wallet, requireAccountOrContractAddress(Address(wallet).toSCAddress(), "Field"))
+
+        assertInvalidInput("Auth entry credential address has an unsupported address type: scAddressTypeMuxedAccount") {
+            requireAccountOrContractAddress(Address(muxedAccount).toSCAddress(), "Auth entry credential address")
+        }
+        assertInvalidInput("Authorized invocation target has an unsupported address type: scAddressTypeClaimableBalance") {
+            requireAccountOrContractAddress(claimableBalance, "Authorized invocation target")
+        }
+        assertInvalidInput("Authorized invocation target has an unsupported address type: scAddressTypeLiquidityPool") {
+            requireAccountOrContractAddress(liquidityPool, "Authorized invocation target")
+        }
+        assertInvalidInput("Upgrade operator has an unsupported address type: scAddressTypeMuxedContract") {
+            requireAccountOrContractAddress(muxedContract, "Upgrade operator")
+        }
+    }
+
+    @Test
+    fun mutationGuard_genericPath_refusesEveryWalletMutationFunction() {
+        val mutationNames = listOf(
+            "execute",
+            "upgrade",
+            "add_policy",
+            "remove_policy",
+            "add_signer",
+            "remove_signer",
+            "add_context_rule",
+            "remove_context_rule",
+            "batch_add_signer",
+            "update_context_rule_name",
+            "update_context_rule_valid_until"
+        )
+        for (name in mutationNames) {
+            assertInvalidInput(
+                "Refusing a smart-account mutation on a generic signing path. Use the dedicated admin signing method."
+            ) {
+                requireWalletMutationIntent(
+                    entry = entry(call(wallet, name, emptyList())),
+                    walletContractId = wallet,
+                    adminHostFunction = null,
+                    acceptedWasmHashes = setOf(acceptedWasmHash)
+                )
+            }
+        }
+    }
+
+    @Test
+    fun mutationGuard_genericPath_passesNonMutationsAndCreateContractConstructorArgs() {
+        requireWalletMutationIntent(
+            entry(call(otherContract, "add_signer", emptyList())),
+            wallet,
+            adminHostFunction = null,
+            acceptedWasmHashes = setOf(acceptedWasmHash)
+        )
+        requireWalletMutationIntent(
+            entry(call(wallet, "get_context_rule", listOf(Scv.toUint32(0u)))),
+            wallet,
+            adminHostFunction = null,
+            acceptedWasmHashes = setOf(acceptedWasmHash)
+        )
+        requireWalletMutationIntent(
+            entry(call(wallet, "Add_signer", emptyList())),
+            wallet,
+            adminHostFunction = null,
+            acceptedWasmHashes = setOf(acceptedWasmHash)
+        )
+        val createWithMutationArgs = SorobanAuthorizedFunctionXdr.CreateContractV2HostFn(
+            CreateContractArgsV2Xdr(
+                ContractIDPreimageXdr.FromAddress(ContractIDPreimageFromAddressXdr(Address(wallet).toSCAddress(), Uint256Xdr(ByteArray(32)))),
+                ContractExecutableXdr.WasmHash(HashXdr(ByteArray(32) { 1 })),
+                listOf(Scv.toAddress(Address(wallet).toSCAddress()), Scv.toSymbol("add_signer"))
+            )
+        )
+        requireWalletMutationIntent(
+            entry(createWithMutationArgs),
+            wallet,
+            adminHostFunction = null,
+            acceptedWasmHashes = setOf(acceptedWasmHash)
+        )
+    }
+
+    @Test
+    fun mutationGuard_adminPath_rootMutationMatchingHostFunctionPassesWithHarmlessSubInvocations() {
+        val args = listOf(Scv.toUint32(1u), Scv.toString("Renamed"))
+        val harmlessSub = SorobanAuthorizedInvocationXdr(
+            call(otherContract, "notify", listOf(Scv.toUint32(1u))),
+            listOf(SorobanAuthorizedInvocationXdr(call(wallet, "get_context_rule", listOf(Scv.toUint32(1u))), emptyList()))
+        )
+        val authEntry = entry(call(wallet, "update_context_rule_name", args), listOf(harmlessSub))
+        val hostFunction = invokeHostFunction(wallet, "update_context_rule_name", args)
+
+        requireWalletMutationIntent(authEntry, wallet, hostFunction, setOf(acceptedWasmHash))
+    }
+
+    @Test
+    fun mutationGuard_adminPath_refusesNestedOrMultipleMutations() {
+        val expected = "Refusing nested or multiple smart-account mutations in one authorization tree."
+
+        val nestedOnly = entry(
+            call(otherContract, "route", emptyList()),
+            listOf(SorobanAuthorizedInvocationXdr(call(wallet, "add_signer", emptyList()), emptyList()))
+        )
+        assertInvalidInput(expected) {
+            requireWalletMutationIntent(
+                nestedOnly,
+                wallet,
+                invokeHostFunction(wallet, "add_signer"),
+                setOf(acceptedWasmHash)
+            )
+        }
+
+        val rootWithChildMutation = entry(
+            call(wallet, "execute", emptyList()),
+            listOf(SorobanAuthorizedInvocationXdr(call(wallet, "upgrade", emptyList()), emptyList()))
+        )
+        assertInvalidInput(expected) {
+            requireWalletMutationIntent(
+                rootWithChildMutation,
+                wallet,
+                invokeHostFunction(wallet, "execute"),
+                setOf(acceptedWasmHash)
+            )
+        }
+    }
+
+    @Test
+    fun mutationGuard_adminPath_refusesNonInvokeContractHostFunction() {
+        val createHostFunction = HostFunctionXdr.CreateContract(
+            CreateContractArgsXdr(
+                ContractIDPreimageXdr.FromAddress(ContractIDPreimageFromAddressXdr(Address(wallet).toSCAddress(), Uint256Xdr(ByteArray(32)))),
+                ContractExecutableXdr.WasmHash(HashXdr(ByteArray(32) { 1 }))
+            )
+        )
+        assertInvalidInput("The admin authorization root does not match an invokeContract transaction.") {
+            requireWalletMutationIntent(
+                entry(call(wallet, "remove_signer", listOf(Scv.toUint32(0u), Scv.toUint32(1u)))),
+                wallet,
+                createHostFunction,
+                setOf(acceptedWasmHash)
+            )
+        }
+    }
+
+    @Test
+    fun mutationGuard_adminPath_refusesHostFunctionMismatchInTargetNameArgOrArgCount() {
+        val expected = "The admin authorization root does not match the transaction host function."
+        val rootArgs = listOf(Scv.toUint32(0u), Scv.toUint32(1u))
+        val rootEntry = entry(call(wallet, "remove_signer", rootArgs))
+
+        val mismatches = listOf(
+            invokeHostFunction(otherContract, "remove_signer", rootArgs),
+            invokeHostFunction(wallet, "remove_policy", rootArgs),
+            invokeHostFunction(wallet, "remove_signer", listOf(Scv.toUint32(0u), Scv.toUint32(2u))),
+            invokeHostFunction(wallet, "remove_signer", listOf(Scv.toUint32(0u)))
+        )
+        for (hostFunction in mismatches) {
+            assertInvalidInput(expected) {
+                requireWalletMutationIntent(rootEntry, wallet, hostFunction, setOf(acceptedWasmHash))
+            }
+        }
+    }
+
+    @Test
+    fun mutationGuard_adminPath_withoutMutation_passesWithAnyHostFunction() {
+        val harmless = entry(call(otherContract, "transfer", emptyList()))
+        val createHostFunction = HostFunctionXdr.CreateContract(
+            CreateContractArgsXdr(
+                ContractIDPreimageXdr.FromAddress(ContractIDPreimageFromAddressXdr(Address(wallet).toSCAddress(), Uint256Xdr(ByteArray(32)))),
+                ContractExecutableXdr.WasmHash(HashXdr(ByteArray(32) { 1 }))
+            )
+        )
+        requireWalletMutationIntent(harmless, wallet, createHostFunction, setOf(acceptedWasmHash))
+        requireWalletMutationIntent(harmless, wallet, invokeHostFunction(wallet, "remove_signer"), setOf(acceptedWasmHash))
+    }
+
+    @Test
+    fun mutationGuard_unsupportedInvocationTargetAddress_refusedOnBothPathsInDepthFirstOrder() {
+        val muxedTarget = SorobanAuthorizedFunctionXdr.ContractFn(
+            InvokeContractArgsXdr(muxedContract, SCSymbolXdr("noop"), emptyList())
+        )
+        val claimableTarget = SorobanAuthorizedFunctionXdr.ContractFn(
+            InvokeContractArgsXdr(claimableBalance, SCSymbolXdr("noop"), emptyList())
+        )
+        val hostFn = invokeHostFunction(wallet, "execute")
+
+        assertInvalidInput("Authorized invocation target has an unsupported address type: scAddressTypeMuxedContract") {
+            requireWalletMutationIntent(entry(muxedTarget), wallet, adminHostFunction = null, acceptedWasmHashes = setOf(acceptedWasmHash))
+        }
+        assertInvalidInput("Authorized invocation target has an unsupported address type: scAddressTypeMuxedContract") {
+            requireWalletMutationIntent(entry(muxedTarget), wallet, adminHostFunction = hostFn, acceptedWasmHashes = setOf(acceptedWasmHash))
+        }
+        assertInvalidInput("Authorized invocation target has an unsupported address type: scAddressTypeClaimableBalance") {
+            requireWalletMutationIntent(entry(claimableTarget), wallet, adminHostFunction = null, acceptedWasmHashes = setOf(acceptedWasmHash))
+        }
+        assertInvalidInput("Authorized invocation target has an unsupported address type: scAddressTypeClaimableBalance") {
+            requireWalletMutationIntent(entry(claimableTarget), wallet, adminHostFunction = hostFn, acceptedWasmHashes = setOf(acceptedWasmHash))
+        }
+
+        // Depth-first order: child 0's grandchild (claimable balance) is visited before child 1 (muxed contract).
+        val dfsTree = entry(
+            call(otherContract, "root", emptyList()),
+            listOf(
+                SorobanAuthorizedInvocationXdr(
+                    call(otherContract, "first_branch", emptyList()),
+                    listOf(SorobanAuthorizedInvocationXdr(claimableTarget, emptyList()))
+                ),
+                SorobanAuthorizedInvocationXdr(muxedTarget, emptyList())
+            )
+        )
+        assertInvalidInput("Authorized invocation target has an unsupported address type: scAddressTypeClaimableBalance") {
+            requireWalletMutationIntent(dfsTree, wallet, adminHostFunction = null, acceptedWasmHashes = setOf(acceptedWasmHash))
+        }
+    }
+
+    @Test
+    fun mutationGuard_upgrade_refusedTargetOrOperator_namesTheRefusal() {
+        val self = Scv.toAddress(Address(wallet).toSCAddress())
+        val accepted = Scv.toBytes(acceptedWasmBytes)
+        val badTarget = "The upgrade target must be a 32-byte WASM hash."
+        val badOperator = "The upgrade operator must be the wallet itself."
+        val cases = listOf(
+            emptyList<SCValXdr>() to badTarget,
+            listOf(Scv.toString("not-bytes"), self) to badTarget,
+            listOf(Scv.toBytes(ByteArray(31) { 1 }), self) to "newWasmHash must be a 32-byte hash (got 31 bytes)",
+            listOf(Scv.toBytes(ByteArray(33) { 1 }), self) to "newWasmHash must be a 32-byte hash (got 33 bytes)",
+            listOf(Scv.toBytes(ByteArray(32) { 0xAB.toByte() }), self) to
+                "newWasmHash ${"ab".repeat(32)} is not in `acceptedWasmHashes`, so the SDK would refuse to connect to the wallet after the upgrade",
+            listOf(accepted) to badOperator,
+            listOf(accepted, Scv.toUint32(0u)) to badOperator,
+            listOf(accepted, Scv.toAddress(Address(otherContract).toSCAddress())) to badOperator,
+            listOf(accepted, Scv.toAddress(Address(account).toSCAddress())) to badOperator,
+            listOf(accepted, Scv.toAddress(muxedContract)) to "Upgrade operator has an unsupported address type: scAddressTypeMuxedContract"
+        )
+        for ((args, expected) in cases) {
+            val (upgradeEntry, upgradeHost) = upgradeEntryAndHost(args)
+            assertInvalidInput(expected) {
+                requireWalletMutationIntent(upgradeEntry, wallet, upgradeHost, setOf(acceptedWasmHash))
+            }
+        }
+    }
+
+    @Test
+    fun mutationGuard_upgrade_acceptedHashAndSelfOperator_passesIncludingUppercaseConfigHash() {
+        val (upgradeEntry, upgradeHost) = upgradeEntryAndHost(
+            listOf(Scv.toBytes(acceptedWasmBytes), Scv.toAddress(Address(wallet).toSCAddress()))
+        )
+        requireWalletMutationIntent(upgradeEntry, wallet, upgradeHost, setOf(acceptedWasmHash))
+
+        val config = buildConfig().copy(
+            acceptedWasmHashes = listOf(
+                "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
+                acceptedWasmHash.uppercase()
+            )
+        )
+        requireWalletMutationIntent(upgradeEntry, wallet, upgradeHost, config.acceptedCodeSchemes.keys)
     }
 }

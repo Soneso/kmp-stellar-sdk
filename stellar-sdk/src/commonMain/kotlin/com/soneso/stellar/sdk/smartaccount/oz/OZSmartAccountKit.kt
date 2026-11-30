@@ -11,11 +11,11 @@ import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Util
-import com.soneso.stellar.sdk.addressCredentials
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.xdr.ContractDataDurabilityXdr
 import com.soneso.stellar.sdk.xdr.ContractExecutableXdr
+import com.soneso.stellar.sdk.xdr.HostFunctionXdr
 import com.soneso.stellar.sdk.xdr.LedgerEntryDataXdr
 import com.soneso.stellar.sdk.xdr.LedgerKeyContractDataXdr
 import com.soneso.stellar.sdk.xdr.LedgerKeyXdr
@@ -425,33 +425,39 @@ class OZSmartAccountKit private constructor(
      * Prepares one signing operation over the simulated [authEntries] for the smart account
      * [contractId]. Both signing pipelines call it once, before they ask any signer.
      *
-     * For each auth entry of the smart account, validates the signers its invocation tree adds
-     * to the wallet ([requireValidAddedSigners]). With at least one such entry, reads the
-     * wallet's instance once ([resolveAuthDigestScheme]) and takes the signature expiration
-     * from the latest ledger of that response; otherwise reads the latest ledger alone and
-     * makes no instance read.
+     * Before any RPC request, validates that every address-bearing credential in [authEntries]
+     * carries an account or contract address ([requireAccountOrContractAddress]), checks every
+     * auth entry of the smart account against [walletMutationHostFunction]
+     * ([requireWalletMutationIntent]), and validates the signers its root call adds to the
+     * wallet ([requireValidAddedSigners]). With at least one such entry, reads the wallet's
+     * instance once ([resolveAuthDigestScheme]) and takes the signature expiration from the
+     * latest ledger of that response; otherwise reads the latest ledger alone and makes no
+     * instance read.
      *
      * @param contractId The connected smart account (C-address)
      * @param authEntries The auth entries the simulation returned
+     * @param walletMutationHostFunction The frozen host function of an admin operation, or null
+     *   on a generic signing path
      * @return The digest scheme of the wallet (null without a smart account entry), the latest
      *   ledger the read reported, and the ledger at which the signatures expire
-     * @throws ValidationException if an added signer is refused
+     * @throws ValidationException if a credential or invocation target address has an unsupported
+     *   type, a smart account entry carries a refused wallet mutation or upgrade target, or an
+     *   added signer is refused
      * @throws TransactionException.SigningFailed if an added signer is malformed, the RPC returns
      *   no instance entry, or the entry cannot be read as a contract instance
      * @throws WalletException.CodeNotAccepted if the smart account runs code that is not accepted
      */
     internal suspend fun prepareSigningOperation(
         contractId: String,
-        authEntries: List<SorobanAuthorizationEntryXdr>
+        authEntries: List<SorobanAuthorizationEntryXdr>,
+        walletMutationHostFunction: HostFunctionXdr?
     ): SigningOperationState {
-        val walletEntries = authEntries.filter { entry ->
-            val credentials = entry.credentials.addressCredentials() ?: return@filter false
-            val entryAddress = try { Address.fromSCAddress(credentials.address).toString() } catch (_: Exception) { null }
-            entryAddress == contractId
-        }
-        for (entry in walletEntries) {
-            requireValidAddedSigners(entry, contractId)
-        }
+        val walletEntries = requireValidAuthEntries(
+            authEntries = authEntries,
+            walletContractId = contractId,
+            adminHostFunction = walletMutationHostFunction,
+            acceptedWasmHashes = config.acceptedCodeSchemes.keys
+        )
 
         val (scheme, latestLedger) = if (walletEntries.isNotEmpty()) {
             val read = resolveAuthDigestScheme(contractId)

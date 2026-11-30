@@ -205,7 +205,7 @@ data class ParsedContextRule(
  * All state-changing methods accept an optional [selectedSigners] parameter for multi-signer
  * authorization. When empty (default), the operation uses single-signer auth with the
  * connected passkey. When non-empty, signatures are collected from all listed signers
- * via [OZMultiSignerManager.submitWithMultipleSigners].
+ * through the multi-signer admin signing pipeline.
  *
  * Contract limits:
  * - Maximum 15 signers per context rule
@@ -371,9 +371,9 @@ class OZContextRuleManager internal constructor(
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
+            kit.transactionOperations.submitWithIntent(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
+            kit.multiSignerManager.submitWithMultipleSignersWithIntent(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         }
     }
 
@@ -1019,9 +1019,9 @@ class OZContextRuleManager internal constructor(
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
+            kit.transactionOperations.submitWithIntent(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
+            kit.multiSignerManager.submitWithMultipleSignersWithIntent(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         }
     }
 
@@ -1102,9 +1102,9 @@ class OZContextRuleManager internal constructor(
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
+            kit.transactionOperations.submitWithIntent(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
+            kit.multiSignerManager.submitWithMultipleSignersWithIntent(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         }
     }
 
@@ -1166,9 +1166,9 @@ class OZContextRuleManager internal constructor(
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
+            kit.transactionOperations.submitWithIntent(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
+            kit.multiSignerManager.submitWithMultipleSignersWithIntent(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         }
     }
 }

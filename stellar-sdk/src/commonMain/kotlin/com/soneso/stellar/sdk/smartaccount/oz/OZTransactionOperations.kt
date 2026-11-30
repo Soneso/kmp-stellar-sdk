@@ -34,8 +34,6 @@ import com.soneso.stellar.sdk.xdr.SorobanAddressCredentialsXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizationEntryXdr
 import com.soneso.stellar.sdk.xdr.SorobanCredentialsXdr
 import com.soneso.stellar.sdk.xdr.Uint32Xdr
-import com.soneso.stellar.sdk.xdr.XdrReader
-import com.soneso.stellar.sdk.xdr.XdrWriter
 import com.soneso.stellar.sdk.scval.Scv
 import com.ionspin.kotlin.bignum.integer.BigInteger
 import kotlinx.coroutines.CancellationException
@@ -178,6 +176,9 @@ class OZTransactionOperations internal constructor(
      * IMPORTANT: This method requires WebAuthn interaction to sign auth entries.
      * The user will be prompted for biometric authentication.
      *
+     * Refuses an authorization entry of the smart account that calls a wallet mutation function
+     * on it; use `adminContractCall` or `multiSignerAdminContractCall` for such a call.
+     *
      * @param tokenContract The token contract address (C-address). Use the SAC address
      *   for XLM or the token's contract address for custom tokens.
      * @param recipient The recipient address (G-address for accounts, C-address for contracts)
@@ -291,6 +292,9 @@ class OZTransactionOperations internal constructor(
      * Use this for any external contract interaction (e.g., token approve, token transfer,
      * DeFi protocol calls) where the smart account is the authorized party.
      *
+     * Refuses an authorization entry of the smart account that calls a wallet mutation function
+     * on it; use `adminContractCall` or `multiSignerAdminContractCall` for such a call.
+     *
      * For the multi-signer equivalent, see [OZMultiSignerManager.multiSignerContractCall].
      *
      * @param target The contract address (C-address) to call.
@@ -307,6 +311,59 @@ class OZTransactionOperations internal constructor(
         targetArgs: List<SCValXdr> = emptyList(),
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
+    ): TransactionResult = invokeContractCall(
+        target = target,
+        targetFn = targetFn,
+        targetArgs = targetArgs,
+        forceMethod = forceMethod,
+        resolveContextRuleIds = resolveContextRuleIds,
+        mutationIntent = OZMutationIntent.GENERIC
+    )
+
+    /**
+     * Calls [targetFn] on [target] on the admin signing path. Each authorization entry of the
+     * smart account may carry one call that changes the wallet (`execute`, `upgrade`,
+     * `add_policy`, `remove_policy`, `add_signer`, `remove_signer`, `add_context_rule`,
+     * `remove_context_rule`, `batch_add_signer`, `update_context_rule_name`,
+     * `update_context_rule_valid_until`), as its root and equal to this call in target,
+     * function and arguments. The generic call methods refuse such a call on the smart account.
+     * An `upgrade` call needs a target hash from [OZSmartAccountConfig.resolvedAcceptedWasmHashes]
+     * and the smart account as operator. A call that changes nothing on the wallet is signed as
+     * the generic methods sign it.
+     *
+     * @param target The contract address (C-address) to call.
+     * @param targetFn The function name to invoke on the target contract.
+     * @param targetArgs Pre-encoded SCVal arguments for the function.
+     * @param forceMethod Optional override to force relayer or RPC submission.
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
+     * @return TransactionResult indicating success or failure.
+     * @throws ValidationException.InvalidInput if an authorization entry of the smart account nests
+     *   or repeats a call that changes the wallet, its root differs from this call, or an `upgrade`
+     *   call has a refused hash or operator.
+     * @throws SmartAccountException if validation fails, simulation fails, or submission fails.
+     */
+    suspend fun adminContractCall(
+        target: String,
+        targetFn: String,
+        targetArgs: List<SCValXdr> = emptyList(),
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
+    ): TransactionResult = invokeContractCall(
+        target = target,
+        targetFn = targetFn,
+        targetArgs = targetArgs,
+        forceMethod = forceMethod,
+        resolveContextRuleIds = resolveContextRuleIds,
+        mutationIntent = OZMutationIntent.ADMIN
+    )
+
+    private suspend fun invokeContractCall(
+        target: String,
+        targetFn: String,
+        targetArgs: List<SCValXdr>,
+        forceMethod: SubmissionMethod?,
+        resolveContextRuleIds: ResolveContextRuleIds?,
+        mutationIntent: OZMutationIntent
     ): TransactionResult {
         kit.requireConnected()
 
@@ -324,11 +381,12 @@ class OZTransactionOperations internal constructor(
 
         val hostFunction = HostFunctionXdr.InvokeContract(invokeArgs)
 
-        return submit(
+        return submitWithIntent(
             hostFunction = hostFunction,
             auth = emptyList(),
             forceMethod = forceMethod,
-            resolveContextRuleIds = resolveContextRuleIds
+            resolveContextRuleIds = resolveContextRuleIds,
+            mutationIntent = mutationIntent
         )
     }
 
@@ -386,11 +444,12 @@ class OZTransactionOperations internal constructor(
 
         val hostFunction = HostFunctionXdr.InvokeContract(invokeArgs)
 
-        return submit(
+        return submitWithIntent(
             hostFunction = hostFunction,
             auth = emptyList(),
             forceMethod = forceMethod,
-            resolveContextRuleIds = resolveContextRuleIds
+            resolveContextRuleIds = resolveContextRuleIds,
+            mutationIntent = OZMutationIntent.ADMIN
         )
     }
 
@@ -407,10 +466,11 @@ class OZTransactionOperations internal constructor(
      * Flow:
      * 1. Require connected wallet (credential ID + contract ID)
      * 2. Build and simulate the transaction to discover required auth entries
-     * 3. Before any prompt: validate the signers that the smart account entries add to the
-     *    wallet through `add_signer`, `batch_add_signer` or `add_context_rule`, and read the
-     *    wallet's WASM hash once to select its [AuthDigestScheme]
-     *    ([OZSmartAccountConfig.authDigestSchemes]); the same response sets the expiration
+     * 3. Before any prompt: refuse a credential address that is neither an account nor a
+     *    contract address, refuse a smart account entry that calls a function changing the
+     *    wallet or whose invocation tree targets such an address, and read the wallet's WASM
+     *    hash once to select its [AuthDigestScheme] ([OZSmartAccountConfig.authDigestSchemes]);
+     *    the same response sets the expiration
      * 4. For each auth entry matching the smart account contract:
      *    - Build the auth payload hash from the entry's nonce and invocation
      *    - Resolve context rule IDs (automatic or via callback)
@@ -443,6 +503,9 @@ class OZTransactionOperations internal constructor(
      * The user will be prompted for biometric authentication for each auth entry
      * that matches the connected smart account contract.
      *
+     * Refuses an authorization entry of the smart account that calls a wallet mutation function
+     * on it; use `adminContractCall` or `multiSignerAdminContractCall` for such a call.
+     *
      * @param hostFunction The host function to execute
      * @param auth Authorization entries for the transaction (typically empty; simulation provides them)
      * @param forceMethod Optional override to force relayer or RPC submission (default: auto-detect)
@@ -454,9 +517,10 @@ class OZTransactionOperations internal constructor(
      * @throws WalletException.NotConnected if no wallet is connected
      * @throws WalletException.HeadlessConnection if the kit is connected headlessly (no passkey
      *   credential); use the multi-signer / external-signer pipeline instead
-     * @throws ValidationException if configuration is invalid, or if a smart account entry adds
-     *   a signer that [OZSignerManager.addDelegated] or [OZContextRuleManager.addContextRule]
-     *   refuses
+     * @throws ValidationException if configuration is invalid, if a credential address or an
+     *   invocation target of a smart account entry is neither an account nor a contract address,
+     *   or if a smart account entry calls a function that changes the wallet; submit such a call
+     *   with [adminContractCall]
      * @throws TransactionException if simulation, signing, or submission fails
      * @throws WebAuthnException if biometric authentication fails
      * @throws CredentialException if credential lookup fails during signing
@@ -468,7 +532,25 @@ class OZTransactionOperations internal constructor(
         auth: List<SorobanAuthorizationEntryXdr>,
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
+    ): TransactionResult = submitWithIntent(
+        hostFunction = hostFunction,
+        auth = auth,
+        forceMethod = forceMethod,
+        resolveContextRuleIds = resolveContextRuleIds,
+        mutationIntent = OZMutationIntent.GENERIC
+    )
+
+    internal suspend fun submitWithIntent(
+        hostFunction: HostFunctionXdr,
+        auth: List<SorobanAuthorizationEntryXdr>,
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null,
+        mutationIntent: OZMutationIntent
     ): TransactionResult {
+        // Freeze the host function before any suspension point so caller mutations cannot
+        // alter the call between guard validation and submission.
+        val frozenHostFunction = cloneHostFunction(hostFunction)
+
         // STEP 1: Require connected wallet
         val (credentialId, contractId) = kit.requireConnected()
 
@@ -487,7 +569,7 @@ class OZTransactionOperations internal constructor(
         val deployerAccount = kit.sorobanServer.getAccount(deployer.getAccountId())
 
         // STEP 3: Build transaction with host function and provided auth
-        val operation = InvokeHostFunctionOperation(hostFunction, auth)
+        val operation = InvokeHostFunctionOperation(frozenHostFunction, auth)
 
         val transaction = TransactionBuilder(deployerAccount, Network(kit.config.networkPassphrase))
             .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
@@ -521,9 +603,10 @@ class OZTransactionOperations internal constructor(
 
         // STEP 7-8: Sign auth entries matching our contract
         val signedAuthEntries = if (simulatedAuthEntries.isNotEmpty()) {
-            // Validate added signers, select the digest scheme and set the expiration ONCE,
-            // before the signing loop asks for any passkey
-            val signingState = kit.prepareSigningOperation(contractId, simulatedAuthEntries)
+            // Validate credential addresses, wallet mutations and added signers, select the
+            // digest scheme and set the expiration ONCE, before the signing loop asks for any passkey
+            val adminHostFunction = if (mutationIntent == OZMutationIntent.ADMIN) frozenHostFunction else null
+            val signingState = kit.prepareSigningOperation(contractId, simulatedAuthEntries, adminHostFunction)
             val expiration = signingState.expirationLedger
 
             // Pre-fetch context rules ONCE for all auth entries (avoids N+1 RPC calls per entry)
@@ -542,8 +625,7 @@ class OZTransactionOperations internal constructor(
                 }
 
                 // Check if the address matches our contract
-                val entryAddress = try { Address.fromSCAddress(addressCreds.address).toString() } catch (_: Exception) { null }
-                if (entryAddress != contractId) {
+                if (Address.fromSCAddress(addressCreds.address).toString() != contractId) {
                     // Not our contract's entry, pass through unchanged
                     signed.add(entry)
                     continue
@@ -589,7 +671,8 @@ class OZTransactionOperations internal constructor(
 
                 // (e) Resolve context rule IDs for this auth entry (using pre-fetched rules)
                 val resolvedContextRuleIds = if (resolveContextRuleIds != null) {
-                    resolveContextRuleIds(entry, entryIndex)
+                    // Pass an isolated copy so the callback cannot mutate the checked entry.
+                    resolveContextRuleIds(cloneAuthEntry(entry), entryIndex)
                 } else {
                     kit.contextRuleManager.resolveContextRuleIdsForEntry(
                         entry, listOf(signer), contextRules, signingState.latestLedger
@@ -664,7 +747,7 @@ class OZTransactionOperations internal constructor(
         // Re-fetch deployer account to get the correct on-chain sequence number.
         // The initial fetch (step 2) was consumed by TransactionBuilder.build() in step 3.
         val refreshedDeployerAccount = kit.sorobanServer.getAccount(deployer.getAccountId())
-        val signedOperation = InvokeHostFunctionOperation(hostFunction, signedAuthEntries)
+        val signedOperation = InvokeHostFunctionOperation(frozenHostFunction, signedAuthEntries)
         val signedTransaction = TransactionBuilder(refreshedDeployerAccount, Network(kit.config.networkPassphrase))
             .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
             .addOperation(signedOperation)
@@ -686,17 +769,15 @@ class OZTransactionOperations internal constructor(
             )
         }
 
-        // STEP 11: Assemble transaction from re-simulation.
-        // prepareTransaction applies resource fees, footprint, and soroban data from simulation.
-        val finalTransaction = kit.sorobanServer.prepareTransaction(signedTransaction, reSimulation)
-
-        // STEP 12: Determine submission method and submit
+        // STEP 11: Determine submission method
         val submissionMethod = getSubmissionMethod(forceMethod)
         val useRelayer = submissionMethod == SubmissionMethod.RELAYER
 
+        // STEP 12: Assemble from the re-simulation with exactly the signed auth entries and submit
         return submitOrRelay(
-            transaction = finalTransaction,
-            hostFunction = hostFunction,
+            signedTransaction = signedTransaction,
+            simulation = reSimulation,
+            hostFunction = frozenHostFunction,
             signedAuthEntries = signedAuthEntries,
             signer = deployer,
             useRelayer = useRelayer
@@ -706,18 +787,17 @@ class OZTransactionOperations internal constructor(
     // MARK: - Multi-Signer Transaction Submission
 
     /**
-     * Submits a multi-signer transaction using the same Mode 1 / Mode 2 routing
-     * as single-signer [submit].
+     * Assembles a multi-signer transaction with exactly [signedAuthEntries] and submits it
+     * using the same Mode 1 / Mode 2 routing as single-signer [submit].
      *
-     * Extracts the host function and signed auth entries from the assembled transaction
-     * and submits them via the relayer's Mode 1 endpoint (relayer builds the envelope).
-     * Mode 2 (signed XDR) is used only when source_account auth entries are present.
+     * Mode 1 sends the host function and the signed auth entries to the relayer, which builds
+     * the envelope. Mode 2 (signed XDR) is used only when source_account auth entries are present.
      *
-     * Called by [OZMultiSignerManager.multiSignerTransfer] after collecting all
+     * Called by the multi-signer pipeline of [OZMultiSignerManager] after collecting all
      * signatures and re-simulating.
      *
-     * @param hostFunction The host function for the token transfer
-     * @param signedAuthEntries Auth entries with all collected signatures
+     * @param hostFunction The host function, passed to the relayer for Mode 1 submission
+     * @param signedAuthEntries The checked auth entries with all collected signatures, the only ones submitted
      * @param signedTransaction The transaction containing signed authorization entries, prior to assembly and envelope signing
      * @param simulation The re-simulation response for transaction assembly
      * @param forceMethod Override the submission method. Null uses the default (relayer if configured, otherwise RPC).
@@ -733,14 +813,11 @@ class OZTransactionOperations internal constructor(
     ): TransactionResult {
         val deployer = kit.getDeployer()
 
-        // Assemble the transaction using the SDK's prepareTransaction.
-        // This correctly applies resource fees, footprint, and soroban data from simulation.
-        val finalTransaction = kit.sorobanServer.prepareTransaction(signedTransaction, simulation)
-
         val useRelayer = getSubmissionMethod(forceMethod) == SubmissionMethod.RELAYER
 
         return submitOrRelay(
-            transaction = finalTransaction,
+            signedTransaction = signedTransaction,
+            simulation = simulation,
             hostFunction = hostFunction,
             signedAuthEntries = signedAuthEntries,
             signer = deployer,
@@ -938,6 +1015,14 @@ class OZTransactionOperations internal constructor(
         val latestLedger = kit.sorobanServer.getLatestLedger()
         val expirationLedger = latestLedger.sequence.toUInt() + Util.LEDGERS_PER_HOUR.toUInt()
 
+        // Funding signs every address entry with the temporary key, so a wallet mutation must not reach it.
+        requireValidAuthEntries(
+            authEntries = simulatedAuthEntries,
+            walletContractId = contractId,
+            adminHostFunction = null,
+            acceptedWasmHashes = kit.config.acceptedCodeSchemes.keys
+        )
+
         val signedAuthEntries = convertAndSignAuthEntries(
             authEntries = simulatedAuthEntries,
             tempKeypair = tempKeypair,
@@ -970,16 +1055,14 @@ class OZTransactionOperations internal constructor(
             )
         }
 
-        // STEP 10: Assemble the transaction using the SDK's prepareTransaction.
-        // This correctly applies resource fees, footprint, and soroban data from simulation.
-        val preparedTransaction = kit.sorobanServer.prepareTransaction(signedTransaction, reSimulation)
-
-        // STEP 11: Determine submission method and submit
+        // STEP 10: Determine submission method
         val submissionMethod = getSubmissionMethod(forceMethod)
         val useRelayer = submissionMethod == SubmissionMethod.RELAYER
 
+        // STEP 11: Assemble from the re-simulation with exactly the signed auth entries and submit
         val result = submitOrRelay(
-            transaction = preparedTransaction,
+            signedTransaction = signedTransaction,
+            simulation = reSimulation,
             hostFunction = hostFunction,
             signedAuthEntries = signedAuthEntries,
             signer = tempKeypair,
@@ -1163,8 +1246,7 @@ class OZTransactionOperations internal constructor(
                 // that arm is handled above — and any other non-address-bearing arm
                 // must fail fast rather than silently pass through unsigned.
                 // Clone the entry to avoid mutating the original
-                val entryBytes = XdrWriter().also { entry.encode(it) }.toByteArray()
-                val entryCopy = SorobanAuthorizationEntryXdr.decode(XdrReader(entryBytes))
+                val entryCopy = cloneAuthEntry(entry)
 
                 val credentials = entryCopy.credentials.addressCredentials()
                     ?: throw TransactionException.signingFailed(
@@ -1289,28 +1371,60 @@ class OZTransactionOperations internal constructor(
     }
 
     /**
-     * Signs (when required), submits, and polls a built transaction via relayer or RPC.
+     * Applies the resource fees and data of [simulation] to [signedTransaction] while its
+     * operation keeps exactly [signedAuthEntries]. [SorobanServer.prepareTransaction] fills an
+     * empty auth list from the simulation; a smart account submission carries only the entries
+     * the pipeline checked and signed, also when that list is empty.
+     */
+    private suspend fun assembleWithSignedAuth(
+        signedTransaction: Transaction,
+        simulation: SimulateTransactionResponse,
+        signedAuthEntries: List<SorobanAuthorizationEntryXdr>
+    ): Transaction {
+        val prepared = kit.sorobanServer.prepareTransaction(signedTransaction, simulation)
+        val operation = prepared.operations.single() as InvokeHostFunctionOperation
+        return Transaction(
+            sourceAccount = prepared.sourceAccount,
+            fee = prepared.fee,
+            sequenceNumber = prepared.sequenceNumber,
+            operations = listOf(
+                InvokeHostFunctionOperation(operation.hostFunction, signedAuthEntries).apply {
+                    sourceAccount = operation.sourceAccount
+                }
+            ),
+            memo = prepared.memo,
+            preconditions = prepared.preconditions,
+            sorobanData = prepared.sorobanData,
+            network = prepared.network
+        )
+    }
+
+    /**
+     * Assembles, signs (when required), submits, and polls a transaction via relayer or RPC.
      *
      * Handles Mode 1 (host function + auth entries) and Mode 2 (signed XDR) relayer paths,
      * and direct RPC submission. Signing is performed only when not using the relayer, or
      * when source_account auth entries are present (Mode 2).
      *
-     * @param transaction The fully built transaction (not yet signed). Mutated by signing when required.
+     * @param signedTransaction The transaction carrying [signedAuthEntries], before assembly.
+     * @param simulation The re-simulation of [signedTransaction], for resource fees and data.
      * @param hostFunction The host function, passed to the relayer for Mode 1 submission.
-     * @param signedAuthEntries Signed auth entries, used for Mode 1 and mode detection.
+     * @param signedAuthEntries The checked and signed auth entries, the only ones submitted.
      * @param signer The keypair to sign with when signing is required.
      * @param useRelayer Whether to submit via relayer or RPC.
      * @param emitEvents Whether to emit [SmartAccountEvent.TransactionSubmitted] events (default true).
      * @return TransactionResult with the outcome after polling for confirmation.
      */
     private suspend fun submitOrRelay(
-        transaction: Transaction,
+        signedTransaction: Transaction,
+        simulation: SimulateTransactionResponse,
         hostFunction: HostFunctionXdr,
         signedAuthEntries: List<SorobanAuthorizationEntryXdr>,
         signer: KeyPair,
         useRelayer: Boolean,
         emitEvents: Boolean = true
     ): TransactionResult {
+        val transaction = assembleWithSignedAuth(signedTransaction, simulation, signedAuthEntries)
         val hasSourceAuth = shouldUseRelayerMode2(signedAuthEntries)
 
         // Sign when not using the relayer (RPC always requires a signature), or when

@@ -427,6 +427,9 @@ class OZExternalSignerManager(
      *
      * Keypair signers take precedence over wallet signers when both exist for the same address.
      *
+     * This method does not check whether the entry changes the smart account; the signing pipelines
+     * of the kit make that check.
+     *
      * @param address The G-address identifying which signer to use
      * @param authEntry Base64-encoded HashIdPreimage XDR to sign
      * @return The signing result containing the base64-encoded signature and signer address
@@ -636,6 +639,9 @@ class OZExternalSignerManager(
      * The registry lock is never held while the adapter's
      * [OZExternalEd25519SignerAdapter.signAuthDigest] is awaited, preventing deadlock with
      * adapters that may call back into the manager.
+     *
+     * This method does not check whether the entry changes the smart account; the signing pipelines
+     * of the kit make that check.
      *
      * @param verifierAddress The C-strkey of the Ed25519 verifier contract.
      * @param publicKey The 32-byte Ed25519 public key identifying the signer slot.

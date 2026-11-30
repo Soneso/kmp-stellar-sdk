@@ -31,7 +31,6 @@ import com.soneso.stellar.sdk.xdr.SorobanAuthorizationEntryXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizedFunctionXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizedInvocationXdr
 import com.soneso.stellar.sdk.xdr.Uint32Xdr
-import com.soneso.stellar.sdk.xdr.XdrReader
 import com.soneso.stellar.sdk.xdr.XdrWriter
 
 /**
@@ -202,6 +201,9 @@ class OZMultiSignerManager internal constructor(
      * that invoke the smart account's __check_auth function. The smart account's
      * signature map includes a placeholder entry for each delegated signer.
      *
+     * Refuses an authorization entry of the smart account that calls a wallet mutation function
+     * on it; use `adminContractCall` or `multiSignerAdminContractCall` for such a call.
+     *
      * @param tokenContract The token contract address (C-address)
      * @param recipient The recipient address (G-address or C-address)
      * @param amount Decimal amount to transfer (e.g., "100" or "10.5")
@@ -296,6 +298,9 @@ class OZMultiSignerManager internal constructor(
      * the smart account's `execute()` entry point). Context rules of type `CallContract(target)`
      * and Default rules are matched for authorization, so contract-specific multi-signer rules can apply.
      *
+     * Refuses an authorization entry of the smart account that calls a wallet mutation function
+     * on it; use `adminContractCall` or `multiSignerAdminContractCall` for such a call.
+     *
      * This is the multi-signer counterpart to [OZTransactionOperations.contractCall].
      *
      * @param target The contract address (C-address) to call.
@@ -314,6 +319,64 @@ class OZMultiSignerManager internal constructor(
         selectedSigners: List<SelectedSigner>,
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
+    ): TransactionResult = invokeMultiSignerContractCall(
+        target = target,
+        targetFn = targetFn,
+        targetArgs = targetArgs,
+        selectedSigners = selectedSigners,
+        forceMethod = forceMethod,
+        resolveContextRuleIds = resolveContextRuleIds,
+        mutationIntent = OZMutationIntent.GENERIC
+    )
+
+    /**
+     * Calls [targetFn] on [target] on the admin signing path. Each authorization entry of the
+     * smart account may carry one call that changes the wallet (`execute`, `upgrade`,
+     * `add_policy`, `remove_policy`, `add_signer`, `remove_signer`, `add_context_rule`,
+     * `remove_context_rule`, `batch_add_signer`, `update_context_rule_name`,
+     * `update_context_rule_valid_until`), as its root and equal to this call in target,
+     * function and arguments. The generic call methods refuse such a call on the smart account.
+     * An `upgrade` call needs a target hash from [OZSmartAccountConfig.resolvedAcceptedWasmHashes]
+     * and the smart account as operator. A call that changes nothing on the wallet is signed as
+     * the generic methods sign it.
+     *
+     * @param target The contract address (C-address) to call.
+     * @param targetFn The function name to invoke on the target contract.
+     * @param targetArgs Pre-encoded SCVal arguments for the function.
+     * @param selectedSigners All signers that must participate, in signing order.
+     * @param forceMethod Optional override to force relayer or RPC submission.
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
+     * @return TransactionResult indicating success or failure.
+     * @throws ValidationException.InvalidInput if an authorization entry of the smart account nests
+     *   or repeats a call that changes the wallet, its root differs from this call, or an `upgrade`
+     *   call has a refused hash or operator.
+     * @throws SmartAccountException if validation fails, signing fails, or submission fails.
+     */
+    suspend fun multiSignerAdminContractCall(
+        target: String,
+        targetFn: String,
+        targetArgs: List<SCValXdr> = emptyList(),
+        selectedSigners: List<SelectedSigner>,
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
+    ): TransactionResult = invokeMultiSignerContractCall(
+        target = target,
+        targetFn = targetFn,
+        targetArgs = targetArgs,
+        selectedSigners = selectedSigners,
+        forceMethod = forceMethod,
+        resolveContextRuleIds = resolveContextRuleIds,
+        mutationIntent = OZMutationIntent.ADMIN
+    )
+
+    private suspend fun invokeMultiSignerContractCall(
+        target: String,
+        targetFn: String,
+        targetArgs: List<SCValXdr>,
+        selectedSigners: List<SelectedSigner>,
+        forceMethod: SubmissionMethod?,
+        resolveContextRuleIds: ResolveContextRuleIds?,
+        mutationIntent: OZMutationIntent
     ): TransactionResult {
         kit.requireConnected()
         validateContractCallArgs(target, targetFn, selectedSigners)
@@ -326,7 +389,13 @@ class OZMultiSignerManager internal constructor(
 
         val hostFunction = HostFunctionXdr.InvokeContract(invokeArgs)
 
-        return submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod, resolveContextRuleIds)
+        return submitWithMultipleSignersWithIntent(
+            hostFunction = hostFunction,
+            selectedSigners = selectedSigners,
+            forceMethod = forceMethod,
+            resolveContextRuleIds = resolveContextRuleIds,
+            mutationIntent = mutationIntent
+        )
     }
 
     // MARK: - Multi-Signer Execute (Smart-Account Mediated Call)
@@ -412,7 +481,13 @@ class OZMultiSignerManager internal constructor(
 
         val hostFunction = HostFunctionXdr.InvokeContract(invokeArgs)
 
-        return submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod, resolveContextRuleIds)
+        return submitWithMultipleSignersWithIntent(
+            hostFunction,
+            selectedSigners,
+            forceMethod,
+            resolveContextRuleIds,
+            OZMutationIntent.ADMIN
+        )
     }
 
     // MARK: - Internal Shared Signing Pipeline
@@ -423,9 +498,14 @@ class OZMultiSignerManager internal constructor(
      * Handles wallet signer validation, simulation, auth entry signing, re-simulation, and
      * submission. The caller is responsible for building the [hostFunction] before calling this.
      *
-     * Used by [multiSignerTransfer], [multiSignerExecuteAndSubmit], and by other managers
-     * (signer, policy, context rule) when they receive a non-empty `selectedSigners` list
-     * for multi-signer authorization.
+     * This is the generic submission entry point: it signs on the generic path, as
+     * [multiSignerTransfer] and [multiSignerContractCall] do. [multiSignerAdminContractCall],
+     * [multiSignerExecuteAndSubmit] and the signer, policy and context rule managers, when they
+     * receive a non-empty `selectedSigners` list, run the same internal pipeline on the admin
+     * signing path.
+     *
+     * Refuses an authorization entry of the smart account that calls a wallet mutation function
+     * on it; use `adminContractCall` or `multiSignerAdminContractCall` for such a call.
      *
      * @param hostFunction The host function to invoke.
      * @param selectedSigners All signers that must sign, in collection order.
@@ -439,7 +519,25 @@ class OZMultiSignerManager internal constructor(
         selectedSigners: List<SelectedSigner>,
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
+    ): TransactionResult = submitWithMultipleSignersWithIntent(
+        hostFunction = hostFunction,
+        selectedSigners = selectedSigners,
+        forceMethod = forceMethod,
+        resolveContextRuleIds = resolveContextRuleIds,
+        mutationIntent = OZMutationIntent.GENERIC
+    )
+
+    internal suspend fun submitWithMultipleSignersWithIntent(
+        hostFunction: HostFunctionXdr,
+        selectedSigners: List<SelectedSigner>,
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null,
+        mutationIntent: OZMutationIntent
     ): TransactionResult {
+        // Freeze the host function before any suspension point so caller mutations cannot
+        // alter the call between guard validation and submission.
+        val frozenHostFunction = cloneHostFunction(hostFunction)
+
         val (_, contractId) = kit.requireConnected()
 
         val walletSigners = selectedSigners.filterIsInstance<SelectedSigner.Wallet>()
@@ -448,7 +546,7 @@ class OZMultiSignerManager internal constructor(
         val deployer = kit.getDeployer()
         val deployerAccount = kit.sorobanServer.getAccount(deployer.getAccountId())
 
-        val operation = InvokeHostFunctionOperation(hostFunction, emptyList())
+        val operation = InvokeHostFunctionOperation(frozenHostFunction, emptyList())
         val transaction = TransactionBuilder(deployerAccount, Network(kit.config.networkPassphrase))
             .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
             .addOperation(operation)
@@ -470,9 +568,11 @@ class OZMultiSignerManager internal constructor(
         val authEntries = simulation.results?.firstOrNull()?.parseAuth()
             ?: throw TransactionException.simulationFailed("No auth entries returned from simulation")
 
-        // Validate added signers, select the digest scheme and set the expiration once, before
-        // any signer is asked, wallet signers of foreign entries included
-        val signingState = kit.prepareSigningOperation(contractId, authEntries)
+        // Validate credential addresses, wallet mutations and added signers, select the digest
+        // scheme and set the expiration once, before any signer is asked, wallet signers of
+        // foreign entries included
+        val adminHostFunction = if (mutationIntent == OZMutationIntent.ADMIN) frozenHostFunction else null
+        val signingState = kit.prepareSigningOperation(contractId, authEntries, adminHostFunction)
         val expirationLedger = signingState.expirationLedger
 
         val contextRules = kit.contextRuleManager.listContextRules()
@@ -488,7 +588,7 @@ class OZMultiSignerManager internal constructor(
                 continue
             }
 
-            val entryAddress = try { Address.fromSCAddress(credentials.address).toString() } catch (_: Exception) { null }
+            val entryAddress = Address.fromSCAddress(credentials.address).toString()
             if (entryAddress != contractId) {
                 val matchingWalletSigner = walletSigners.firstOrNull { it.address == entryAddress }
                 if (matchingWalletSigner != null) {
@@ -505,7 +605,8 @@ class OZMultiSignerManager internal constructor(
             var signedEntry = cloneEntryWithExpiration(entry, expirationLedger)
 
             val resolvedContextRuleIds = if (resolveContextRuleIds != null) {
-                resolveContextRuleIds(signedEntry, entryIndex)
+                // Pass an isolated copy so the callback cannot mutate the checked entry.
+                resolveContextRuleIds(cloneAuthEntry(signedEntry), entryIndex)
             } else {
                 kit.contextRuleManager.resolveContextRuleIdsForEntry(
                     signedEntry, smartAccountSigners, contextRules, signingState.latestLedger
@@ -550,7 +651,7 @@ class OZMultiSignerManager internal constructor(
         updatePasskeyLastUsed(selectedSigners)
 
         val refetchedDeployerAccount = kit.sorobanServer.getAccount(deployer.getAccountId())
-        val signedOperation = InvokeHostFunctionOperation(hostFunction, signedAuthEntries)
+        val signedOperation = InvokeHostFunctionOperation(frozenHostFunction, signedAuthEntries)
         val signedTransaction = TransactionBuilder(
             refetchedDeployerAccount,
             Network(kit.config.networkPassphrase)
@@ -574,7 +675,7 @@ class OZMultiSignerManager internal constructor(
         }
 
         return kit.transactionOperations.submitMultiSignerTransaction(
-            hostFunction = hostFunction,
+            hostFunction = frozenHostFunction,
             signedAuthEntries = signedAuthEntries,
             signedTransaction = signedTransaction,
             simulation = resignedSimulation,
@@ -968,11 +1069,7 @@ class OZMultiSignerManager internal constructor(
         entry: SorobanAuthorizationEntryXdr,
         expirationLedger: UInt
     ): SorobanAuthorizationEntryXdr {
-        // XDR round-trip clone
-        val writer = XdrWriter()
-        entry.encode(writer)
-        val reader = XdrReader(writer.toByteArray())
-        val cloned = SorobanAuthorizationEntryXdr.decode(reader)
+        val cloned = cloneAuthEntry(entry)
 
         // Set expiration on the cloned entry, preserving the credential arm.
         // Source-account (Void) entries carry no expiration and are returned as-is.

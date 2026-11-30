@@ -392,7 +392,8 @@ class AuthDigestSchemeSelectionTest {
 
         val state = kit.prepareSigningOperation(
             wallet,
-            listOf(foreignEntry(), buildAuthEntry(wallet), buildAuthEntry(wallet))
+            listOf(foreignEntry(), buildAuthEntry(wallet), buildAuthEntry(wallet)),
+            walletMutationHostFunction = null
         )
 
         assertEquals(AuthDigestScheme.PREIMAGE_V1, state.authDigestScheme)
@@ -406,7 +407,11 @@ class AuthDigestSchemeSelectionTest {
         val kit = kit(rpc)
         val sourceAccountEntry = buildAuthEntry(wallet).copy(credentials = SorobanCredentialsXdr.Void)
 
-        val state = kit.prepareSigningOperation(wallet, listOf(foreignEntry(), sourceAccountEntry, buildAuthEntry(otherContract)))
+        val state = kit.prepareSigningOperation(
+            wallet,
+            listOf(foreignEntry(), sourceAccountEntry, buildAuthEntry(otherContract)),
+            walletMutationHostFunction = null
+        )
 
         assertNull(state.authDigestScheme)
         assertEquals((7000 + kit.config.signatureExpirationLedgers).toUInt(), state.expirationLedger)
@@ -430,7 +435,7 @@ class AuthDigestSchemeSelectionTest {
     fun prepareSigningOperation_instanceReadFails_propagatesTheRpcError() = runTest {
         val rpc = RecordingRpc(listOf(rpcErrorJson))
         assertFailsWith<SorobanRpcException> {
-            kit(rpc).prepareSigningOperation(wallet, listOf(buildAuthEntry(wallet)))
+            kit(rpc).prepareSigningOperation(wallet, listOf(buildAuthEntry(wallet)), walletMutationHostFunction = null)
         }
         assertEquals(listOf("getLedgerEntries"), rpc.methods)
     }
@@ -440,7 +445,7 @@ class AuthDigestSchemeSelectionTest {
         val rpc = RecordingRpc(listOf(contractInstanceEntriesResponseJson(wallet, latestLedger = 900)))
         val kit = OZSmartAccountKit.createWithServer(config().copy(signatureExpirationLedgers = 17), rpc.server)
 
-        val state = kit.prepareSigningOperation(wallet, listOf(buildAuthEntry(wallet)))
+        val state = kit.prepareSigningOperation(wallet, listOf(buildAuthEntry(wallet)), walletMutationHostFunction = null)
 
         assertEquals(917u, state.expirationLedger)
         assertEquals(AuthDigestScheme.LEGACY_CONCAT, state.authDigestScheme)
