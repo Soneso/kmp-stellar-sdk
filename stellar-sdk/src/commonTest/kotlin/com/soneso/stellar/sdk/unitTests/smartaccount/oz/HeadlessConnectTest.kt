@@ -16,6 +16,7 @@ import com.soneso.stellar.sdk.unitTests.smartaccount.buildMinimalSorobanData
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildNoRpcMockServer
 import com.soneso.stellar.sdk.unitTests.smartaccount.contractInstanceEntriesResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.emptyLedgerEntriesResponseJson
+import com.soneso.stellar.sdk.unitTests.smartaccount.invalidUtf8AccountEntryXdrBase64
 import com.soneso.stellar.sdk.unitTests.smartaccount.ledgerEntriesResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.stubHostFunction
 import com.soneso.stellar.sdk.Address
@@ -23,6 +24,7 @@ import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountErrorCode
+import com.soneso.stellar.sdk.smartaccount.core.TransactionException
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
 import com.soneso.stellar.sdk.smartaccount.core.WalletException
 import com.soneso.stellar.sdk.smartaccount.oz.InMemoryStorageAdapter
@@ -54,6 +56,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -575,7 +578,7 @@ class HeadlessConnectTest {
     }
 
     @Test
-    fun test_connectToContract_undecodableInstanceEntry_throwsIllegalArgumentAndKeepsConnectionAndSession() = runTest {
+    fun test_connectToContract_undecodableInstanceEntry_throwsSubmissionFailedAndKeepsConnectionAndSession() = runTest {
         val storage = InMemoryStorageAdapter()
         storage.saveSession(
             StoredSession(
@@ -589,13 +592,71 @@ class HeadlessConnectTest {
         val kit = buildKit(rpc.server, storage = storage)
         kit.setConnectedState("cred-a", contractId)
 
-        assertFailsWith<IllegalArgumentException> {
+        val disconnected = mutableListOf<SmartAccountEvent.WalletDisconnected>()
+        val headlessConnected = mutableListOf<SmartAccountEvent.HeadlessConnected>()
+        kit.events.on<SmartAccountEvent.WalletDisconnected> { disconnected.add(it) }
+        kit.events.on<SmartAccountEvent.HeadlessConnected> { headlessConnected.add(it) }
+
+        val ex = assertFailsWith<TransactionException.SubmissionFailed> {
             kit.walletOperations.connectToContract(contractId)
         }
+        assertEquals(SmartAccountErrorCode.TRANSACTION_SUBMISSION_FAILED, ex.code)
+        assertEquals(
+            "Transaction submission failed: Contract lookup failed for $contractId: failed to decode the instance entry",
+            ex.message
+        )
+        assertIs<IllegalArgumentException>(ex.cause)
         assertTrue(kit.isConnected)
         assertEquals(contractId, kit.contractId)
         assertEquals("cred-a", kit.credentialId)
         assertEquals(contractId, storage.getSession()?.contractId)
         assertEquals("cred-a", storage.getSession()?.credentialId)
+        assertEquals(0, disconnected.size)
+        assertEquals(0, headlessConnected.size)
+    }
+
+    @Test
+    fun test_connectToContract_freshKit_undecodableInstanceEntry_throwsSubmissionFailedAndStaysDisconnected() = runTest {
+        // An entry type the SDK does not know and an account entry with invalid UTF-8 fail with
+        // different decoder exceptions; both reach the caller as the same typed error.
+        val cases = listOf(
+            "AAAAYw==" to IllegalArgumentException::class,
+            invalidUtf8AccountEntryXdrBase64() to CharacterCodingException::class
+        )
+        for ((entryXdr, causeType) in cases) {
+            val storage = InMemoryStorageAdapter()
+            storage.saveSession(
+                StoredSession(
+                    credentialId = "cred-a",
+                    contractId = contractId,
+                    connectedAt = 0L,
+                    expiresAt = Long.MAX_VALUE
+                )
+            )
+            val rpc = ScriptedRpc(listOf(ledgerEntriesResponseJson(entryXdr)))
+            val kit = buildKit(rpc.server, storage = storage)
+
+            val disconnected = mutableListOf<SmartAccountEvent.WalletDisconnected>()
+            val headlessConnected = mutableListOf<SmartAccountEvent.HeadlessConnected>()
+            kit.events.on<SmartAccountEvent.WalletDisconnected> { disconnected.add(it) }
+            kit.events.on<SmartAccountEvent.HeadlessConnected> { headlessConnected.add(it) }
+
+            val ex = assertFailsWith<TransactionException.SubmissionFailed> {
+                kit.walletOperations.connectToContract(contractId)
+            }
+            assertEquals(SmartAccountErrorCode.TRANSACTION_SUBMISSION_FAILED, ex.code)
+            assertEquals(
+                "Transaction submission failed: Contract lookup failed for $contractId: failed to decode the instance entry",
+                ex.message
+            )
+            assertTrue(causeType.isInstance(ex.cause), "Expected a $causeType cause, got ${ex.cause}")
+            assertFalse(kit.isConnected)
+            assertNull(kit.contractId)
+            assertNull(kit.credentialId)
+            assertEquals(contractId, storage.getSession()?.contractId)
+            assertEquals("cred-a", storage.getSession()?.credentialId)
+            assertEquals(0, disconnected.size)
+            assertEquals(0, headlessConnected.size)
+        }
     }
 }

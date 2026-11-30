@@ -1554,7 +1554,7 @@ class WalletOperationsValidationTest {
     }
 
     @Test
-    fun testConnectWallet_sessionRestore_undecodableInstanceEntry_propagatesIllegalArgumentAndKeepsSession() = runTest {
+    fun testConnectWallet_sessionRestore_undecodableInstanceEntry_throwsSubmissionFailedAndKeepsSession() = runTest {
         val kit = mockKit(buildConstantResponseMockServer(ledgerEntriesResponseJson("AAAAYw==")))
         val now = currentTimeMillis()
         kit.getStorage().saveSession(
@@ -1565,14 +1565,28 @@ class WalletOperationsValidationTest {
                 expiresAt = now + 3_600_000L
             )
         )
+        val disconnected = mutableListOf<SmartAccountEvent.WalletDisconnected>()
+        val connectedEvents = mutableListOf<SmartAccountEvent.WalletConnected>()
+        kit.events.on<SmartAccountEvent.WalletDisconnected> { disconnected.add(it) }
+        kit.events.on<SmartAccountEvent.WalletConnected> { connectedEvents.add(it) }
 
-        assertFailsWith<IllegalArgumentException> {
+        val ex = assertFailsWith<TransactionException.SubmissionFailed> {
             kit.walletOperations.connectWallet()
         }
+        assertEquals(SmartAccountErrorCode.TRANSACTION_SUBMISSION_FAILED, ex.code)
+        assertEquals(
+            "Transaction submission failed: Contract lookup failed for $validContractAddress: failed to decode the instance entry",
+            ex.message
+        )
+        assertIs<IllegalArgumentException>(ex.cause)
         val session = assertNotNull(kit.getStorage().getSession())
         assertEquals(validContractAddress, session.contractId)
         assertEquals("saved-credential", session.credentialId)
         assertFalse(kit.isConnected)
+        assertNull(kit.contractId)
+        assertNull(kit.credentialId)
+        assertEquals(0, disconnected.size)
+        assertEquals(0, connectedEvents.size)
     }
 
     @Test
@@ -2188,6 +2202,86 @@ class WalletOperationsValidationTest {
         assertFalse(promptKit.isConnected)
         assertNull(promptKit.getStorage().getSession())
         assertNotNull(promptKit.credentialManager.getCredential(credentialIdB64))
+    }
+
+    @Test
+    fun testConnectWallet_storedCredential_undecodableInstanceEntry_throwsSubmissionFailedAndStaysDisconnected() = runTest {
+        val now = currentTimeMillis()
+        val expectedMessage =
+            "Transaction submission failed: Contract lookup failed for $otherContractAddress: failed to decode the instance entry"
+
+        val directKit = mockKit(buildConstantResponseMockServer(ledgerEntriesResponseJson("AAAAYw==")))
+        directKit.getStorage().save(
+            StoredCredential(
+                credentialId = credentialIdB64,
+                publicKey = testPublicKey(),
+                contractId = otherContractAddress,
+                deploymentStatus = CredentialDeploymentStatus.PENDING
+            )
+        )
+        directKit.getStorage().saveSession(
+            StoredSession(
+                credentialId = credentialIdB64,
+                contractId = otherContractAddress,
+                connectedAt = now,
+                expiresAt = now + 3_600_000L
+            )
+        )
+        val directDisconnected = mutableListOf<SmartAccountEvent.WalletDisconnected>()
+        val directConnected = mutableListOf<SmartAccountEvent.WalletConnected>()
+        directKit.events.on<SmartAccountEvent.WalletDisconnected> { directDisconnected.add(it) }
+        directKit.events.on<SmartAccountEvent.WalletConnected> { directConnected.add(it) }
+
+        val directEx = assertFailsWith<TransactionException.SubmissionFailed> {
+            directKit.walletOperations.connectWallet(
+                OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64)
+            )
+        }
+        assertEquals(SmartAccountErrorCode.TRANSACTION_SUBMISSION_FAILED, directEx.code)
+        assertEquals(expectedMessage, directEx.message)
+        assertIs<IllegalArgumentException>(directEx.cause)
+        assertFalse(directKit.isConnected)
+        assertNull(directKit.contractId)
+        assertNull(directKit.credentialId)
+        val directSession = assertNotNull(directKit.getStorage().getSession())
+        assertEquals(otherContractAddress, directSession.contractId)
+        assertEquals(credentialIdB64, directSession.credentialId)
+        assertNotNull(directKit.credentialManager.getCredential(credentialIdB64))
+        assertEquals(0, directDisconnected.size)
+        assertEquals(0, directConnected.size)
+
+        val promptKit = mockKit(
+            buildConstantResponseMockServer(ledgerEntriesResponseJson("AAAAYw==")),
+            authenticatingProvider()
+        )
+        promptKit.getStorage().save(
+            StoredCredential(
+                credentialId = credentialIdB64,
+                publicKey = testPublicKey(),
+                contractId = otherContractAddress,
+                deploymentStatus = CredentialDeploymentStatus.PENDING
+            )
+        )
+        val promptDisconnected = mutableListOf<SmartAccountEvent.WalletDisconnected>()
+        val promptConnected = mutableListOf<SmartAccountEvent.WalletConnected>()
+        promptKit.events.on<SmartAccountEvent.WalletDisconnected> { promptDisconnected.add(it) }
+        promptKit.events.on<SmartAccountEvent.WalletConnected> { promptConnected.add(it) }
+
+        val promptEx = assertFailsWith<TransactionException.SubmissionFailed> {
+            promptKit.walletOperations.connectWallet(
+                OZWalletOperations.ConnectWalletOptions(prompt = true)
+            )
+        }
+        assertEquals(SmartAccountErrorCode.TRANSACTION_SUBMISSION_FAILED, promptEx.code)
+        assertEquals(expectedMessage, promptEx.message)
+        assertIs<IllegalArgumentException>(promptEx.cause)
+        assertFalse(promptKit.isConnected)
+        assertNull(promptKit.contractId)
+        assertNull(promptKit.credentialId)
+        assertNull(promptKit.getStorage().getSession())
+        assertNotNull(promptKit.credentialManager.getCredential(credentialIdB64))
+        assertEquals(0, promptDisconnected.size)
+        assertEquals(0, promptConnected.size)
     }
 
     // ========================================================================

@@ -305,6 +305,8 @@ class OZWalletOperations internal constructor(
      * @throws WalletException.CodeNotAccepted if the deployed account runs code that is not in
      *   [OZSmartAccountConfig.acceptedWasmHashes]; checked when funding waits for the deployed
      *   instance.
+     * @throws TransactionException.SubmissionFailed if the deployed contract instance entry
+     *   cannot be decoded; checked when funding waits for the deployed instance.
      *
      * Example:
      * ```kotlin
@@ -712,6 +714,8 @@ class OZWalletOperations internal constructor(
      * @throws WalletException.CodeNotAccepted if the smart account runs
      *   code that is not in [OZSmartAccountConfig.acceptedWasmHashes], or
      *   no WASM code.
+     * @throws TransactionException.SubmissionFailed if the contract
+     *   instance entry cannot be decoded.
      *
      * @see ConnectWalletOptions for detailed option descriptions and the decision matrix.
      */
@@ -1183,6 +1187,8 @@ class OZWalletOperations internal constructor(
      * @throws WalletException.CodeNotAccepted if the smart account runs
      *   code that is not in [OZSmartAccountConfig.acceptedWasmHashes], or
      *   no WASM code.
+     * @throws TransactionException.SubmissionFailed if the contract
+     *   instance entry cannot be decoded.
      */
     private suspend fun connectWithCredentials(
         credentialId: String?,
@@ -1391,6 +1397,8 @@ class OZWalletOperations internal constructor(
      * @throws WalletException.NotFound if no contract instance exists at [contractId].
      * @throws WalletException.CodeNotAccepted if the smart account runs code that is not in
      *   [OZSmartAccountConfig.acceptedWasmHashes], or no WASM code.
+     * @throws TransactionException.SubmissionFailed if the contract instance entry cannot be
+     *   decoded.
      */
     suspend fun connectToContract(contractId: String): String {
         // Validate the address is a contract address (C...), before any network call.
@@ -1471,10 +1479,21 @@ class OZWalletOperations internal constructor(
 
     /**
      * Returns the executable of the instance entry, or null when the entry holds no contract
-     * instance. A decode failure propagates: it says nothing about the code.
+     * instance. A decode failure throws [TransactionException.SubmissionFailed]: it says nothing
+     * about the code.
      */
-    private fun extractExecutable(entry: GetLedgerEntriesResponse.LedgerEntryResult): ContractExecutableXdr? {
-        val data = entry.parseXdr()
+    private fun extractExecutable(
+        contractId: String,
+        entry: GetLedgerEntriesResponse.LedgerEntryResult
+    ): ContractExecutableXdr? {
+        val data = try {
+            entry.parseXdr()
+        } catch (e: Exception) {
+            throw TransactionException.submissionFailed(
+                "Contract lookup failed for $contractId: failed to decode the instance entry",
+                e
+            )
+        }
         return when (data) {
             is LedgerEntryDataXdr.ContractData -> (data.value.`val` as? SCValXdr.Instance)?.value?.executable
             else -> null
@@ -1486,7 +1505,7 @@ class OZWalletOperations internal constructor(
         instanceEntry: GetLedgerEntriesResponse.LedgerEntryResult
     ) {
         try {
-            kit.requireAcceptedCode(contractId, extractExecutable(instanceEntry))
+            kit.requireAcceptedCode(contractId, extractExecutable(contractId, instanceEntry))
         } catch (e: WalletException.CodeNotAccepted) {
             kit.dropRefusedWallet(contractId)
             throw e
@@ -1598,6 +1617,8 @@ class OZWalletOperations internal constructor(
      * @throws WalletException.CodeNotAccepted if the deployed account runs code that is not in
      *   [OZSmartAccountConfig.acceptedWasmHashes]; checked when funding waits for the deployed
      *   instance.
+     * @throws TransactionException.SubmissionFailed if the deployed contract instance entry
+     *   cannot be decoded; checked when funding waits for the deployed instance.
      *
      * Example (retry a failed deployment with auto-submit):
      * ```kotlin

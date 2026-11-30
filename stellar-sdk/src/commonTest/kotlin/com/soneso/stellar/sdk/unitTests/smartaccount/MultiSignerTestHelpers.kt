@@ -66,6 +66,8 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
@@ -199,6 +201,30 @@ internal fun buildAccountEntryXdr(deployer: KeyPair): LedgerEntryDataXdr {
         ext = AccountEntryExtXdr.Void
     )
     return LedgerEntryDataXdr.Account(accountEntry)
+}
+
+/**
+ * Builds the Base64-encoded binary XDR of an [AccountEntryXdr] whose `homeDomain` carries invalid
+ * UTF-8 bytes (`0xFF 0xFE 0xFD 0xFC`). Decoding it throws [CharacterCodingException] rather than
+ * [IllegalArgumentException].
+ */
+@OptIn(ExperimentalEncodingApi::class)
+internal fun invalidUtf8AccountEntryXdrBase64(): String {
+    val placeholder = "HOME"
+    val account = buildAccountEntryXdr(KeyPair.fromPublicKey(ByteArray(32))) as LedgerEntryDataXdr.Account
+    val writer = XdrWriter()
+    LedgerEntryDataXdr.Account(account.value.copy(homeDomain = String32Xdr(placeholder))).encode(writer)
+    val bytes = writer.toByteArray()
+    // Offset 72..75 is the 4-byte homeDomain payload (4 discriminant + 36 accountId + 8 balance +
+    // 8 seqNum + 4 numSubEntries + 4 inflationDest + 4 flags + 4 string length = 72).
+    require(bytes.copyOfRange(72, 76).contentEquals(placeholder.encodeToByteArray())) {
+        "Unexpected AccountEntryXdr layout at homeDomain offset"
+    }
+    bytes[72] = 0xFF.toByte()
+    bytes[73] = 0xFE.toByte()
+    bytes[74] = 0xFD.toByte()
+    bytes[75] = 0xFC.toByte()
+    return Base64.encode(bytes)
 }
 
 internal fun buildAuthEntry(contractId: String): SorobanAuthorizationEntryXdr {

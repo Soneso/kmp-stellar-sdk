@@ -517,7 +517,7 @@ class OZSmartAccountKit private constructor(
 
         val data = try {
             entry.parseXdr()
-        } catch (e: IllegalArgumentException) {
+        } catch (e: Exception) {
             throw TransactionException.signingFailed(
                 "Failed to decode the instance entry of $contractId to read its code: ${e.message}",
                 e

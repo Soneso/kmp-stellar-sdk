@@ -16,6 +16,7 @@ import com.soneso.stellar.sdk.unitTests.smartaccount.buildConfig
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildMinimalSorobanData
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildNoRpcMockServer
 import com.soneso.stellar.sdk.unitTests.smartaccount.contractInstanceEntriesResponseJson
+import com.soneso.stellar.sdk.unitTests.smartaccount.invalidUtf8AccountEntryXdrBase64
 import com.soneso.stellar.sdk.unitTests.smartaccount.latestLedgerResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.ledgerEntriesResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.relayerSuccessWithoutHashJson
@@ -1972,6 +1973,37 @@ class TransactionOperationsValidationTest {
             )
         }
         assertEquals(0, provider.authenticateCallCount, "No passkey prompt before the scheme is known")
+    }
+
+    @Test
+    fun contractCall_instanceEntryWithInvalidUtf8_throwsSigningFailedAndAsksNoPasskey() = runTest {
+        val deployer = KeyPair.random()
+        val accountJson = ledgerEntriesResponseJson(buildAccountEntryXdr(deployer).toXdrBase64())
+        val sorobanData = buildMinimalSorobanData().toXdrBase64()
+        val simulateAuth = simulateAuthResponseJson(listOf(buildAuthEntry(validContractAddress2).toXdrBase64()), sorobanData)
+
+        val provider = passkeyProvider()
+        val kit = createSigningKit(
+            deployer = deployer,
+            responses = listOf(accountJson, simulateAuth, ledgerEntriesResponseJson(invalidUtf8AccountEntryXdrBase64())),
+            webauthnProvider = provider,
+            withStoredCredential = true
+        )
+
+        val ex = assertFailsWith<TransactionException.SigningFailed> {
+            kit.transactionOperations.contractCall(
+                target = validContractAddress,
+                targetFn = "increment",
+                resolveContextRuleIds = { _, _ -> listOf(0u) }
+            )
+        }
+        assertEquals(SmartAccountErrorCode.TRANSACTION_SIGNING_FAILED, ex.code)
+        val cause = assertIs<CharacterCodingException>(ex.cause)
+        assertEquals(
+            "Transaction signing failed: Failed to decode the instance entry of $validContractAddress2 to read its code: ${cause.message}",
+            ex.message
+        )
+        assertEquals(0, provider.authenticateCallCount)
     }
 
     @Test
