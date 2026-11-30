@@ -500,7 +500,7 @@ stellar contract upload --wasm path/to/multisig_account_example.wasm \
     --network testnet --source <deployer-secret>
 ```
 
-A stellar-accounts 0.8 build whose hash is not `c514d35e...` also needs `OZSmartAccountConfig.authDigestSchemes` to map that hash to `AuthDigestScheme.PREIMAGE_V1`, or the contract rejects every authorization after the signers have signed.
+A hash outside the built-in digest scheme table, such as an own build, also needs its scheme in `OZSmartAccountConfig.authDigestSchemes`, or the config throws `ConfigurationException.InvalidConfig` at construction. See [Code identity](./smart_accounts.md#code-identity).
 
 Cross-reference the current values against the network you target; using a testnet address on mainnet (or vice-versa) fails with contract-not-found during simulation.
 

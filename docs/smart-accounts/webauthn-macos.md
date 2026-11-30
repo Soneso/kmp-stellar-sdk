@@ -171,6 +171,8 @@ val config = OZSmartAccountConfig(
 val kit = OZSmartAccountKit.create(config)
 ```
 
+The hash in `accountWasmHash` needs a digest scheme from the built-in table or from `authDigestSchemes`, as [Code Identity](README.md#code-identity) explains.
+
 ## Troubleshooting
 
 ### Associated Domains validation fails

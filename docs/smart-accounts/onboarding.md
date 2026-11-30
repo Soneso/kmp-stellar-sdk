@@ -231,7 +231,7 @@ SDK configuration:
 val config = OZSmartAccountConfig(
     rpcUrl = "https://soroban-testnet.stellar.org",
     networkPassphrase = Network.TESTNET.networkPassphrase,
-    accountWasmHash = "c2b1a0f9e8d7c6b5a4938271605f4e3d2c1b0a998877665544332211aabbccdd", // 64-char hex
+    accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1", // 64-char hex
     webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5",
     relayerUrl = "https://relayer.example.com"
 )
@@ -252,7 +252,7 @@ The WebAuthn verifier contract address is a required configuration parameter:
 val config = OZSmartAccountConfig(
     rpcUrl = "https://soroban-testnet.stellar.org",
     networkPassphrase = Network.TESTNET.networkPassphrase,
-    accountWasmHash = "c2b1a0f9e8d7c6b5a4938271605f4e3d2c1b0a998877665544332211aabbccdd", // 64-char hex
+    accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1", // 64-char hex
     webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5"
 )
 ```
@@ -272,7 +272,7 @@ SDK configuration:
 val config = OZSmartAccountConfig(
     rpcUrl = "https://soroban-testnet.stellar.org",
     networkPassphrase = Network.TESTNET.networkPassphrase,
-    accountWasmHash = "c2b1a0f9e8d7c6b5a4938271605f4e3d2c1b0a998877665544332211aabbccdd", // 64-char hex
+    accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1", // 64-char hex
     webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5",
     indexerUrl = "https://indexer.example.com"
 )
@@ -334,7 +334,7 @@ App builds tx --> SDK simulates --> Passkey signs auth entry --> SDK assembles t
 ### Reconnecting
 
 1. On app relaunch, the app calls `connectWallet()` with default options. The SDK checks for a saved session in the `StorageAdapter` (a platform-specific interface for persisting credentials and session data, covered in the [SDK guide](README.md)).
-2. If a valid (non-expired) session exists, the wallet is silently reconnected. No biometric prompt is shown. The SDK loads the credential ID and contract ID from the session and returns `ConnectWalletResult.Connected`. Sessions last 7 days by default, configurable via `sessionExpiryMs` in `OZSmartAccountConfig`.
+2. If a valid (non-expired) session exists, the wallet is silently reconnected. No biometric prompt is shown. The SDK loads the credential ID and contract ID from the session and returns `ConnectWalletResult.Connected`. Sessions last 7 days by default, configurable via `sessionExpiryMs` in `OZSmartAccountConfig`. When the wallet of the session runs code the app does not accept, the SDK clears the session and continues as in step 3 (see [Code Identity](README.md#code-identity)).
 3. If no session exists or it has expired, `connectWallet()` returns `null`. The app can then show a "Connect" button and call `connectWallet(ConnectWalletOptions(prompt = true))` when the user taps it, which triggers a WebAuthn biometric prompt.
 4. After authentication, the SDK runs a storage → derivation → indexer cascade to resolve the contract address and verifies it exists on-chain. If the indexer reports the passkey on multiple contracts, the SDK returns `ConnectWalletResult.Ambiguous(candidates)` so the app can let the user pick (see the [SDK guide](README.md#reconnecting-to-an-existing-wallet) for the picker pattern).
 

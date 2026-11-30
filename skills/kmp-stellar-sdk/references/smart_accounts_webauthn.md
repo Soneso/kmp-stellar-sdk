@@ -339,6 +339,7 @@ val storage: StorageAdapter = AndroidStorageAdapter(applicationContext)
 ### Full kit initialization (Android)
 
 ```kotlin
+import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.viewModels
 import androidx.lifecycle.lifecycleScope
@@ -364,7 +365,7 @@ class MainActivity : ComponentActivity() {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = "Test SDF Network ; September 2015",
-            accountWasmHash = "a1b2c3d4e5f6789012345678901234567890abcdef1234567890abcdef123456",
+            accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1",
             webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5",
             webauthnProvider = webauthn,
             storage = storage
@@ -554,11 +555,11 @@ let storage = KeychainStorageAdapter(serviceName: "com.yourapp.stellar")
 let config = OZSmartAccountConfig.Companion().builder(
     rpcUrl: "https://soroban-testnet.stellar.org",
     networkPassphrase: "Test SDF Network ; September 2015",
-    accountWasmHash: "a1b2c3...",
-    webauthnVerifierAddress: "CBCD..."
+    accountWasmHash: "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1",
+    webauthnVerifierAddress: "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5"
 )
-    .webauthnProvider(webauthn)
-    .storage(storage)
+    .webauthnProvider(webauthnProvider: webauthn)
+    .storage(storage: storage)
     .build()
 
 let kit = OZSmartAccountKit.Companion().create(config: config)

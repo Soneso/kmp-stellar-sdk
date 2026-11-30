@@ -95,129 +95,131 @@ import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.smartaccount.oz.*
 import com.soneso.stellar.sdk.smartaccount.core.*
 
-// Step 1: Configure the kit
-//
-// Required fields come from the OpenZeppelin deployment:
-// - rpcUrl: Soroban RPC endpoint
-// - networkPassphrase: Stellar network identifier
-// - accountWasmHash: SHA-256 hash of the smart account WASM (64-char hex)
-// - webauthnVerifierAddress: deployed WebAuthn verifier contract (C-address)
-//
-// Optional fields configure platform adapters and services.
+suspend fun runQuickStart(webauthnProvider: WebAuthnProvider, storage: StorageAdapter) {
+    // Step 1: Configure the kit
+    //
+    // Required fields come from the OpenZeppelin deployment:
+    // - rpcUrl: Soroban RPC endpoint
+    // - networkPassphrase: Stellar network identifier
+    // - accountWasmHash: SHA-256 hash of the smart account WASM (64-char hex)
+    // - webauthnVerifierAddress: deployed WebAuthn verifier contract (C-address)
+    //
+    // Optional fields configure platform adapters and services.
 
-val config = OZSmartAccountConfig(
-    rpcUrl = "https://soroban-testnet.stellar.org",
-    networkPassphrase = Network.TESTNET.networkPassphrase,
-    accountWasmHash = "c2b1a0f9e8d7c6b5a4938271605f4e3d2c1b0a998877665544332211aabbccdd", // 64-char hex
-    webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5",
-    relayerUrl = "https://relayer.example.com",    // optional: enables fee sponsoring
-    indexerUrl = "https://indexer.example.com",     // optional: enables credential lookup
-    webauthnProvider = MyWebAuthnProvider(),         // optional: platform-specific passkey implementation
-    storage = MyStorageAdapter(),                    // optional: defaults to InMemoryStorageAdapter
-    externalWallet = null                            // optional: external signer (e.g. Freighter)
-)
+    val config = OZSmartAccountConfig(
+        rpcUrl = "https://soroban-testnet.stellar.org",
+        networkPassphrase = Network.TESTNET.networkPassphrase,
+        accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1", // 64-char hex
+        webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5",
+        relayerUrl = "https://relayer.example.com",    // optional: enables fee sponsoring
+        indexerUrl = "https://indexer.example.com",     // optional: enables credential lookup
+        webauthnProvider = webauthnProvider,             // optional: platform-specific passkey implementation
+        storage = storage,                               // optional: defaults to InMemoryStorageAdapter
+        externalWallet = null                            // optional: external signer (e.g. Freighter)
+    )
 
-// Step 2: Create the kit
+    // Step 2: Create the kit
 
-val kit = OZSmartAccountKit.create(config)
+    val kit = OZSmartAccountKit.create(config)
 
-// Step 3: Create a new wallet
-//
-// Triggers a WebAuthn registration ceremony (biometric prompt), derives a
-// deterministic contract address, deploys the smart account contract, and
-// funds it via Friendbot (testnet).
+    // Step 3: Create a new wallet
+    //
+    // Triggers a WebAuthn registration ceremony (biometric prompt), derives a
+    // deterministic contract address, deploys the smart account contract, and
+    // funds it via Friendbot (testnet).
 
-val wallet = kit.walletOperations.createWallet(
-    userName = "Alice",
-    autoSubmit = true,
-    autoFund = true,
-    nativeTokenContract = "CAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAODX" // native XLM SAC
-)
+    val wallet = kit.walletOperations.createWallet(
+        userName = "Alice",
+        autoSubmit = true,
+        autoFund = true,
+        nativeTokenContract = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC" // native XLM SAC on testnet
+    )
 
-// wallet.credentialId         -- Base64URL-encoded credential ID
-// wallet.contractId           -- Stellar C-address of the deployed contract
-// wallet.publicKey            -- 65-byte uncompressed secp256r1 public key
-// wallet.signedTransactionXdr -- signed deploy envelope (always populated)
-// wallet.transactionHash      -- deployment tx hash (set when autoSubmit = true)
+    // wallet.credentialId         -- Base64URL-encoded credential ID
+    // wallet.contractId           -- Stellar C-address of the deployed contract
+    // wallet.publicKey            -- 65-byte uncompressed secp256r1 public key
+    // wallet.signedTransactionXdr -- signed deploy envelope (always populated)
+    // wallet.transactionHash      -- deployment tx hash (set when autoSubmit = true)
 
-// Step 4: Transfer tokens
-//
-// Triggers a WebAuthn authentication ceremony (biometric prompt) to sign the
-// authorization entry. If a relayer is configured, the transaction is fee-sponsored.
+    // Step 4: Transfer tokens
+    //
+    // Triggers a WebAuthn authentication ceremony (biometric prompt) to sign the
+    // authorization entry. If a relayer is configured, the transaction is fee-sponsored.
 
-val result = kit.transactionOperations.transfer(
-    tokenContract = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
-    recipient = "GCZJM35NKGVK47BB4SPBDV25477PZYIYPVVG453LPYFNXLS3FGHDXOCM",
-    amount = "10"  // decimal amount (converted to the token's base units)
-)
+    val result = kit.transactionOperations.transfer(
+        tokenContract = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+        recipient = "GCZJM35NKGVK47BB4SPBDV25477PZYIYPVVG453LPYFNXLS3FGHDXOCM",
+        amount = "10"  // decimal amount (converted to the token's base units)
+    )
 
-if (result.success) {
-    println("Transfer succeeded. Hash: ${result.hash}")
-} else {
-    println("Transfer failed: ${result.error}")
+    if (result.success) {
+        println("Transfer succeeded. Hash: ${result.hash}")
+    } else {
+        println("Transfer failed: ${result.error}")
+    }
+
+    // Step 5: Disconnect when done
+    //
+    // Clears in-memory state and stored session.
+    // Credentials remain in storage for reconnection.
+
+    kit.disconnect()
+
+    // Call close() when finished with the kit entirely: it releases the HTTP
+    // clients and in-memory keys. Call disconnect() first if you also want to
+    // end the session.
+    kit.close()
 }
-
-// Step 5: Disconnect when done
-//
-// Clears in-memory state and stored session.
-// Credentials remain in storage for reconnection.
-
-kit.disconnect()
-
-// Call close() when finished with the kit entirely: it releases the HTTP
-// clients and in-memory keys. Call disconnect() first if you also want to
-// end the session.
-kit.close()
 ```
 
 ### Reconnecting to an Existing Wallet
 
-On app relaunch, use a two-phase connect pattern. Phase 1 silently restores the session without prompting the user. If no session exists, show a connect button and let the user trigger Phase 2.
+On app relaunch, use a two-phase connect pattern. Phase 1 silently restores the session without prompting the user. If no session exists, show a connect button and let the user trigger Phase 2. Both functions take a kit whose config sets `webauthnProvider` and a persistent `storage`.
 
 ```kotlin
-val config = OZSmartAccountConfig(
-    rpcUrl = "https://soroban-testnet.stellar.org",
-    networkPassphrase = Network.TESTNET.networkPassphrase,
-    accountWasmHash = "c2b1a0f9e8d7c6b5a4938271605f4e3d2c1b0a998877665544332211aabbccdd", // 64-char hex
-    webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5",
-    storage = myStorageAdapter  // platform-specific adapter for credential persistence
-)
-val kit = OZSmartAccountKit.create(config)
-
 // Phase 1: Silent restore at app launch (no biometric prompt)
-when (val result = kit.walletOperations.connectWallet()) {
-    null -> {
-        // No saved session -- show a "Connect" button in the UI
-    }
-    is ConnectWalletResult.Connected -> {
-        println("Reconnected to ${result.contractId}")
-    }
-    is ConnectWalletResult.Ambiguous -> {
-        // Unreachable for the silent restore path
+suspend fun restoreOnLaunch(kit: OZSmartAccountKit) {
+    when (val result = kit.walletOperations.connectWallet()) {
+        null -> {
+            // No saved session -- show a "Connect" button in the UI
+        }
+        is ConnectWalletResult.Connected -> {
+            println("Reconnected to ${result.contractId}")
+        }
+        is ConnectWalletResult.Ambiguous -> {
+            // Unreachable for the silent restore path
+        }
     }
 }
 
 // Phase 2: User taps "Connect" -- triggers WebAuthn if no session
-val result = kit.walletOperations.connectWallet(
-    OZWalletOperations.ConnectWalletOptions(prompt = true)
-)
-when (result) {
-    null -> { /* unreachable when prompt = true */ }
-    is ConnectWalletResult.Connected -> println("Connected to ${result.contractId}")
-    is ConnectWalletResult.Ambiguous -> {
-        // Indexer reported multiple contracts for this passkey. Show a picker
-        // and reconnect with the chosen contract address (no second WebAuthn
-        // ceremony required because we re-use result.credentialId).
-        val chosen = showContractPicker(result.candidates)
-        kit.walletOperations.connectWallet(
-            OZWalletOperations.ConnectWalletOptions(
-                credentialId = result.credentialId,
-                contractId = chosen
+suspend fun connectOnTap(
+    kit: OZSmartAccountKit,
+    showContractPicker: suspend (candidates: List<String>) -> String // your picker UI
+) {
+    val result = kit.walletOperations.connectWallet(
+        OZWalletOperations.ConnectWalletOptions(prompt = true)
+    )
+    when (result) {
+        null -> { /* unreachable when prompt = true */ }
+        is ConnectWalletResult.Connected -> println("Connected to ${result.contractId}")
+        is ConnectWalletResult.Ambiguous -> {
+            // Indexer reported multiple contracts for this passkey. Show a picker
+            // and reconnect with the chosen contract address (no second WebAuthn
+            // ceremony required because we re-use result.credentialId).
+            val chosen = showContractPicker(result.candidates)
+            kit.walletOperations.connectWallet(
+                OZWalletOperations.ConnectWalletOptions(
+                    credentialId = result.credentialId,
+                    contractId = chosen
+                )
             )
-        )
+        }
     }
 }
 ```
+
+A session restore of a wallet whose code is not in `acceptedWasmHashes` clears the session and continues as without one, and an explicit connect to it throws `WalletException.CodeNotAccepted`. See [Code Identity](#code-identity).
 
 Force fresh authentication when needed (e.g., before sensitive operations):
 
@@ -247,6 +249,8 @@ val contractId = kit.walletOperations.connectToContract("CC4DZNN2TPLUOAIRBI3CY7T
 ```
 
 A headless connection is operable only through the multi-signer / external-signer pipeline (calls with a non-empty `selectedSigners`). The single-passkey signing paths reject it with `WalletException.HeadlessConnection`. See [connectToContract](api-reference.md#connecttocontract) for the operating boundary and a signing example.
+
+`connectToContract()` refuses a smart account whose code is not in `acceptedWasmHashes` with `WalletException.CodeNotAccepted` before it connects, and the saved session of another wallet stays. See [Code Identity](#code-identity).
 
 ### Retrying Failed Deployments
 
@@ -389,26 +393,69 @@ try {
 | `externalWallet` | `ExternalWalletAdapter?` | `null` | Wallet adapter (e.g., Freighter, Lobstr) backing the adapter custody model for `SelectedSigner.Wallet` signers. The kit injects it into `kit.externalSigners`. |
 | `externalEd25519Adapter` | `OZExternalEd25519SignerAdapter?` | `null` | Ed25519 adapter (hardware wallet, HSM, remote signing service) backing the adapter custody model for `SelectedSigner.Ed25519` signers. The kit injects it into `kit.externalSigners`. |
 | `maxContextRuleScanId` | `UInt` | `50` | Upper bound on the context-rule IDs scanned when listing rules without an explicit scan limit. |
-| `authDigestSchemes` | `Map<String, AuthDigestScheme>` | `emptyMap()` | Account WASM hashes (64 hex characters) mapped to the digest their `__check_auth` checks. Built in, the stellar-accounts 0.8.0 build `c514d35e...` maps to `AuthDigestScheme.PREIMAGE_V1`; configured entries override the built-in mapping, and for an unmapped hash the kit signs the 0.7 digest, `AuthDigestScheme.LEGACY_CONCAT`. See [Uploading Your Own WASM](#uploading-your-own-wasm). |
+| `authDigestSchemes` | `Map<String, AuthDigestScheme>` | `emptyMap()` | Account WASM hashes (64 hex characters) mapped to the digest their `__check_auth` checks. Entries override the built-in table. Every accepted hash needs a scheme from one of the two. See [Code Identity](#code-identity). |
+| `acceptedWasmHashes` | `List<String>?` | `null` (`accountWasmHash` alone) | WASM hashes (64 hex characters, any case) of the account builds the kit connects to. The list contains `accountWasmHash`. See [Code Identity](#code-identity). |
 
 ### Builder Pattern
 
 For configuration with many optional fields, use the builder:
 
 ```kotlin
-val config = OZSmartAccountConfig.builder(
+fun createConfig(storage: StorageAdapter, externalWallet: ExternalWalletAdapter) = OZSmartAccountConfig.builder(
     rpcUrl = "https://soroban-testnet.stellar.org",
     networkPassphrase = Network.TESTNET.networkPassphrase,
-    accountWasmHash = "c2b1a0f9e8d7c6b5a4938271605f4e3d2c1b0a998877665544332211aabbccdd", // 64-char hex
+    accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1", // 64-char hex
     webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5"
 )
     .sessionExpiryMs(86_400_000L)  // 1 day
     .relayerUrl("https://relayer.example.com")
     .indexerUrl("https://indexer.example.com")
     .signatureExpirationLedgers(1440)  // ~2 hours
-    .storage(myStorageAdapter)
-    .externalWallet(myExternalWallet)
+    .storage(storage)
+    .externalWallet(externalWallet)
     .build()
+```
+
+### Code Identity
+
+A smart account is a contract, and the WASM hash in its instance entry names the code it runs. The kit signs with the digest scheme of that code and trusts its `__check_auth`, so an app pins the builds it knows. A connect to an existing wallet that runs other code is refused before the kit connects, and no signer is asked for such a wallet.
+
+By default the kit accepts `accountWasmHash` alone. To connect to wallets of more builds, such as wallets created under an earlier `accountWasmHash`, list their hashes in `acceptedWasmHashes`. Each entry has 64 hex characters in any case, and the list contains `accountWasmHash`:
+
+```kotlin
+val config = OZSmartAccountConfig(
+    rpcUrl = "https://soroban-testnet.stellar.org",
+    networkPassphrase = Network.TESTNET.networkPassphrase,
+    accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1", // new wallets
+    webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5",
+    acceptedWasmHashes = listOf(
+        "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1", // stellar-accounts 0.8.0
+        "203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f"  // stellar-accounts 0.7.3
+    )
+)
+```
+
+Every accepted hash needs a digest scheme, `accountWasmHash` included. The kit knows the scheme of three builds:
+
+| WASM hash | Build | Digest scheme |
+|-----------|-------|---------------|
+| `1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a` | stellar-contracts 1e513890 | `AuthDigestScheme.LEGACY_CONCAT` |
+| `203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f` | stellar-accounts 0.7.3 | `AuthDigestScheme.LEGACY_CONCAT` |
+| `c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1` | stellar-accounts 0.8.0 | `AuthDigestScheme.PREIMAGE_V1` |
+
+Map every other build, your own builds included, in `authDigestSchemes`: `LEGACY_CONCAT` for the stellar-accounts 0.7 digest, `PREIMAGE_V1` for the 0.8.0 digest. With the wrong scheme the contract rejects every authorization after the signers have signed. No hash signs with a default scheme. Construction throws `ConfigurationException.InvalidConfig` for an empty list, an entry that is not 64 hex characters, a list without `accountWasmHash`, and an accepted hash without a scheme.
+
+For a wallet that runs other code, a connect throws `WalletException.CodeNotAccepted`, and so does a signing operation with an authorization entry of that wallet. Do not retry: show the user that the wallet runs code the app does not know. If you upgraded the wallets on purpose, add the hash from `actualWasmHash` to `acceptedWasmHashes`, and map an own build in `authDigestSchemes`:
+
+```kotlin
+suspend fun connect(kit: OZSmartAccountKit) {
+    try {
+        kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
+    } catch (e: WalletException.CodeNotAccepted) {
+        // actualWasmHash is null when the account runs no WASM code.
+        println("Wallet ${e.contractId} runs code ${e.actualWasmHash} that this app does not know")
+    }
+}
 ```
 
 ## Testnet Contract Addresses
@@ -436,7 +483,7 @@ stellar contract upload \
   --wasm target/wasm32v1-none/release/multisig_account_example.wasm
 ```
 
-The command prints a hex string. Use it as `accountWasmHash` in your `OZSmartAccountConfig`. A stellar-accounts 0.8 build whose hash is not `c514d35e...` also needs that hash mapped to `AuthDigestScheme.PREIMAGE_V1` in `authDigestSchemes`, or the contract rejects every authorization after the signers have signed.
+The command prints a hex string. Use it as `accountWasmHash` in your `OZSmartAccountConfig`. A hash outside the built-in table also needs its digest scheme in `authDigestSchemes`, as [Code Identity](#code-identity) explains.
 
 ## How Wallet Deployment Works
 
@@ -472,12 +519,12 @@ Production wallet applications will typically use a custom deployer for attribut
 Set `deployerKeypair` in the config to use your own deployer:
 
 ```kotlin
-val config = OZSmartAccountConfig(
+fun createConfig(deployerKeypair: KeyPair) = OZSmartAccountConfig(
     rpcUrl = "https://soroban-testnet.stellar.org",
     networkPassphrase = Network.TESTNET.networkPassphrase,
-    accountWasmHash = "c2b1a0f9e8d7c6b5a4938271605f4e3d2c1b0a998877665544332211aabbccdd", // 64-char hex
+    accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1", // 64-char hex
     webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5",
-    deployerKeypair = myFundedKeypair // your funded deployer account
+    deployerKeypair = deployerKeypair // your funded deployer account
 )
 ```
 

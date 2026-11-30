@@ -117,7 +117,8 @@ import com.soneso.stellar.sdk.smartaccount.core.*
 | `externalWallet` | `ExternalWalletAdapter?` | `null` | Wallet adapter (Freighter/Lobstr-style) backing the adapter custody model for `SelectedSigner.Wallet` signers. Injected into `kit.externalSigners`. |
 | `externalEd25519Adapter` | `OZExternalEd25519SignerAdapter?` | `null` | Ed25519 adapter (hardware wallet, HSM, remote signer) backing the adapter custody model for `SelectedSigner.Ed25519` signers. Injected into `kit.externalSigners`. |
 | `maxContextRuleScanId` | `UInt` | `50u` | Highest context rule ID to scan when listing |
-| `authDigestSchemes` | `Map<String, AuthDigestScheme>` | `emptyMap()` | Account WASM hash (hex) to the digest its `__check_auth` checks. Built in: the stellar-accounts 0.8.0 build `c514d35e...` maps to `PREIMAGE_V1`; configured entries override it, and the kit signs `LEGACY_CONCAT` (0.7) for an unmapped hash. Map each own build that implements `PREIMAGE_V1`, or the contract rejects every authorization after the signers have signed |
+| `authDigestSchemes` | `Map<String, AuthDigestScheme>` | `emptyMap()` | Account WASM hash (hex) to the digest its `__check_auth` checks. Entries override the built-in table of three builds. Every accepted hash needs a scheme from one of the two; no hash signs with a default scheme. See [Code identity](#code-identity) |
+| `acceptedWasmHashes` | `List<String>?` | `null` (`accountWasmHash` alone) | WASM hashes (hex, 64 chars, any case) of the account builds the kit connects to. An explicit list contains `accountWasmHash`. `resolvedAcceptedWasmHashes` gives the list as the kit applies it: lowercase, duplicates collapsed. See [Code identity](#code-identity) |
 
 ```kotlin
 // WRONG: sessionExpiryMs = 7  — interpreted as 7 milliseconds, expires immediately
@@ -129,15 +130,15 @@ import com.soneso.stellar.sdk.smartaccount.core.*
 ### Data-class construction
 
 ```kotlin
-val config = OZSmartAccountConfig(
+fun createConfig(webauthnProvider: WebAuthnProvider, storage: StorageAdapter) = OZSmartAccountConfig(
     rpcUrl = "https://soroban-testnet.stellar.org",
     networkPassphrase = "Test SDF Network ; September 2015",
-    accountWasmHash = "a1b2c3d4e5f6789012345678901234567890abcdef1234567890abcdef123456",
+    accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1",
     webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5",
     relayerUrl = "https://relayer.example.com",       // optional
     indexerUrl = "https://indexer.example.com",       // optional
-    webauthnProvider = MyWebAuthnProvider(),          // required for createWallet / transfer
-    storage = MyKeychainStorageAdapter()              // use platform storage in production
+    webauthnProvider = webauthnProvider,              // required for createWallet / transfer
+    storage = storage                                 // use platform storage in production
 )
 ```
 
@@ -146,19 +147,23 @@ val config = OZSmartAccountConfig(
 Equivalent builder for codebases that prefer a fluent API:
 
 ```kotlin
-val config = OZSmartAccountConfig.builder(
+fun createConfig(
+    webauthnProvider: WebAuthnProvider,
+    storage: StorageAdapter,
+    externalWallet: ExternalWalletAdapter
+) = OZSmartAccountConfig.builder(
     rpcUrl = "https://soroban-testnet.stellar.org",
     networkPassphrase = "Test SDF Network ; September 2015",
-    accountWasmHash = "a1b2c3d4...",
+    accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1",
     webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5"
 )
     .sessionExpiryMs(86_400_000L)               // 1 day
     .signatureExpirationLedgers(1440)           // ~2 hours
     .relayerUrl("https://relayer.example.com")
     .indexerUrl("https://indexer.example.com")
-    .webauthnProvider(platformProvider)
-    .storage(persistentStorage)
-    .externalWallet(freighterAdapter)
+    .webauthnProvider(webauthnProvider)
+    .storage(storage)
+    .externalWallet(externalWallet)
     .build()
 ```
 
@@ -173,6 +178,54 @@ println(defaultDeployer.getAccountId())  // always the same G-address
 ```
 
 When `deployerKeypair` is null in the config, this default is used automatically. See [Deployer Details](#deployer-details).
+
+### Code identity
+
+The WASM hash in the instance entry of a smart account names the code it runs. The kit signs with the digest scheme of that code and trusts its `__check_auth`, so a config pins the builds the app knows. A connect to an existing wallet that runs other code is refused before the kit connects, and no signer is asked for such a wallet.
+
+- `acceptedWasmHashes` defaults to `accountWasmHash` alone. An explicit list holds 64-char hex hashes in any case and contains `accountWasmHash`.
+- Every accepted hash needs a digest scheme, `accountWasmHash` included. Built in: `1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a` (stellar-contracts 1e513890) and `203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f` (stellar-accounts 0.7.3) map to `LEGACY_CONCAT`, `c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1` (stellar-accounts 0.8.0) to `PREIMAGE_V1`. Map every other build in `authDigestSchemes`. No hash signs with a default scheme.
+- The config throws `ConfigurationException.InvalidConfig` at construction for an empty list, an entry that is not 64 hex chars, a list without `accountWasmHash`, and an accepted hash without a scheme.
+
+```kotlin
+import com.soneso.stellar.sdk.Network
+
+// New wallets deploy the stellar-accounts 0.8.0 build. Wallets of the 0.7.0 build 86b49fe0...
+// stay reachable; that build is not in the built-in table, so it is mapped to its digest.
+val config = OZSmartAccountConfig(
+    rpcUrl = "https://soroban-testnet.stellar.org",
+    networkPassphrase = Network.TESTNET.networkPassphrase,
+    accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1",
+    webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5",
+    authDigestSchemes = mapOf(
+        "86b49fe03f7df0ad1c2a28bd8361b923ab57096e09f397f92f0c00ae3bd06d28" to AuthDigestScheme.LEGACY_CONCAT
+    ),
+    acceptedWasmHashes = listOf(
+        "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1",
+        "86b49fe03f7df0ad1c2a28bd8361b923ab57096e09f397f92f0c00ae3bd06d28"
+    )
+)
+```
+
+```kotlin
+// WRONG: acceptedWasmHashes lists 86b49fe0... without an authDigestSchemes entry
+// Result: ConfigurationException.InvalidConfig, "Invalid configuration: acceptedWasmHashes entry <hash>
+//   has no digest scheme; add it to authDigestSchemes" (<hash> in lowercase)
+// CORRECT: map the hash in authDigestSchemes to the digest its __check_auth checks
+```
+
+A refused wallet throws `WalletException.CodeNotAccepted` (code 2005). Do not retry: show the user that the wallet runs code the app does not know. If you upgraded the wallets on purpose, add the hash from `actualWasmHash` to `acceptedWasmHashes`, and map an own build in `authDigestSchemes`:
+
+```kotlin
+suspend fun connect(kit: OZSmartAccountKit) {
+    try {
+        kit.walletOperations.connectToContract("CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC")
+    } catch (e: WalletException.CodeNotAccepted) {
+        // actualWasmHash is null when the account runs no WASM code.
+        println("Wallet ${e.contractId} runs ${e.actualWasmHash}; accepted: ${e.acceptedWasmHashes}")
+    }
+}
+```
 
 ---
 
@@ -371,6 +424,8 @@ The credential must already exist in storage with a valid `publicKey` and `contr
 
 Throws from `WebAuthnException`, `ValidationException`, `TransactionException`, `CredentialException`, or `StorageException`. See [Error Handling](#error-handling).
 
+`createWallet` and `deployPendingCredential` set the connection and save the session before the deployment. With `autoSubmit = true` and `autoFund = true` they read the instance entry of the new wallet and check its code. A refusal throws `WalletException.CodeNotAccepted`, disconnects the kit from the new wallet, and removes its session. See [Code identity](#code-identity).
+
 ### WebAuthn provider required
 
 ```kotlin
@@ -461,6 +516,8 @@ when (val restored = kit.walletOperations.connectWallet()) {
 }
 ```
 
+A session restore does not throw for a wallet whose code is not accepted. It clears that session and continues as without one: `connectWallet()` returns `null`, and with `prompt = true` it goes on to the WebAuthn prompt. A connection the kit holds to another wallet stays.
+
 ### Phase 2: user taps Connect
 
 ```kotlin
@@ -543,6 +600,8 @@ When `credentialId` is provided (or after WebAuthn), the SDK resolves the contra
 
 When the explicit `contractId` is supplied (direct connect or session restore), the cascade is bypassed and only the on-chain verification runs.
 
+Every connect checks the code of the contract with the instance entry the on-chain verification read, so the check adds no RPC request. A refusal throws `WalletException.CodeNotAccepted` before the kit connects and before a stored credential is deleted. It removes the stored session when that session names the refused contract, and disconnects the kit and emits `WalletDisconnected` only when the kit is connected to that contract. See [Code identity](#code-identity).
+
 ### Headless connect (no passkey)
 
 `connectToContract(contractId)` binds the kit to an existing smart account by contract address alone — no WebAuthn ceremony, no credential, no persisted session. It validates the C-address, verifies the contract exists on-chain, clears any saved session, sets the connected state with a null credential, and emits `SmartAccountEvent.HeadlessConnected`. Intended for backends and autonomous signers (e.g. a reference agent holding an Ed25519 key) that operate through the multi-signer / external-signer pipeline.
@@ -573,6 +632,8 @@ A headless connection sets `isHeadless` (`contractId != null && credentialId == 
 ```
 
 Throws `ValidationException.InvalidAddress` if `contractId` is not a valid C-address, `WalletException.NotFound` if no contract instance exists at that address; an RPC / transport error during the on-chain check propagates as its original type. Existing passkey connect/create flows are unchanged — this path is additive.
+
+`connectToContract` checks the code of the contract with the instance entry of the on-chain check. A refusal throws `WalletException.CodeNotAccepted` before the kit connects, and the saved session of another wallet stays.
 
 ---
 
@@ -744,6 +805,8 @@ SmartAccountConstants.UNCOMPRESSED_PUBKEY_PREFIX  // 0x04.toByte()
 ## Transactions
 
 `kit.transactionOperations` handles token transfers and arbitrary contract calls for the connected smart account. Every state-changing operation runs a WebAuthn ceremony to sign authorization entries.
+
+Every signing operation with an authorization entry of the smart account reads the instance entry once and checks the code before the kit asks a signer. The multi-signer methods do the same. An unaccepted hash and an account without WASM code throw `WalletException.CodeNotAccepted`. An instance entry the RPC does not return throws `TransactionException.SigningFailed` with `Transaction signing failed: Smart account <contractId> has no contract instance entry, so its code cannot be checked before signing`. Signing never falls back to the legacy digest.
 
 ### TransactionResult
 
@@ -1580,7 +1643,7 @@ Testnet examples throughout this file assume `Network.TESTNET.networkPassphrase`
 - Set `networkPassphrase = Network.PUBLIC.networkPassphrase` in `OZSmartAccountConfig`.
 - Point `rpcUrl` at a mainnet Soroban RPC (not `https://soroban-testnet.stellar.org`).
 - Stop using FriendBot. `FriendBot.fundTestnetAccount(...)` does NOT throw on mainnet — it hard-codes the testnet friendbot URL and silently sends the request against testnet regardless of your network passphrase, so mainnet accounts never get funded and the call appears to succeed or fail against the wrong network. Fund mainnet accounts out-of-band with real XLM instead.
-- Set `autoFund = false` on `createWallet(...)`. On testnet, `autoFund` transfers XLM from the deployer into the freshly deployed wallet; on mainnet that is a real XLM transfer from whatever mainnet source pays for the call (via the relayer if configured, else the deployer directly). The SDK does not treat `autoFund` specially for relayer routing — whether a relayer sponsors it is a relayer-operator policy question, not an SDK guarantee. Unless you have explicit mainnet funding plumbed through, leave `autoFund = false` and fund wallets out-of-band.
+- Set `autoFund = false` on `createWallet(...)` and `deployPendingCredential(...)`. `autoFund` runs [fundWallet](#fundwallet), which funds a temporary account through the testnet Friendbot and transfers its XLM to the new wallet. On mainnet the temporary account never appears on the RPC, so the call fails after the deployment, and the wallet stays unfunded. Fund mainnet wallets out-of-band.
 - Replace the default deployer with a custom `deployerKeypair` (see Custom deployer above). If you keep the default deployer, fund its G-address with real XLM or configure a relayer.
 - Use a mainnet relayer you operate or contractually trust. Every fee-bump costs real XLM — account for the operational budget.
 - Evaluate the default mainnet indexer. `OZIndexerClient.DEFAULT_INDEXER_URLS` ships with a mainnet entry (a Mercury-hosted `mercurydata.app` endpoint). The default works, but it is a third-party dependency in your data path — for production wallets with privacy or availability requirements, set `indexerUrl` to your own deployment or leave `indexerUrl = null` and rely on deterministic address derivation.
@@ -1607,7 +1670,7 @@ sealed class SmartAccountException(
 | Base | Codes | Variants |
 |------|-------|----------|
 | `ConfigurationException` | 1001-1002 | `InvalidConfig`, `MissingConfig` |
-| `WalletException` | 2001-2003 | `NotConnected`, `AlreadyExists`, `NotFound` |
+| `WalletException` | 2001-2005 | `NotConnected`, `AlreadyExists`, `NotFound`, `HeadlessConnection`, `CodeNotAccepted` |
 | `CredentialException` | 3001-3004 | `NotFound`, `AlreadyExists`, `Invalid`, `DeploymentFailed` |
 | `WebAuthnException` | 4001-4004 | `RegistrationFailed`, `AuthenticationFailed`, `NotSupported`, `Cancelled` |
 | `TransactionException` | 5001-5004 | `SimulationFailed`, `SigningFailed`, `SubmissionFailed`, `Timeout` |
@@ -1616,6 +1679,8 @@ sealed class SmartAccountException(
 | `StorageException` | 8001-8002 | `ReadFailed`, `WriteFailed` |
 | `SessionException` | 9001-9002 | `Expired`, `Invalid` |
 | `IndexerException` | 10001-10002 | `RequestFailed`, `Timeout` |
+
+`WalletException.CodeNotAccepted` has `contractId: String?`, `actualWasmHash: String?` (lowercase hex, null when the account runs no WASM code) and `acceptedWasmHashes: List<String>` (the list the check applied, lowercase). Its message is `Smart account <contractId> runs code <actualWasmHash> that is not in acceptedWasmHashes. If the account was upgraded on purpose, add this hash to acceptedWasmHashes.` or `Smart account <contractId> runs no WASM code, so it cannot match acceptedWasmHashes.` An instance made by `wrapError` carries no contract ID, no hash, and an empty list.
 
 ### Handling pattern
 
