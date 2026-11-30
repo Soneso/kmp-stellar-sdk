@@ -15,9 +15,13 @@ import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.rpc.exception.SorobanRpcException
 import com.soneso.stellar.sdk.scval.Scv
+import com.soneso.stellar.sdk.smartaccount.core.AuthDigestScheme
 import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountAuth
+import com.soneso.stellar.sdk.smartaccount.core.SmartAccountErrorCode
+import com.soneso.stellar.sdk.smartaccount.core.TransactionException
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
+import com.soneso.stellar.sdk.smartaccount.core.WalletException
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectedWallet
 import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
 import com.soneso.stellar.sdk.smartaccount.oz.ExternalWalletAdapter
@@ -29,11 +33,13 @@ import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
 import com.soneso.stellar.sdk.smartaccount.oz.SignAuthEntryOptions
 import com.soneso.stellar.sdk.smartaccount.oz.SignAuthEntryResult
 import com.soneso.stellar.sdk.smartaccount.oz.TransactionResult
+import com.soneso.stellar.sdk.unitTests.smartaccount.DEFAULT_TEST_ACCOUNT_EXECUTABLE
 import com.soneso.stellar.sdk.unitTests.smartaccount.IndependentAuthDigest
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountEntryXdr
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAuthEntry
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildMinimalSorobanData
 import com.soneso.stellar.sdk.unitTests.smartaccount.contractInstanceEntriesResponseJson
+import com.soneso.stellar.sdk.unitTests.smartaccount.emptyLedgerEntriesResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.getTransactionSuccessResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.latestLedgerResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.ledgerEntriesResponseJson
@@ -41,6 +47,7 @@ import com.soneso.stellar.sdk.unitTests.smartaccount.rpcRequestMethod
 import com.soneso.stellar.sdk.unitTests.smartaccount.sendTransactionPendingResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.simulateCountResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.stubHostFunction
+import com.soneso.stellar.sdk.xdr.ContractExecutableExternalRefXdr
 import com.soneso.stellar.sdk.xdr.ContractExecutableXdr
 import com.soneso.stellar.sdk.xdr.ContractIDXdr
 import com.soneso.stellar.sdk.xdr.HashIDPreimageXdr
@@ -84,6 +91,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -100,10 +108,14 @@ class MultiSignerAuthDigestTest {
     private val ed25519Verifier = StrKey.encodeContract(ByteArray(32) { (it + 40).toByte() })
     private val txHash = "d4721e2a61e9a6b3c6c2e5c0d4c0a5f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7"
 
+    private val defaultWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"
+    private val v073WasmHash = "203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f"
+    private val v08WasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
+
     private val v08Executable = ContractExecutableXdr.WasmHash(
-        HashXdr(Util.hexToBytes("c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"))
+        HashXdr(Util.hexToBytes(v08WasmHash))
     )
-    private val legacyExecutable = ContractExecutableXdr.WasmHash(HashXdr(ByteArray(32)))
+    private val legacyExecutable = DEFAULT_TEST_ACCOUNT_EXECUTABLE
 
     /** Latest ledger the scripted signing read reports; the expiration adds the default 720. */
     private val signingLedger = 1000L
@@ -178,17 +190,21 @@ class MultiSignerAuthDigestTest {
         rpc: RecordingRpc,
         deployer: KeyPair,
         ed25519Adapter: OZExternalEd25519SignerAdapter? = null,
-        walletAdapter: ExternalWalletAdapter? = null
+        walletAdapter: ExternalWalletAdapter? = null,
+        authDigestSchemes: Map<String, AuthDigestScheme> = emptyMap(),
+        acceptedWasmHashes: List<String>? = listOf(defaultWasmHash, v08WasmHash)
     ): OZSmartAccountKit {
         val kit = OZSmartAccountKit.createWithServer(
             OZSmartAccountConfig(
                 rpcUrl = "https://soroban-testnet.stellar.org",
                 networkPassphrase = Network.TESTNET.networkPassphrase,
-                accountWasmHash = "a" + "0".repeat(63),
+                accountWasmHash = defaultWasmHash,
                 webauthnVerifierAddress = webauthnVerifier,
                 deployerKeypair = deployer,
                 externalEd25519Adapter = ed25519Adapter,
-                externalWallet = walletAdapter
+                externalWallet = walletAdapter,
+                authDigestSchemes = authDigestSchemes,
+                acceptedWasmHashes = acceptedWasmHashes
             ),
             rpc.server
         )
@@ -256,13 +272,21 @@ class MultiSignerAuthDigestTest {
 
     private suspend fun ed25519Digest(
         executable: ContractExecutableXdr,
-        entry: SorobanAuthorizationEntryXdr = buildAuthEntry(wallet)
+        entry: SorobanAuthorizationEntryXdr = buildAuthEntry(wallet),
+        authDigestSchemes: Map<String, AuthDigestScheme> = emptyMap(),
+        acceptedWasmHashes: List<String>? = listOf(defaultWasmHash, v08WasmHash)
     ): Pair<ByteArray, SorobanAuthorizationEntryXdr> {
         val deployer = KeyPair.random()
         val rawSeed = Random.nextBytes(32)
         val adapter = RecordingEd25519Adapter(KeyPair.fromSecretSeed(rawSeed))
         val rpc = RecordingRpc(submissionScript(deployer, listOf(entry), instanceRead(executable)), getTransactionSuccessResponseJson(txHash))
-        val kit = kit(rpc, deployer, ed25519Adapter = adapter)
+        val kit = kit(
+            rpc,
+            deployer,
+            ed25519Adapter = adapter,
+            authDigestSchemes = authDigestSchemes,
+            acceptedWasmHashes = acceptedWasmHashes
+        )
         val publicKey = kit.externalSigners.addEd25519FromRawKey(rawSeed, ed25519Verifier)
         kit.setConnectedState(null, wallet)
 
@@ -630,5 +654,146 @@ class MultiSignerAuthDigestTest {
         assertEquals("getLatestLedger", rpc.methods[2])
         val signed = assertNotNull(walletAdapter.preimages.singleOrNull(), "The foreign entry is signed once")
         assertTrue(signed is HashIDPreimageXdr.SorobanAuthorization || signed is HashIDPreimageXdr.SorobanAuthorizationWithAddress)
+    }
+
+    @Test
+    fun signingOperation_missingInstanceEntry_throwsSigningFailedBeforeAnySigner() = runTest {
+        val deployer = KeyPair.random()
+        val rawSeed = Random.nextBytes(32)
+        val adapter = RecordingEd25519Adapter(KeyPair.fromSecretSeed(rawSeed))
+        val entry = buildAuthEntry(wallet)
+        val rpc = RecordingRpc(
+            submissionScript(deployer, listOf(entry), emptyLedgerEntriesResponseJson()),
+            getTransactionSuccessResponseJson(txHash)
+        )
+        val kit = kit(rpc, deployer, ed25519Adapter = adapter, acceptedWasmHashes = null)
+        val publicKey = kit.externalSigners.addEd25519FromRawKey(rawSeed, ed25519Verifier)
+        kit.setConnectedState(null, wallet)
+
+        val ex = assertFailsWith<TransactionException.SigningFailed> {
+            kit.multiSignerManager.submitWithMultipleSigners(
+                hostFunction = stubHostFunction(wallet),
+                selectedSigners = listOf(SelectedSigner.Ed25519(verifierAddress = ed25519Verifier, publicKey = publicKey)),
+                resolveContextRuleIds = { _, _ -> listOf(0u) }
+            )
+        }
+        assertEquals(
+            "Transaction signing failed: Smart account $wallet has no contract instance entry, so its code cannot be checked before signing",
+            ex.message
+        )
+        assertEquals(0, adapter.digests.size)
+    }
+
+    @Test
+    fun signingOperation_unacceptedCode_throwsCodeNotAcceptedBeforeAnySigner() = runTest {
+        val unacceptedHash = "f".repeat(64)
+        val deployer = KeyPair.random()
+        val rawSeed = Random.nextBytes(32)
+        val adapter = RecordingEd25519Adapter(KeyPair.fromSecretSeed(rawSeed))
+        val entry = buildAuthEntry(wallet)
+        val executable = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes(unacceptedHash)))
+        val rpc = RecordingRpc(
+            submissionScript(deployer, listOf(entry), instanceRead(executable)),
+            getTransactionSuccessResponseJson(txHash)
+        )
+        val kit = kit(rpc, deployer, ed25519Adapter = adapter, acceptedWasmHashes = null)
+        val publicKey = kit.externalSigners.addEd25519FromRawKey(rawSeed, ed25519Verifier)
+        kit.setConnectedState(null, wallet)
+
+        val ex = assertFailsWith<WalletException.CodeNotAccepted> {
+            kit.multiSignerManager.submitWithMultipleSigners(
+                hostFunction = stubHostFunction(wallet),
+                selectedSigners = listOf(SelectedSigner.Ed25519(verifierAddress = ed25519Verifier, publicKey = publicKey)),
+                resolveContextRuleIds = { _, _ -> listOf(0u) }
+            )
+        }
+        assertEquals(SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED, ex.code)
+        assertEquals(wallet, ex.contractId)
+        assertEquals(unacceptedHash, ex.actualWasmHash)
+        assertEquals(listOf(defaultWasmHash), ex.acceptedWasmHashes)
+        assertEquals(0, adapter.digests.size)
+    }
+
+    @Test
+    fun signingOperation_nonWasmExecutables_throwCodeNotAcceptedBeforeAnySigner() = runTest {
+        val externalRef = ContractExecutableXdr.ExternalRef(
+            ContractExecutableExternalRefXdr(Address(ed25519Verifier).toSCAddress(), "account-v1".encodeToByteArray())
+        )
+        for (executable in listOf(ContractExecutableXdr.Void, externalRef)) {
+            val deployer = KeyPair.random()
+            val rawSeed = Random.nextBytes(32)
+            val adapter = RecordingEd25519Adapter(KeyPair.fromSecretSeed(rawSeed))
+            val entry = buildAuthEntry(wallet)
+            val rpc = RecordingRpc(
+                submissionScript(deployer, listOf(entry), instanceRead(executable)),
+                getTransactionSuccessResponseJson(txHash)
+            )
+            val kit = kit(rpc, deployer, ed25519Adapter = adapter, acceptedWasmHashes = null)
+            val publicKey = kit.externalSigners.addEd25519FromRawKey(rawSeed, ed25519Verifier)
+            kit.setConnectedState(null, wallet)
+
+            val ex = assertFailsWith<WalletException.CodeNotAccepted> {
+                kit.multiSignerManager.submitWithMultipleSigners(
+                    hostFunction = stubHostFunction(wallet),
+                    selectedSigners = listOf(SelectedSigner.Ed25519(verifierAddress = ed25519Verifier, publicKey = publicKey)),
+                    resolveContextRuleIds = { _, _ -> listOf(0u) }
+                )
+            }
+            assertEquals(SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED, ex.code)
+            assertEquals(wallet, ex.contractId)
+            assertNull(ex.actualWasmHash)
+            assertEquals(listOf(defaultWasmHash), ex.acceptedWasmHashes)
+            assertEquals(0, adapter.digests.size)
+        }
+    }
+
+    @Test
+    fun ed25519Signer_v073WalletListed_signsTheLegacyDigest() = runTest {
+        val v073Executable = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes(v073WasmHash)))
+        val (digest, entry) = ed25519Digest(
+            executable = v073Executable,
+            acceptedWasmHashes = listOf(defaultWasmHash, v073WasmHash)
+        )
+        assertContentEquals(IndependentAuthDigest.legacyDigest(payload(entry), listOf(0u)), digest)
+    }
+
+    @Test
+    fun ed25519Signer_ownMappedHashListed_signsThePreimageDigest() = runTest {
+        val ownHash = "1f".repeat(32)
+        val ownExecutable = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes(ownHash)))
+        val (digest, entry) = ed25519Digest(
+            executable = ownExecutable,
+            authDigestSchemes = mapOf(ownHash to AuthDigestScheme.PREIMAGE_V1),
+            acceptedWasmHashes = listOf(defaultWasmHash, ownHash)
+        )
+        assertContentEquals(IndependentAuthDigest.preimageDigest(wallet, payload(entry), listOf(0u)), digest)
+    }
+
+    @Test
+    fun signingOperation_mappedButUnlistedBuild_throwsCodeNotAcceptedBeforeAnySigner() = runTest {
+        val deployer = KeyPair.random()
+        val rawSeed = Random.nextBytes(32)
+        val adapter = RecordingEd25519Adapter(KeyPair.fromSecretSeed(rawSeed))
+        val entry = buildAuthEntry(wallet)
+        val rpc = RecordingRpc(
+            listOf(instanceRead(legacyExecutable)) + submissionScript(deployer, listOf(entry), instanceRead(v08Executable)),
+            getTransactionSuccessResponseJson(txHash)
+        )
+        val kit = kit(rpc, deployer, ed25519Adapter = adapter, acceptedWasmHashes = null)
+        val publicKey = kit.externalSigners.addEd25519FromRawKey(rawSeed, ed25519Verifier)
+        kit.walletOperations.connectToContract(wallet)
+
+        val ex = assertFailsWith<WalletException.CodeNotAccepted> {
+            kit.multiSignerManager.submitWithMultipleSigners(
+                hostFunction = stubHostFunction(wallet),
+                selectedSigners = listOf(SelectedSigner.Ed25519(verifierAddress = ed25519Verifier, publicKey = publicKey)),
+                resolveContextRuleIds = { _, _ -> listOf(0u) }
+            )
+        }
+        assertEquals(SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED, ex.code)
+        assertEquals(wallet, ex.contractId)
+        assertEquals(v08WasmHash, ex.actualWasmHash)
+        assertEquals(listOf(defaultWasmHash), ex.acceptedWasmHashes)
+        assertEquals(0, adapter.digests.size)
     }
 }

@@ -32,6 +32,7 @@ import com.soneso.stellar.sdk.smartaccount.core.ExternalSigner
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountAuth
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountAuthPayloadCodec
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
+import com.soneso.stellar.sdk.smartaccount.core.WalletException
 import com.soneso.stellar.sdk.smartaccount.oz.AllowCredential
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectedWallet
 import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
@@ -72,6 +73,8 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -179,6 +182,41 @@ class OZAuthDigestLiveIntegrationTest {
 
     @Test
     fun testV070CaseD_ruleWithV080SpendingLimit() = live { caseD(v070WithV080Policy) }
+
+    @Test
+    fun testCodeIdentity_refusesUnacceptedBuild_thenAcceptsListedBuild() = live {
+        val deployer = fundedAccount()
+        val signerPublicKey = KeyPair.random().getPublicKey()
+        val walletId = deployWallet(deployer, v070, listOf(ExternalSigner(ed25519Verifier, signerPublicKey)))
+
+        val defaultKit = kit(v080, deployer)
+        try {
+            val ex = assertFailsWith<WalletException.CodeNotAccepted> {
+                defaultKit.walletOperations.connectToContract(walletId)
+            }
+            assertEquals(walletId, ex.contractId)
+            assertEquals(v070.wasmHash, ex.actualWasmHash)
+            assertEquals(listOf(v080.wasmHash), ex.acceptedWasmHashes)
+            assertFalse(defaultKit.isConnected)
+        } finally {
+            defaultKit.close()
+        }
+
+        val acceptingKit = kit(
+            build = v080,
+            deployer = deployer,
+            authDigestSchemes = mapOf(v070.wasmHash to AuthDigestScheme.LEGACY_CONCAT),
+            acceptedWasmHashes = listOf(v080.wasmHash, v070.wasmHash)
+        )
+        try {
+            val connected = acceptingKit.walletOperations.connectToContract(walletId)
+            assertEquals(walletId, connected)
+            assertTrue(acceptingKit.isConnected)
+            assertEquals(walletId, acceptingKit.contractId)
+        } finally {
+            acceptingKit.close()
+        }
+    }
 
     // ========================================================================
     // Relayer proxy and indexer
@@ -520,7 +558,10 @@ class OZAuthDigestLiveIntegrationTest {
         deployer: KeyPair,
         webauthnProvider: WebAuthnProvider? = null,
         externalWallet: ExternalWalletAdapter? = null,
-        relayerUrl: String? = null
+        relayerUrl: String? = null,
+        authDigestSchemes: Map<String, AuthDigestScheme> =
+            if (build.wasmHash == v070.wasmHash) mapOf(v070.wasmHash to AuthDigestScheme.LEGACY_CONCAT) else emptyMap(),
+        acceptedWasmHashes: List<String>? = null
     ): OZSmartAccountKit = OZSmartAccountKit.create(
         OZSmartAccountConfig(
             rpcUrl = rpcUrl,
@@ -530,7 +571,9 @@ class OZAuthDigestLiveIntegrationTest {
             deployerKeypair = deployer,
             webauthnProvider = webauthnProvider,
             externalWallet = externalWallet,
-            relayerUrl = relayerUrl
+            relayerUrl = relayerUrl,
+            authDigestSchemes = authDigestSchemes,
+            acceptedWasmHashes = acceptedWasmHashes
         )
     )
 

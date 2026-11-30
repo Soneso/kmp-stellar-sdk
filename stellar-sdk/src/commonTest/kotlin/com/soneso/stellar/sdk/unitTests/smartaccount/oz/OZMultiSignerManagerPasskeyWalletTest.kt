@@ -173,7 +173,7 @@ private fun buildPasskeyConfig(
 ): OZSmartAccountConfig = OZSmartAccountConfig(
     rpcUrl = "https://soroban-testnet.stellar.org",
     networkPassphrase = Network.TESTNET.networkPassphrase,
-    accountWasmHash = "a" + "0".repeat(63),
+    accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
     webauthnVerifierAddress = VERIFIER_A,
     deployerKeypair = deployer,
     webauthnProvider = webauthnProvider
@@ -186,7 +186,7 @@ private fun buildWalletConfig(
 ): OZSmartAccountConfig = OZSmartAccountConfig(
     rpcUrl = "https://soroban-testnet.stellar.org",
     networkPassphrase = Network.TESTNET.networkPassphrase,
-    accountWasmHash = "a" + "0".repeat(63),
+    accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
     webauthnVerifierAddress = VERIFIER_A,
     deployerKeypair = deployer,
     externalWallet = walletAdapter,
@@ -200,7 +200,7 @@ private fun buildMixedConfig(
 ): OZSmartAccountConfig = OZSmartAccountConfig(
     rpcUrl = "https://soroban-testnet.stellar.org",
     networkPassphrase = Network.TESTNET.networkPassphrase,
-    accountWasmHash = "a" + "0".repeat(63),
+    accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
     webauthnVerifierAddress = VERIFIER_A,
     deployerKeypair = deployer,
     webauthnProvider = webauthnProvider,
@@ -401,7 +401,7 @@ class OZMultiSignerManagerPasskeyWalletTest {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = VERIFIER_A,
             deployerKeypair = deployer
         )
@@ -549,7 +549,7 @@ class OZMultiSignerManagerPasskeyWalletTest {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = VERIFIER_A,
             deployerKeypair = deployer
         )
@@ -592,7 +592,7 @@ class OZMultiSignerManagerPasskeyWalletTest {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = VERIFIER_A,
             deployerKeypair = deployer
         )
@@ -645,7 +645,7 @@ class OZMultiSignerManagerPasskeyWalletTest {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = VERIFIER_A,
             deployerKeypair = deployer,
             externalWallet = noSignAdapter
@@ -738,7 +738,7 @@ class OZMultiSignerManagerPasskeyWalletTest {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = VERIFIER_A,
             deployerKeypair = deployer
         )
@@ -826,7 +826,7 @@ class OZMultiSignerManagerPasskeyWalletTest {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = VERIFIER_A,
             externalWallet = countingAdapter
         )
@@ -925,7 +925,7 @@ class OZMultiSignerManagerPasskeyWalletTest {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = VERIFIER_A,
             deployerKeypair = deployer,
             externalWallet = walletAdapter

@@ -25,6 +25,8 @@ import com.soneso.stellar.sdk.currentTimeMillis
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.smartaccount.oz.*
+import com.soneso.stellar.sdk.xdr.ContractExecutableXdr
+import com.soneso.stellar.sdk.xdr.HashXdr
 import com.soneso.stellar.sdk.xdr.toXdrBase64
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
@@ -109,7 +111,7 @@ class WalletOperationsValidationTest {
         val config = OZSmartAccountConfig(
             rpcUrl = rpcUrl,
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = validContractAddress
         )
         return OZSmartAccountKit.create(config)
@@ -487,7 +489,7 @@ class WalletOperationsValidationTest {
     ) = OZSmartAccountConfig(
         rpcUrl = rpcUrl,
         networkPassphrase = Network.TESTNET.networkPassphrase,
-        accountWasmHash = "a" + "0".repeat(63),
+        accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
         webauthnVerifierAddress = validContractAddress,
         deployerKeypair = deployer,
         webauthnProvider = provider,
@@ -1337,6 +1339,40 @@ class WalletOperationsValidationTest {
         )
     }
 
+    @Test
+    fun testCreateWallet_autoFund_unacceptedCodeAtVisibilityWait_throwsCodeNotAcceptedAndCleansUp() = runTest {
+        val deployer = KeyPair.random()
+        val provider = registeringProvider()
+        val expectedContractId = derivedContractId(deployer)
+        val unacceptedHash = "f".repeat(64)
+        val unacceptedExecutable = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes(unacceptedHash)))
+        val rpc = MockRpc(unconfinedDispatch = true) { index, _ ->
+            when (index) {
+                0 -> RpcReply(deployerAccountJson(deployer))
+                1 -> RpcReply(deploySimulationJson())
+                2 -> RpcReply(sendPendingJson())
+                3 -> RpcReply(transactionSuccessJson())
+                else -> RpcReply(contractInstanceEntriesResponseJson(expectedContractId, unacceptedExecutable))
+            }
+        }
+        val kit = mockKit(rpc.server, provider, deployer)
+
+        val ex = assertFailsWith<WalletException.CodeNotAccepted> {
+            kit.walletOperations.createWallet(
+                autoSubmit = true,
+                autoFund = true,
+                nativeTokenContract = validContractAddress
+            )
+        }
+        assertEquals(SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED, ex.code)
+        assertEquals(expectedContractId, ex.contractId)
+        assertEquals(unacceptedHash, ex.actualWasmHash)
+        assertEquals(listOf(kit.config.accountWasmHash), ex.acceptedWasmHashes)
+        assertFalse(kit.isConnected)
+        assertNull(kit.getStorage().getSession())
+        assertNotNull(kit.credentialManager.getCredential(credentialIdB64))
+    }
+
     // ========================================================================
     // authenticatePasskey() Pre-Network Validation
     // ========================================================================
@@ -1473,6 +1509,69 @@ class WalletOperationsValidationTest {
 
         assertNull(result)
         assertNull(kit.getStorage().getSession(), "a session pointing at a missing contract must be cleared")
+        assertFalse(kit.isConnected)
+    }
+
+    @Test
+    fun testConnectWallet_sessionRestore_unacceptedCode_clearsSessionAndContinues() = runTest {
+        val unacceptedExecutable = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes("f".repeat(64))))
+        val now = currentTimeMillis()
+
+        val freshKit = mockKit(
+            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(validContractAddress, unacceptedExecutable))
+        )
+        freshKit.getStorage().saveSession(
+            StoredSession(
+                credentialId = "saved-credential",
+                contractId = validContractAddress,
+                connectedAt = now,
+                expiresAt = now + 3_600_000L
+            )
+        )
+
+        assertNull(freshKit.walletOperations.connectWallet())
+        assertNull(freshKit.getStorage().getSession())
+        assertFalse(freshKit.isConnected)
+
+        val connectedKit = mockKit(
+            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(validContractAddress, unacceptedExecutable))
+        )
+        connectedKit.setConnectedState("other-credential", otherContractAddress)
+        connectedKit.getStorage().saveSession(
+            StoredSession(
+                credentialId = "saved-credential",
+                contractId = validContractAddress,
+                connectedAt = now,
+                expiresAt = now + 3_600_000L
+            )
+        )
+
+        assertNull(connectedKit.walletOperations.connectWallet())
+        assertNull(connectedKit.getStorage().getSession())
+        assertTrue(connectedKit.isConnected)
+        assertEquals(otherContractAddress, connectedKit.contractId)
+        assertEquals("other-credential", connectedKit.credentialId)
+    }
+
+    @Test
+    fun testConnectWallet_sessionRestore_undecodableInstanceEntry_propagatesIllegalArgumentAndKeepsSession() = runTest {
+        val kit = mockKit(buildConstantResponseMockServer(ledgerEntriesResponseJson("AAAAYw==")))
+        val now = currentTimeMillis()
+        kit.getStorage().saveSession(
+            StoredSession(
+                credentialId = "saved-credential",
+                contractId = validContractAddress,
+                connectedAt = now,
+                expiresAt = now + 3_600_000L
+            )
+        )
+
+        assertFailsWith<IllegalArgumentException> {
+            kit.walletOperations.connectWallet()
+        }
+        val session = assertNotNull(kit.getStorage().getSession())
+        assertEquals(validContractAddress, session.contractId)
+        assertEquals("saved-credential", session.credentialId)
         assertFalse(kit.isConnected)
     }
 
@@ -2018,6 +2117,77 @@ class WalletOperationsValidationTest {
         }
         assertTrue(exception.message.contains(otherContractAddress), "got: ${exception.message}")
         assertFalse(kit.isConnected)
+    }
+
+    @Test
+    fun testConnectWallet_byCredential_unacceptedCode_throwsCodeNotAccepted() = runTest {
+        val unacceptedHash = "f".repeat(64)
+        val unacceptedExecutable = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes(unacceptedHash)))
+        val kit = mockKit(
+            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(otherContractAddress, unacceptedExecutable))
+        )
+
+        val ex = assertFailsWith<WalletException.CodeNotAccepted> {
+            kit.walletOperations.connectWallet(
+                OZWalletOperations.ConnectWalletOptions(
+                    credentialId = credentialIdB64,
+                    contractId = otherContractAddress
+                )
+            )
+        }
+        assertEquals(SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED, ex.code)
+        assertEquals(otherContractAddress, ex.contractId)
+        assertEquals(unacceptedHash, ex.actualWasmHash)
+        assertEquals(listOf(kit.config.accountWasmHash), ex.acceptedWasmHashes)
+        assertFalse(kit.isConnected)
+        assertNull(kit.getStorage().getSession())
+    }
+
+    @Test
+    fun testConnectWallet_byCredential_unacceptedCode_doesNotDeleteStoredCredential() = runTest {
+        val unacceptedHash = "f".repeat(64)
+        val unacceptedExecutable = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes(unacceptedHash)))
+
+        val directKit = mockKit(
+            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(otherContractAddress, unacceptedExecutable))
+        )
+        directKit.getStorage().save(
+            StoredCredential(
+                credentialId = credentialIdB64,
+                publicKey = testPublicKey(),
+                contractId = otherContractAddress,
+                deploymentStatus = CredentialDeploymentStatus.PENDING
+            )
+        )
+        assertFailsWith<WalletException.CodeNotAccepted> {
+            directKit.walletOperations.connectWallet(
+                OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64)
+            )
+        }
+        assertFalse(directKit.isConnected)
+        assertNull(directKit.getStorage().getSession())
+        assertNotNull(directKit.credentialManager.getCredential(credentialIdB64))
+
+        val promptKit = mockKit(
+            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(otherContractAddress, unacceptedExecutable)),
+            authenticatingProvider()
+        )
+        promptKit.getStorage().save(
+            StoredCredential(
+                credentialId = credentialIdB64,
+                publicKey = testPublicKey(),
+                contractId = otherContractAddress,
+                deploymentStatus = CredentialDeploymentStatus.PENDING
+            )
+        )
+        assertFailsWith<WalletException.CodeNotAccepted> {
+            promptKit.walletOperations.connectWallet(
+                OZWalletOperations.ConnectWalletOptions(prompt = true)
+            )
+        }
+        assertFalse(promptKit.isConnected)
+        assertNull(promptKit.getStorage().getSession())
+        assertNotNull(promptKit.credentialManager.getCredential(credentialIdB64))
     }
 
     // ========================================================================
@@ -3067,6 +3237,40 @@ class WalletOperationsValidationTest {
             kit.credentialManager.getCredential(credentialIdB64),
             "the credential is deleted only after funding completes"
         )
+    }
+
+    @Test
+    fun testDeployPendingCredential_autoFund_unacceptedCodeAtVisibilityWait_throwsCodeNotAcceptedAndCleansUp() = runTest {
+        val deployer = KeyPair.random()
+        val expectedContractId = derivedContractId(deployer)
+        val unacceptedHash = "f".repeat(64)
+        val unacceptedExecutable = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes(unacceptedHash)))
+        val rpc = MockRpc(unconfinedDispatch = true) { index, _ ->
+            when (index) {
+                0 -> RpcReply(deployerAccountJson(deployer))
+                1 -> RpcReply(deploySimulationJson())
+                2 -> RpcReply(sendPendingJson())
+                3 -> RpcReply(transactionSuccessJson())
+                else -> RpcReply(contractInstanceEntriesResponseJson(expectedContractId, unacceptedExecutable))
+            }
+        }
+        val kit = mockKit(rpc.server, deployer = deployer)
+        seedPendingCredential(kit, deployer)
+
+        val ex = assertFailsWith<WalletException.CodeNotAccepted> {
+            kit.walletOperations.deployPendingCredential(
+                credentialId = credentialIdB64,
+                autoFund = true,
+                nativeTokenContract = validContractAddress
+            )
+        }
+        assertEquals(SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED, ex.code)
+        assertEquals(expectedContractId, ex.contractId)
+        assertEquals(unacceptedHash, ex.actualWasmHash)
+        assertEquals(listOf(kit.config.accountWasmHash), ex.acceptedWasmHashes)
+        assertFalse(kit.isConnected)
+        assertNull(kit.getStorage().getSession())
+        assertNotNull(kit.credentialManager.getCredential(credentialIdB64))
     }
 
     @Test

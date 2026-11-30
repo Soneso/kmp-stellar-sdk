@@ -7,6 +7,7 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.DEFAULT_TEST_ACCOUNT_EXECUTABLE
 import com.soneso.stellar.sdk.unitTests.smartaccount.IndependentAuthDigest
 import com.soneso.stellar.sdk.unitTests.smartaccount.MockWebAuthnProvider
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountEntryXdr
@@ -37,6 +38,7 @@ import com.soneso.stellar.sdk.smartaccount.core.CredentialException
 import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountAuth
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountConstants
+import com.soneso.stellar.sdk.smartaccount.core.SmartAccountErrorCode
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
 import com.soneso.stellar.sdk.smartaccount.core.SubmissionMethod
 import com.soneso.stellar.sdk.smartaccount.core.TransactionException
@@ -48,6 +50,7 @@ import com.soneso.stellar.sdk.smartaccount.oz.OZConstants
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
 import com.soneso.stellar.sdk.smartaccount.oz.OZRelayerClient
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
+import com.soneso.stellar.sdk.smartaccount.oz.OZWalletOperations
 import com.soneso.stellar.sdk.smartaccount.oz.PolicyInstallParams
 import com.soneso.stellar.sdk.smartaccount.oz.RelayerErrorCodes
 import com.soneso.stellar.sdk.smartaccount.oz.ResolveContextRuleIds
@@ -976,11 +979,11 @@ class TransactionOperationsValidationTest {
 
     /**
      * The answer to the code read a signing operation makes for the connected wallet
-     * [validContractAddress2]: its instance entry, running a WASM hash no table maps (so the
-     * wallet signs the legacy digest), reported at [latestLedgerSequence].
+     * [validContractAddress2]: its instance entry, reported at [latestLedgerSequence]. The default
+     * executable is the build of the test configs, which signs the legacy digest.
      */
     private fun walletInstanceResponse(
-        executable: ContractExecutableXdr = ContractExecutableXdr.WasmHash(HashXdr(ByteArray(32)))
+        executable: ContractExecutableXdr = DEFAULT_TEST_ACCOUNT_EXECUTABLE
     ): String =
         contractInstanceEntriesResponseJson(validContractAddress2, executable, latestLedgerSequence.toLong())
 
@@ -988,9 +991,13 @@ class TransactionOperationsValidationTest {
     private suspend fun signaturePayload(entry: SorobanAuthorizationEntryXdr): ByteArray =
         SmartAccountAuth.buildAuthPayloadHash(entry, expirationLedger, Network.TESTNET.networkPassphrase)
 
+    private val defaultTestWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"
+
+    private val v08WasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
+
     /** The executable of the stellar-accounts 0.8.0 build, which signs the preimage digest. */
     private val v08Executable = ContractExecutableXdr.WasmHash(
-        HashXdr(hexToBytes("c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"))
+        HashXdr(hexToBytes(v08WasmHash))
     )
 
     /**
@@ -1050,16 +1057,18 @@ class TransactionOperationsValidationTest {
         deployer: KeyPair,
         webauthnProvider: WebAuthnProvider?,
         storage: StorageAdapter,
-        useUpgradedAuth: Boolean = true
+        useUpgradedAuth: Boolean = true,
+        acceptedWasmHashes: List<String>? = null
     ): OZSmartAccountConfig = OZSmartAccountConfig(
         rpcUrl = "https://soroban-testnet.stellar.org",
         networkPassphrase = Network.TESTNET.networkPassphrase,
-        accountWasmHash = "a" + "0".repeat(63),
+        accountWasmHash = defaultTestWasmHash,
         webauthnVerifierAddress = validContractAddress,
         deployerKeypair = deployer,
         webauthnProvider = webauthnProvider,
         storage = storage,
-        useUpgradedAuth = useUpgradedAuth
+        useUpgradedAuth = useUpgradedAuth,
+        acceptedWasmHashes = acceptedWasmHashes
     )
 
     /**
@@ -1082,6 +1091,7 @@ class TransactionOperationsValidationTest {
         contractId: String = validContractAddress2,
         relayerClient: OZRelayerClient? = null,
         useUpgradedAuth: Boolean = true,
+        acceptedWasmHashes: List<String>? = null,
         onRequest: ((index: Int, body: String) -> Unit)? = null
     ): OZSmartAccountKit {
         val storage = InMemoryStorageAdapter()
@@ -1096,7 +1106,7 @@ class TransactionOperationsValidationTest {
             )
         }
         val kit = OZSmartAccountKit.createWithServer(
-            config = buildSigningConfig(deployer, webauthnProvider, storage, useUpgradedAuth),
+            config = buildSigningConfig(deployer, webauthnProvider, storage, useUpgradedAuth, acceptedWasmHashes),
             sorobanServer = buildScriptedMockServer(responses, trailingResponse, onRequest),
             relayerClient = relayerClient
         )
@@ -1474,7 +1484,8 @@ class TransactionOperationsValidationTest {
             ),
             trailingResponse = getTransactionResponseJson("SUCCESS", ledger = 1001L),
             webauthnProvider = provider,
-            withStoredCredential = true
+            withStoredCredential = true,
+            acceptedWasmHashes = listOf(defaultTestWasmHash, v08WasmHash)
         )
 
         val result = kit.transactionOperations.contractCall(
@@ -1494,6 +1505,56 @@ class TransactionOperationsValidationTest {
             IndependentAuthDigest.legacyDigest(payload, listOf(0u)).contentEquals(provider.lastAuthenticateChallenge!!),
             "A 0.8.0 wallet must not be asked to sign the legacy digest"
         )
+    }
+
+    @Test
+    fun contractCall_mappedButUnlistedBuild_throwsCodeNotAcceptedBeforeAnyPasskey() = runTest {
+        val deployer = KeyPair.random()
+        val accountJson = ledgerEntriesResponseJson(buildAccountEntryXdr(deployer).toXdrBase64())
+        val sorobanData = buildMinimalSorobanData().toXdrBase64()
+        val authEntry = buildAuthEntry(validContractAddress2)
+        val simulateAuth = simulateAuthResponseJson(listOf(authEntry.toXdrBase64()), sorobanData)
+
+        val provider = passkeyProvider()
+        val storage = InMemoryStorageAdapter()
+        val kit = OZSmartAccountKit.createWithServer(
+            config = buildSigningConfig(deployer, provider, storage),
+            sorobanServer = buildScriptedMockServer(
+                responses = listOf(
+                    walletInstanceResponse(),
+                    accountJson,
+                    simulateAuth,
+                    walletInstanceResponse(v08Executable)
+                )
+            )
+        )
+        kit.walletOperations.connectWallet(
+            OZWalletOperations.ConnectWalletOptions(
+                credentialId = credentialId,
+                contractId = validContractAddress2
+            )
+        )
+        storage.save(
+            StoredCredential(
+                credentialId = credentialId,
+                publicKey = storedPublicKey,
+                contractId = validContractAddress2,
+                transports = listOf("internal")
+            )
+        )
+
+        val ex = assertFailsWith<WalletException.CodeNotAccepted> {
+            kit.transactionOperations.contractCall(
+                target = validContractAddress,
+                targetFn = "increment",
+                resolveContextRuleIds = { _, _ -> listOf(0u) }
+            )
+        }
+        assertEquals(SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED, ex.code)
+        assertEquals(validContractAddress2, ex.contractId)
+        assertEquals(v08WasmHash, ex.actualWasmHash)
+        assertEquals(listOf(defaultTestWasmHash), ex.acceptedWasmHashes)
+        assertEquals(0, provider.authenticateCallCount)
     }
 
     /** One submitting method of the forwarding test: its name, the rule its lookup reads, and the call. */
@@ -1546,7 +1607,8 @@ class TransactionOperationsValidationTest {
             responses = responses,
             trailingResponse = getTransactionResponseJson("SUCCESS", ledger = 1001L),
             webauthnProvider = provider,
-            withStoredCredential = true
+            withStoredCredential = true,
+            acceptedWasmHashes = listOf(defaultTestWasmHash, v08WasmHash)
         )
 
         val result = case.call(kit) { _, _ -> listOf(42u) }
@@ -1755,7 +1817,8 @@ class TransactionOperationsValidationTest {
             ),
             trailingResponse = getTransactionResponseJson("SUCCESS", ledger = 1001L),
             webauthnProvider = provider,
-            withStoredCredential = true
+            withStoredCredential = true,
+            acceptedWasmHashes = listOf(defaultTestWasmHash, v08WasmHash)
         )
 
         val result = kit.transactionOperations.contractCall(
@@ -2372,7 +2435,8 @@ class TransactionOperationsValidationTest {
             ),
             trailingResponse = getTransactionResponseJson("SUCCESS", ledger = 1001L),
             webauthnProvider = provider,
-            withStoredCredential = true
+            withStoredCredential = true,
+            acceptedWasmHashes = listOf(defaultTestWasmHash, v08WasmHash)
         )
 
         val result = kit.transactionOperations.contractCall(target = validContractAddress, targetFn = "increment")
@@ -2426,7 +2490,8 @@ class TransactionOperationsValidationTest {
             ),
             trailingResponse = getTransactionResponseJson("SUCCESS", ledger = 1001L),
             webauthnProvider = provider,
-            withStoredCredential = true
+            withStoredCredential = true,
+            acceptedWasmHashes = listOf(defaultTestWasmHash, v08WasmHash)
         )
 
         val result = kit.transactionOperations.contractCall(target = validContractAddress, targetFn = "increment")
@@ -2476,7 +2541,8 @@ class TransactionOperationsValidationTest {
             ),
             trailingResponse = getTransactionResponseJson("SUCCESS", ledger = 1001L),
             webauthnProvider = provider,
-            withStoredCredential = true
+            withStoredCredential = true,
+            acceptedWasmHashes = listOf(defaultTestWasmHash, v08WasmHash)
         )
 
         val result = kit.transactionOperations.contractCall(target = validContractAddress, targetFn = "increment")

@@ -11,7 +11,9 @@ import com.soneso.stellar.sdk.smartaccount.core.*
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
 
 /**
  * Unit tests for [SmartAccountException.wrapError].
@@ -110,6 +112,19 @@ class WrapErrorTest {
         val result = SmartAccountException.wrapError(RuntimeException("headless"), SmartAccountErrorCode.WALLET_HEADLESS_CONNECTION)
         assertIs<WalletException.HeadlessConnection>(result)
         assertEquals(SmartAccountErrorCode.WALLET_HEADLESS_CONNECTION, result.code)
+    }
+
+    @Test
+    fun testWrapError_walletCodeNotAccepted() {
+        val cause = RuntimeException("unaccepted code")
+        val result = SmartAccountException.wrapError(cause, SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED)
+        assertIs<WalletException.CodeNotAccepted>(result)
+        assertEquals(SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED, result.code)
+        assertEquals("unaccepted code", result.message)
+        assertNull(result.contractId)
+        assertNull(result.actualWasmHash)
+        assertTrue(result.acceptedWasmHashes.isEmpty())
+        assertSame(cause, result.cause)
     }
 
     // MARK: - Credential exceptions (3xxx)

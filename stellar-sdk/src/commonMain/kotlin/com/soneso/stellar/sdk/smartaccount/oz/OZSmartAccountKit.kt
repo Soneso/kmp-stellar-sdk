@@ -316,6 +316,44 @@ class OZSmartAccountKit private constructor(
         }
     }
 
+    /**
+     * Removes the stored session when it names this contract.
+     */
+    internal suspend fun removeSessionIfFor(contractId: String) {
+        // The comparison keeps the session of another wallet. A connect that saves its session
+        // between the read and the clear still loses it; smart-account-kit clears without a
+        // comparison.
+        val stored = storage.getSession()
+        if (stored?.contractId == contractId) {
+            storage.clearSession()
+        }
+    }
+
+    /**
+     * Removes the stored session when it names this contract, and disconnects the kit when it is
+     * connected to this contract. Any other connection and any other session stay untouched. A
+     * failure to remove the stored session is dropped, so the error that led here reaches the
+     * caller.
+     */
+    internal suspend fun dropRefusedWallet(contractId: String) {
+        val disconnected = stateLock.withLock {
+            if (_contractId == contractId) {
+                _credentialId = null
+                _contractId = null
+                true
+            } else {
+                false
+            }
+        }
+        try {
+            removeSessionIfFor(contractId)
+        } catch (_: Exception) {
+        }
+        if (disconnected) {
+            events.emit(SmartAccountEvent.WalletDisconnected(contractId = contractId))
+        }
+    }
+
     // MARK: - Resource Management
 
     /**
@@ -398,8 +436,9 @@ class OZSmartAccountKit private constructor(
      * @return The digest scheme of the wallet (null without a smart account entry), the latest
      *   ledger the read reported, and the ledger at which the signatures expire
      * @throws ValidationException if an added signer is refused
-     * @throws TransactionException.SigningFailed if an added signer is malformed or the
-     *   instance entry cannot be read as a contract instance
+     * @throws TransactionException.SigningFailed if an added signer is malformed, the RPC returns
+     *   no instance entry, or the entry cannot be read as a contract instance
+     * @throws WalletException.CodeNotAccepted if the smart account runs code that is not accepted
      */
     internal suspend fun prepareSigningOperation(
         contractId: String,
@@ -428,16 +467,39 @@ class OZSmartAccountKit private constructor(
     }
 
     /**
-     * Reads the WASM hash the smart account [contractId] runs and maps it to its digest scheme
-     * with [OZSmartAccountConfig.authDigestSchemeFor].
+     * Returns the digest scheme of the code the smart account runs. Throws the code identity error
+     * when the executable is not a WASM hash or its hash is not accepted. Makes no request.
+     */
+    internal fun requireAcceptedCode(
+        contractId: String,
+        executable: ContractExecutableXdr?
+    ): AuthDigestScheme {
+        val wasmHash = when (executable) {
+            is ContractExecutableXdr.WasmHash -> Util.bytesToHex(executable.value.value)
+            is ContractExecutableXdr.ExternalRef, ContractExecutableXdr.Void, null -> null
+        }
+        if (wasmHash != null) {
+            config.acceptedCodeSchemes[wasmHash]?.let { return it }
+        }
+        throw WalletException.codeNotAccepted(
+            contractId = contractId,
+            actualWasmHash = wasmHash,
+            acceptedWasmHashes = config.resolvedAcceptedWasmHashes
+        )
+    }
+
+    /**
+     * Reads the WASM hash the smart account [contractId] runs and checks it with
+     * [requireAcceptedCode].
      *
-     * One `getLedgerEntries` request for the persistent contract instance entry. A WASM
-     * executable maps through the configured and built-in tables; an external reference or a
-     * missing entry signs with [AuthDigestScheme.LEGACY_CONCAT]. RPC errors propagate.
+     * One `getLedgerEntries` request for the persistent contract instance entry. RPC errors
+     * propagate.
      *
      * @param contractId The smart account (C-address)
      * @return The scheme and the latest ledger of the response
-     * @throws TransactionException.SigningFailed if the returned entry is not a contract instance
+     * @throws TransactionException.SigningFailed if the RPC returns no instance entry, or the
+     *   entry cannot be read as a contract instance
+     * @throws WalletException.CodeNotAccepted if the smart account runs code that is not accepted
      */
     internal suspend fun resolveAuthDigestScheme(contractId: String): AuthDigestSchemeRead {
         val instanceKey = LedgerKeyXdr.ContractData(
@@ -449,7 +511,9 @@ class OZSmartAccountKit private constructor(
         )
         val response = sorobanServer.getLedgerEntries(listOf(instanceKey))
         val entry = response.entries?.firstOrNull()
-            ?: return AuthDigestSchemeRead(AuthDigestScheme.LEGACY_CONCAT, response.latestLedger)
+            ?: throw TransactionException.signingFailed(
+                "Smart account $contractId has no contract instance entry, so its code cannot be checked before signing"
+            )
 
         val data = try {
             entry.parseXdr()
@@ -465,10 +529,7 @@ class OZSmartAccountKit private constructor(
         } ?: throw TransactionException.signingFailed(
             "The instance entry of $contractId is not a contract instance (${data.discriminant})"
         )
-        val scheme = when (val executable = instance.executable) {
-            is ContractExecutableXdr.WasmHash -> config.authDigestSchemeFor(Util.bytesToHex(executable.value.value))
-            is ContractExecutableXdr.ExternalRef, ContractExecutableXdr.Void -> AuthDigestScheme.LEGACY_CONCAT
-        }
+        val scheme = requireAcceptedCode(contractId, instance.executable)
         return AuthDigestSchemeRead(scheme, response.latestLedger)
     }
 

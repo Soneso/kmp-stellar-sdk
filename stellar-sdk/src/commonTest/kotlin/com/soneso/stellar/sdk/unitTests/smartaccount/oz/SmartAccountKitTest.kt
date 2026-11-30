@@ -70,7 +70,7 @@ class SmartAccountKitTest {
         return OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63), // 64 hex chars
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a", // 64 hex chars
             webauthnVerifierAddress = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
             deployerKeypair = deployer,
             relayerUrl = relayerUrl,
@@ -100,7 +100,7 @@ class SmartAccountKitTest {
             OZSmartAccountConfig(
                 rpcUrl = "",
                 networkPassphrase = Network.TESTNET.networkPassphrase,
-                accountWasmHash = "a" + "0".repeat(63),
+                accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
                 webauthnVerifierAddress = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
             )
         }
@@ -112,7 +112,7 @@ class SmartAccountKitTest {
             OZSmartAccountConfig(
                 rpcUrl = "https://soroban-testnet.stellar.org",
                 networkPassphrase = "",
-                accountWasmHash = "a" + "0".repeat(63),
+                accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
                 webauthnVerifierAddress = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
             )
         }
@@ -136,7 +136,7 @@ class SmartAccountKitTest {
             OZSmartAccountConfig(
                 rpcUrl = "https://soroban-testnet.stellar.org",
                 networkPassphrase = Network.TESTNET.networkPassphrase,
-                accountWasmHash = "a" + "0".repeat(63),
+                accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
                 webauthnVerifierAddress = "G" + "A".repeat(55)
             )
         }
@@ -148,7 +148,7 @@ class SmartAccountKitTest {
             OZSmartAccountConfig(
                 rpcUrl = "https://soroban-testnet.stellar.org",
                 networkPassphrase = Network.TESTNET.networkPassphrase,
-                accountWasmHash = "a" + "0".repeat(63),
+                accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
                 webauthnVerifierAddress = "CABC"
             )
         }
@@ -1575,7 +1575,7 @@ class SmartAccountKitTest {
         val config = OZSmartAccountConfig.builder(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
         )
             .sessionExpiryMs(86400000L)
@@ -1639,7 +1639,7 @@ class SmartAccountKitTest {
         val config = OZSmartAccountConfig.builder(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
         )
             .storage(customStorage)
@@ -1656,7 +1656,7 @@ class SmartAccountKitTest {
         val defaultConfig = OZSmartAccountConfig.builder(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
         ).build()
 

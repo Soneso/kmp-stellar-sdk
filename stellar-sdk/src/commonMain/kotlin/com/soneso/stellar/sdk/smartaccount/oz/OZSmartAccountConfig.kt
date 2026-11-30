@@ -64,6 +64,7 @@ import com.soneso.stellar.sdk.xdr.SCValXdr
  * | useUpgradedAuthForWalletSigners | No | true |
  * | useUpgradedAuth | No | true |
  * | authDigestSchemes | No | empty |
+ * | acceptedWasmHashes | No | accountWasmHash alone |
  *
  * @throws ConfigurationException if required parameters are blank or invalid
  *   (e.g., accountWasmHash or an authDigestSchemes key is not a 64-character hex string, two
@@ -247,22 +248,37 @@ data class OZSmartAccountConfig(
      *
      * Before it asks the first signer of an operation, the kit reads the WASM hash the wallet
      * runs with one `getLedgerEntries` request, whose latest ledger also sets the signature
-     * expiration, and signs the digest this map gives for it. The built-in table maps the
-     * stellar-accounts 0.8.0 build `c514d35e...` to [AuthDigestScheme.PREIMAGE_V1]. An entry here
-     * takes precedence over it, so it can also map that build to [AuthDigestScheme.LEGACY_CONCAT].
-     * Every other hash signs with [AuthDigestScheme.LEGACY_CONCAT], as do a wallet whose
-     * executable is not a WASM hash, an external reference included, and a wallet whose instance
-     * entry the RPC does not return.
+     * expiration, and signs the digest this map gives for it. The built-in table maps the builds
+     * `1b5f4534...` (stellar-contracts 1e513890) and `203e2970...` (stellar-accounts 0.7.3) to
+     * the legacy digest and the stellar-accounts 0.8.0 build `c514d35e...` to the preimage digest.
+     * An entry here takes precedence over it. A hash in [acceptedWasmHashes] without an entry in
+     * either table is a configuration error.
      *
-     * Map each own build that implements [AuthDigestScheme.PREIMAGE_V1] to it. Without the entry,
-     * or with an entry that names the wrong scheme, the contract rejects the authorization after
-     * the signers have signed, the passkey prompt included, and nothing executes. A wallet whose
-     * executable is an external reference cannot be mapped, because this map keys on WASM hashes.
+     * Map each own build to the digest it implements and list its hash in [acceptedWasmHashes].
+     * With an entry that names the wrong scheme, the contract rejects the authorization after
+     * the signers have signed, the passkey prompt included, and nothing executes.
      */
-    val authDigestSchemes: Map<String, AuthDigestScheme> = emptyMap()
+    val authDigestSchemes: Map<String, AuthDigestScheme> = emptyMap(),
+
+    /**
+     * The account builds this kit connects to, as WASM hashes (64-character hex, any case). The
+     * default is [accountWasmHash] alone. Every connect, a session restore included, and every
+     * signing operation with an authorization entry of the smart account read the WASM hash the
+     * smart account runs and refuse an account whose hash is not listed. The list must contain
+     * [accountWasmHash], and every listed hash needs a digest scheme, from the built-in table or
+     * from [authDigestSchemes]. List the hash of each build the wallets of the app run, an
+     * upgraded build included.
+     */
+    val acceptedWasmHashes: List<String>? = null
 ) {
-    /** [authDigestSchemes] with lowercase keys, merged over [OZConstants.KNOWN_AUTH_DIGEST_SCHEMES]. */
-    private val authDigestSchemeTable: Map<String, AuthDigestScheme>
+    /**
+     * The accepted WASM hashes as the kit applies them: lowercase, duplicates collapsed,
+     * [accountWasmHash] alone when [acceptedWasmHashes] is null.
+     */
+    val resolvedAcceptedWasmHashes: List<String>
+
+    /** The digest scheme of each accepted WASM hash, keyed by the lowercase hash. */
+    internal val acceptedCodeSchemes: Map<String, AuthDigestScheme>
 
     init {
         // Validate required parameters
@@ -279,15 +295,14 @@ data class OZSmartAccountConfig(
             "webauthnVerifierAddress must be a valid contract address (C...), got: $webauthnVerifierAddress"
         )
 
-        authDigestSchemeTable = mergeAuthDigestSchemes(authDigestSchemes)
+        val authDigestSchemeTable = mergeAuthDigestSchemes(authDigestSchemes)
+        acceptedCodeSchemes = resolveAcceptedCodeSchemes(
+            acceptedWasmHashes = acceptedWasmHashes,
+            accountWasmHash = accountWasmHash,
+            schemeTable = authDigestSchemeTable
+        )
+        resolvedAcceptedWasmHashes = acceptedCodeSchemes.keys.toList()
     }
-
-    /**
-     * Returns the digest scheme of the account build with the WASM hash [wasmHashHex]:
-     * the [authDigestSchemes] entry, else the built-in entry, else [AuthDigestScheme.LEGACY_CONCAT].
-     */
-    internal fun authDigestSchemeFor(wasmHashHex: String): AuthDigestScheme =
-        authDigestSchemeTable[wasmHashHex.lowercase()] ?: AuthDigestScheme.LEGACY_CONCAT
 
     companion object {
         private val WASM_HASH_PATTERN = Regex("[0-9a-fA-F]{64}")
@@ -309,6 +324,44 @@ data class OZSmartAccountConfig(
                 table[normalizedHash] = scheme
             }
             return table
+        }
+
+        private fun resolveAcceptedCodeSchemes(
+            acceptedWasmHashes: List<String>?,
+            accountWasmHash: String,
+            schemeTable: Map<String, AuthDigestScheme>
+        ): Map<String, AuthDigestScheme> {
+            val normalizedAccountHash = accountWasmHash.lowercase()
+            val resolvedHashes = if (acceptedWasmHashes == null) {
+                listOf(normalizedAccountHash)
+            } else {
+                if (acceptedWasmHashes.isEmpty()) throw ConfigurationException.invalidConfig(
+                    "acceptedWasmHashes must not be empty; omit it to accept only accountWasmHash"
+                )
+                val seen = LinkedHashSet<String>()
+                for (entry in acceptedWasmHashes) {
+                    if (!entry.matches(WASM_HASH_PATTERN)) throw ConfigurationException.invalidConfig(
+                        "acceptedWasmHashes entry must be a 64-character hex string (SHA-256 of WASM), got: $entry"
+                    )
+                    seen.add(entry.lowercase())
+                }
+                // createWallet deploys accountWasmHash, so a list without it would refuse the
+                // wallets this kit creates.
+                if (normalizedAccountHash !in seen) throw ConfigurationException.invalidConfig(
+                    "acceptedWasmHashes must contain accountWasmHash ($normalizedAccountHash)"
+                )
+                seen.toList()
+            }
+
+            // A hash without a scheme would fail at the first signature, after the passkey prompt;
+            // the config fails at construction.
+            val schemes = LinkedHashMap<String, AuthDigestScheme>(resolvedHashes.size)
+            for (hash in resolvedHashes) {
+                schemes[hash] = schemeTable[hash] ?: throw ConfigurationException.invalidConfig(
+                    "acceptedWasmHashes entry $hash has no digest scheme; add it to authDigestSchemes"
+                )
+            }
+            return schemes
         }
 
         /**
@@ -433,6 +486,7 @@ data class OZSmartAccountConfig(
         private var useUpgradedAuthForWalletSigners: Boolean = true
         private var useUpgradedAuth: Boolean = true
         private var authDigestSchemes: Map<String, AuthDigestScheme> = emptyMap()
+        private var acceptedWasmHashes: List<String>? = null
 
         /**
          * Sets the deployer keypair.
@@ -600,6 +654,17 @@ data class OZSmartAccountConfig(
         }
 
         /**
+         * Sets the account builds the kit connects to.
+         *
+         * @param value The accepted WASM hashes; see [OZSmartAccountConfig.acceptedWasmHashes]
+         * @return This builder for chaining
+         */
+        fun acceptedWasmHashes(value: List<String>): Builder {
+            acceptedWasmHashes = value
+            return this
+        }
+
+        /**
          * Builds the OZSmartAccountConfig.
          *
          * @return A new OZSmartAccountConfig instance
@@ -625,7 +690,8 @@ data class OZSmartAccountConfig(
                 defaultPolicies = defaultPolicies,
                 useUpgradedAuthForWalletSigners = useUpgradedAuthForWalletSigners,
                 useUpgradedAuth = useUpgradedAuth,
-                authDigestSchemes = authDigestSchemes
+                authDigestSchemes = authDigestSchemes,
+                acceptedWasmHashes = acceptedWasmHashes
             )
         }
     }

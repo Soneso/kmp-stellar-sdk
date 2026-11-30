@@ -10,6 +10,7 @@ package com.soneso.stellar.sdk.integrationTests
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.rpc.exception.SimulationFailureDetails
+import com.soneso.stellar.sdk.smartaccount.core.AuthDigestScheme
 import com.soneso.stellar.sdk.smartaccount.core.ContractErrorCodes
 import com.soneso.stellar.sdk.smartaccount.core.TransactionException
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
@@ -76,7 +77,8 @@ class OZConstructorPoliciesIntegrationTest {
                 accountWasmHash = accountWasmHash,
                 webauthnVerifierAddress = webauthnVerifier,
                 webauthnProvider = provider,
-                deployerKeypair = deployer
+                deployerKeypair = deployer,
+                authDigestSchemes = mapOf(accountWasmHash to AuthDigestScheme.LEGACY_CONCAT)
             )
         )
     }

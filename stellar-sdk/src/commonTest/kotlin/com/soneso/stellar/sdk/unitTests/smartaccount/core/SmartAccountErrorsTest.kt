@@ -187,8 +187,13 @@ class SmartAccountErrorsTest {
     }
 
     @Test
-    fun testErrorCode_totalEnumEntries_is29() {
-        assertEquals(29, SmartAccountErrorCode.entries.size)
+    fun testErrorCode_walletCodeNotAccepted_is2005() {
+        assertEquals(2005, SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED.code)
+    }
+
+    @Test
+    fun testErrorCode_totalEnumEntries_is30() {
+        assertEquals(30, SmartAccountErrorCode.entries.size)
     }
 
     @Test
@@ -613,6 +618,47 @@ class SmartAccountErrorsTest {
     fun testWalletException_notFound_exactMessageFormat() {
         val ex = WalletException.notFound("wallet-42")
         assertEquals("Wallet not found: wallet-42", ex.message)
+    }
+
+    @Test
+    fun testWalletException_codeNotAccepted_withHash_setsCodeMessagePropertiesAndCause() {
+        val contractId = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+        val actualHash = "f".repeat(64)
+        val accepted = listOf("1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a")
+        val cause = RuntimeException("mismatch")
+
+        val ex = WalletException.codeNotAccepted(contractId, actualHash, accepted, cause)
+
+        assertEquals(SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED, ex.code)
+        assertEquals(2005, ex.code.code)
+        assertEquals(
+            "Smart account $contractId runs code $actualHash that is not in acceptedWasmHashes. If the account was upgraded on purpose, add this hash to acceptedWasmHashes.",
+            ex.message
+        )
+        assertEquals(contractId, ex.contractId)
+        assertEquals(actualHash, ex.actualWasmHash)
+        assertEquals(accepted, ex.acceptedWasmHashes)
+        assertSame(cause, ex.cause)
+    }
+
+    @Test
+    fun testWalletException_codeNotAccepted_withoutWasmCode_setsCodeMessagePropertiesAndCause() {
+        val contractId = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+        val accepted = listOf("1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a")
+        val cause = RuntimeException("no wasm")
+
+        val ex = WalletException.codeNotAccepted(contractId, null, accepted, cause)
+
+        assertEquals(SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED, ex.code)
+        assertEquals(2005, ex.code.code)
+        assertEquals(
+            "Smart account $contractId runs no WASM code, so it cannot match acceptedWasmHashes.",
+            ex.message
+        )
+        assertEquals(contractId, ex.contractId)
+        assertNull(ex.actualWasmHash)
+        assertEquals(accepted, ex.acceptedWasmHashes)
+        assertSame(cause, ex.cause)
     }
 
     @Test

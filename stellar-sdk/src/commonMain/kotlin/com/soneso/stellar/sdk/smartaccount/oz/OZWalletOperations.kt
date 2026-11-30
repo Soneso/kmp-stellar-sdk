@@ -20,6 +20,7 @@ import com.soneso.stellar.sdk.TransactionBuilder
 import com.soneso.stellar.sdk.secureRandomBytes
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.rpc.assembleTransaction
+import com.soneso.stellar.sdk.rpc.responses.GetLedgerEntriesResponse
 import com.soneso.stellar.sdk.rpc.responses.GetTransactionStatus
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.xdr.HashXdr
@@ -27,6 +28,7 @@ import com.soneso.stellar.sdk.xdr.ContractExecutableXdr
 import com.soneso.stellar.sdk.xdr.ContractIDPreimageFromAddressXdr
 import com.soneso.stellar.sdk.xdr.ContractIDPreimageXdr
 import com.soneso.stellar.sdk.xdr.CreateContractArgsV2Xdr
+import com.soneso.stellar.sdk.xdr.LedgerEntryDataXdr
 import com.soneso.stellar.sdk.xdr.SCValXdr
 import com.soneso.stellar.sdk.xdr.HostFunctionXdr
 import com.soneso.stellar.sdk.xdr.Uint256Xdr
@@ -300,6 +302,9 @@ class OZWalletOperations internal constructor(
      * @throws TransactionException if deployment or funding fails
      * @throws CredentialException if credential storage fails
      * @throws StorageException if storage write fails
+     * @throws WalletException.CodeNotAccepted if the deployed account runs code that is not in
+     *   [OZSmartAccountConfig.acceptedWasmHashes]; checked when funding waits for the deployed
+     *   instance.
      *
      * Example:
      * ```kotlin
@@ -491,7 +496,10 @@ class OZWalletOperations internal constructor(
                 // contract and fails if the instance is not yet applied to the RPC state,
                 // so poll the RPC until the instance is visible rather than assuming a
                 // fixed propagation delay.
-                waitForContractVisibleToRpc(contractId)
+                val instanceEntry = waitForContractVisibleToRpc(contractId)
+                // The connected state was set before the deployment; a refused wallet must
+                // not stay connected.
+                requireAcceptedWalletCode(contractId, instanceEntry)
                 kit.transactionOperations.fundWallet(
                     nativeTokenContract = tokenContract,
                     forceMethod = forceMethod
@@ -618,10 +626,10 @@ class OZWalletOperations internal constructor(
      * 2. If fresh = true: skip session, trigger WebAuthn authentication.
      * 3. Otherwise, check storage for a valid (non-expired) session. If a
      *    valid session is found, verify the contract on-chain and reconnect.
-     *    If verification returns NotFound (contract is not on-chain), clear
-     *    the stale session and continue. Other exceptions during session
-     *    verification propagate (the saved session is preserved so the user
-     *    can retry once their network is healthy).
+     *    If verification returns NotFound (contract is not on-chain) or CodeNotAccepted
+     *    (its code is not in [OZSmartAccountConfig.acceptedWasmHashes]), clear the stale
+     *    session and continue. Other exceptions during session verification propagate (the
+     *    saved session is preserved so the user can retry once their network is healthy).
      * 4. If no valid session and prompt = false: return null.
      * 5. If no valid session and prompt = true: trigger WebAuthn authentication.
      * 6. Resolve the contract via the cascade: storage → derivation → indexer.
@@ -701,6 +709,9 @@ class OZWalletOperations internal constructor(
      *   inconclusive."
      * @throws com.soneso.stellar.sdk.smartaccount.core.IndexerException
      *   if the indexer call fails for transport / server reasons.
+     * @throws WalletException.CodeNotAccepted if the smart account runs
+     *   code that is not in [OZSmartAccountConfig.acceptedWasmHashes], or
+     *   no WASM code.
      *
      * @see ConnectWalletOptions for detailed option descriptions and the decision matrix.
      */
@@ -740,7 +751,10 @@ class OZWalletOperations internal constructor(
                             "Unreachable: connectWithCredentials with explicit contractId never returns Ambiguous"
                         )
                     }
-                } catch (_: WalletException.NotFound) {
+                } catch (e: WalletException) {
+                    if (e !is WalletException.NotFound && e !is WalletException.CodeNotAccepted) {
+                        throw e
+                    }
                     // The stored contract is not on-chain (it was never
                     // deployed, or the saved contractId is malformed). Clear
                     // the stale session and fall through. Archived contracts
@@ -748,11 +762,15 @@ class OZWalletOperations internal constructor(
                     // getLedgerEntries returns archived entries as real
                     // entries, so verifyContractExists passes for them.
                     //
+                    // A wallet whose code is not accepted is treated like a
+                    // missing one. The session is cleared and the caller sees
+                    // the error on the next explicit connect.
+                    //
                     // Other exceptions (network/RPC errors) propagate to the
                     // caller; the saved session is preserved so the user can
                     // retry once their network is healthy.
                     try {
-                        kit.getStorage().clearSession()
+                        kit.removeSessionIfFor(session.contractId)
                     } catch (_: Exception) {
                         // Non-critical
                     }
@@ -917,7 +935,10 @@ class OZWalletOperations internal constructor(
         // but the deploy never landed on-chain" case (otherwise the user
         // would silently connect to a non-existent contract and the next
         // operation would fail confusingly). Mirrors connectWithCredentials.
-        verifyContractExists(finalContractId)
+        // The address alone does not identify the code. An upgrade or a
+        // deployment by another party can put other code at it.
+        val instanceEntry = verifyContractExists(finalContractId)
+        requireAcceptedWalletCode(finalContractId, instanceEntry)
 
         // Delete transitional credential from storage after on-chain
         // verification. No-ops cleanly when storage didn't have an entry
@@ -1159,6 +1180,9 @@ class OZWalletOperations internal constructor(
      *   inconclusive."
      * @throws com.soneso.stellar.sdk.smartaccount.core.IndexerException
      *   if the indexer call fails for transport / server reasons.
+     * @throws WalletException.CodeNotAccepted if the smart account runs
+     *   code that is not in [OZSmartAccountConfig.acceptedWasmHashes], or
+     *   no WASM code.
      */
     private suspend fun connectWithCredentials(
         credentialId: String?,
@@ -1287,7 +1311,8 @@ class OZWalletOperations internal constructor(
         // repeat (already verified during the cascade) but kept for symmetry
         // and to catch the explicit-contractId case where the caller passes a
         // contract address that does not exist on-chain.
-        verifyContractExists(finalContractId)
+        val instanceEntry = verifyContractExists(finalContractId)
+        requireAcceptedWalletCode(finalContractId, instanceEntry)
 
         // Delete transitional credential from storage after on-chain verification
         try {
@@ -1334,13 +1359,15 @@ class OZWalletOperations internal constructor(
      * Behaviour:
      * 1. Validates [contractId] is a contract address (C...), before any network call.
      * 2. Verifies the contract exists on-chain (reuses the shared existence check).
-     * 3. Best-effort clears any previously saved session so a later silent [connectWallet]
+     * 3. Reads the WASM hash the instance runs and refuses an account whose hash is not in
+     *    [OZSmartAccountConfig.acceptedWasmHashes].
+     * 4. Best-effort clears any previously saved session so a later silent [connectWallet]
      *    restore cannot resurrect a stale passkey session that contradicts this headless
      *    in-memory state. A persistent-storage write failure here is swallowed so it cannot
      *    leave the kit unconnected; a later [connectWallet] could then still restore a stale
      *    session.
-     * 4. Sets the connected state with a null credential.
-     * 5. Emits [SmartAccountEvent.HeadlessConnected] (never [SmartAccountEvent.WalletConnected],
+     * 5. Sets the connected state with a null credential.
+     * 6. Emits [SmartAccountEvent.HeadlessConnected] (never [SmartAccountEvent.WalletConnected],
      *    which carries a credential a headless connection does not have).
      *
      * This path writes no session and performs no WebAuthn or credential-storage work.
@@ -1362,6 +1389,8 @@ class OZWalletOperations internal constructor(
      * @return The connected contract address (the validated [contractId]).
      * @throws ValidationException.InvalidAddress if [contractId] is not a valid C-address.
      * @throws WalletException.NotFound if no contract instance exists at [contractId].
+     * @throws WalletException.CodeNotAccepted if the smart account runs code that is not in
+     *   [OZSmartAccountConfig.acceptedWasmHashes], or no WASM code.
      */
     suspend fun connectToContract(contractId: String): String {
         // Validate the address is a contract address (C...), before any network call.
@@ -1369,7 +1398,8 @@ class OZWalletOperations internal constructor(
 
         // Verify the contract exists on-chain. Reuses the shared existence check: a missing
         // instance entry becomes WalletException.NotFound; RPC/transport errors propagate as-is.
-        verifyContractExists(contractId)
+        val instanceEntry = verifyContractExists(contractId)
+        requireAcceptedWalletCode(contractId, instanceEntry)
 
         // Clear any previously saved session so a later silent connectWallet() restore cannot
         // resurrect a stale passkey session over this headless in-memory state. Best-effort: a
@@ -1402,11 +1432,11 @@ class OZWalletOperations internal constructor(
      * Verifies a smart account contract exists on-chain by checking its instance ledger entry.
      *
      * Distinguishes three outcomes so callers can react correctly:
-     * - **Entry returned (live or archived)**: returns normally. The Soroban
-     *   RPC's `getLedgerEntries` returns archived entries as real entries
-     *   (with a TTL marker indicating archived state); a state-archived
-     *   contract therefore passes this check. The next operation against the
-     *   contract auto-restores the entry on Protocol 23+.
+     * - **Entry returned (live or archived)**: The Soroban RPC's `getLedgerEntries`
+     *   returns archived entries as real entries (with a TTL marker indicating
+     *   archived state); a state-archived contract therefore passes this check.
+     *   The next operation against the contract auto-restores the entry on
+     *   Protocol 23+.
      * - **Malformed address** (`IllegalArgumentException` from `Address(contractId)`)
      *   or **no entry on-chain** (`getContractData` returns `null` because
      *   the RPC reports the key as `NotFound`): throws [WalletException.NotFound].
@@ -1417,9 +1447,10 @@ class OZWalletOperations internal constructor(
      *   knows the lookup was inconclusive rather than authoritatively "not found."
      *
      * @param contractId The contract address to verify
+     * @return The instance entry
      * @throws WalletException.NotFound if the contract does not exist on-chain
      */
-    private suspend fun verifyContractExists(contractId: String) {
+    private suspend fun verifyContractExists(contractId: String): GetLedgerEntriesResponse.LedgerEntryResult {
         val instanceEntry = try {
             getContractInstanceEntry(contractId)
         } catch (e: IllegalArgumentException) {
@@ -1433,6 +1464,32 @@ class OZWalletOperations internal constructor(
             throw WalletException.notFound(
                 "Contract not found at address: $contractId"
             )
+        }
+
+        return instanceEntry
+    }
+
+    /**
+     * Returns the executable of the instance entry, or null when the entry holds no contract
+     * instance. A decode failure propagates: it says nothing about the code.
+     */
+    private fun extractExecutable(entry: GetLedgerEntriesResponse.LedgerEntryResult): ContractExecutableXdr? {
+        val data = entry.parseXdr()
+        return when (data) {
+            is LedgerEntryDataXdr.ContractData -> (data.value.`val` as? SCValXdr.Instance)?.value?.executable
+            else -> null
+        }
+    }
+
+    private suspend fun requireAcceptedWalletCode(
+        contractId: String,
+        instanceEntry: GetLedgerEntriesResponse.LedgerEntryResult
+    ) {
+        try {
+            kit.requireAcceptedCode(contractId, extractExecutable(instanceEntry))
+        } catch (e: WalletException.CodeNotAccepted) {
+            kit.dropRefusedWallet(contractId)
+            throw e
         }
     }
 
@@ -1470,17 +1527,22 @@ class OZWalletOperations internal constructor(
      * ledger key, so it observes the same structural signal the funding simulation depends on.
      *
      * @param contractId The deployed smart-account contract address (C-address) to wait for
+     * @return The instance entry that ended the wait
      * @throws TransactionException.Timeout if the contract is not visible within the budget
      */
-    private suspend fun waitForContractVisibleToRpc(contractId: String) {
+    private suspend fun waitForContractVisibleToRpc(contractId: String): GetLedgerEntriesResponse.LedgerEntryResult {
+        var observed: GetLedgerEntriesResponse.LedgerEntryResult? = null
         pollUntilVisibleToRpc(
             timeoutMessage = deployedContractNotVisibleMessage(contractId)
         ) {
             // A null contract-instance entry is the not-yet-visible signal; map it to "not
             // visible" so the poll keeps waiting. This observes the same structural signal the
             // funding simulation depends on.
-            getContractInstanceEntry(contractId) != null
+            val entry = getContractInstanceEntry(contractId)
+            observed = entry
+            entry != null
         }
+        return checkNotNull(observed)
     }
 
     /**
@@ -1533,6 +1595,9 @@ class OZWalletOperations internal constructor(
      * @throws CredentialException if the credential is not found or missing required fields
      * @throws ValidationException if autoFund is true but nativeTokenContract is null
      * @throws TransactionException if building, simulating, or submitting the deploy transaction fails
+     * @throws WalletException.CodeNotAccepted if the deployed account runs code that is not in
+     *   [OZSmartAccountConfig.acceptedWasmHashes]; checked when funding waits for the deployed
+     *   instance.
      *
      * Example (retry a failed deployment with auto-submit):
      * ```kotlin
@@ -1659,7 +1724,10 @@ class OZWalletOperations internal constructor(
             // before funding. fundWallet simulates against the contract and fails if the
             // instance is not yet applied to the RPC state, so poll the RPC until the
             // instance is visible rather than assuming a fixed propagation delay.
-            waitForContractVisibleToRpc(contractId)
+            val instanceEntry = waitForContractVisibleToRpc(contractId)
+            // The connected state was set before the deployment; a refused wallet must not
+            // stay connected.
+            requireAcceptedWalletCode(contractId, instanceEntry)
             kit.transactionOperations.fundWallet(
                 nativeTokenContract = nativeTokenContract!!,
                 forceMethod = forceMethod

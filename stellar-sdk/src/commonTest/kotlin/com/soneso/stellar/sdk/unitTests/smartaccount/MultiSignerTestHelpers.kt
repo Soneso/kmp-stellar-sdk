@@ -10,6 +10,7 @@ package com.soneso.stellar.sdk.unitTests.smartaccount
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Network
+import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountConstants
@@ -235,6 +236,10 @@ internal fun buildMinimalSorobanData(): SorobanTransactionDataXdr = SorobanTrans
     resourceFee = Int64Xdr(0L)
 )
 
+internal val DEFAULT_TEST_ACCOUNT_EXECUTABLE: ContractExecutableXdr = ContractExecutableXdr.WasmHash(
+    HashXdr(Util.hexToBytes("1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"))
+)
+
 /**
  * Builds a `getLedgerEntries` result whose single entry carries a
  * [LedgerEntryDataXdr.ContractData] for the contract-instance key of [contractId]. This makes
@@ -243,7 +248,7 @@ internal fun buildMinimalSorobanData(): SorobanTransactionDataXdr = SorobanTrans
  */
 internal fun contractInstanceEntriesResponseJson(
     contractId: String,
-    executable: ContractExecutableXdr = ContractExecutableXdr.WasmHash(HashXdr(ByteArray(32) { 0 })),
+    executable: ContractExecutableXdr = DEFAULT_TEST_ACCOUNT_EXECUTABLE,
     latestLedger: Long = 100
 ): String {
     val instance = SCContractInstanceXdr(
@@ -271,11 +276,11 @@ internal fun rpcRequestMethod(requestBody: String): String =
  * `getLedgerEntries` request (the wallet's code read) gets the persistent instance entry of the
  * contract its key names, running [executable]; a `getLatestLedger` request (an operation
  * without a smart account entry) gets the latest ledger. Both report [latestLedger]. The
- * all-zero default WASM hash is mapped by no table, so the wallet signs the legacy digest.
+ * default executable is the build of the test configs, which signs the legacy digest.
  */
 internal fun signingLedgerReadResponseJson(
     requestBody: String,
-    executable: ContractExecutableXdr = ContractExecutableXdr.WasmHash(HashXdr(ByteArray(32) { 0 })),
+    executable: ContractExecutableXdr = DEFAULT_TEST_ACCOUNT_EXECUTABLE,
     latestLedger: Long = 1000
 ): String = when (val method = rpcRequestMethod(requestBody)) {
     "getLedgerEntries" -> {
@@ -536,7 +541,7 @@ internal fun buildSequentialMockServerWithSubmission(
 internal fun buildConfig(): OZSmartAccountConfig = OZSmartAccountConfig(
     rpcUrl = "https://soroban-testnet.stellar.org",
     networkPassphrase = Network.TESTNET.networkPassphrase,
-    accountWasmHash = "a" + "0".repeat(63),
+    accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
     webauthnVerifierAddress = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
 )
 

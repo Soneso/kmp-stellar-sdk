@@ -44,7 +44,7 @@ class ConfigValidationTest {
 
     private val validRpcUrl = "https://soroban-testnet.stellar.org"
     private val validPassphrase = Network.TESTNET.networkPassphrase
-    private val validWasmHash = "a" + "0".repeat(63)
+    private val validWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"
     private val validVerifier = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
 
     private fun validConfig(
@@ -662,6 +662,200 @@ class ConfigValidationTest {
             deployer1.getAccountId(),
             deployer2.getAccountId(),
             "createDefaultDeployer() must produce the same G-address on every call"
+        )
+    }
+
+    @Test
+    fun testAccountWasmHash_unmappedHash_throwsInvalidConfig() {
+        val unmappedHash = "f".repeat(64)
+        val ex = assertFailsWith<ConfigurationException.InvalidConfig> {
+            validConfig(accountWasmHash = unmappedHash)
+        }
+        assertEquals(
+            "Invalid configuration: acceptedWasmHashes entry $unmappedHash has no digest scheme; add it to authDigestSchemes",
+            ex.message
+        )
+    }
+
+    @Test
+    fun testAcceptedWasmHashes_default_isLowercaseAccountWasmHashAlone() {
+        val config = validConfig(accountWasmHash = validWasmHash.uppercase())
+
+        assertNull(config.acceptedWasmHashes)
+        assertEquals(listOf(validWasmHash), config.resolvedAcceptedWasmHashes)
+    }
+
+    @Test
+    fun testAcceptedWasmHashes_explicitEmptyList_throwsInvalidConfig() {
+        val ex = assertFailsWith<ConfigurationException.InvalidConfig> {
+            OZSmartAccountConfig(
+                rpcUrl = validRpcUrl,
+                networkPassphrase = validPassphrase,
+                accountWasmHash = validWasmHash,
+                webauthnVerifierAddress = validVerifier,
+                acceptedWasmHashes = emptyList()
+            )
+        }
+        assertEquals(
+            "Invalid configuration: acceptedWasmHashes must not be empty; omit it to accept only accountWasmHash",
+            ex.message
+        )
+    }
+
+    @Test
+    fun testAcceptedWasmHashes_invalidEntry_throwsInvalidConfigNamingEntry() {
+        val tooShort = "a".repeat(63)
+        val nonHex = "g" + "a".repeat(63)
+        for (entry in listOf(tooShort, nonHex)) {
+            val ex = assertFailsWith<ConfigurationException.InvalidConfig> {
+                OZSmartAccountConfig(
+                    rpcUrl = validRpcUrl,
+                    networkPassphrase = validPassphrase,
+                    accountWasmHash = validWasmHash,
+                    webauthnVerifierAddress = validVerifier,
+                    acceptedWasmHashes = listOf(validWasmHash, entry)
+                )
+            }
+            assertEquals(
+                "Invalid configuration: acceptedWasmHashes entry must be a 64-character hex string (SHA-256 of WASM), got: $entry",
+                ex.message
+            )
+        }
+    }
+
+    @Test
+    fun testAcceptedWasmHashes_caseNormalizedAndDuplicatesCollapsedInOrder() {
+        val v073Hash = "203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f"
+        val v08Hash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
+        val mixedV08 = v08Hash.take(32).uppercase() + v08Hash.drop(32)
+        val config = OZSmartAccountConfig(
+            rpcUrl = validRpcUrl,
+            networkPassphrase = validPassphrase,
+            accountWasmHash = validWasmHash,
+            webauthnVerifierAddress = validVerifier,
+            acceptedWasmHashes = listOf(v073Hash.uppercase(), validWasmHash.uppercase(), mixedV08, v073Hash, validWasmHash)
+        )
+
+        assertEquals(
+            listOf(v073Hash, validWasmHash, v08Hash),
+            config.resolvedAcceptedWasmHashes
+        )
+    }
+
+    @Test
+    fun testAcceptedWasmHashes_withoutAccountWasmHash_throwsInvalidConfig() {
+        val v08Hash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
+        val ex = assertFailsWith<ConfigurationException.InvalidConfig> {
+            OZSmartAccountConfig(
+                rpcUrl = validRpcUrl,
+                networkPassphrase = validPassphrase,
+                accountWasmHash = validWasmHash.uppercase(),
+                webauthnVerifierAddress = validVerifier,
+                acceptedWasmHashes = listOf(v08Hash)
+            )
+        }
+        assertEquals(
+            "Invalid configuration: acceptedWasmHashes must contain accountWasmHash ($validWasmHash)",
+            ex.message
+        )
+    }
+
+    @Test
+    fun testAcceptedWasmHashes_unmappedEntryRequiresAuthDigestSchemesEntry() {
+        val customHash = "f".repeat(64)
+        val ex = assertFailsWith<ConfigurationException.InvalidConfig> {
+            OZSmartAccountConfig(
+                rpcUrl = validRpcUrl,
+                networkPassphrase = validPassphrase,
+                accountWasmHash = validWasmHash,
+                webauthnVerifierAddress = validVerifier,
+                acceptedWasmHashes = listOf(validWasmHash, customHash)
+            )
+        }
+        assertEquals(
+            "Invalid configuration: acceptedWasmHashes entry $customHash has no digest scheme; add it to authDigestSchemes",
+            ex.message
+        )
+
+        val configured = OZSmartAccountConfig(
+            rpcUrl = validRpcUrl,
+            networkPassphrase = validPassphrase,
+            accountWasmHash = validWasmHash,
+            webauthnVerifierAddress = validVerifier,
+            authDigestSchemes = mapOf(customHash to AuthDigestScheme.PREIMAGE_V1),
+            acceptedWasmHashes = listOf(validWasmHash, customHash)
+        )
+        assertEquals(listOf(validWasmHash, customHash), configured.resolvedAcceptedWasmHashes)
+        assertEquals(AuthDigestScheme.PREIMAGE_V1, configured.acceptedCodeSchemes[customHash])
+    }
+
+    @Test
+    fun testBuiltInTableBuilds_constructWithoutAuthDigestSchemes() {
+        val v1e51 = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"
+        val v073 = "203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f"
+        val v080 = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
+
+        val config1 = validConfig(accountWasmHash = v1e51)
+        val config2 = validConfig(accountWasmHash = v073)
+        val config3 = validConfig(accountWasmHash = v080)
+
+        assertEquals(AuthDigestScheme.LEGACY_CONCAT, config1.acceptedCodeSchemes[v1e51])
+        assertEquals(AuthDigestScheme.LEGACY_CONCAT, config2.acceptedCodeSchemes[v073])
+        assertEquals(AuthDigestScheme.PREIMAGE_V1, config3.acceptedCodeSchemes[v080])
+    }
+
+    @Test
+    fun testAcceptedWasmHashes_passesThroughBuilderAndCopy() {
+        val v08Hash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
+        val list = listOf(validWasmHash, v08Hash)
+
+        val defaultBuilderConfig = OZSmartAccountConfig.builder(
+            rpcUrl = validRpcUrl,
+            networkPassphrase = validPassphrase,
+            accountWasmHash = validWasmHash,
+            webauthnVerifierAddress = validVerifier
+        ).build()
+        assertNull(defaultBuilderConfig.acceptedWasmHashes)
+        assertEquals(listOf(validWasmHash), defaultBuilderConfig.resolvedAcceptedWasmHashes)
+
+        val built = OZSmartAccountConfig.builder(
+            rpcUrl = validRpcUrl,
+            networkPassphrase = validPassphrase,
+            accountWasmHash = validWasmHash,
+            webauthnVerifierAddress = validVerifier
+        )
+            .acceptedWasmHashes(list)
+            .build()
+        assertEquals(list, built.acceptedWasmHashes)
+        assertEquals(list, built.resolvedAcceptedWasmHashes)
+
+        val copied = defaultBuilderConfig.copy(acceptedWasmHashes = list)
+        assertEquals(list, copied.acceptedWasmHashes)
+        assertEquals(list, copied.resolvedAcceptedWasmHashes)
+    }
+
+    @Test
+    fun testConfigCopy_accountWasmHash_defaultFollowsNewHashAndExplicitValidatesAgainstNewHash() {
+        val v073Hash = "203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f"
+        val v08Hash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
+
+        val defaultCopied = validConfig().copy(accountWasmHash = v08Hash)
+        assertNull(defaultCopied.acceptedWasmHashes)
+        assertEquals(listOf(v08Hash), defaultCopied.resolvedAcceptedWasmHashes)
+
+        val explicit = OZSmartAccountConfig(
+            rpcUrl = validRpcUrl,
+            networkPassphrase = validPassphrase,
+            accountWasmHash = validWasmHash,
+            webauthnVerifierAddress = validVerifier,
+            acceptedWasmHashes = listOf(validWasmHash, v073Hash)
+        )
+        val ex = assertFailsWith<ConfigurationException.InvalidConfig> {
+            explicit.copy(accountWasmHash = v08Hash)
+        }
+        assertEquals(
+            "Invalid configuration: acceptedWasmHashes must contain accountWasmHash ($v08Hash)",
+            ex.message
         )
     }
 }

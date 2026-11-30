@@ -38,6 +38,8 @@ enum class SmartAccountErrorCode(val code: Int) {
     WALLET_ALREADY_EXISTS(2002),
     WALLET_NOT_FOUND(2003),
     WALLET_HEADLESS_CONNECTION(2004),
+    /** The smart account runs code the config does not accept. */
+    WALLET_CODE_NOT_ACCEPTED(2005),
 
     // 3xxx: Credential errors
     CREDENTIAL_NOT_FOUND(3001),
@@ -148,6 +150,8 @@ sealed class SmartAccountException(
                     WalletException.NotFound(message, err)
                 SmartAccountErrorCode.WALLET_HEADLESS_CONNECTION ->
                     WalletException.HeadlessConnection(message, err)
+                SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED ->
+                    WalletException.CodeNotAccepted(message, err)
                 SmartAccountErrorCode.CREDENTIAL_NOT_FOUND ->
                     CredentialException.NotFound(message, err)
                 SmartAccountErrorCode.CREDENTIAL_ALREADY_EXISTS ->
@@ -288,6 +292,34 @@ sealed class WalletException(
     class HeadlessConnection(message: String, cause: Throwable? = null) :
         WalletException(SmartAccountErrorCode.WALLET_HEADLESS_CONNECTION, message, cause)
 
+    /**
+     * The smart account runs code that is not in `acceptedWasmHashes`, or no WASM code. An
+     * instance made by [SmartAccountException.wrapError] carries no contract ID, no hash and an
+     * empty list.
+     *
+     * @property contractId The refused smart account; null for an instance made by
+     *   [SmartAccountException.wrapError].
+     * @property actualWasmHash The WASM hash the account runs, in lowercase hex; null when it runs
+     *   no WASM code or the instance was made by [SmartAccountException.wrapError].
+     * @property acceptedWasmHashes The accepted hashes the check applied, in lowercase; empty for
+     *   an instance made by [SmartAccountException.wrapError].
+     */
+    class CodeNotAccepted(
+        message: String,
+        val contractId: String?,
+        val actualWasmHash: String?,
+        acceptedWasmHashes: List<String>,
+        cause: Throwable? = null
+    ) : WalletException(SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED, message, cause) {
+        val acceptedWasmHashes: List<String> = acceptedWasmHashes.toList()
+
+        /**
+         * Creates the error without a contract ID, a hash and a list;
+         * [SmartAccountException.wrapError] uses it.
+         */
+        constructor(message: String, cause: Throwable? = null) : this(message, null, null, emptyList(), cause)
+    }
+
     companion object {
         /**
          * Creates a wallet not connected error.
@@ -331,6 +363,35 @@ sealed class WalletException(
                     "pipeline with explicit selectedSigners for headless operations.",
                 cause
             )
+
+        /**
+         * Creates the code identity error for a smart account whose code the config does not
+         * accept.
+         *
+         * @param contractId The refused smart account
+         * @param actualWasmHash The WASM hash the account runs, in lowercase hex, or null when it
+         *   runs no WASM code
+         * @param acceptedWasmHashes The accepted hashes the check applied, in lowercase
+         * @param cause Optional underlying cause
+         * @return CodeNotAccepted exception instance
+         */
+        fun codeNotAccepted(
+            contractId: String,
+            actualWasmHash: String?,
+            acceptedWasmHashes: List<String>,
+            cause: Throwable? = null
+        ) = CodeNotAccepted(
+            message = if (actualWasmHash != null) {
+                "Smart account $contractId runs code $actualWasmHash that is not in acceptedWasmHashes. " +
+                    "If the account was upgraded on purpose, add this hash to acceptedWasmHashes."
+            } else {
+                "Smart account $contractId runs no WASM code, so it cannot match acceptedWasmHashes."
+            },
+            contractId = contractId,
+            actualWasmHash = actualWasmHash,
+            acceptedWasmHashes = acceptedWasmHashes,
+            cause = cause
+        )
     }
 }
 

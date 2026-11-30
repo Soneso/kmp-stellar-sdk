@@ -763,7 +763,7 @@ class PolicyManagerTest {
     private fun buildKitConfig(deployer: KeyPair): OZSmartAccountConfig = OZSmartAccountConfig(
         rpcUrl = "https://soroban-testnet.stellar.org",
         networkPassphrase = Network.TESTNET.networkPassphrase,
-        accountWasmHash = "a" + "0".repeat(63),
+        accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
         webauthnVerifierAddress = VERIFIER_A,
         deployerKeypair = deployer
     )

@@ -34,7 +34,7 @@ import kotlin.test.assertFailsWith
 class OZConstructorPoliciesTest {
 
     private val verifier = "CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY"
-    private val wasmHash = "a".repeat(64)
+    private val wasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"
     private val rpcUrl = "https://soroban-testnet.stellar.org"
 
     private fun policyAddress(seed: Int): String = StrKey.encodeContract(ByteArray(32) { (it + seed).toByte() })

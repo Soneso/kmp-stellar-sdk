@@ -109,6 +109,16 @@ class ExceptionFactoryTest {
         assertContains(ex.message!!, details)
     }
 
+    @Test
+    fun testWalletException_codeNotAccepted_returnsCodeNotAcceptedType() {
+        val ex = WalletException.codeNotAccepted(
+            contractId = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+            actualWasmHash = "f".repeat(64),
+            acceptedWasmHashes = listOf("1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a")
+        )
+        assertIs<WalletException.CodeNotAccepted>(ex)
+    }
+
     // ========================================================================
     // ValidationException
     // ========================================================================
