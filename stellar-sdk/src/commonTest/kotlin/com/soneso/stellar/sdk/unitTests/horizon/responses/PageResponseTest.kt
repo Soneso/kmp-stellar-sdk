@@ -2,10 +2,12 @@ package com.soneso.stellar.sdk.unitTests.horizon.responses
 
 import com.soneso.stellar.sdk.horizon.responses.LedgerResponse
 import com.soneso.stellar.sdk.horizon.responses.Page
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertNull
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class PageResponseTest {
@@ -19,6 +21,11 @@ class PageResponseTest {
             "_embedded": {
                 "records": [
                     {
+                        "successful_transaction_count": 0,
+                        "operation_count": 0,
+                        "max_tx_set_size": 0,
+                        "protocol_version": 30,
+                        "header_xdr": "",
                         "id": "ledger1",
                         "paging_token": "1",
                         "hash": "aaa",
@@ -64,9 +71,10 @@ class PageResponseTest {
         }
         """.trimIndent()
         val page = json.decodeFromString<Page<LedgerResponse>>(pageJson)
-        assertEquals("https://example.com/self", page.links?.self?.href)
-        assertEquals("https://example.com/next", page.links?.next?.href)
-        assertEquals("https://example.com/prev", page.links?.prev?.href)
+        val links = assertNotNull(page.links)
+        assertEquals("https://example.com/self", links.self.href)
+        assertEquals("https://example.com/next", links.next.href)
+        assertEquals("https://example.com/prev", links.prev.href)
     }
 
     @Test
@@ -75,28 +83,24 @@ class PageResponseTest {
         {
             "_embedded": {"records": []},
             "_links": {
+                "next": {"href": "https://horizon-testnet.stellar.org/?cursor=next"},
+                "prev": {"href": ""},
                 "self": {"href": "https://example.com/self"}
             }
         }
         """.trimIndent()
         val page = json.decodeFromString<Page<LedgerResponse>>(pageJson)
+        val links = assertNotNull(page.links)
         assertTrue(page.records.isEmpty())
-        assertNull(page.links?.next)
-        assertNull(page.links?.prev)
+        assertEquals("https://horizon-testnet.stellar.org/?cursor=next", links.next.href)
+        assertEquals("", links.prev.href)
     }
 
     @Test
-    fun testPageWithNullEmbedded() {
-        val pageJson = """
-        {
-            "_links": {
-                "self": {"href": "https://example.com/self"}
-            }
+    fun testPageRejectsNullEmbedded() {
+        assertFailsWith<SerializationException> {
+            json.decodeFromString<Page<LedgerResponse>>("""{"_embedded":null}""")
         }
-        """.trimIndent()
-        val page = json.decodeFromString<Page<LedgerResponse>>(pageJson)
-        assertTrue(page.records.isEmpty())
-        assertNull(page.embedded)
     }
 
     @Test

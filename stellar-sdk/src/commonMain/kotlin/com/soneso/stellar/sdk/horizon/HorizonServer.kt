@@ -430,7 +430,7 @@ class HorizonServer(
      * decode is not checked. The envelope is submitted as passed.
      *
      * @param transactionEnvelopeXdr Base64-encoded transaction envelope XDR
-     * @return [com.soneso.stellar.sdk.horizon.responses.SubmitTransactionAsyncResponse] containing the submission status
+     * @return [com.soneso.stellar.sdk.horizon.responses.SubmitTransactionAsyncResponse] containing the submission status, including TRY_AGAIN_LATER with HTTP 503
      * @throws com.soneso.stellar.sdk.horizon.exceptions.AccountRequiresMemoException when a transaction is trying to submit an operation to an account which requires a memo
      * @throws com.soneso.stellar.sdk.horizon.exceptions.NetworkException All the exceptions below are subclasses of NetworkException
      * @throws com.soneso.stellar.sdk.horizon.exceptions.BadRequestException if the request fails due to a bad request (4xx)
@@ -460,10 +460,11 @@ class HorizonServer(
      * - HTTP 201: Transaction submitted successfully (PENDING status)
      * - HTTP 409: Duplicate transaction (DUPLICATE status)
      * - HTTP 400: Either a validation error (ERROR status with error_result_xdr) or malformed request
+     * - HTTP 503: A valid TRY_AGAIN_LATER response is returned with its HTTP status; other bodies throw
      *
      * @param transactionEnvelopeXdr Base64-encoded transaction envelope XDR
      * @param skipMemoRequiredCheck Set to true to skip the SEP-0029 memo required check and submit the string without decoding it
-     * @return [com.soneso.stellar.sdk.horizon.responses.SubmitTransactionAsyncResponse] containing the submission status
+     * @return [com.soneso.stellar.sdk.horizon.responses.SubmitTransactionAsyncResponse] containing the submission status, including TRY_AGAIN_LATER with HTTP 503
      * @throws com.soneso.stellar.sdk.horizon.exceptions.AccountRequiresMemoException when skipMemoRequiredCheck is false and a transaction is trying to submit an operation to an account which requires a memo
      * @throws com.soneso.stellar.sdk.horizon.exceptions.NetworkException All the exceptions below are subclasses of NetworkException
      * @throws com.soneso.stellar.sdk.horizon.exceptions.BadRequestException if the request is truly malformed (cannot be parsed as valid response)
@@ -488,6 +489,7 @@ class HorizonServer(
         // - 201: PENDING (success)
         // - 409: DUPLICATE (success, already submitted)
         // - 400: Either ERROR (with valid JSON) or malformed (invalid JSON)
+        // - 503: Either TRY_AGAIN_LATER or a server error
         return try {
             val response = submitHttpClient.post(URLBuilder(serverUri).apply {
                 appendPathSegments("transactions_async")
@@ -526,6 +528,24 @@ class HorizonServer(
                         // If parsing fails, it's truly malformed - throw exception
                         val body = readErrorBodyOrFallback("") { response.body<String>() }
                         throw com.soneso.stellar.sdk.horizon.exceptions.BadRequestException(
+                            code = statusCode,
+                            body = body
+                        )
+                    }
+                }
+                // Horizon uses 503 for backpressure as well as for problem responses.
+                503 -> {
+                    val body = readErrorBodyOrFallback("") { response.body<String>() }
+                    val result = try {
+                        defaultJson.decodeFromString<com.soneso.stellar.sdk.horizon.responses.SubmitTransactionAsyncResponse>(body)
+                    } catch (e: kotlinx.serialization.SerializationException) {
+                        null
+                    }
+                    if (result?.txStatus == com.soneso.stellar.sdk.horizon.responses.SubmitTransactionAsyncResponse.TransactionStatus.TRY_AGAIN_LATER) {
+                        result.httpResponseCode = statusCode
+                        result
+                    } else {
+                        throw com.soneso.stellar.sdk.horizon.exceptions.BadResponseException(
                             code = statusCode,
                             body = body
                         )

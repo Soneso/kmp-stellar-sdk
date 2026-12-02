@@ -18,6 +18,10 @@ import kotlinx.serialization.Serializable
 /**
  * Represents a transaction response from the Horizon API.
  *
+ * @property envelopeXdr The base64-encoded transaction envelope
+ * @property resultXdr The base64-encoded transaction result, including a failed result
+ * @property feeMetaXdr The base64-encoded fee changes
+ *
  * @see <a href="https://developers.stellar.org/api/resources/transactions/">Transaction documentation</a>
  */
 @Serializable
@@ -71,16 +75,16 @@ data class TransactionResponse(
     val operationCount: Int,
 
     @SerialName("envelope_xdr")
-    val envelopeXdr: String? = null,
+    val envelopeXdr: String,
 
     @SerialName("result_xdr")
-    val resultXdr: String? = null,
+    val resultXdr: String,
 
     @SerialName("result_meta_xdr")
     val resultMetaXdr: String? = null,
 
     @SerialName("fee_meta_xdr")
-    val feeMetaXdr: String? = null,
+    val feeMetaXdr: String,
 
     @SerialName("signatures")
     val signatures: List<String>,
@@ -117,14 +121,13 @@ data class TransactionResponse(
      * @param operationIndex the position of the CreateClaimableBalance operation within the
      * transaction, 0 for the first
      * @return the created balance id, or null when the transaction did not succeed, when
-     * [resultXdr] is absent or cannot be decoded, when no operation sits at [operationIndex],
+     * [resultXdr] cannot be decoded, when no operation sits at [operationIndex],
      * or when the operation there is not a CreateClaimableBalance
      */
     @OptIn(ExperimentalEncodingApi::class)
     fun getCreatedClaimableBalanceId(operationIndex: Int = 0): String? {
-        val encodedResult = resultXdr ?: return null
         val result = try {
-            TransactionResultXdr.decode(XdrReader(Base64.decode(encodedResult)))
+            TransactionResultXdr.decode(XdrReader(Base64.decode(resultXdr)))
         } catch (e: Throwable) {
             if (isFatal(e)) throw e
             return null
@@ -184,22 +187,34 @@ data class TransactionResponse(
         @SerialName("extra_signers")
         val extraSigners: List<String>? = null
     ) {
+        /**
+         * Time limits for inclusion of the transaction.
+         *
+         * @property minTime The lower Unix timestamp in seconds, "0" when there is no lower bound
+         * @property maxTime The upper Unix timestamp in seconds, null when unbounded
+         */
         @Serializable
         data class TimeBounds(
             @SerialName("min_time")
-            val minTime: String? = null,
+            val minTime: String,
 
             @SerialName("max_time")
             val maxTime: String? = null
         )
 
+        /**
+         * Ledger limits for inclusion of the transaction.
+         *
+         * @property minLedger The first ledger in which the transaction can be included
+         * @property maxLedger The exclusive upper limit, or null when Horizon omits an unbounded maximum
+         */
         @Serializable
         data class LedgerBounds(
             @SerialName("min_ledger")
             val minLedger: Long,
 
             @SerialName("max_ledger")
-            val maxLedger: Long
+            val maxLedger: Long? = null
         )
     }
 

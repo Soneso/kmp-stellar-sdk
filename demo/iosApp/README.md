@@ -57,12 +57,12 @@ The app uses 100% shared Compose UI from the `demo:shared` module, wrapped in a 
 - **CocoaPods** or **Swift Package Manager**: For libsodium dependency
 
 ### SDK Requirements
-- **Deployment Target**: iOS 14.0 or higher
+- **Deployment Target**: iOS 15.0 or higher
 - **Swift**: 5.9+
 - **Kotlin**: 2.0+ (for building the framework)
 
 ### Device/Simulator Requirements
-- **iOS**: 14.0 or higher
+- **iOS**: 15.0 or higher
 - **Architectures**: arm64 (device), x86_64 or arm64 (simulator)
 - **Internet**: Required (connects to Stellar testnet)
 
@@ -173,7 +173,7 @@ name: StellarDemo
 options:
   bundleIdPrefix: com.soneso.demo
   deploymentTarget:
-    iOS: 14.0
+    iOS: 15.0
 targets:
   StellarDemo:
     type: application
@@ -323,7 +323,7 @@ CFBundleVersion: 1               # Build number
 ### Deployment Target
 ```yaml
 deploymentTarget:
-  iOS: 14.0
+  iOS: 15.0
 ```
 
 ### Supported Orientations
@@ -388,7 +388,7 @@ If needed, add to `Info.plist`:
 
 ### Recommended Test Devices
 - **Simulator**: iPhone 15 Pro (iOS 17.0+)
-- **Physical**: iPhone 8 or newer (iOS 14.0+)
+- **Physical**: iPhone 8 or newer (iOS 15.0+)
 
 ## Debugging
 
@@ -475,7 +475,7 @@ killall Simulator
 
 **App crashes on launch**:
 - Check Xcode console for stack traces
-- Verify iOS version is 14.0+
+- Verify iOS version is 15.0+
 - Ensure framework architecture matches destination (simulator vs device)
 
 **App crashes immediately (PlistSanityCheck exception)**:

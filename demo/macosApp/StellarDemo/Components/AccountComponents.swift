@@ -86,17 +86,13 @@ struct AccountDetailsCard: View {
             }
 
             // Sponsorship Information
-            if account.sponsor != nil || (account.numSponsoring != nil && account.numSponsoring!.int32Value > 0) || (account.numSponsored != nil && account.numSponsored!.int32Value > 0) {
+            if account.sponsor != nil || account.numSponsoring > 0 || account.numSponsored > 0 {
                 DetailsSectionCard(title: "Sponsorship") {
                     if let sponsor = account.sponsor {
                         DetailRow(label: "Sponsor", value: sponsor, monospace: true)
                     }
-                    if let numSponsoring = account.numSponsoring {
-                        DetailRow(label: "Number Sponsoring", value: numSponsoring.description)
-                    }
-                    if let numSponsored = account.numSponsored {
-                        DetailRow(label: "Number Sponsored", value: numSponsored.description)
-                    }
+                    DetailRow(label: "Number Sponsoring", value: account.numSponsoring.description)
+                    DetailRow(label: "Number Sponsored", value: account.numSponsored.description)
                 }
             }
         }

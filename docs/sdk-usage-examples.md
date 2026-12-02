@@ -837,12 +837,11 @@ val poolEffects = server.effects()
 ### Ledger Queries
 
 ```kotlin
-// transactionCount: from the previous steps of this flow
 val server = HorizonServer("https://horizon-testnet.stellar.org")
 // Get specific ledger by sequence (useful for analyzing specific blocks)
 val ledger = server.ledgers().ledger(12345678)
 println("Closed at: ${ledger.closedAt}")
-println("Transaction count: ${ledger.transactionCount}")
+println("Successful transaction count: ${ledger.successfulTransactionCount}")
 println("Operation count: ${ledger.operationCount}")
 
 // Query recent ledgers (useful for monitoring network activity)
@@ -852,7 +851,7 @@ val ledgers = server.ledgers()
     .execute()
 
 ledgers.records.forEach { ledger ->
-    println("Ledger ${ledger.sequence}: ${ledger.transactionCount} transactions")
+    println("Ledger ${ledger.sequence}: ${ledger.successfulTransactionCount} successful transactions")
 }
 ```
 
@@ -1819,11 +1818,12 @@ events.events.forEach { event ->
 
 ### Transaction Submission
 
-```kotlin
-import kotlinx.coroutines.delay
+Build and sign the transaction, then choose one of the two submission methods below.
 
+```kotlin
 val server = HorizonServer("https://horizon-testnet.stellar.org")
 // Build and sign a transaction first
+val sourceKeypair = KeyPair.fromSecretSeed("SDJHRQF4GCMIIKAAAQ6IHY42X73FQFLHUULAPSKKD4DFDM7UXWWCRHBE")
 val sourceAccount = server.loadAccount(sourceKeypair.getAccountId())
 val transaction = TransactionBuilder(sourceAccount, Network.TESTNET)
     .addOperation(
@@ -1841,35 +1841,53 @@ transaction.sign(sourceKeypair)
 
 // Submit synchronously (waits for transaction to be included in ledger)
 // Use this when you need immediate confirmation that the transaction was applied
-val response = server.submitTransaction(transaction.toEnvelopeXdrBase64())
-if (response.successful) {
+try {
+    val response = server.submitTransaction(transaction.toEnvelopeXdrBase64())
     println("TX Hash: ${response.hash}")
     println("Ledger: ${response.ledger}")
-} else {
-    // Transaction failed validation or execution
-    println("Failed: ${response.resultXdr}")
+} catch (e: BadRequestException) {
+    // Transaction failures include extras.result_codes in this JSON body.
+    println("Submission failed: ${e.body}")
 }
+```
 
-// Submit asynchronously (returns immediately after Stellar Core acceptance)
-// Use this for fire-and-forget scenarios or when you want to poll separately
+For asynchronous submission, use the signed `transaction` above:
+
+```kotlin
+import kotlinx.coroutines.delay
+
+// server, transaction: from the previous steps of this flow
+// Submit asynchronously (returns Stellar Core's submission status)
+// PENDING: poll for the result below; TRY_AGAIN_LATER: submit the transaction again later
 // Faster response time but requires polling to confirm ledger inclusion
 val asyncResponse = server.submitTransactionAsync(transaction.toEnvelopeXdrBase64())
 println("TX Hash: ${asyncResponse.hash}")
 println("Status: ${asyncResponse.txStatus}")
 
-// Poll for transaction completion when using async submission
-// Continue polling until transaction is included in a ledger
-var status = asyncResponse.txStatus
-while (status == SubmitTransactionAsyncResponse.TransactionStatus.PENDING) {
-    delay(1000)  // Wait 1 second between polls
-    val result = server.transactions().transaction(asyncResponse.hash)
-    if (result.successful) {
-        println("Transaction applied in ledger ${result.ledger}")
-        break
-    } else {
-        println("Transaction failed: ${result.resultXdr}")
-        break
+if (asyncResponse.txStatus == SubmitTransactionAsyncResponse.TransactionStatus.TRY_AGAIN_LATER) {
+    // Horizon returns this status with HTTP 503 when Stellar Core cannot accept the transaction at the moment
+    println("Submit the transaction again later")
+}
+
+// Horizon may return HTTP 404 until it ingests the transaction.
+if (asyncResponse.txStatus == SubmitTransactionAsyncResponse.TransactionStatus.PENDING) {
+    var found = false
+    for (attempt in 1..30) {
+        delay(1000)
+        try {
+            val result = server.transactions().transaction(asyncResponse.hash)
+            if (result.successful) {
+                println("Transaction applied in ledger ${result.ledger}")
+            } else {
+                println("Transaction failed: ${result.resultXdr}")
+            }
+            found = true
+            break
+        } catch (e: BadRequestException) {
+            if (e.code != 404) throw e
+        }
     }
+    if (!found) println("Transaction outcome is unknown after 30 attempts")
 }
 
 // Fee bump for stuck transactions due to insufficient fees

@@ -921,43 +921,33 @@ class TransactionRetryManager(
 
 ### Parallel Operations with Coroutines
 
-Execute multiple independent operations concurrently:
+Run independent Horizon queries concurrently:
 
 ```kotlin
-import kotlinx.coroutines.*
+import com.soneso.stellar.sdk.horizon.HorizonServer
+import com.soneso.stellar.sdk.horizon.exceptions.NetworkException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 
-class ParallelOperationsExecutor(
-    private val horizonServer: HorizonServer
-) {
-    suspend fun executeParallelPayments(
-        sourceAccount: Account,
-        payments: List<PaymentRequest>
-    ): List<Result<SubmitTransactionResponse>> = coroutineScope {
-        // Use semaphore to limit concurrent submissions
-        val semaphore = Semaphore(10)
+val server = HorizonServer("https://horizon-testnet.stellar.org")
+// A missing account fails the query with HTTP 404
+val accountIds = listOf(
+    "GDAT5HWTGIU4TSSZ4752OUC4SABDLTLZFRPZUJ3D6LKBNEPA7V2CIG54",
+    "GCZJM35NKGVK47BB4SPBDV25477PZYIYPVVG453LPYFNXLS3FGHDXOCM"
+)
 
-        payments.map { payment ->
-            async {
-                semaphore.withPermit {
-                    runCatching {
-                        val operation = PaymentOperation.Builder(
-                            destination = payment.destination,
-                            asset = payment.asset,
-                            amount = payment.amount
-                        ).build()
-
-                        val tx = TransactionBuilder(sourceAccount, Network.PUBLIC)
-                            .addOperation(operation)
-                            .setTimeout(180)
-                            .build()
-
-                        tx.sign(payment.signer)
-                        horizonServer.submitTransaction(tx.toEnvelopeXdrBase64())
-                    }
-                }
-            }
+try {
+    val accounts = coroutineScope {
+        accountIds.map { id ->
+            async { server.accounts().account(id) }
         }.awaitAll()
     }
+    accounts.forEach { account ->
+        println("${account.accountId}: sequence ${account.sequenceNumber}")
+    }
+} catch (e: NetworkException) {
+    println("Account query failed: ${e.message}")
 }
 ```
 

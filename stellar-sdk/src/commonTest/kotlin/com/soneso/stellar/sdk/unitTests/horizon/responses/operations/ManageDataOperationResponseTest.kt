@@ -2,14 +2,18 @@ package com.soneso.stellar.sdk.unitTests.horizon.responses.operations
 
 import com.soneso.stellar.sdk.horizon.responses.operations.ManageDataOperationResponse
 import com.soneso.stellar.sdk.horizon.responses.operations.OperationResponse
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.*
 
 class ManageDataOperationResponseTest {
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    private fun createResponse(value: String? = "dGVzdHZhbHVl") = ManageDataOperationResponse(
+    private fun createResponse(value: String = "dGVzdHZhbHVl") = ManageDataOperationResponse(
         id = OperationTestHelpers.TEST_ID,
         sourceAccount = OperationTestHelpers.TEST_SOURCE_ACCOUNT,
         pagingToken = OperationTestHelpers.TEST_PAGING_TOKEN,
@@ -26,15 +30,16 @@ class ManageDataOperationResponseTest {
     fun testConstruction() {
         val response = createResponse()
         assertEquals("testkey", response.name)
-        assertEquals("dGVzdHZhbHVl", response.value)
+        val requiredValue: String = response.value
+        assertEquals("dGVzdHZhbHVl", requiredValue)
         assertNull(response.transaction)
     }
 
     @Test
     fun testDeleteDataEntry() {
-        val response = createResponse(value = null)
+        val response = createResponse(value = "")
         assertEquals("testkey", response.name)
-        assertNull(response.value)
+        assertEquals("", response.value)
     }
 
     @Test
@@ -55,19 +60,25 @@ class ManageDataOperationResponseTest {
         val response = json.decodeFromString<ManageDataOperationResponse>(jsonString)
         assertEquals("testkey", response.name)
         assertEquals("dGVzdHZhbHVl", response.value)
+        val requiredFields = json.parseToJsonElement(jsonString).jsonObject
+        for (payload in listOf(requiredFields - "value", requiredFields + ("value" to JsonNull))) {
+            assertFailsWith<SerializationException>("value") {
+                json.decodeFromString<ManageDataOperationResponse>(JsonObject(payload).toString())
+            }
+        }
     }
 
     @Test
-    fun testJsonDeserializationNullValue() {
+    fun testJsonDeserializationEmptyValue() {
         val jsonString = """
         {
             ${OperationTestHelpers.baseFieldsJson("manage_data")},
             "name": "testkey",
-            "value": null
+            "value": ""
         }
         """
         val response = json.decodeFromString<ManageDataOperationResponse>(jsonString)
-        assertNull(response.value)
+        assertEquals("", response.value)
     }
 
     @Test

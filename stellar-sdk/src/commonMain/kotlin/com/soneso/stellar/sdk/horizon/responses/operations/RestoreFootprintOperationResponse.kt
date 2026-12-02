@@ -7,6 +7,8 @@ import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
 /**
  * Represents RestoreFootprint operation response.
  *
+ * @property sponsor The sponsoring account ID, sent when Horizon identifies sponsorship created by this operation
+ *
  * @see <a href="https://developers.stellar.org/docs/data/horizon/api-reference/resources/operations/object/restore-footprint">Operation documentation</a>
  */
 @Serializable
@@ -43,5 +45,8 @@ data class RestoreFootprintOperationResponse(
     override val links: Links,
 
     @SerialName("transaction")
-    override val transaction: TransactionResponse? = null
+    override val transaction: TransactionResponse? = null,
+
+    @SerialName("sponsor")
+    override val sponsor: String? = null
 ) : OperationResponse()

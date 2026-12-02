@@ -61,9 +61,9 @@ Results are returned as `Page<T>` objects:
 val signerAccountId = "GBVPKXWMAB3FIUJB6T7LF66DABKKA2ZHRHDOQZ25GBAEFZVHTBPJNOJI"
 val server = HorizonServer("https://horizon-testnet.stellar.org")
 // WRONG: page.records is a direct field -- it is NOT a direct field
-// CORRECT: page.records is a convenience property that accesses page.embedded?.records
+// CORRECT: page.records is a convenience property that accesses page.embedded.records
 val page: Page<AccountResponse> = server.accounts().forSigner(signerAccountId).execute()
-val records: List<AccountResponse> = page.records  // convenience getter, returns emptyList() if null
+val records: List<AccountResponse> = page.records
 ```
 
 ## Accounts
@@ -83,7 +83,7 @@ println("Balances: ${account.balances.size}")
 // Get account data entry
 val data: AccountDataResponse = server.accounts().accountData(accountId, "my_key")
 println("Decoded: ${data.decodedString}")
-// Also available: data.value (base64), data.decodedValue (ByteArray), data.decodedStringOrNull
+// Also available: data.value (base64), data.decodedValue (ByteArray), data.decodedStringOrNull, data.sponsor (String?, set when the entry is sponsored)
 
 // Access account data entries from the account response
 // account.data is a Map<String, String> (base64-encoded values)
@@ -148,7 +148,7 @@ println("Successful: ${tx.successful}")
 println("Memo type: ${tx.memoType}")   // "none", "text", "id", "hash", "return"
 println("Memo value: ${tx.memoValue}") // null for "none", otherwise the value
 
-// XDR fields for round-tripping (all nullable -- not always returned by Horizon)
+// XDR fields for round-tripping; resultMetaXdr is null when Horizon leaves the metadata out
 println("Envelope XDR: ${tx.envelopeXdr}")    // base64 transaction envelope
 println("Result XDR: ${tx.resultXdr}")         // base64 transaction result
 println("Result meta XDR: ${tx.resultMetaXdr}") // base64 result metadata (state changes)
@@ -218,6 +218,9 @@ if (asyncResponse.txStatus == SubmitTransactionAsyncResponse.TransactionStatus.P
     } catch (e: com.soneso.stellar.sdk.horizon.exceptions.BadRequestException) {
         if (e.code == 404) { /* not yet ingested -- retry later */ }
     }
+} else if (asyncResponse.txStatus == SubmitTransactionAsyncResponse.TransactionStatus.TRY_AGAIN_LATER) {
+    // Horizon returns this status with HTTP 503 when Stellar Core cannot accept the transaction at the moment
+    println("Submit the transaction again later")
 }
 ```
 

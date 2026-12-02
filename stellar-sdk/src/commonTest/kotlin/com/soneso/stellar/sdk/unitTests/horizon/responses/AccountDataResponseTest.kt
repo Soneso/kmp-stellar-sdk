@@ -5,12 +5,12 @@ import kotlinx.serialization.json.Json
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlin.test.assertContentEquals
 
 class AccountDataResponseTest {
 
@@ -60,6 +60,18 @@ class AccountDataResponseTest {
         assertEquals(response1, response2)
         assertEquals(response1.hashCode(), response2.hashCode())
         assertTrue(response1 != response3)
+
+        val sponsor = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7"
+        val sponsored = response1.copy(sponsor = sponsor)
+        val sameSponsor = response2.copy(sponsor = sponsor)
+        val differentSponsor = response1.copy(sponsor = "GCD3UXLQFJZNKDZCXMQA3H4WSKDS3DF4FQQVDY5SP4KZWIJJSU2VU6JQ")
+        assertEquals(sponsored, sameSponsor)
+        assertEquals(sponsored.hashCode(), sameSponsor.hashCode())
+        assertFalse(sponsored == differentSponsor)
+        assertFalse(sponsored == response1)
+        assertFalse(response1 == sponsored)
+        assertFalse(sponsored.hashCode() == differentSponsor.hashCode())
+        assertFalse(sponsored.hashCode() == response1.hashCode())
     }
 
     @Test
@@ -68,6 +80,12 @@ class AccountDataResponseTest {
         val str = response.toString()
         assertTrue(str.contains("dGVzdA=="))
         assertTrue(str.contains("test"))
+        assertTrue(str.contains("sponsor=null"))
+        val sponsor = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7"
+        assertEquals(
+            "AccountDataResponse(value='dGVzdA==', decodedStringOrNull='test', sponsor='$sponsor')",
+            response.copy(sponsor = sponsor).toString()
+        )
     }
 
     @Test
@@ -123,5 +141,21 @@ class AccountDataResponseTest {
 
         assertEquals(text, response.decodedString)
         assertEquals(text, response.decodedStringOrNull)
+    }
+
+    @Test
+    fun testSponsor() {
+        for ((field, expected) in listOf(
+            "" to null,
+            ", \"sponsor\": null" to null,
+            ", \"sponsor\": \"GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7\"" to "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7"
+        )) {
+            val response = json.decodeFromString<AccountDataResponse>("""{"value":"dGVzdA=="$field,"unknown":1}""")
+            assertEquals(expected, response.sponsor)
+            assertEquals("dGVzdA==", response.value)
+            assertContentEquals("test".encodeToByteArray(), response.decodedValue)
+            assertEquals("test", response.decodedString)
+            assertEquals("test", response.decodedStringOrNull)
+        }
     }
 }

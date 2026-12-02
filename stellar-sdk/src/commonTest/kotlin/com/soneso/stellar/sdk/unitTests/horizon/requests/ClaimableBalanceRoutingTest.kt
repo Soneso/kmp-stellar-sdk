@@ -46,6 +46,7 @@ class ClaimableBalanceRoutingTest {
 
     private val claimableBalanceJson = """
         {
+            "flags": {"clawback_enabled": false},
             "id": "$horizonHex",
             "asset": "native",
             "amount": "12.3000000",
@@ -60,6 +61,8 @@ class ClaimableBalanceRoutingTest {
                 }
             ],
             "_links": {
+                "transactions": {"href": "https://horizon-testnet.stellar.org/transactions"},
+                "operations": {"href": "https://horizon-testnet.stellar.org/operations"},
                 "self": {"href": "$serverUrl/claimable_balances/$horizonHex"}
             }
         }
@@ -67,7 +70,11 @@ class ClaimableBalanceRoutingTest {
 
     private val emptyPageJson = """
         {
-            "_links": {"self": {"href": "$serverUrl/claimable_balances"}},
+            "_links": {
+                "next": {"href": "$serverUrl/claimable_balances?cursor=123456789&order=asc"},
+                "prev": {"href": "$serverUrl/claimable_balances?cursor=123456789&order=desc"},
+                "self": {"href": "$serverUrl/claimable_balances"}
+            },
             "_embedded": {"records": []}
         }
     """.trimIndent()

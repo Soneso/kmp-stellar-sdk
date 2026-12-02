@@ -26,7 +26,7 @@ import kotlinx.serialization.Serializable
  * @property baseReserveInStroops The reserve (in stroops) the network requires an account to retain as a minimum balance
  * @property maxTxSetSize The maximum number of operations validators have agreed to process in a given ledger
  * @property protocolVersion The protocol version that the Stellar network was running when this ledger was committed
- * @property headerXdr A base64 encoded string of the raw LedgerHeader xdr struct for this ledger
+ * @property headerXdr The base64-encoded ledger header, or an empty string when the stored header is unavailable
  * @property links HAL links related to this ledger
  *
  * @see <a href="https://developers.stellar.org/docs/fundamentals-and-concepts/stellar-data-structures/ledgers">Ledger documentation</a>
@@ -50,13 +50,13 @@ data class LedgerResponse(
     val sequence: Long,
 
     @SerialName("successful_transaction_count")
-    val successfulTransactionCount: Int? = null,
+    val successfulTransactionCount: Int,
 
     @SerialName("failed_transaction_count")
     val failedTransactionCount: Int? = null,
 
     @SerialName("operation_count")
-    val operationCount: Int? = null,
+    val operationCount: Int,
 
     @SerialName("tx_set_operation_count")
     val txSetOperationCount: Int? = null,
@@ -77,13 +77,13 @@ data class LedgerResponse(
     val baseReserveInStroops: String,
 
     @SerialName("max_tx_set_size")
-    val maxTxSetSize: Int? = null,
+    val maxTxSetSize: Int,
 
     @SerialName("protocol_version")
-    val protocolVersion: Int? = null,
+    val protocolVersion: Int,
 
     @SerialName("header_xdr")
-    val headerXdr: String? = null,
+    val headerXdr: String,
 
     @SerialName("_links")
     val links: Links

@@ -1,17 +1,21 @@
 package com.soneso.stellar.sdk.unitTests.horizon.responses
 
-import com.soneso.stellar.sdk.AssetTypeCreditAlphaNum4
 import com.soneso.stellar.sdk.AssetTypeCreditAlphaNum12
+import com.soneso.stellar.sdk.AssetTypeCreditAlphaNum4
 import com.soneso.stellar.sdk.AssetTypeNative
 import com.soneso.stellar.sdk.horizon.responses.Asset
 import com.soneso.stellar.sdk.horizon.responses.Link
 import com.soneso.stellar.sdk.horizon.responses.OfferResponse
 import com.soneso.stellar.sdk.horizon.responses.Price
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -57,7 +61,8 @@ class OfferResponseTest {
         assertEquals("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7", offer.seller)
         assertEquals("1000.0000000", offer.amount)
         assertEquals("0.5000000", offer.price)
-        assertEquals(7654321L, offer.lastModifiedLedger)
+        val requiredLastModifiedLedger: Long = offer.lastModifiedLedger
+        assertEquals(7654321L, requiredLastModifiedLedger)
         assertEquals("2021-01-01T00:00:00Z", offer.lastModifiedTime)
         assertEquals("GBVFTZL5HIPT4PFQVTZVIWR77V7LWYCXU4CLYWWHHOEXB64XPG5LDMTU", offer.sponsor)
     }
@@ -95,6 +100,7 @@ class OfferResponseTest {
     fun testMinimalDeserialization() {
         val minimalJson = """
         {
+            "last_modified_ledger": 1,
             "id": "1",
             "paging_token": "1",
             "seller": "GTEST",
@@ -111,7 +117,7 @@ class OfferResponseTest {
         """.trimIndent()
         val offer = json.decodeFromString<OfferResponse>(minimalJson)
         assertEquals("1", offer.id)
-        assertNull(offer.lastModifiedLedger)
+        assertEquals(1L, offer.lastModifiedLedger)
         assertNull(offer.lastModifiedTime)
         assertNull(offer.sponsor)
     }
@@ -205,7 +211,7 @@ class OfferResponseTest {
                 "d": 10
             },
             "price": "0.1000000",
-            "last_modified_ledger": null,
+            "last_modified_ledger": 1,
             "last_modified_time": null,
             "sponsor": null,
             "_links": {
@@ -229,7 +235,7 @@ class OfferResponseTest {
         assertEquals("LONGASSETCD", offer.buyingAsset.assetCode)
         assertEquals(1L, offer.priceR.numerator)
         assertEquals(10L, offer.priceR.denominator)
-        assertNull(offer.lastModifiedLedger)
+        assertEquals(1L, offer.lastModifiedLedger)
         assertNull(offer.lastModifiedTime)
         assertNull(offer.sponsor)
 
@@ -262,6 +268,7 @@ class OfferResponseTest {
     fun testOfferResponseComputedPropertiesEdgeCases() {
         val edgeCaseJson = """
         {
+            "last_modified_ledger": 1,
             "id": "edge-case-offer",
             "paging_token": "edge-case-paging",
             "seller": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7",
@@ -333,7 +340,8 @@ class OfferResponseTest {
         amount = "1.0000000",
         priceR = Price(numerator = 1, denominator = 1),
         price = "1.0000000",
-        links = directLinks()
+        links = directLinks(),
+        lastModifiedLedger = 1L
     )
 
     @Test
@@ -373,13 +381,13 @@ class OfferResponseTest {
     fun testMinimalConstructionAppliesDefaults() {
         val offer = minimalOffer()
 
-        assertNull(offer.lastModifiedLedger)
+        assertEquals(1L, offer.lastModifiedLedger)
         assertNull(offer.lastModifiedTime)
         assertNull(offer.sponsor)
 
         val encoded = json.encodeToString(OfferResponse.serializer(), offer)
         assertEquals(
-            setOf("id", "paging_token", "seller", "selling", "buying", "amount", "price_r", "price", "_links"),
+            setOf("id", "paging_token", "seller", "selling", "buying", "amount", "price_r", "price", "_links", "last_modified_ledger"),
             json.parseToJsonElement(encoded).jsonObject.keys
         )
 
@@ -399,5 +407,15 @@ class OfferResponseTest {
         assertNotEquals(offer, offer.copy(priceR = Price(1, 2)))
         assertEquals(offer, directOffer())
         assertEquals(offer.hashCode(), directOffer().hashCode())
+    }
+
+    @Test
+    fun testRequiredFields() {
+        val requiredFields = json.parseToJsonElement(offerJson).jsonObject
+        for (payload in listOf(requiredFields - "last_modified_ledger", requiredFields + ("last_modified_ledger" to JsonNull))) {
+            assertFailsWith<SerializationException>("last_modified_ledger") {
+                json.decodeFromString<OfferResponse>(JsonObject(payload).toString())
+            }
+        }
     }
 }

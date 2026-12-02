@@ -8,6 +8,8 @@ import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
 /**
  * Represents CreatePassiveSellOffer operation response.
  *
+ * @property sponsor The sponsoring account ID, sent when Horizon identifies sponsorship created by this operation
+ *
  * @see <a href="https://developers.stellar.org/docs/data/horizon/api-reference/resources/operations/object/passive-sell-offer">Operation documentation</a>
  */
 @Serializable
@@ -46,9 +48,6 @@ data class CreatePassiveSellOfferOperationResponse(
     @SerialName("transaction")
     override val transaction: TransactionResponse? = null,
 
-    @SerialName("offer_id")
-    val offerId: Long,
-
     @SerialName("amount")
     val amount: String,
 
@@ -74,5 +73,8 @@ data class CreatePassiveSellOfferOperationResponse(
     val sellingAssetCode: String? = null,
 
     @SerialName("selling_asset_issuer")
-    val sellingAssetIssuer: String? = null
+    val sellingAssetIssuer: String? = null,
+
+    @SerialName("sponsor")
+    override val sponsor: String? = null
 ) : OperationResponse()
