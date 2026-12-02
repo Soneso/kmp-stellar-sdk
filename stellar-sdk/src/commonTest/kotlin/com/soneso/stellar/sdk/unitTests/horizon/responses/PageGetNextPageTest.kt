@@ -44,6 +44,8 @@ class PageGetNextPageTest {
                 ]
             },
             "_links": {
+                "next": {"href": "https://horizon-testnet.stellar.org/?cursor=next"},
+                "prev": {"href": ""},
                 "self": {
                     "href": "https://horizon.stellar.org/accounts?cursor=next_token&limit=10&order=asc"
                 }
@@ -77,7 +79,7 @@ class PageGetNextPageTest {
             links = Page.Links(
                 self = Link("https://horizon.stellar.org/accounts?cursor=&limit=10&order=asc"),
                 next = Link("https://horizon.stellar.org/accounts?cursor=next_token&limit=10&order=asc"),
-                prev = null
+                prev = Link("https://horizon-testnet.stellar.org/prev")
             )
         )
 
@@ -94,20 +96,16 @@ class PageGetNextPageTest {
     }
 
     @Test
-    fun testGetNextPageNoNextLink() = runTest {
+    fun testGetNextPageWithoutLinks() = runTest {
         val page = Page<TestRecord>(
             embedded = Page.Embedded(
                 records = listOf(TestRecord("1", "test1"))
             ),
-            links = Page.Links(
-                self = Link("https://horizon.stellar.org/accounts"),
-                next = null,
-                prev = null
-            )
+            links = null
         )
 
         val mockEngine = MockEngine { 
-            error("Should not make any request when next link is null")
+            error("Should not make any request when page links are absent")
         }
 
         val client = HttpClient(mockEngine) {
@@ -139,11 +137,11 @@ class PageGetNextPageTest {
         }
 
         val page = Page<TestRecord>(
-            embedded = null,
+            embedded = Page.Embedded(emptyList()),
             links = Page.Links(
                 self = Link("https://horizon.stellar.org/accounts"),
                 next = Link("https://horizon.stellar.org/accounts?cursor=bad"),
-                prev = null
+                prev = Link("https://horizon-testnet.stellar.org/prev")
             )
         )
 
@@ -174,11 +172,11 @@ class PageGetNextPageTest {
         }
 
         val page = Page<TestRecord>(
-            embedded = null,
+            embedded = Page.Embedded(emptyList()),
             links = Page.Links(
                 self = Link("https://horizon.stellar.org/accounts"),
                 next = Link("https://horizon.stellar.org/accounts?cursor=rate_limited"),
-                prev = null
+                prev = Link("https://horizon-testnet.stellar.org/prev")
             )
         )
 
@@ -209,11 +207,11 @@ class PageGetNextPageTest {
         }
 
         val page = Page<TestRecord>(
-            embedded = null,
+            embedded = Page.Embedded(emptyList()),
             links = Page.Links(
                 self = Link("https://horizon.stellar.org/accounts"),
                 next = Link("https://horizon.stellar.org/accounts?cursor=server_error"),
-                prev = null
+                prev = Link("https://horizon-testnet.stellar.org/prev")
             )
         )
 
@@ -244,11 +242,11 @@ class PageGetNextPageTest {
         }
 
         val page = Page<TestRecord>(
-            embedded = null,
+            embedded = Page.Embedded(emptyList()),
             links = Page.Links(
                 self = Link("https://horizon.stellar.org/accounts"),
                 next = Link("https://horizon.stellar.org/accounts?cursor=unavailable"),
-                prev = null
+                prev = Link("https://horizon-testnet.stellar.org/prev")
             )
         )
 
@@ -279,11 +277,11 @@ class PageGetNextPageTest {
         }
 
         val page = Page<TestRecord>(
-            embedded = null,
+            embedded = Page.Embedded(emptyList()),
             links = Page.Links(
                 self = Link("https://horizon.stellar.org/accounts"),
                 next = Link("https://horizon.stellar.org/accounts?cursor=unknown"),
-                prev = null
+                prev = Link("https://horizon-testnet.stellar.org/prev")
             )
         )
 
@@ -310,11 +308,11 @@ class PageGetNextPageTest {
         }
 
         val page = Page<TestRecord>(
-            embedded = null,
+            embedded = Page.Embedded(emptyList()),
             links = Page.Links(
                 self = Link("https://horizon.stellar.org/accounts"),
                 next = Link("https://horizon.stellar.org/accounts?cursor=connection_fail"),
-                prev = null
+                prev = Link("https://horizon-testnet.stellar.org/prev")
             )
         )
 
@@ -344,11 +342,11 @@ class PageGetNextPageTest {
         }
 
         val page = Page<TestRecord>(
-            embedded = null,
+            embedded = Page.Embedded(emptyList()),
             links = Page.Links(
                 self = Link("https://horizon.stellar.org/accounts"),
                 next = Link("https://horizon.stellar.org/accounts?cursor=cancelled"),
-                prev = null
+                prev = Link("https://horizon-testnet.stellar.org/prev")
             )
         )
 
@@ -376,11 +374,11 @@ class PageGetNextPageTest {
         }
 
         val page = Page<TestRecord>(
-            embedded = null,
+            embedded = Page.Embedded(emptyList()),
             links = Page.Links(
                 self = Link("https://horizon.stellar.org/accounts"),
                 next = Link("https://horizon.stellar.org/accounts?cursor=not_found"),
-                prev = null
+                prev = Link("https://horizon-testnet.stellar.org/prev")
             )
         )
 
@@ -436,11 +434,11 @@ class PageGetNextPageTest {
         }
 
         val page = Page<TestRecord>(
-            embedded = null,
+            embedded = Page.Embedded(emptyList()),
             links = Page.Links(
                 self = Link("https://horizon.stellar.org/accounts"),
                 next = Link("https://horizon.stellar.org/accounts?cursor=informational"),
-                prev = null
+                prev = Link("https://horizon-testnet.stellar.org/prev")
             )
         )
 
@@ -472,11 +470,11 @@ class PageGetNextPageTest {
         }
 
         val page = Page<TestRecord>(
-            embedded = null,
+            embedded = Page.Embedded(emptyList()),
             links = Page.Links(
                 self = Link("https://horizon.stellar.org/accounts"),
                 next = Link("https://horizon.stellar.org/accounts?cursor=multiple_choices"),
-                prev = null
+                prev = Link("https://horizon-testnet.stellar.org/prev")
             )
         )
 

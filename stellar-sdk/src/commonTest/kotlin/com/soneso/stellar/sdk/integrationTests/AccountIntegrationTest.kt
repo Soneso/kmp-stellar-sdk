@@ -617,7 +617,7 @@ class AccountIntegrationTest {
         realDelay(3000)
 
         val stored = horizonServer.transactions().transaction(response.hash)
-        val envelope = assertNotNull(stored.envelopeXdr, "Horizon should return the envelope")
+        val envelope: String = stored.envelopeXdr
         val parsed = AbstractTransaction.fromEnvelopeXdr(envelope, network) as Transaction
         assertEquals(manageDataOp, parsed.operations.single())
         assertEquals(stored.hash, parsed.hashHex(), "Parsed hash should match the Horizon hash")

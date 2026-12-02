@@ -6,6 +6,10 @@ import kotlinx.serialization.Serializable
 /**
  * Represents an account response from the Horizon API.
  *
+ * @property data The account data entries, an empty map when the account has none
+ * @property numSponsoring The number of reserves this account sponsors, including zero
+ * @property numSponsored The number of reserves sponsored for this account, including zero
+ *
  * @see <a href="https://developers.stellar.org/docs/fundamentals-and-concepts/stellar-data-structures/accounts">Account documentation</a>
  */
 @Serializable
@@ -53,13 +57,13 @@ data class AccountResponse(
     val signers: List<Signer>,
 
     @SerialName("data")
-    val data: Map<String, String> = emptyMap(),
+    val data: Map<String, String>,
 
     @SerialName("num_sponsoring")
-    val numSponsoring: Int? = null,
+    val numSponsoring: Int,
 
     @SerialName("num_sponsored")
-    val numSponsored: Int? = null,
+    val numSponsored: Int,
 
     @SerialName("sponsor")
     val sponsor: String? = null,

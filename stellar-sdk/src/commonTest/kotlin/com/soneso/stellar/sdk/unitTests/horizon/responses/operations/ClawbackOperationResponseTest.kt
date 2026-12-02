@@ -2,7 +2,11 @@ package com.soneso.stellar.sdk.unitTests.horizon.responses.operations
 
 import com.soneso.stellar.sdk.horizon.responses.operations.ClawbackOperationResponse
 import com.soneso.stellar.sdk.horizon.responses.operations.OperationResponse
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.*
 
 class ClawbackOperationResponseTest {
@@ -29,7 +33,8 @@ class ClawbackOperationResponseTest {
     fun testConstruction() {
         val response = createResponse()
         assertEquals("credit_alphanum4", response.assetType)
-        assertEquals("USD", response.assetCode)
+        val requiredAssetCode: String = response.assetCode
+        assertEquals("USD", requiredAssetCode)
         assertEquals(OperationTestHelpers.TEST_ACCOUNT_2, response.assetIssuer)
         assertEquals("100.0000000", response.amount)
         assertEquals(OperationTestHelpers.TEST_ACCOUNT, response.from)
@@ -59,6 +64,14 @@ class ClawbackOperationResponseTest {
         val response = json.decodeFromString<ClawbackOperationResponse>(jsonString)
         assertEquals("USD", response.assetCode)
         assertEquals("100.0000000", response.amount)
+        val requiredFields = json.parseToJsonElement(jsonString).jsonObject
+        for (field in listOf("asset_code", "asset_issuer")) {
+            for (payload in listOf(requiredFields - field, requiredFields + (field to JsonNull))) {
+                assertFailsWith<SerializationException>(field) {
+                    json.decodeFromString<ClawbackOperationResponse>(JsonObject(payload).toString())
+                }
+            }
+        }
     }
 
     @Test

@@ -46,25 +46,25 @@ data class AssetResponse(
     val contractId: String? = null,
 
     @SerialName("num_claimable_balances")
-    val numClaimableBalances: Int? = null,
+    val numClaimableBalances: Int,
 
     @SerialName("num_liquidity_pools")
-    val numLiquidityPools: Int? = null,
+    val numLiquidityPools: Int,
 
     @SerialName("num_contracts")
-    val numContracts: Int? = null,
+    val numContracts: Int,
 
     @SerialName("accounts")
     val accounts: Accounts,
 
     @SerialName("claimable_balances_amount")
-    val claimableBalancesAmount: String? = null,
+    val claimableBalancesAmount: String,
 
     @SerialName("liquidity_pools_amount")
-    val liquidityPoolsAmount: String? = null,
+    val liquidityPoolsAmount: String,
 
     @SerialName("contracts_amount")
-    val contractsAmount: String? = null,
+    val contractsAmount: String,
 
     @SerialName("balances")
     val balances: Balances,

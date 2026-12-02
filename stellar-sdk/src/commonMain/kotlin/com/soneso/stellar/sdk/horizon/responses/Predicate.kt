@@ -13,6 +13,7 @@ import kotlinx.serialization.Serializable
  * @property and AND logical combination of predicates
  * @property or OR logical combination of predicates
  * @property not NOT logical negation of a predicate
+ * @property absBeforeEpoch The Unix timestamp in seconds, sent for an absolute-time predicate alongside [absBefore]
  */
 @Serializable
 data class Predicate(
@@ -32,5 +33,8 @@ data class Predicate(
     val or: List<Predicate>? = null,
 
     @SerialName("not")
-    val not: Predicate? = null
+    val not: Predicate? = null,
+
+    @SerialName("abs_before_epoch")
+    val absBeforeEpoch: String? = null
 )

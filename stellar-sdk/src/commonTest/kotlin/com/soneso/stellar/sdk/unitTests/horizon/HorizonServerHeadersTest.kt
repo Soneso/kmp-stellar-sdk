@@ -1,7 +1,7 @@
 package com.soneso.stellar.sdk.unitTests.horizon
 
-import com.soneso.stellar.sdk.horizon.*
 import com.soneso.stellar.sdk.Util
+import com.soneso.stellar.sdk.horizon.*
 import com.soneso.stellar.sdk.unitTests.assertSdkClientIdentification
 import com.soneso.stellar.sdk.unitTests.captureFirstRequest
 import io.ktor.client.*
@@ -52,7 +52,29 @@ class HorizonServerHeadersTest {
 
         // Mock responses
         private const val ROOT_RESPONSE = """{
+            "ingest_latest_ledger": 0,
             "_links": {
+                "accounts": {"href": "https://horizon-testnet.stellar.org/accounts"},
+                "account_transactions": {"href": "https://horizon-testnet.stellar.org/accounts/{account_id}/transactions"},
+                "claimable_balances": {"href": "https://horizon-testnet.stellar.org/claimable_balances"},
+                "assets": {"href": "https://horizon-testnet.stellar.org/assets"},
+                "effects": {"href": "https://horizon-testnet.stellar.org/effects"},
+                "fee_stats": {"href": "https://horizon-testnet.stellar.org/fee_stats"},
+                "ledger": {"href": "https://horizon-testnet.stellar.org/ledgers/{sequence}"},
+                "ledgers": {"href": "https://horizon-testnet.stellar.org/ledgers"},
+                "liquidity_pools": {"href": "https://horizon-testnet.stellar.org/liquidity_pools"},
+                "offer": {"href": "https://horizon-testnet.stellar.org/offers/{offer_id}"},
+                "offers": {"href": "https://horizon-testnet.stellar.org/offers"},
+                "operation": {"href": "https://horizon-testnet.stellar.org/operations/{id}"},
+                "operations": {"href": "https://horizon-testnet.stellar.org/operations"},
+                "order_book": {"href": "https://horizon-testnet.stellar.org/order_book"},
+                "payments": {"href": "https://horizon-testnet.stellar.org/payments"},
+                "strict_receive_paths": {"href": "https://horizon-testnet.stellar.org/paths/strict-receive"},
+                "strict_send_paths": {"href": "https://horizon-testnet.stellar.org/paths/strict-send"},
+                "trade_aggregations": {"href": "https://horizon-testnet.stellar.org/trade_aggregations"},
+                "trades": {"href": "https://horizon-testnet.stellar.org/trades"},
+                "transaction": {"href": "https://horizon-testnet.stellar.org/transactions/{hash}"},
+                "transactions": {"href": "https://horizon-testnet.stellar.org/transactions"},
                 "self": {"href": "https://horizon-testnet.stellar.org/"},
                 "account": {"href": "https://horizon-testnet.stellar.org/accounts/{account_id}", "templated": true}
             },
@@ -69,6 +91,9 @@ class HorizonServerHeadersTest {
         }"""
 
         private const val ACCOUNT_RESPONSE = """{
+            "num_sponsoring": 0,
+            "num_sponsored": 0,
+            "data": {},
             "_links": {
                 "self": {"href": "https://horizon-testnet.stellar.org/accounts/GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7"},
                 "transactions": {"href": "https://horizon-testnet.stellar.org/accounts/GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7/transactions"},
@@ -102,6 +127,9 @@ class HorizonServerHeadersTest {
         }"""
 
         private const val TRANSACTION_RESPONSE = """{
+            "envelope_xdr": "AAAAAg==",
+            "result_xdr": "AAAAAAAAAGT/////AAAAAA==",
+            "fee_meta_xdr": "AAAAAA==",
             "_links": {
                 "self": {"href": "https://horizon-testnet.stellar.org/transactions/abc123"},
                 "account": {"href": "https://horizon-testnet.stellar.org/accounts/GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7"},

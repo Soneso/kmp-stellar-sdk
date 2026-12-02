@@ -118,4 +118,36 @@ class LiquidityPoolDepositOperationResponseTest {
         val response = json.decodeFromString<OperationResponse>(jsonString)
         assertIs<LiquidityPoolDepositOperationResponse>(response)
     }
+
+    @Test
+    fun testFailedTransactionWithUnknownReserveAssets() {
+        for (assetField in listOf("", "\"asset\": null, ")) {
+            val response = json.decodeFromString<OperationResponse>("""
+                {${OperationTestHelpers.baseFieldsJson("liquidity_pool_deposit")},
+                 "liquidity_pool_id": "$testPoolId",
+                 "reserves_max": [{${assetField}"amount": "10.0000000"}, {${assetField}"amount": "20.0000000"}],
+                 "reserves_deposited": [{${assetField}"amount": "0.0000000"}, {${assetField}"amount": "0.0000000"}],
+                 "min_price": "0.5000000", "min_price_r": {"n": 1, "d": 2},
+                 "max_price": "2.0000000", "max_price_r": {"n": 2, "d": 1}, "shares_received": "0.0000000"}
+            """.replace("\"transaction_successful\": true", "\"transaction_successful\": false"))
+            assertIs<LiquidityPoolDepositOperationResponse>(response)
+            assertFalse(response.transactionSuccessful)
+            assertEquals("0.5000000", response.minPrice)
+            assertEquals(Price(1, 2), response.minPriceR)
+            assertEquals("2.0000000", response.maxPrice)
+            assertEquals(Price(2, 1), response.maxPriceR)
+            assertEquals("0.0000000", response.sharesReceived)
+            assertEquals(testPoolId, response.liquidityPoolId)
+            for ((reserves, amounts) in listOf(
+                response.reservesMax to listOf("10.0000000", "20.0000000"),
+                response.reservesDeposited to listOf("0.0000000", "0.0000000")
+            )) {
+                assertEquals(2, reserves.size)
+                for ((reserve, amount) in reserves.zip(amounts)) {
+                    assertNull(reserve.asset)
+                    assertEquals(amount, reserve.amount)
+                }
+            }
+        }
+    }
 }

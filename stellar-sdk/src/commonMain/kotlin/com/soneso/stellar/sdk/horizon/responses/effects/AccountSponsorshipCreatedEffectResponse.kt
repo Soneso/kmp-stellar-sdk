@@ -8,13 +8,15 @@ import kotlinx.serialization.Serializable
  *
  * This effect occurs when sponsorship for an account is created.
  *
+ * @property account The associated account address, which can be an empty string
+ *
  * @see [Effect Documentation](https://developers.stellar.org/docs/data/horizon/api-reference/resources/effects)
  */
 @Serializable
 @SerialName("account_sponsorship_created")
 data class AccountSponsorshipCreatedEffectResponse(
     override val id: String,
-    override val account: String?,
+    override val account: String,
     @SerialName("account_muxed")
     override val accountMuxed: String? = null,
     @SerialName("account_muxed_id")

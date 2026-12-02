@@ -3,9 +3,11 @@ package com.soneso.stellar.sdk.integrationTests
 import com.soneso.stellar.sdk.*
 import com.soneso.stellar.sdk.LiquidityPool
 import com.soneso.stellar.sdk.horizon.HorizonServer
+import com.soneso.stellar.sdk.horizon.exceptions.BadRequestException
 import com.soneso.stellar.sdk.horizon.requests.RequestBuilder
 import com.soneso.stellar.sdk.horizon.responses.effects.*
 import com.soneso.stellar.sdk.horizon.responses.operations.*
+import com.soneso.stellar.sdk.xdr.*
 import kotlinx.coroutines.test.runTest
 import kotlin.test.*
 import kotlin.time.Duration.Companion.seconds
@@ -1050,5 +1052,65 @@ class AMMIntegrationTest {
             hasNonNativePool || hasNativePool,
             "Should contain at least one of our pools"
         )
+    }
+
+    /** Checks unknown reserve assets in failed operations on an empty pool with funded trustlines. */
+    @Test
+    fun testFailedPoolOperationsWithUnknownReserveAssets() = runTest(timeout = 600.seconds) {
+        val context = createPoolShareTrustlineNonNative(setupTestContext())
+        val accountId = context.testAccountKeyPair.getAccountId()
+        // Setup funds each asset with 19,999,191 units, so a 20,000,000-unit deposit cannot succeed.
+        val operations = listOf(
+            LiquidityPoolDepositOperation(
+                liquidityPoolId = context.nonNativeLiquidityPoolId,
+                maxAmountA = "20000000", maxAmountB = "20000000",
+                minPrice = Price.fromString("1"), maxPrice = Price.fromString("1")
+            ),
+            LiquidityPoolWithdrawOperation(
+                liquidityPoolId = context.nonNativeLiquidityPoolId,
+                amount = "1", minAmountA = "0", minAmountB = "0"
+            )
+        )
+        for (requestedOperation in operations) {
+            val account = Account(accountId, horizonServer.accounts().account(accountId).sequenceNumber)
+            val transaction = TransactionBuilder(sourceAccount = account, network = network)
+                .addOperation(requestedOperation)
+                .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
+                .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
+                .build()
+            transaction.sign(context.testAccountKeyPair)
+            assertFailsWith<BadRequestException> { horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64()) }
+            realDelay(3000)
+
+            val response = horizonServer.transactions().transaction(transaction.hashHex())
+            assertFalse(response.successful)
+            val result = TransactionResultXdr.fromXdrBase64(response.resultXdr).result as TransactionResultResultXdr.Results
+            assertEquals(TransactionResultCodeXdr.txFAILED, result.discriminant)
+            val operationResult = (result.value.single() as OperationResultXdr.Tr).value
+            val operation = horizonServer.operations().forTransaction(response.hash).includeFailed(true).execute().records.single()
+            assertFalse(operation.transactionSuccessful)
+            if (requestedOperation is LiquidityPoolDepositOperation) {
+                assertIs<OperationResultTrXdr.LiquidityPoolDepositResult>(operationResult)
+                assertEquals(LiquidityPoolDepositResultCodeXdr.LIQUIDITY_POOL_DEPOSIT_UNDERFUNDED, operationResult.value.discriminant)
+                assertIs<LiquidityPoolDepositOperationResponse>(operation)
+                assertEquals(context.nonNativeLiquidityPoolId, operation.liquidityPoolId)
+                assertEquals(listOf("20000000.0000000", "20000000.0000000"), operation.reservesMax.map { it.amount })
+                assertEquals(listOf(null, null), operation.reservesMax.map { it.asset })
+                assertEquals(listOf("0.0000000", "0.0000000"), operation.reservesDeposited.map { it.amount })
+                assertEquals(listOf(null, null), operation.reservesDeposited.map { it.asset })
+                assertEquals("0.0000000", operation.sharesReceived)
+            } else {
+                assertIs<LiquidityPoolWithdrawOperation>(requestedOperation)
+                assertIs<OperationResultTrXdr.LiquidityPoolWithdrawResult>(operationResult)
+                assertEquals(LiquidityPoolWithdrawResultCodeXdr.LIQUIDITY_POOL_WITHDRAW_UNDERFUNDED, operationResult.value.discriminant)
+                assertIs<LiquidityPoolWithdrawOperationResponse>(operation)
+                assertEquals(context.nonNativeLiquidityPoolId, operation.liquidityPoolId)
+                assertEquals(listOf("0.0000000", "0.0000000"), operation.reservesMin.map { it.amount })
+                assertEquals(listOf(null, null), operation.reservesMin.map { it.asset })
+                assertEquals(listOf("0.0000000", "0.0000000"), operation.reservesReceived.map { it.amount })
+                assertEquals(listOf(null, null), operation.reservesReceived.map { it.asset })
+                assertEquals("1.0000000", operation.shares)
+            }
+        }
     }
 }

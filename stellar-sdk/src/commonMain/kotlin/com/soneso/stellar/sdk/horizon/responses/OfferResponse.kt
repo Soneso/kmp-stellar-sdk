@@ -51,7 +51,7 @@ data class OfferResponse(
     val price: String,
 
     @SerialName("last_modified_ledger")
-    val lastModifiedLedger: Long? = null,
+    val lastModifiedLedger: Long,
 
     @SerialName("last_modified_time")
     val lastModifiedTime: String? = null,
