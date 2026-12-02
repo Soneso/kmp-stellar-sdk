@@ -200,7 +200,7 @@ The implementation was tested:
 | Wrapper | UIViewControllerRepresentable | Native SwiftUI App |
 | Framework API | ComposeUIViewController | MacOSBridge class |
 | CharArray handling | In Kotlin via getSecretSeedString() | Swift extension getSecretSeedAsString() |
-| Deployment Target | iOS 14.0+ | macOS 11.0+ |
+| Deployment Target | iOS 15.0+ | macOS 11.0+ |
 | Dependencies | Swift Package Manager (Clibsodium) | Homebrew (libsodium) |
 
 ## Future Improvements
