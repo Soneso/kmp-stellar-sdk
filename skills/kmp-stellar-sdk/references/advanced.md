@@ -341,7 +341,6 @@ After submitting, extract the balance ID by querying effects for the transaction
 ```kotlin
 import com.soneso.stellar.sdk.horizon.responses.effects.ClaimableBalanceCreatedEffectResponse
 
-val balanceId = "00000000929b20b72e5890ab51c24f1cc46fa01c4f318d8d33367d24dd614cfdf5491072" // 72-char hex id from Horizon
 // response: from the previous steps of this flow
 val server = HorizonServer("https://horizon-testnet.stellar.org")
 

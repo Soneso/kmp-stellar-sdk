@@ -288,9 +288,9 @@ suspend fun submitAndExplain(server: HorizonServer, transaction: Transaction) {
 }
 ```
 
-`submitTransactionAsync` is the other route: it returns a `SubmitTransactionAsyncResponse`
-carrying the submission status without raising, and the transaction is polled for
-separately.
+`submitTransactionAsync` is the other route: it reports the outcome in the `txStatus` of a
+`SubmitTransactionAsyncResponse`, and the transaction is polled for separately. It still
+raises for the SEP-29 memo check, other HTTP errors and transport failures.
 
 Shapes worth recognising when reading result and diagnostic XDR:
 
