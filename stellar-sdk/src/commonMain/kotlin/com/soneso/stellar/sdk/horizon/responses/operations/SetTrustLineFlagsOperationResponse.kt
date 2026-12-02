@@ -7,6 +7,10 @@ import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
 /**
  * Represents SetTrustLineFlags operation response.
  *
+ * @property sponsor The sponsoring account ID, sent when Horizon identifies sponsorship created by this operation
+ * @property assetCode The code of the credit asset whose trustline flags change
+ * @property assetIssuer The account ID of the credit asset issuer
+ *
  * @see <a href="https://developers.stellar.org/docs/data/horizon/api-reference/resources/operations/object/set-trustline-flags">Operation documentation</a>
  */
 @Serializable
@@ -49,10 +53,10 @@ data class SetTrustLineFlagsOperationResponse(
     val assetType: String,
 
     @SerialName("asset_code")
-    val assetCode: String? = null,
+    val assetCode: String,
 
     @SerialName("asset_issuer")
-    val assetIssuer: String? = null,
+    val assetIssuer: String,
 
     @SerialName("clear_flags")
     val clearFlags: List<Int>? = null,
@@ -67,5 +71,8 @@ data class SetTrustLineFlagsOperationResponse(
     val setFlagStrings: List<String>? = null,
 
     @SerialName("trustor")
-    val trustor: String
+    val trustor: String,
+
+    @SerialName("sponsor")
+    override val sponsor: String? = null
 ) : OperationResponse()

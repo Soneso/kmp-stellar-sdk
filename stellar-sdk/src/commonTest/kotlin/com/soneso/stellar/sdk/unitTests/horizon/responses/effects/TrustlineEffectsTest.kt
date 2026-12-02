@@ -4,14 +4,18 @@ package com.soneso.stellar.sdk.unitTests.horizon.responses.effects
 
 import com.soneso.stellar.sdk.horizon.responses.effects.*
 import com.soneso.stellar.sdk.unitTests.horizon.responses.effects.EffectTestHelpers.LINKS_JSON
-import com.soneso.stellar.sdk.unitTests.horizon.responses.effects.EffectTestHelpers.assertStandardLinks
 import com.soneso.stellar.sdk.unitTests.horizon.responses.effects.EffectTestHelpers.TEST_ACCOUNT
 import com.soneso.stellar.sdk.unitTests.horizon.responses.effects.EffectTestHelpers.TEST_ACCOUNT_2
 import com.soneso.stellar.sdk.unitTests.horizon.responses.effects.EffectTestHelpers.TEST_ACCOUNT_3
 import com.soneso.stellar.sdk.unitTests.horizon.responses.effects.EffectTestHelpers.TEST_CREATED_AT
 import com.soneso.stellar.sdk.unitTests.horizon.responses.effects.EffectTestHelpers.TEST_PAGING_TOKEN
+import com.soneso.stellar.sdk.unitTests.horizon.responses.effects.EffectTestHelpers.assertStandardLinks
 import com.soneso.stellar.sdk.unitTests.horizon.responses.effects.EffectTestHelpers.testLinks
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.*
 
 class TrustlineEffectsTest {
@@ -36,6 +40,7 @@ class TrustlineEffectsTest {
         assertNull(effect.liquidityPoolId)
         assertEquals(TEST_CREATED_AT, effect.createdAt)
         assertEquals(TEST_PAGING_TOKEN, effect.pagingToken)
+        assertEquals(TEST_ACCOUNT, effect.account)
         assertStandardLinks(effect.links)
     }
 
@@ -230,14 +235,23 @@ class TrustlineEffectsTest {
         }
         """
         val effect = json.decodeFromString<EffectResponse>(jsonStr)
-        assertIs<TrustlineAuthorizedEffectResponse>(effect)
         assertIs<TrustlineAuthorizationResponse>(effect)
+        val code: String = effect.assetCode
+        assertEquals("USD", code)
+        assertIs<TrustlineAuthorizedEffectResponse>(effect)
         assertEquals(TEST_ACCOUNT_2, effect.trustor)
         assertEquals("credit_alphanum4", effect.assetType)
-        assertEquals("USD", effect.assetCode)
+        val assetCode: String = effect.assetCode
+        assertEquals("USD", assetCode)
         assertEquals(TEST_CREATED_AT, effect.createdAt)
         assertEquals(TEST_PAGING_TOKEN, effect.pagingToken)
         assertStandardLinks(effect.links)
+        val requiredFields = json.parseToJsonElement(jsonStr).jsonObject
+        for (payload in listOf(requiredFields - "asset_code", requiredFields + ("asset_code" to JsonNull))) {
+            assertFailsWith<SerializationException>("asset_code") {
+                json.decodeFromString<TrustlineAuthorizedEffectResponse>(JsonObject(payload).toString())
+            }
+        }
     }
 
     @Test
@@ -282,14 +296,22 @@ class TrustlineEffectsTest {
         }
         """
         val effect = json.decodeFromString<EffectResponse>(jsonStr)
-        assertIs<TrustlineDeauthorizedEffectResponse>(effect)
         assertIs<TrustlineAuthorizationResponse>(effect)
+        val code: String = effect.assetCode
+        assertEquals("EUR", code)
+        assertIs<TrustlineDeauthorizedEffectResponse>(effect)
         assertEquals(TEST_ACCOUNT_2, effect.trustor)
         assertEquals("credit_alphanum4", effect.assetType)
         assertEquals("EUR", effect.assetCode)
         assertEquals(TEST_CREATED_AT, effect.createdAt)
         assertEquals(TEST_PAGING_TOKEN, effect.pagingToken)
         assertStandardLinks(effect.links)
+        val requiredFields = json.parseToJsonElement(jsonStr).jsonObject
+        for (payload in listOf(requiredFields - "asset_code", requiredFields + ("asset_code" to JsonNull))) {
+            assertFailsWith<SerializationException>("asset_code") {
+                json.decodeFromString<TrustlineDeauthorizedEffectResponse>(JsonObject(payload).toString())
+            }
+        }
     }
 
     @Test
@@ -334,14 +356,22 @@ class TrustlineEffectsTest {
         }
         """
         val effect = json.decodeFromString<EffectResponse>(jsonStr)
-        assertIs<TrustlineAuthorizedToMaintainLiabilitiesEffectResponse>(effect)
         assertIs<TrustlineAuthorizationResponse>(effect)
+        val code: String = effect.assetCode
+        assertEquals("GBP", code)
+        assertIs<TrustlineAuthorizedToMaintainLiabilitiesEffectResponse>(effect)
         assertEquals(TEST_ACCOUNT_2, effect.trustor)
         assertEquals("credit_alphanum4", effect.assetType)
         assertEquals("GBP", effect.assetCode)
         assertEquals(TEST_CREATED_AT, effect.createdAt)
         assertEquals(TEST_PAGING_TOKEN, effect.pagingToken)
         assertStandardLinks(effect.links)
+        val requiredFields = json.parseToJsonElement(jsonStr).jsonObject
+        for (payload in listOf(requiredFields - "asset_code", requiredFields + ("asset_code" to JsonNull))) {
+            assertFailsWith<SerializationException>("asset_code") {
+                json.decodeFromString<TrustlineAuthorizedToMaintainLiabilitiesEffectResponse>(JsonObject(payload).toString())
+            }
+        }
     }
 
     @Test
@@ -383,13 +413,15 @@ class TrustlineEffectsTest {
             id = "26", account = TEST_ACCOUNT, accountMuxed = null, accountMuxedId = null,
             type = "trustline_flags_updated", createdAt = TEST_CREATED_AT,
             pagingToken = TEST_PAGING_TOKEN, links = testLinks(),
-            trustor = TEST_ACCOUNT_2, assetType = "credit_alphanum4"
+            trustor = TEST_ACCOUNT_2, assetType = "credit_alphanum4",
+            assetCode = "USD",
+            assetIssuer = TEST_ACCOUNT_3
         )
         assertNull(effect.authorizedFlag)
         assertNull(effect.authorizedToMaintainLiabilitiesFlag)
         assertNull(effect.clawbackEnabledFlag)
-        assertNull(effect.assetCode)
-        assertNull(effect.assetIssuer)
+        assertEquals("USD", effect.assetCode)
+        assertEquals(TEST_ACCOUNT_3, effect.assetIssuer)
     }
 
     @Test
@@ -413,6 +445,9 @@ class TrustlineEffectsTest {
         """
         val effect = json.decodeFromString<EffectResponse>(jsonStr)
         assertIs<TrustlineFlagsUpdatedEffectResponse>(effect)
+        val assetCode: String = effect.assetCode
+        assertEquals("USD", assetCode)
+        assertEquals(TEST_ACCOUNT_3, effect.assetIssuer)
         assertEquals(true, effect.authorizedFlag)
         assertEquals(false, effect.authorizedToMaintainLiabilitiesFlag)
         assertEquals(true, effect.clawbackEnabledFlag)
@@ -421,12 +456,20 @@ class TrustlineEffectsTest {
         assertEquals(TEST_CREATED_AT, effect.createdAt)
         assertEquals(TEST_PAGING_TOKEN, effect.pagingToken)
         assertStandardLinks(effect.links)
+        val requiredFields = json.parseToJsonElement(jsonStr).jsonObject
+        for (field in listOf("asset_code", "asset_issuer")) {
+            for (payload in listOf(requiredFields - field, requiredFields + (field to JsonNull))) {
+                assertFailsWith<SerializationException>(field) {
+                    json.decodeFromString<TrustlineFlagsUpdatedEffectResponse>(JsonObject(payload).toString())
+                }
+            }
+        }
     }
 
     @Test
     fun testTrustlineFlagsUpdatedEquality() {
-        val e1 = TrustlineFlagsUpdatedEffectResponse("26", TEST_ACCOUNT, null, null, "trustline_flags_updated", TEST_CREATED_AT, TEST_PAGING_TOKEN, testLinks(), TEST_ACCOUNT_2, "native")
-        val e2 = TrustlineFlagsUpdatedEffectResponse("26", TEST_ACCOUNT, null, null, "trustline_flags_updated", TEST_CREATED_AT, TEST_PAGING_TOKEN, testLinks(), TEST_ACCOUNT_2, "native")
+        val e1 = TrustlineFlagsUpdatedEffectResponse("26", TEST_ACCOUNT, null, null, "trustline_flags_updated", TEST_CREATED_AT, TEST_PAGING_TOKEN, testLinks(), TEST_ACCOUNT_2, "credit_alphanum4", "USD", TEST_ACCOUNT_3)
+        val e2 = TrustlineFlagsUpdatedEffectResponse("26", TEST_ACCOUNT, null, null, "trustline_flags_updated", TEST_CREATED_AT, TEST_PAGING_TOKEN, testLinks(), TEST_ACCOUNT_2, "credit_alphanum4", "USD", TEST_ACCOUNT_3)
         assertEquals(e1, e2)
         assertEquals(e1.hashCode(), e2.hashCode())
     }

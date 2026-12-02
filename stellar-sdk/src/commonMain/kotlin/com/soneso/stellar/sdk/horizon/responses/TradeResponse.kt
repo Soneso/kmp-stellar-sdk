@@ -30,7 +30,7 @@ import kotlinx.serialization.Serializable
  * @property counterAssetCode The code of the counter asset (null for native)
  * @property counterAssetIssuer The issuer of the counter asset (null for native)
  * @property baseIsSeller Indicates which party is the seller (true if base is seller)
- * @property price The original offer price (counter / base)
+ * @property price The original offer price (counter / base), with zero numerator and denominator when unavailable
  * @property links HAL links related to this trade
  *
  * @see <a href="https://developers.stellar.org/api/resources/trades/">Trade documentation</a>
@@ -98,10 +98,10 @@ data class TradeResponse(
     val counterAssetIssuer: String? = null,
 
     @SerialName("base_is_seller")
-    val baseIsSeller: Boolean? = null,
+    val baseIsSeller: Boolean,
 
     @SerialName("price")
-    val price: Price? = null,
+    val price: Price,
 
     @SerialName("_links")
     val links: Links

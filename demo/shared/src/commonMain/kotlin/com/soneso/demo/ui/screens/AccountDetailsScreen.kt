@@ -321,11 +321,11 @@ private fun AccountDetailsCard(account: AccountResponse) {
     }
 
     // Sponsorship Information
-    if (account.sponsor != null || (account.numSponsoring ?: 0) > 0 || (account.numSponsored ?: 0) > 0) {
+    if (account.sponsor != null || account.numSponsoring > 0 || account.numSponsored > 0) {
         DetailsSectionCard("Sponsorship") {
             account.sponsor?.let { DetailRow("Sponsor", it, monospace = true) }
-            account.numSponsoring?.let { DetailRow("Number Sponsoring", it.toString()) }
-            account.numSponsored?.let { DetailRow("Number Sponsored", it.toString()) }
+            DetailRow("Number Sponsoring", account.numSponsoring.toString())
+            DetailRow("Number Sponsored", account.numSponsored.toString())
         }
     }
 }

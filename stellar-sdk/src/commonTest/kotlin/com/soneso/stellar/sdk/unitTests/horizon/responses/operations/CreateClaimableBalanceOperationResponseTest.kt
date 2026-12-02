@@ -91,7 +91,7 @@ class CreateClaimableBalanceOperationResponseTest {
                 {
                     "destination": "${OperationTestHelpers.TEST_ACCOUNT}",
                     "predicate": {
-                        "abs_before": "2025-01-01T00:00:00Z"
+                        "abs_before": "2025-01-01T00:00:00Z", "abs_before_epoch": "1735689600"
                     }
                 }
             ]
@@ -100,6 +100,7 @@ class CreateClaimableBalanceOperationResponseTest {
         val response = json.decodeFromString<CreateClaimableBalanceOperationResponse>(jsonString)
         assertEquals(OperationTestHelpers.TEST_ACCOUNT_2, response.sponsor)
         assertEquals("2025-01-01T00:00:00Z", response.claimants[0].predicate.absBefore)
+        assertEquals("1735689600", response.claimants[0].predicate.absBeforeEpoch)
     }
 
     @Test

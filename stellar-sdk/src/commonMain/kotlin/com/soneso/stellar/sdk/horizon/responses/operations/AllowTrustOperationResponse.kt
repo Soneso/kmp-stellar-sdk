@@ -8,6 +8,12 @@ import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
  * Represents AllowTrust operation response.
  *
  * @deprecated As of release 0.24.0, replaced by SetTrustLineFlagsOperationResponse
+ * @property sponsor The sponsoring account ID, sent when Horizon identifies sponsorship created by this operation
+ * @property assetCode The code of the credit asset whose trustline authorization changes
+ * @property assetIssuer The account ID of the credit asset issuer
+ * @property authorize Whether the operation sets the authorized flag
+ * @property authorizeToMaintainLiabilities Whether the operation sets the authorized-to-maintain-liabilities flag; false when it authorizes fully or revokes authorization
+ *
  * @see <a href="https://developers.stellar.org/docs/data/horizon/api-reference/resources/operations/object/allow-trust">Operation documentation</a>
  */
 @Serializable
@@ -63,14 +69,17 @@ data class AllowTrustOperationResponse(
     val assetType: String,
 
     @SerialName("asset_code")
-    val assetCode: String? = null,
+    val assetCode: String,
 
     @SerialName("asset_issuer")
-    val assetIssuer: String? = null,
+    val assetIssuer: String,
 
     @SerialName("authorize")
-    val authorize: Boolean? = null,
+    val authorize: Boolean,
 
     @SerialName("authorize_to_maintain_liabilities")
-    val authorizeToMaintainLiabilities: Boolean? = null
+    val authorizeToMaintainLiabilities: Boolean,
+
+    @SerialName("sponsor")
+    override val sponsor: String? = null
 ) : OperationResponse()

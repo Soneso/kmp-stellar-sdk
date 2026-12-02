@@ -7,6 +7,8 @@ import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
 /**
  * Represents BumpSequence operation response.
  *
+ * @property sponsor The sponsoring account ID, sent when Horizon identifies sponsorship created by this operation
+ *
  * @see <a href="https://developers.stellar.org/docs/data/horizon/api-reference/resources/operations/object/bump-sequence">Operation documentation</a>
  */
 @Serializable
@@ -46,5 +48,8 @@ data class BumpSequenceOperationResponse(
     override val transaction: TransactionResponse? = null,
 
     @SerialName("bump_to")
-    val bumpTo: Long
+    val bumpTo: Long,
+
+    @SerialName("sponsor")
+    override val sponsor: String? = null
 ) : OperationResponse()

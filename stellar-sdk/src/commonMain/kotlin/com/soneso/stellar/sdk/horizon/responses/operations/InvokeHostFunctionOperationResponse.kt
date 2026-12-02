@@ -7,6 +7,10 @@ import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
 /**
  * Represents InvokeHostFunction operation response.
  *
+ * @property sponsor The sponsoring account ID, sent when Horizon identifies sponsorship created by this operation
+ * @property address The contract preimage address, or an empty string when the host function sets none
+ * @property salt The contract preimage salt, or an empty string when the host function sets none
+ *
  * @see <a href="https://developers.stellar.org/docs/data/horizon/api-reference/resources/operations/object/invoke-host-function">Operation documentation</a>
  */
 @Serializable
@@ -52,13 +56,16 @@ data class InvokeHostFunctionOperationResponse(
     val parameters: List<HostFunctionParameter>? = null,
 
     @SerialName("address")
-    val address: String? = null,
+    val address: String,
 
     @SerialName("salt")
-    val salt: String? = null,
+    val salt: String,
 
     @SerialName("asset_balance_changes")
-    val assetBalanceChanges: List<AssetContractBalanceChange>? = null
+    val assetBalanceChanges: List<AssetContractBalanceChange>? = null,
+
+    @SerialName("sponsor")
+    override val sponsor: String? = null
 ) : OperationResponse() {
 
     @Serializable

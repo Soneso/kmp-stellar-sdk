@@ -502,6 +502,9 @@ class Sep29CheckerTest {
 
     private val submittedTransactionJson = """
     {
+        "envelope_xdr": "AAAAAg==",
+        "result_xdr": "AAAAAAAAAGT/////AAAAAA==",
+        "fee_meta_xdr": "AAAAAA==",
         "id": "b9d0b2292c4e09e8eb22d036171491e87b8d2086bf8b265874c8d182cb9c9020",
         "paging_token": "12884905984",
         "hash": "b9d0b2292c4e09e8eb22d036171491e87b8d2086bf8b265874c8d182cb9c9020",

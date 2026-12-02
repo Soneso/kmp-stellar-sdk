@@ -82,4 +82,18 @@ class EndSponsoringFutureReservesOperationResponseTest {
         val response = json.decodeFromString<OperationResponse>(jsonString)
         assertIs<EndSponsoringFutureReservesOperationResponse>(response)
     }
+
+    @Test
+    fun testFailedTransactionWithoutBeginSponsor() {
+        for (field in listOf("", ", \"begin_sponsor\": null")) {
+            val response = json.decodeFromString<OperationResponse>("""
+                {${OperationTestHelpers.baseFieldsJson("end_sponsoring_future_reserves")}$field}
+            """.replace("\"transaction_successful\": true", "\"transaction_successful\": false"))
+            assertIs<EndSponsoringFutureReservesOperationResponse>(response)
+            assertFalse(response.transactionSuccessful)
+            assertNull(response.beginSponsor)
+            assertNull(response.beginSponsorMuxed)
+            assertNull(response.beginSponsorMuxedId)
+        }
+    }
 }

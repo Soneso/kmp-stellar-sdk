@@ -34,19 +34,19 @@ data class ClaimableBalanceResponse(
     val amount: String,
 
     @SerialName("sponsor")
-    val sponsor: String? = null,
+    val sponsor: String,
 
     @SerialName("last_modified_ledger")
-    val lastModifiedLedger: Long? = null,
+    val lastModifiedLedger: Long,
 
     @SerialName("last_modified_time")
     val lastModifiedTime: String? = null,
 
     @SerialName("claimants")
-    val claimants: List<Claimant> = emptyList(),
+    val claimants: List<Claimant>,
 
     @SerialName("flags")
-    val flags: Flags? = null,
+    val flags: Flags,
 
     @SerialName("paging_token")
     override val pagingToken: String,
@@ -58,12 +58,12 @@ data class ClaimableBalanceResponse(
     /**
      * Flags set on this claimable balance.
      *
-     * @property clawbackEnabled Whether the claimable balance can be clawed back by the asset issuer
+     * @property clawbackEnabled Whether the claimable balance can be clawed back by the asset issuer; false when the flag is unset
      */
     @Serializable
     data class Flags(
         @SerialName("clawback_enabled")
-        val clawbackEnabled: Boolean? = null
+        val clawbackEnabled: Boolean
     )
 
     /**
@@ -79,9 +79,9 @@ data class ClaimableBalanceResponse(
         val self: Link,
 
         @SerialName("transactions")
-        val transactions: Link? = null,
+        val transactions: Link,
 
         @SerialName("operations")
-        val operations: Link? = null
+        val operations: Link
     )
 }

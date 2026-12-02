@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - A security policy (`SECURITY.md`): vulnerabilities are reported through GitHub's private vulnerability reporting, and only the latest stable release receives security fixes.
+- Account data responses expose `sponsor` when the data entry is sponsored; equality, hash codes and string representations include it.
+- Operation responses expose `sponsor` when Horizon identifies sponsorship; revoke-sponsorship responses expose `trustlineLiquidityPoolId` for pool-share trustline targets.
+- Claim predicates expose `absBeforeEpoch` alongside `absBefore`, including nested predicates in claimable balances, operations and effects.
+
+### Changed
+- Breaking: the following members change from nullable to non-nullable because Horizon always sends them: `AccountResponse.numSponsoring` and `numSponsored`; the asset counts and amounts of `AssetResponse`; `ClaimableBalanceResponse.sponsor`, `lastModifiedLedger`, `flags`, `Flags.clawbackEnabled`, `Links.transactions` and `Links.operations`; `LedgerResponse.successfulTransactionCount`, `operationCount`, `maxTxSetSize`, `protocolVersion` and `headerXdr`; `LiquidityPoolResponse.feeBp`, `totalTrustlines`, `lastModifiedLedger`, `Links.operations` and `Links.transactions`; `OfferResponse.lastModifiedLedger`; `Page.embedded` and its `next` and `prev` links; `RootResponse.ingestLatestLedger` and its links except `friendbot`; `TradeResponse.baseIsSeller` and `price`; `TransactionResponse.envelopeXdr`, `resultXdr`, `feeMetaXdr` and `Preconditions.TimeBounds.minTime`; `account` of the effect responses; `TrustlineAuthorizationResponse.assetCode`; `assetCode` and `assetIssuer` of `TrustlineFlagsUpdatedEffectResponse`, `AllowTrustOperationResponse`, `ClawbackOperationResponse` and `SetTrustLineFlagsOperationResponse`; `AllowTrustOperationResponse.authorize` and `authorizeToMaintainLiabilities`; `InvokeHostFunctionOperationResponse.address` and `salt`; and `ManageDataOperationResponse.value`. Kotlin code that reads them needs no change; an existing `?.`, `!!` or null check on them becomes unnecessary and the compiler may warn. Swift code that unwraps one of them must drop the `if let`, `guard let`, `?.` or `!`, because these fail to compile on a non-optional value. For a number or Boolean it must also drop the boxed accessor such as `.int32Value`, because the member is an `Int32`, `Int64` or `Bool` itself. Code that constructs one of these classes, for example in a test, must pass a non-null value for each of these members.
+- Breaking: `AccountResponse.data`, `ClaimableBalanceResponse.claimants` and `LiquidityPoolResponse.reserves` lose their default value. Code that constructs these classes, for example in a test, must pass them; version 1.19.0 used an empty collection when they were left out. Code that reads them needs no change.
+- Breaking: `CreatePassiveSellOfferOperationResponse.offerId` is removed because Horizon sends no offer id for this operation. Code that reads it must stop reading it. Version 1.19.0 required the value and failed to decode these operations.
+- Breaking: `TransactionResponse.Preconditions.LedgerBounds.maxLedger` becomes nullable. Code that reads it must handle null, which stands for ledger bounds without a maximum. Version 1.19.0 declared it non-nullable.
+- Breaking: `AssetAmount.asset` becomes nullable. Code that reads it must handle null; the member is null when Horizon cannot determine a reserve asset for a failed liquidity pool operation. Version 1.19.0 declared it non-nullable.
+- Breaking: `EndSponsoringFutureReservesOperationResponse.beginSponsor` becomes nullable. Code that reads it must handle null; the member is null when the transaction fails and Horizon cannot resolve the sponsor. Version 1.19.0 declared it non-nullable.
+- Breaking: `ClaimableBalanceClaimantCreatedEffectResponse.predicate` holds a non-null `Predicate` object where version 1.19.0 declared `String?`. Code that uses the value as a string must read the claim conditions from the members of `Predicate`, such as `unconditional`, `absBefore`, `relBefore`, `and`, `or` and `not`.
+- Breaking: `TradeAggregationResponse.tradeCount` is a `Long` where version 1.19.0 declared `Int`. Code that stores it in an `Int` variable or passes it to an `Int` parameter must use `Long`, because the count can exceed the `Int` range; in Swift the type changes from `Int32` to `Int64`.
+- Breaking: `HorizonServer.submitTransactionAsync()` returns a response with `txStatus` `TRY_AGAIN_LATER` when Horizon answers HTTP 503 because Stellar Core cannot take the transaction at the moment. Version 1.19.0 threw a `BadResponseException` in this case. Code that calls `submitTransactionAsync()` must check the returned `txStatus` for `TRY_AGAIN_LATER` and submit the transaction again later. Code that retries in a `catch` block for `BadResponseException` with code 503 must move the retry to the `txStatus` check, because the block no longer runs for this answer.
+
+### Fixed
+- Passive sell offer operation responses decode the fields Horizon sends for the operation.
+- Claimant-created effects decode structured predicates, including nested logical conditions.
+- Transaction responses decode unbounded ledger preconditions with a null `maxLedger`.
+- Liquidity pool deposit and withdrawal operation responses from failed transactions decode reserve amounts with null for unknown assets.
+- End-sponsoring operation responses from failed transactions decode with null for the unresolved begin sponsor.
+- Trade aggregation responses decode `trade_count` above 2,147,483,647.
 
 ## [1.19.0] - 2026-11-26
 

@@ -1,5 +1,6 @@
 package com.soneso.stellar.sdk.horizon.responses.effects
 
+import com.soneso.stellar.sdk.horizon.responses.Predicate
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -8,13 +9,16 @@ import kotlinx.serialization.Serializable
  *
  * This effect occurs when a claimant is created for a claimable balance.
  *
+ * @property account The associated account address, which can be an empty string
+ * @property predicate The structured [Predicate] for claiming, always supplied by Horizon
+ *
  * @see [Effect Documentation](https://developers.stellar.org/docs/data/horizon/api-reference/resources/effects)
  */
 @Serializable
 @SerialName("claimable_balance_claimant_created")
 data class ClaimableBalanceClaimantCreatedEffectResponse(
     override val id: String,
-    override val account: String?,
+    override val account: String,
     @SerialName("account_muxed")
     override val accountMuxed: String? = null,
     @SerialName("account_muxed_id")
@@ -45,9 +49,6 @@ data class ClaimableBalanceClaimantCreatedEffectResponse(
     @SerialName("balance_id")
     val balanceId: String,
 
-    /**
-     * The predicate for claiming (simplified as string for now)
-     */
     @SerialName("predicate")
-    val predicate: String? = null
+    val predicate: Predicate
 ) : EffectResponse()

@@ -16,6 +16,8 @@ import kotlinx.serialization.Serializable
  * Polymorphic deserialization is handled via a custom JsonContentPolymorphicSerializer that
  * preserves the "type" field as both a discriminator and a property.
  *
+ * @property account The associated account address, which can be an empty string
+ *
  * @see [Effect Documentation](https://developers.stellar.org/docs/data/horizon/api-reference/resources/effects)
  * @see EffectResponseSerializer
  */
@@ -26,10 +28,7 @@ sealed class EffectResponse : Response(), Pageable {
      */
     abstract val id: String
 
-    /**
-     * The account address that is associated with this effect
-     */
-    abstract val account: String?
+    abstract val account: String
 
     /**
      * The muxed account address that is associated with this effect

@@ -31,7 +31,7 @@ data class RootResponse(
     val stellarCoreVersion: String,
 
     @SerialName("ingest_latest_ledger")
-    val ingestLatestLedger: Long? = null,
+    val ingestLatestLedger: Long,
 
     @SerialName("history_latest_ledger")
     val historyLatestLedger: Long,
@@ -63,79 +63,104 @@ data class RootResponse(
 
     /**
      * Links to related endpoints.
+     *
+     * @property account Link to account
+     * @property accounts Link to accounts
+     * @property accountTransactions Link to account transactions
+     * @property claimableBalances Link to claimable balances
+     * @property assets Link to assets
+     * @property effects Link to effects
+     * @property feeStats Link to fee stats
+     * @property friendbot Link to friendbot, absent unless the Horizon instance configures a friendbot
+     * @property ledger Link to ledger
+     * @property ledgers Link to ledgers
+     * @property liquidityPools Link to liquidity pools
+     * @property offer Link to offer
+     * @property offers Link to offers
+     * @property operation Link to operation
+     * @property operations Link to operations
+     * @property orderBook Link to order book
+     * @property payments Link to payments
+     * @property self Link to self
+     * @property strictReceivePaths Link to strict receive paths
+     * @property strictSendPaths Link to strict send paths
+     * @property tradeAggregations Link to trade aggregations
+     * @property trades Link to trades
+     * @property transaction Link to transaction
+     * @property transactions Link to transactions
      */
     @Serializable
     data class Links(
         @SerialName("account")
-        val account: Link? = null,
+        val account: Link,
 
         @SerialName("accounts")
-        val accounts: Link? = null,
+        val accounts: Link,
 
         @SerialName("account_transactions")
-        val accountTransactions: Link? = null,
+        val accountTransactions: Link,
 
         @SerialName("claimable_balances")
-        val claimableBalances: Link? = null,
+        val claimableBalances: Link,
 
         @SerialName("assets")
-        val assets: Link? = null,
+        val assets: Link,
 
         @SerialName("effects")
-        val effects: Link? = null,
+        val effects: Link,
 
         @SerialName("fee_stats")
-        val feeStats: Link? = null,
+        val feeStats: Link,
 
         @SerialName("friendbot")
         val friendbot: Link? = null,
 
         @SerialName("ledger")
-        val ledger: Link? = null,
+        val ledger: Link,
 
         @SerialName("ledgers")
-        val ledgers: Link? = null,
+        val ledgers: Link,
 
         @SerialName("liquidity_pools")
-        val liquidityPools: Link? = null,
+        val liquidityPools: Link,
 
         @SerialName("offer")
-        val offer: Link? = null,
+        val offer: Link,
 
         @SerialName("offers")
-        val offers: Link? = null,
+        val offers: Link,
 
         @SerialName("operation")
-        val operation: Link? = null,
+        val operation: Link,
 
         @SerialName("operations")
-        val operations: Link? = null,
+        val operations: Link,
 
         @SerialName("order_book")
-        val orderBook: Link? = null,
+        val orderBook: Link,
 
         @SerialName("payments")
-        val payments: Link? = null,
+        val payments: Link,
 
         @SerialName("self")
-        val self: Link? = null,
+        val self: Link,
 
         @SerialName("strict_receive_paths")
-        val strictReceivePaths: Link? = null,
+        val strictReceivePaths: Link,
 
         @SerialName("strict_send_paths")
-        val strictSendPaths: Link? = null,
+        val strictSendPaths: Link,
 
         @SerialName("trade_aggregations")
-        val tradeAggregations: Link? = null,
+        val tradeAggregations: Link,
 
         @SerialName("trades")
-        val trades: Link? = null,
+        val trades: Link,
 
         @SerialName("transaction")
-        val transaction: Link? = null,
+        val transaction: Link,
 
         @SerialName("transactions")
-        val transactions: Link? = null
+        val transactions: Link
     )
 }

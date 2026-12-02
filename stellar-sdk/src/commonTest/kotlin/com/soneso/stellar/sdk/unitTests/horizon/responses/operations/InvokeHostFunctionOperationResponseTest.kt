@@ -4,7 +4,11 @@ import com.soneso.stellar.sdk.horizon.responses.operations.InvokeHostFunctionOpe
 import com.soneso.stellar.sdk.horizon.responses.operations.InvokeHostFunctionOperationResponse.AssetContractBalanceChange
 import com.soneso.stellar.sdk.horizon.responses.operations.InvokeHostFunctionOperationResponse.HostFunctionParameter
 import com.soneso.stellar.sdk.horizon.responses.operations.OperationResponse
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.*
 
 class InvokeHostFunctionOperationResponseTest {
@@ -15,8 +19,8 @@ class InvokeHostFunctionOperationResponseTest {
         parameters: List<HostFunctionParameter>? = listOf(
             HostFunctionParameter(type = "Address", value = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7")
         ),
-        address: String? = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
-        salt: String? = "abc123",
+        address: String = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+        salt: String = "abc123",
         assetBalanceChanges: List<AssetContractBalanceChange>? = null
     ) = InvokeHostFunctionOperationResponse(
         id = OperationTestHelpers.TEST_ID,
@@ -41,7 +45,8 @@ class InvokeHostFunctionOperationResponseTest {
         assertNotNull(response.parameters)
         assertEquals(1, response.parameters!!.size)
         assertEquals("Address", response.parameters!![0].type)
-        assertEquals("CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC", response.address)
+        val requiredAddress: String = response.address
+        assertEquals("CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC", requiredAddress)
         assertEquals("abc123", response.salt)
         assertNull(response.assetBalanceChanges)
         assertNull(response.transaction)
@@ -94,16 +99,16 @@ class InvokeHostFunctionOperationResponseTest {
     }
 
     @Test
-    fun testAllNullOptionals() {
+    fun testEmptyAddressAndSaltWithAbsentOptionalCollections() {
         val response = createResponse(
             parameters = null,
-            address = null,
-            salt = null,
+            address = "",
+            salt = "",
             assetBalanceChanges = null
         )
         assertNull(response.parameters)
-        assertNull(response.address)
-        assertNull(response.salt)
+        assertEquals("", response.address)
+        assertEquals("", response.salt)
         assertNull(response.assetBalanceChanges)
     }
 
@@ -131,6 +136,14 @@ class InvokeHostFunctionOperationResponseTest {
         assertNotNull(response.parameters)
         assertEquals(1, response.parameters!!.size)
         assertEquals("CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC", response.address)
+        val requiredFields = json.parseToJsonElement(jsonString).jsonObject
+        for (field in listOf("address", "salt")) {
+            for (payload in listOf(requiredFields - field, requiredFields + (field to JsonNull))) {
+                assertFailsWith<SerializationException>(field) {
+                    json.decodeFromString<InvokeHostFunctionOperationResponse>(JsonObject(payload).toString())
+                }
+            }
+        }
     }
 
     @Test
@@ -149,7 +162,9 @@ class InvokeHostFunctionOperationResponseTest {
                     "to": "${OperationTestHelpers.TEST_ACCOUNT}",
                     "amount": "50.0000000"
                 }
-            ]
+            ],
+            "address": "",
+            "salt": ""
         }
         """
         val response = json.decodeFromString<InvokeHostFunctionOperationResponse>(jsonString)
@@ -164,14 +179,16 @@ class InvokeHostFunctionOperationResponseTest {
         val jsonString = """
         {
             ${OperationTestHelpers.baseFieldsJson("invoke_host_function")},
-            "function": "HostFunctionTypeInvokeContract"
+            "function": "HostFunctionTypeInvokeContract",
+            "address": "",
+            "salt": ""
         }
         """
         val response = json.decodeFromString<InvokeHostFunctionOperationResponse>(jsonString)
         assertEquals("HostFunctionTypeInvokeContract", response.function)
         assertNull(response.parameters)
-        assertNull(response.address)
-        assertNull(response.salt)
+        assertEquals("", response.address)
+        assertEquals("", response.salt)
         assertNull(response.assetBalanceChanges)
     }
 
@@ -188,7 +205,9 @@ class InvokeHostFunctionOperationResponseTest {
         val jsonString = """
         {
             ${OperationTestHelpers.baseFieldsJson("invoke_host_function")},
-            "function": "HostFunctionTypeInvokeContract"
+            "function": "HostFunctionTypeInvokeContract",
+            "address": "",
+            "salt": ""
         }
         """
         val response = json.decodeFromString<OperationResponse>(jsonString)

@@ -3,11 +3,15 @@ package com.soneso.stellar.sdk.unitTests.horizon.responses
 import com.soneso.stellar.sdk.horizon.responses.Link
 import com.soneso.stellar.sdk.horizon.responses.Price
 import com.soneso.stellar.sdk.horizon.responses.TradeResponse
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -73,9 +77,10 @@ class TradeResponseTest {
     @Test
     fun testPriceAndSeller() {
         val trade = json.decodeFromString<TradeResponse>(tradeJson)
-        assertEquals(true, trade.baseIsSeller)
-        assertEquals(1L, trade.price?.numerator)
-        assertEquals(2L, trade.price?.denominator)
+        val requiredBaseIsSeller: Boolean = trade.baseIsSeller
+        assertEquals(true, requiredBaseIsSeller)
+        assertEquals(1L, trade.price.numerator)
+        assertEquals(2L, trade.price.denominator)
     }
 
     @Test
@@ -90,6 +95,8 @@ class TradeResponseTest {
     fun testLiquidityPoolTradeDeserialization() {
         val lpTradeJson = """
         {
+            "base_is_seller": false,
+            "price": {"n": "0", "d": "0"},
             "id": "trade123",
             "paging_token": "trade123",
             "ledger_close_time": "2021-06-15T00:00:00Z",
@@ -117,8 +124,8 @@ class TradeResponseTest {
         assertNull(trade.baseAccount)
         assertNull(trade.baseOfferId)
         assertNull(trade.offerId)
-        assertNull(trade.price)
-        assertNull(trade.baseIsSeller)
+        assertEquals(Price(0, 0), trade.price)
+        assertEquals(false, trade.baseIsSeller)
     }
 
     @Test
@@ -178,8 +185,8 @@ class TradeResponseTest {
         assertEquals("USD", trade.counterAssetCode)
         assertEquals("GCDNJUBQSX7AJWLJACMJ7I4BC3Z47BQUTMHEICZLE6MU4KQBRYG5JY6B", trade.counterAssetIssuer)
         assertEquals(true, trade.baseIsSeller)
-        assertEquals(1L, trade.price?.numerator)
-        assertEquals(2L, trade.price?.denominator)
+        assertEquals(1L, trade.price.numerator)
+        assertEquals(2L, trade.price.denominator)
 
         assertEquals("https://horizon.stellar.org/accounts/GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7", trade.links.base.href)
         assertEquals("https://horizon.stellar.org/accounts/GBVFTZL5HIPT4PFQVTZVIWR77V7LWYCXU4CLYWWHHOEXB64XPG5LDMTU", trade.links.counter.href)
@@ -213,8 +220,8 @@ class TradeResponseTest {
             "counter_asset_type": "native",
             "counter_asset_code": null,
             "counter_asset_issuer": null,
-            "base_is_seller": null,
-            "price": null,
+            "base_is_seller": false,
+            "price": {"n": "0", "d": "0"},
             "_links": {
                 "base": {"href": "https://horizon.stellar.org/test/base", "templated": true},
                 "counter": {"href": "https://horizon.stellar.org/test/counter", "templated": false},
@@ -241,8 +248,8 @@ class TradeResponseTest {
         assertEquals("native", trade.counterAssetType)
         assertNull(trade.counterAssetCode)
         assertNull(trade.counterAssetIssuer)
-        assertNull(trade.baseIsSeller)
-        assertNull(trade.price)
+        assertEquals(false, trade.baseIsSeller)
+        assertEquals(Price(0, 0), trade.price)
 
         assertEquals(true, trade.links.base.templated)
         assertEquals(false, trade.links.counter.templated)
@@ -306,7 +313,9 @@ class TradeResponseTest {
         baseAssetType = "native",
         counterAmount = "2.0000000",
         counterAssetType = "native",
-        links = directLinks()
+        links = directLinks(),
+        baseIsSeller = false,
+        price = Price(0, 0)
     )
 
     @Test
@@ -342,8 +351,8 @@ class TradeResponseTest {
         assertEquals("USD", decoded.baseAssetCode)
         assertEquals("LONGASSET", decoded.counterAssetCode)
         assertEquals(true, decoded.baseIsSeller)
-        assertEquals(2L, decoded.price?.numerator)
-        assertEquals(1L, decoded.price?.denominator)
+        assertEquals(2L, decoded.price.numerator)
+        assertEquals(1L, decoded.price.denominator)
         assertEquals("https://horizon.stellar.org/operations/4001", decoded.links.operation.href)
     }
 
@@ -363,15 +372,14 @@ class TradeResponseTest {
         assertNull(trade.counterAccount)
         assertNull(trade.counterAssetCode)
         assertNull(trade.counterAssetIssuer)
-        assertNull(trade.baseIsSeller)
-        assertNull(trade.price)
+        assertEquals(false, trade.baseIsSeller)
+        assertEquals(Price(0, 0), trade.price)
 
         val encoded = json.encodeToString(TradeResponse.serializer(), trade)
         assertEquals(
             setOf(
                 "id", "paging_token", "ledger_close_time", "trade_type", "base_amount",
-                "base_asset_type", "counter_amount", "counter_asset_type", "_links"
-            ),
+                "base_asset_type", "counter_amount", "counter_asset_type", "_links", "base_is_seller", "price"),
             json.parseToJsonElement(encoded).jsonObject.keys
         )
         assertEquals(trade, json.decodeFromString(TradeResponse.serializer(), encoded))
@@ -385,5 +393,17 @@ class TradeResponseTest {
         assertNotEquals(trade, trade.copy(baseIsSeller = false))
         assertEquals(trade, orderbookTrade())
         assertEquals(trade.hashCode(), orderbookTrade().hashCode())
+    }
+
+    @Test
+    fun testRequiredFields() {
+        val requiredFields = json.parseToJsonElement(tradeJson).jsonObject
+        for (field in listOf("base_is_seller", "price")) {
+            for (payload in listOf(requiredFields - field, requiredFields + (field to JsonNull))) {
+                assertFailsWith<SerializationException>(field) {
+                    json.decodeFromString<TradeResponse>(JsonObject(payload).toString())
+                }
+            }
+        }
     }
 }

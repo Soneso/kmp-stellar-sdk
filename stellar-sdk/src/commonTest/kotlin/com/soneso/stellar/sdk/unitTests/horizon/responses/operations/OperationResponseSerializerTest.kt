@@ -1,10 +1,10 @@
 @file:Suppress("DEPRECATION")
 package com.soneso.stellar.sdk.unitTests.horizon.responses.operations
 
-import com.soneso.stellar.sdk.horizon.responses.operations.*
 import com.soneso.stellar.sdk.horizon.responses.*
+import com.soneso.stellar.sdk.horizon.responses.operations.*
 import kotlinx.serialization.decodeFromString
-import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.*
 import kotlin.test.*
 
 /**
@@ -32,7 +32,7 @@ class OperationResponseSerializerTest {
             "funder": "${OperationTestHelpers.TEST_SOURCE_ACCOUNT}",
             "starting_balance": "100.0000000"
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<CreateAccountOperationResponse>(response)
         assertEquals("create_account", response.type)
     }
@@ -43,7 +43,7 @@ class OperationResponseSerializerTest {
             "account": "${OperationTestHelpers.TEST_SOURCE_ACCOUNT}",
             "into": "${OperationTestHelpers.TEST_ACCOUNT}"
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<AccountMergeOperationResponse>(response)
     }
 
@@ -55,7 +55,7 @@ class OperationResponseSerializerTest {
             "from": "${OperationTestHelpers.TEST_SOURCE_ACCOUNT}",
             "to": "${OperationTestHelpers.TEST_ACCOUNT}"
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<PaymentOperationResponse>(response)
     }
 
@@ -71,7 +71,7 @@ class OperationResponseSerializerTest {
             "source_max": "11.0",
             "path": []
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<PathPaymentStrictReceiveOperationResponse>(response)
     }
 
@@ -87,7 +87,7 @@ class OperationResponseSerializerTest {
             "destination_min": "9.0",
             "path": []
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<PathPaymentStrictSendOperationResponse>(response)
     }
 
@@ -100,7 +100,7 @@ class OperationResponseSerializerTest {
             "asset_issuer": "${OperationTestHelpers.TEST_ACCOUNT_2}",
             "limit": "1000.0"
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<ChangeTrustOperationResponse>(response)
     }
 
@@ -112,10 +112,13 @@ class OperationResponseSerializerTest {
             "asset_type": "credit_alphanum4",
             "asset_code": "USD",
             "asset_issuer": "${OperationTestHelpers.TEST_ACCOUNT_2}",
-            "authorize": true
+            "authorize": true,
+            "authorize_to_maintain_liabilities": false
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<AllowTrustOperationResponse>(response)
+        assertEquals(true, response.authorize)
+        assertEquals(false, response.authorizeToMaintainLiabilities)
     }
 
     @Test
@@ -126,7 +129,7 @@ class OperationResponseSerializerTest {
             "asset_issuer": "${OperationTestHelpers.TEST_ACCOUNT_2}",
             "trustor": "${OperationTestHelpers.TEST_ACCOUNT}"
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<SetTrustLineFlagsOperationResponse>(response)
     }
 
@@ -140,7 +143,7 @@ class OperationResponseSerializerTest {
             "buying_asset_type": "native",
             "selling_asset_type": "native"
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<ManageSellOfferOperationResponse>(response)
     }
 
@@ -154,21 +157,20 @@ class OperationResponseSerializerTest {
             "buying_asset_type": "native",
             "selling_asset_type": "native"
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<ManageBuyOfferOperationResponse>(response)
     }
 
     @Test
     fun testCreatePassiveSellOffer() {
         val jsonStr = makeJson("create_passive_sell_offer", """
-            "offer_id": 1,
             "amount": "10.0",
             "price": "1.5",
             "price_r": {"n": 3, "d": 2},
             "buying_asset_type": "native",
             "selling_asset_type": "native"
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<CreatePassiveSellOfferOperationResponse>(response)
     }
 
@@ -177,7 +179,7 @@ class OperationResponseSerializerTest {
         val jsonStr = makeJson("set_options", """
             "home_domain": "stellar.org"
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<SetOptionsOperationResponse>(response)
     }
 
@@ -187,7 +189,7 @@ class OperationResponseSerializerTest {
             "name": "key",
             "value": "val"
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<ManageDataOperationResponse>(response)
     }
 
@@ -196,7 +198,7 @@ class OperationResponseSerializerTest {
         val jsonStr = makeJson("bump_sequence", """
             "bump_to": 123456
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<BumpSequenceOperationResponse>(response)
     }
 
@@ -207,7 +209,7 @@ class OperationResponseSerializerTest {
             "amount": "100.0",
             "claimants": [{"destination": "${OperationTestHelpers.TEST_ACCOUNT}", "predicate": {"unconditional": true}}]
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<CreateClaimableBalanceOperationResponse>(response)
     }
 
@@ -217,7 +219,7 @@ class OperationResponseSerializerTest {
             "balance_id": "00000000929b20b72e5890ab51c24f1cc46fa01c4f318d8d33367d24dd614cfdf5491072",
             "claimant": "${OperationTestHelpers.TEST_ACCOUNT}"
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<ClaimClaimableBalanceOperationResponse>(response)
     }
 
@@ -226,7 +228,7 @@ class OperationResponseSerializerTest {
         val jsonStr = makeJson("clawback_claimable_balance", """
             "balance_id": "00000000929b20b72e5890ab51c24f1cc46fa01c4f318d8d33367d24dd614cfdf5491072"
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<ClawbackClaimableBalanceOperationResponse>(response)
     }
 
@@ -239,7 +241,7 @@ class OperationResponseSerializerTest {
             "amount": "100.0",
             "from": "${OperationTestHelpers.TEST_ACCOUNT}"
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<ClawbackOperationResponse>(response)
     }
 
@@ -248,7 +250,7 @@ class OperationResponseSerializerTest {
         val jsonStr = makeJson("begin_sponsoring_future_reserves", """
             "sponsored_id": "${OperationTestHelpers.TEST_ACCOUNT}"
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<BeginSponsoringFutureReservesOperationResponse>(response)
     }
 
@@ -257,7 +259,7 @@ class OperationResponseSerializerTest {
         val jsonStr = makeJson("end_sponsoring_future_reserves", """
             "begin_sponsor": "${OperationTestHelpers.TEST_ACCOUNT}"
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<EndSponsoringFutureReservesOperationResponse>(response)
     }
 
@@ -266,7 +268,7 @@ class OperationResponseSerializerTest {
         val jsonStr = makeJson("revoke_sponsorship", """
             "account_id": "${OperationTestHelpers.TEST_ACCOUNT}"
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<RevokeSponsorshipOperationResponse>(response)
     }
 
@@ -282,7 +284,7 @@ class OperationResponseSerializerTest {
             "reserves_deposited": [{"asset": "native", "amount": "80.0"}],
             "shares_received": "100.0"
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<LiquidityPoolDepositOperationResponse>(response)
     }
 
@@ -294,16 +296,18 @@ class OperationResponseSerializerTest {
             "reserves_received": [{"asset": "native", "amount": "120.0"}],
             "shares": "200.0"
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<LiquidityPoolWithdrawOperationResponse>(response)
     }
 
     @Test
     fun testInvokeHostFunction() {
         val jsonStr = makeJson("invoke_host_function", """
-            "function": "HostFunctionTypeInvokeContract"
+            "function": "HostFunctionTypeInvokeContract",
+            "address": "",
+            "salt": ""
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<InvokeHostFunctionOperationResponse>(response)
     }
 
@@ -312,21 +316,21 @@ class OperationResponseSerializerTest {
         val jsonStr = makeJson("extend_footprint_ttl", """
             "extend_to": 500000
         """.trimIndent())
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<ExtendFootprintTTLOperationResponse>(response)
     }
 
     @Test
     fun testRestoreFootprint() {
         val jsonStr = makeJson("restore_footprint")
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<RestoreFootprintOperationResponse>(response)
     }
 
     @Test
     fun testInflation() {
         val jsonStr = makeJson("inflation")
-        val response = json.decodeFromString<OperationResponse>(jsonStr)
+        val response = decodeWithSponsorVariants(jsonStr)
         assertIs<InflationOperationResponse>(response)
     }
 
@@ -430,7 +434,7 @@ class OperationResponseSerializerTest {
             "asset_type": "credit_alphanum4",
             "asset_code": "USD",
             "asset_issuer": "${OperationTestHelpers.TEST_ACCOUNT_3}",
-            "authorize": true,
+            "authorize": false,
             "authorize_to_maintain_liabilities": false
         }
         """
@@ -447,7 +451,7 @@ class OperationResponseSerializerTest {
         assertEquals("credit_alphanum4", r.assetType)
         assertEquals("USD", r.assetCode)
         assertEquals(OperationTestHelpers.TEST_ACCOUNT_3, r.assetIssuer)
-        assertEquals(true, r.authorize)
+        assertEquals(false, r.authorize)
         assertEquals(false, r.authorizeToMaintainLiabilities)
     }
 
@@ -668,7 +672,6 @@ class OperationResponseSerializerTest {
             ${OperationTestHelpers.baseFieldsJson("create_passive_sell_offer")},
             "source_account_muxed": "${OperationTestHelpers.TEST_SOURCE_ACCOUNT_MUXED}",
             "source_account_muxed_id": "${OperationTestHelpers.TEST_SOURCE_ACCOUNT_MUXED_ID}",
-            "offer_id": "12345",
             "amount": "100.0000000",
             "price": "0.5000000",
             "price_r": {
@@ -687,7 +690,6 @@ class OperationResponseSerializerTest {
         assertBaseProperties(r, "create_passive_sell_offer")
         
         // Specific properties
-        assertEquals(12345L, r.offerId)
         assertEquals("100.0000000", r.amount)
         assertEquals("0.5000000", r.price)
         assertNotNull(r.priceR)
@@ -1352,5 +1354,17 @@ class OperationResponseSerializerTest {
         assertEquals("credit_alphanum4", pathAsset.assetType)
         assertEquals("EUR", pathAsset.assetCode)
         assertEquals(OperationTestHelpers.TEST_ACCOUNT_3, pathAsset.assetIssuer)
+    }
+
+    private fun decodeWithSponsorVariants(payload: String): OperationResponse {
+        val fields = json.parseToJsonElement(payload).jsonObject
+        val withoutSponsor = JsonObject(fields - "sponsor")
+        assertNull(json.decodeFromJsonElement<OperationResponse>(withoutSponsor).sponsor)
+        val nullSponsor = JsonObject(fields + ("sponsor" to JsonNull))
+        assertNull(json.decodeFromJsonElement<OperationResponse>(nullSponsor).sponsor)
+        val sponsored = JsonObject(fields + ("sponsor" to JsonPrimitive(OperationTestHelpers.TEST_ACCOUNT_2)))
+        assertEquals(OperationTestHelpers.TEST_ACCOUNT_2,
+            json.decodeFromJsonElement<OperationResponse>(sponsored).sponsor)
+        return json.decodeFromString<OperationResponse>(payload)
     }
 }

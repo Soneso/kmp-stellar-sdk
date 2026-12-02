@@ -12,6 +12,8 @@ import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
  * Polymorphic deserialization is handled via a custom JsonContentPolymorphicSerializer that
  * preserves the "type" field as both a discriminator and a property.
  *
+ * @property sponsor The sponsoring account ID, sent when Horizon identifies sponsorship created by the operation
+ *
  * @see <a href="https://developers.stellar.org/api/resources/operations/">Operation documentation</a>
  * @see OperationResponseSerializer
  */
@@ -28,6 +30,8 @@ sealed class OperationResponse : Response(), Pageable {
     abstract val type: String
     abstract val links: Links
     abstract val transaction: TransactionResponse?
+
+    abstract val sponsor: String?
 
     /**
      * HAL links connected to the operation.

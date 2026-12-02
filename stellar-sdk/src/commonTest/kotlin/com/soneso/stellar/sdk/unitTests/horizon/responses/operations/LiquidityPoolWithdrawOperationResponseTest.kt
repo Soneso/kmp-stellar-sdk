@@ -101,4 +101,31 @@ class LiquidityPoolWithdrawOperationResponseTest {
         val response = json.decodeFromString<OperationResponse>(jsonString)
         assertIs<LiquidityPoolWithdrawOperationResponse>(response)
     }
+
+    @Test
+    fun testFailedTransactionWithUnknownReserveAssets() {
+        for (assetField in listOf("", "\"asset\": null, ")) {
+            val response = json.decodeFromString<OperationResponse>("""
+                {${OperationTestHelpers.baseFieldsJson("liquidity_pool_withdraw")},
+                 "liquidity_pool_id": "$testPoolId",
+                 "reserves_min": [{${assetField}"amount": "10.0000000"}, {${assetField}"amount": "20.0000000"}],
+                 "reserves_received": [{${assetField}"amount": "0.0000000"}, {${assetField}"amount": "0.0000000"}],
+                 "shares": "1.0000000"}
+            """.replace("\"transaction_successful\": true", "\"transaction_successful\": false"))
+            assertIs<LiquidityPoolWithdrawOperationResponse>(response)
+            assertFalse(response.transactionSuccessful)
+            assertEquals("1.0000000", response.shares)
+            assertEquals(testPoolId, response.liquidityPoolId)
+            for ((reserves, amounts) in listOf(
+                response.reservesMin to listOf("10.0000000", "20.0000000"),
+                response.reservesReceived to listOf("0.0000000", "0.0000000")
+            )) {
+                assertEquals(2, reserves.size)
+                for ((reserve, amount) in reserves.zip(amounts)) {
+                    assertNull(reserve.asset)
+                    assertEquals(amount, reserve.amount)
+                }
+            }
+        }
+    }
 }

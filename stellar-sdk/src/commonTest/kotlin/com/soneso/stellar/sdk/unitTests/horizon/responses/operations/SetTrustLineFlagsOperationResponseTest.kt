@@ -2,7 +2,11 @@ package com.soneso.stellar.sdk.unitTests.horizon.responses.operations
 
 import com.soneso.stellar.sdk.horizon.responses.operations.OperationResponse
 import com.soneso.stellar.sdk.horizon.responses.operations.SetTrustLineFlagsOperationResponse
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.*
 
 class SetTrustLineFlagsOperationResponseTest {
@@ -37,7 +41,8 @@ class SetTrustLineFlagsOperationResponseTest {
     fun testConstruction() {
         val response = createResponse()
         assertEquals("credit_alphanum4", response.assetType)
-        assertEquals("USD", response.assetCode)
+        val requiredAssetCode: String = response.assetCode
+        assertEquals("USD", requiredAssetCode)
         assertEquals(OperationTestHelpers.TEST_ACCOUNT_2, response.assetIssuer)
         assertEquals(listOf(1), response.clearFlags)
         assertEquals(listOf("authorized"), response.clearFlagStrings)
@@ -86,6 +91,14 @@ class SetTrustLineFlagsOperationResponseTest {
         assertEquals(listOf(1), response.clearFlags)
         assertEquals(listOf("authorized"), response.clearFlagStrings)
         assertEquals(listOf(2), response.setFlags)
+        val requiredFields = json.parseToJsonElement(jsonString).jsonObject
+        for (field in listOf("asset_code", "asset_issuer")) {
+            for (payload in listOf(requiredFields - field, requiredFields + (field to JsonNull))) {
+                assertFailsWith<SerializationException>(field) {
+                    json.decodeFromString<SetTrustLineFlagsOperationResponse>(JsonObject(payload).toString())
+                }
+            }
+        }
     }
 
     @Test

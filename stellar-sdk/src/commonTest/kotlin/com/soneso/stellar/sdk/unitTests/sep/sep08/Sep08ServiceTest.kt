@@ -1122,6 +1122,8 @@ class Sep08ServiceTest {
             "account_id": "$issuerAccountId",
             "sequence": "3298702387052545",
             "subentry_count": 0,
+            "num_sponsoring": 0,
+            "num_sponsored": 0,
             "last_modified_ledger": 7654321,
             "paging_token": "$issuerAccountId",
             "thresholds": {

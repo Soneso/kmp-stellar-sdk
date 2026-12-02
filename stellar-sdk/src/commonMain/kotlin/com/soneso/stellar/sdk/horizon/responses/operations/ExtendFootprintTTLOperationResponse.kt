@@ -7,6 +7,8 @@ import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
 /**
  * Represents ExtendFootprintTTL operation response.
  *
+ * @property sponsor The sponsoring account ID, sent when Horizon identifies sponsorship created by this operation
+ *
  * @see <a href="https://developers.stellar.org/docs/data/horizon/api-reference/resources/operations/object/extend-footprint-ttl">Operation documentation</a>
  */
 @Serializable
@@ -46,5 +48,8 @@ data class ExtendFootprintTTLOperationResponse(
     override val transaction: TransactionResponse? = null,
 
     @SerialName("extend_to")
-    val extendTo: Long
+    val extendTo: Long,
+
+    @SerialName("sponsor")
+    override val sponsor: String? = null
 ) : OperationResponse()

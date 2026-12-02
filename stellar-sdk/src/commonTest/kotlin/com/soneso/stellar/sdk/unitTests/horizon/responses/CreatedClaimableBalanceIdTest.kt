@@ -110,8 +110,7 @@ class CreatedClaimableBalanceIdTest {
      * A transaction response carrying [resultXdr]. Every other field holds what Horizon serves;
      * only the result is read for the balance id.
      */
-    private fun response(resultXdr: String?, successful: Boolean = true): TransactionResponse {
-        val result = if (resultXdr == null) "" else "\"result_xdr\": \"$resultXdr\","
+    private fun response(resultXdr: String, successful: Boolean = true): TransactionResponse {
         return json.decodeFromString(
             """
             {
@@ -127,7 +126,9 @@ class CreatedClaimableBalanceIdTest {
                 "fee_charged": 100,
                 "max_fee": 1000,
                 "operation_count": 1,
-                $result
+                "envelope_xdr": "AAAAAg==",
+                "fee_meta_xdr": "AAAAAA==",
+                "result_xdr": "$resultXdr",
                 "memo_type": "none",
                 "signatures": ["sig1"],
                 "_links": {
@@ -285,7 +286,6 @@ class CreatedClaimableBalanceIdTest {
 
     @Test
     fun testAnswersNullWhenTheResultCannotBeRead() {
-        assertNull(response(null).getCreatedClaimableBalanceId())
         assertNull(response("").getCreatedClaimableBalanceId())
         assertNull(response("not base64 at all !!").getCreatedClaimableBalanceId())
         // Valid base64 whose bytes are no transaction result.

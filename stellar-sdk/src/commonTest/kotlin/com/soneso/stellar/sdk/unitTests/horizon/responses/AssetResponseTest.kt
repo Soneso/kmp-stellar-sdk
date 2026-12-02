@@ -2,11 +2,15 @@ package com.soneso.stellar.sdk.unitTests.horizon.responses
 
 import com.soneso.stellar.sdk.horizon.responses.AssetResponse
 import com.soneso.stellar.sdk.horizon.responses.Link
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
@@ -59,7 +63,8 @@ class AssetResponseTest {
         assertEquals("GCDNJUBQSX7AJWLJACMJ7I4BC3Z47BQUTMHEICZLE6MU4KQBRYG5JY6B", asset.assetIssuer)
         assertEquals("USD_GCDNJUBQSX7AJWLJACMJ7I4BC3Z47BQUTMHEICZLE6MU4KQBRYG5JY6B_credit_alphanum4", asset.pagingToken)
         assertEquals("a1b2c3d4e5f6", asset.contractId)
-        assertEquals(5, asset.numClaimableBalances)
+        val requiredNumClaimableBalances: Int = asset.numClaimableBalances
+        assertEquals(5, requiredNumClaimableBalances)
         assertEquals(3, asset.numLiquidityPools)
         assertEquals(2, asset.numContracts)
         assertEquals("500.0000000", asset.claimableBalancesAmount)
@@ -102,6 +107,12 @@ class AssetResponseTest {
     fun testMinimalDeserialization() {
         val minimalJson = """
         {
+            "num_claimable_balances": 0,
+            "num_liquidity_pools": 0,
+            "num_contracts": 0,
+            "claimable_balances_amount": "0.0000000",
+            "liquidity_pools_amount": "0.0000000",
+            "contracts_amount": "0.0000000",
             "asset_type": "credit_alphanum12",
             "asset_code": "LONGASSET",
             "asset_issuer": "GTEST",
@@ -116,10 +127,10 @@ class AssetResponseTest {
         assertEquals("credit_alphanum12", asset.assetType)
         assertEquals("LONGASSET", asset.assetCode)
         assertNull(asset.contractId)
-        assertNull(asset.numClaimableBalances)
-        assertNull(asset.numLiquidityPools)
-        assertNull(asset.numContracts)
-        assertNull(asset.claimableBalancesAmount)
+        assertEquals(0, asset.numClaimableBalances)
+        assertEquals(0, asset.numLiquidityPools)
+        assertEquals(0, asset.numContracts)
+        assertEquals("0.0000000", asset.claimableBalancesAmount)
     }
 
     @Test
@@ -202,17 +213,17 @@ class AssetResponseTest {
             "asset_issuer": "GBVFTZL5HIPT4PFQVTZVIWR77V7LWYCXU4CLYWWHHOEXB64XPG5LDMTU",
             "paging_token": "LONGASSETCODE_GBVFTZL5HIPT4PFQVTZVIWR77V7LWYCXU4CLYWWHHOEXB64XPG5LDMTU_credit_alphanum12",
             "contract_id": null,
-            "num_claimable_balances": null,
-            "num_liquidity_pools": null,
-            "num_contracts": null,
+            "num_claimable_balances": 0,
+            "num_liquidity_pools": 0,
+            "num_contracts": 0,
             "accounts": {
                 "authorized": 0,
                 "authorized_to_maintain_liabilities": 0,
                 "unauthorized": 0
             },
-            "claimable_balances_amount": null,
-            "liquidity_pools_amount": null,
-            "contracts_amount": null,
+            "claimable_balances_amount": "0.0000000",
+            "liquidity_pools_amount": "0.0000000",
+            "contracts_amount": "0.0000000",
             "balances": {
                 "authorized": "0.0000000",
                 "authorized_to_maintain_liabilities": "0.0000000",
@@ -239,12 +250,12 @@ class AssetResponseTest {
         assertEquals("GBVFTZL5HIPT4PFQVTZVIWR77V7LWYCXU4CLYWWHHOEXB64XPG5LDMTU", asset.assetIssuer)
         assertEquals("LONGASSETCODE_GBVFTZL5HIPT4PFQVTZVIWR77V7LWYCXU4CLYWWHHOEXB64XPG5LDMTU_credit_alphanum12", asset.pagingToken)
         assertNull(asset.contractId)
-        assertNull(asset.numClaimableBalances)
-        assertNull(asset.numLiquidityPools)
-        assertNull(asset.numContracts)
-        assertNull(asset.claimableBalancesAmount)
-        assertNull(asset.liquidityPoolsAmount)
-        assertNull(asset.contractsAmount)
+        assertEquals(0, asset.numClaimableBalances)
+        assertEquals(0, asset.numLiquidityPools)
+        assertEquals(0, asset.numContracts)
+        assertEquals("0.0000000", asset.claimableBalancesAmount)
+        assertEquals("0.0000000", asset.liquidityPoolsAmount)
+        assertEquals("0.0000000", asset.contractsAmount)
 
         assertEquals(0, asset.accounts.authorized)
         assertEquals(0, asset.accounts.authorizedToMaintainLiabilities)
@@ -353,7 +364,13 @@ class AssetResponseTest {
             authImmutable = false,
             authClawbackEnabled = false
         ),
-        links = AssetResponse.Links(toml = Link("https://example.com/.well-known/stellar.toml"))
+        links = AssetResponse.Links(toml = Link("https://example.com/.well-known/stellar.toml")),
+        numClaimableBalances = 0,
+        numLiquidityPools = 0,
+        numContracts = 0,
+        claimableBalancesAmount = "0.0000000",
+        liquidityPoolsAmount = "0.0000000",
+        contractsAmount = "0.0000000"
     )
 
     @Test
@@ -397,18 +414,20 @@ class AssetResponseTest {
         val asset = minimalAsset()
 
         assertNull(asset.contractId)
-        assertNull(asset.numClaimableBalances)
-        assertNull(asset.numLiquidityPools)
-        assertNull(asset.numContracts)
-        assertNull(asset.claimableBalancesAmount)
-        assertNull(asset.liquidityPoolsAmount)
-        assertNull(asset.contractsAmount)
+        assertEquals(0, asset.numClaimableBalances)
+        assertEquals(0, asset.numLiquidityPools)
+        assertEquals(0, asset.numContracts)
+        assertEquals("0.0000000", asset.claimableBalancesAmount)
+        assertEquals("0.0000000", asset.liquidityPoolsAmount)
+        assertEquals("0.0000000", asset.contractsAmount)
 
         val encoded = json.encodeToString(AssetResponse.serializer(), asset)
         assertEquals(
             setOf(
                 "asset_type", "asset_code", "asset_issuer", "paging_token",
-                "accounts", "balances", "flags", "_links"
+                "accounts", "balances", "flags", "_links", "num_claimable_balances",
+                "num_liquidity_pools", "num_contracts", "claimable_balances_amount",
+                "liquidity_pools_amount", "contracts_amount"
             ),
             json.parseToJsonElement(encoded).jsonObject.keys
         )
@@ -423,5 +442,17 @@ class AssetResponseTest {
         assertNotEquals(asset, asset.copy(numContracts = 99))
         assertEquals(asset, directAsset())
         assertEquals(asset.hashCode(), directAsset().hashCode())
+    }
+
+    @Test
+    fun testRequiredFields() {
+        val requiredFields = json.parseToJsonElement(assetJson).jsonObject
+        for (field in listOf("num_claimable_balances", "num_liquidity_pools", "num_contracts", "claimable_balances_amount", "liquidity_pools_amount", "contracts_amount")) {
+            for (payload in listOf(requiredFields - field, requiredFields + (field to JsonNull))) {
+                assertFailsWith<SerializationException>(field) {
+                    json.decodeFromString<AssetResponse>(JsonObject(payload).toString())
+                }
+            }
+        }
     }
 }

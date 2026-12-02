@@ -7,6 +7,10 @@ import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
 /**
  * Represents Clawback operation response.
  *
+ * @property sponsor The sponsoring account ID, sent when Horizon identifies sponsorship created by this operation
+ * @property assetCode The code of the credit asset being clawed back
+ * @property assetIssuer The account ID of the credit asset issuer
+ *
  * @see <a href="https://developers.stellar.org/docs/data/horizon/api-reference/resources/operations/object/clawback">Operation documentation</a>
  */
 @Serializable
@@ -49,10 +53,10 @@ data class ClawbackOperationResponse(
     val assetType: String,
 
     @SerialName("asset_code")
-    val assetCode: String? = null,
+    val assetCode: String,
 
     @SerialName("asset_issuer")
-    val assetIssuer: String? = null,
+    val assetIssuer: String,
 
     @SerialName("amount")
     val amount: String,
@@ -64,5 +68,8 @@ data class ClawbackOperationResponse(
     val fromMuxed: String? = null,
 
     @SerialName("from_muxed_id")
-    val fromMuxedId: String? = null
+    val fromMuxedId: String? = null,
+
+    @SerialName("sponsor")
+    override val sponsor: String? = null
 ) : OperationResponse()

@@ -7,6 +7,8 @@ import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
 /**
  * Represents ClaimClaimableBalance operation response.
  *
+ * @property sponsor The sponsoring account ID, sent when Horizon identifies sponsorship created by this operation
+ *
  * @see <a href="https://developers.stellar.org/docs/data/horizon/api-reference/resources/operations/object/claim-claimable-balance">Operation documentation</a>
  */
 @Serializable
@@ -55,5 +57,8 @@ data class ClaimClaimableBalanceOperationResponse(
     val claimantMuxed: String? = null,
 
     @SerialName("claimant_muxed_id")
-    val claimantMuxedId: String? = null
+    val claimantMuxedId: String? = null,
+
+    @SerialName("sponsor")
+    override val sponsor: String? = null
 ) : OperationResponse()

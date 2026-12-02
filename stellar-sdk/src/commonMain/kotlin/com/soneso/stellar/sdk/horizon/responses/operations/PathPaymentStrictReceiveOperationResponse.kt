@@ -7,6 +7,8 @@ import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
 /**
  * Represents PathPaymentStrictReceive operation response.
  *
+ * @property sponsor The sponsoring account ID, sent when Horizon identifies sponsorship created by this operation
+ *
  * @see <a href="https://developers.stellar.org/docs/data/horizon/api-reference/resources/operations/object/path-payment-strict-receive">Operation documentation</a>
  */
 @Serializable
@@ -91,5 +93,8 @@ data class PathPaymentStrictReceiveOperationResponse(
     override val path: List<PathAsset>,
 
     @SerialName("source_max")
-    val sourceMax: String
+    val sourceMax: String,
+
+    @SerialName("sponsor")
+    override val sponsor: String? = null
 ) : PathPaymentBaseOperationResponse()
