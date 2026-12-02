@@ -5,6 +5,7 @@ import com.soneso.stellar.sdk.horizon.exceptions.BadRequestException
 import com.soneso.stellar.sdk.horizon.exceptions.BadResponseException
 import com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException
 import com.soneso.stellar.sdk.horizon.exceptions.UnknownResponseException
+import com.soneso.stellar.sdk.horizon.responses.SubmitTransactionAsyncResponse
 import io.ktor.client.*
 import io.ktor.client.engine.mock.*
 import io.ktor.client.plugins.contentnegotiation.*
@@ -546,6 +547,7 @@ class HorizonServerMethodsTest {
     fun testLiquidityPoolMethod() = runTest {
         val liquidityPoolJson = """
         {
+            "last_modified_ledger": 1,
             "id": "abcdef",
             "paging_token": "abcdef",
             "fee_bp": 30,
@@ -755,5 +757,47 @@ class HorizonServerMethodsTest {
         }
 
         server.close()
+    }
+
+    @Test
+    fun testSubmitTransactionAsync_tryAgainLater503() = runTest {
+        val body = """{"tx_status":"TRY_AGAIN_LATER","hash":"abc123","unknown":true}"""
+        val client = createMockClient(body, statusCode = HttpStatusCode.ServiceUnavailable, contentType = "application/hal+json", expectedPath = "/transactions_async")
+        val server = HorizonServer("https://horizon-testnet.stellar.org", httpClient = client, submitHttpClient = client)
+        try {
+            val response = server.submitTransactionAsync(VALID_ENVELOPE_XDR, skipMemoRequiredCheck = true)
+            assertEquals(SubmitTransactionAsyncResponse.TransactionStatus.TRY_AGAIN_LATER, response.txStatus)
+            assertEquals("abc123", response.hash)
+            assertNull(response.errorResultXdr)
+            assertEquals(503, response.httpResponseCode)
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun testSubmitTransactionAsync_malformed503Control() = runTest {
+        assertRejectedAsync503("not JSON")
+        assertRejectedAsync503("""{"tx_status":"TRY_AGAIN_LATER"}""")
+        assertRejectedAsync503("""{"tx_status":"PENDING","hash":"abc123"}""")
+    }
+
+    @Test
+    fun testSubmitTransactionAsync_problem503Control() = runTest {
+        assertRejectedAsync503("""{"type":"https://stellar.org/horizon-errors/stale_history","title":"Historical DB Is Too Stale","status":503,"detail":"This horizon instance is configured to reject client requests when it can determine that the history database is lagging too far behind the connected instance of Stellar-Core or read replica. It's also possible that Stellar-Core is out of sync. Please try again later."}""")
+    }
+
+    private suspend fun assertRejectedAsync503(body: String) {
+        val client = createMockClient(body, statusCode = HttpStatusCode.ServiceUnavailable, expectedPath = "/transactions_async")
+        val server = HorizonServer("https://horizon-testnet.stellar.org", httpClient = client, submitHttpClient = client)
+        try {
+            val exception = assertFailsWith<BadResponseException> {
+                server.submitTransactionAsync(VALID_ENVELOPE_XDR, skipMemoRequiredCheck = true)
+            }
+            assertEquals(503, exception.code)
+            assertEquals(body, exception.body)
+        } finally {
+            server.close()
+        }
     }
 }

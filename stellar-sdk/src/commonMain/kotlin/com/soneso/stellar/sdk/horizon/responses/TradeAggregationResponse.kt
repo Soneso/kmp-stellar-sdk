@@ -17,7 +17,7 @@ import kotlinx.serialization.Serializable
  * - Building trading bots and algorithms
  *
  * @property timestamp The start time for this aggregation bucket (UNIX timestamp in milliseconds)
- * @property tradeCount The number of trades in this time period
+ * @property tradeCount The 64-bit number of trades in this time period
  * @property baseVolume The volume of the base asset traded
  * @property counterVolume The volume of the counter asset traded
  * @property avg The average price in this time period
@@ -38,7 +38,7 @@ data class TradeAggregationResponse(
     val timestamp: Long,
 
     @SerialName("trade_count")
-    val tradeCount: Int,
+    val tradeCount: Long,
 
     @SerialName("base_volume")
     val baseVolume: String,

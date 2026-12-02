@@ -281,8 +281,8 @@ class QueryIntegrationTest {
 
                 for (asset in assetsByIssuer) {
                     println("Asset code: ${asset.assetCode}")
-                    println("Num claimable balances: ${asset.numClaimableBalances ?: 0}")
-                    println("Claimable balances amount: ${asset.claimableBalancesAmount ?: "0"}")
+                    println("Num claimable balances: ${asset.numClaimableBalances}")
+                    println("Claimable balances amount: ${asset.claimableBalancesAmount}")
                     println("Accounts authorized: ${asset.accounts.authorized}")
                     println("Accounts authorizedToMaintainLiabilities: ${asset.accounts.authorizedToMaintainLiabilities}")
                     println("Accounts unauthorized: ${asset.accounts.unauthorized}")
@@ -346,7 +346,7 @@ class QueryIntegrationTest {
                 .execute()
 
             for (ledger in ledgersPage.records) {
-                if ((ledger.successfulTransactionCount ?: 0) > 0) {
+                if (ledger.successfulTransactionCount > 0) {
                     ledgerWithTx = ledger
                     break
                 }
@@ -1224,7 +1224,7 @@ class QueryIntegrationTest {
                 assertEquals(2, trades.records.size, "Should have 2 trades")
 
                 val trade1 = trades.records.first()
-                assertTrue(trade1.baseIsSeller ?: false, "Base should be seller")
+                assertTrue(trade1.baseIsSeller, "Base should be seller")
                 assertEquals(accountBId, trade1.baseAccount, "Base account should be B")
                 assertEquals(20.0, trade1.baseAmount.toDouble(), 0.1, "Base amount should be 20")
                 assertEquals("credit_alphanum4", trade1.baseAssetType)
@@ -1238,12 +1238,11 @@ class QueryIntegrationTest {
                 assertEquals("IOM", trade1.counterAssetCode)
                 assertEquals(accountAId, trade1.counterAssetIssuer)
                 val trade1Price = trade1.price
-                assertNotNull(trade1Price, "Price should not be null")
-                assertEquals(1, trade1Price!!.numerator, "Price numerator should be 1")
+                assertEquals(1, trade1Price.numerator, "Price numerator should be 1")
                 assertEquals(2, trade1Price.denominator, "Price denominator should be 2")
 
                 val trade2 = trades.records.last()
-                assertTrue(trade2.baseIsSeller ?: false)
+                assertTrue(trade2.baseIsSeller)
                 assertEquals(accountBId, trade2.baseAccount)
                 assertEquals(4.0, trade2.baseAmount.toDouble(), 0.1, "Base amount should be 4")
 

@@ -35,6 +35,9 @@ class RequestBuilderExecuteTest {
         private const val ACCOUNTS_PAGE_RESPONSE = """{
             "_embedded": {
                 "records": [{
+                    "num_sponsoring": 0,
+                    "num_sponsored": 0,
+                    "data": {},
                     "id": "$ACCOUNT_ID",
                     "account_id": "$ACCOUNT_ID",
                     "sequence": "123456789",
@@ -75,6 +78,8 @@ class RequestBuilderExecuteTest {
                 }]
             },
             "_links": {
+                "next": {"href": "$TEST_SERVER_URL/accounts?cursor=123456789&order=asc"},
+                "prev": {"href": "$TEST_SERVER_URL/accounts?cursor=123456789&order=desc"},
                 "self": {"href": "$TEST_SERVER_URL/accounts"}
             }
         }"""
@@ -112,6 +117,8 @@ class RequestBuilderExecuteTest {
                 }]
             },
             "_links": {
+                "next": {"href": "$TEST_SERVER_URL/transactions?cursor=123456789&order=asc"},
+                "prev": {"href": "$TEST_SERVER_URL/transactions?cursor=123456789&order=desc"},
                 "self": {"href": "$TEST_SERVER_URL/transactions"}
             }
         }"""
@@ -141,6 +148,8 @@ class RequestBuilderExecuteTest {
                 }]
             },
             "_links": {
+                "next": {"href": "$TEST_SERVER_URL/operations?cursor=123456789&order=asc"},
+                "prev": {"href": "$TEST_SERVER_URL/operations?cursor=123456789&order=desc"},
                 "self": {"href": "$TEST_SERVER_URL/operations"}
             }
         }"""
@@ -164,6 +173,8 @@ class RequestBuilderExecuteTest {
                 }]
             },
             "_links": {
+                "next": {"href": "$TEST_SERVER_URL/effects?cursor=123456789&order=asc"},
+                "prev": {"href": "$TEST_SERVER_URL/effects?cursor=123456789&order=desc"},
                 "self": {"href": "$TEST_SERVER_URL/effects"}
             }
         }"""
@@ -198,6 +209,8 @@ class RequestBuilderExecuteTest {
                 }]
             },
             "_links": {
+                "next": {"href": "$TEST_SERVER_URL/ledgers?cursor=123456789&order=asc"},
+                "prev": {"href": "$TEST_SERVER_URL/ledgers?cursor=123456789&order=desc"},
                 "self": {"href": "$TEST_SERVER_URL/ledgers"}
             }
         }"""
@@ -231,6 +244,8 @@ class RequestBuilderExecuteTest {
                 }]
             },
             "_links": {
+                "next": {"href": "$TEST_SERVER_URL/offers?cursor=123456789&order=asc"},
+                "prev": {"href": "$TEST_SERVER_URL/offers?cursor=123456789&order=desc"},
                 "self": {"href": "$TEST_SERVER_URL/offers"}
             }
         }"""
@@ -267,6 +282,8 @@ class RequestBuilderExecuteTest {
                 }]
             },
             "_links": {
+                "next": {"href": "$TEST_SERVER_URL/trades?cursor=123456789&order=asc"},
+                "prev": {"href": "$TEST_SERVER_URL/trades?cursor=123456789&order=desc"},
                 "self": {"href": "$TEST_SERVER_URL/trades"}
             }
         }"""
@@ -274,6 +291,12 @@ class RequestBuilderExecuteTest {
         private const val ASSETS_PAGE_RESPONSE = """{
             "_embedded": {
                 "records": [{
+                    "num_claimable_balances": 0,
+                    "num_liquidity_pools": 0,
+                    "num_contracts": 0,
+                    "claimable_balances_amount": "0.0000000",
+                    "liquidity_pools_amount": "0.0000000",
+                    "contracts_amount": "0.0000000",
                     "asset_type": "credit_alphanum4",
                     "asset_code": "USD",
                     "asset_issuer": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7",
@@ -300,6 +323,8 @@ class RequestBuilderExecuteTest {
                 }]
             },
             "_links": {
+                "next": {"href": "$TEST_SERVER_URL/assets?cursor=123456789&order=asc"},
+                "prev": {"href": "$TEST_SERVER_URL/assets?cursor=123456789&order=desc"},
                 "self": {"href": "$TEST_SERVER_URL/assets"}
             }
         }"""
@@ -331,6 +356,8 @@ class RequestBuilderExecuteTest {
                 }]
             },
             "_links": {
+                "next": {"href": "$TEST_SERVER_URL/claimable_balances?cursor=123456789&order=asc"},
+                "prev": {"href": "$TEST_SERVER_URL/claimable_balances?cursor=123456789&order=desc"},
                 "self": {"href": "$TEST_SERVER_URL/claimable_balances"}
             }
         }"""
@@ -361,6 +388,8 @@ class RequestBuilderExecuteTest {
                 }]
             },
             "_links": {
+                "next": {"href": "$TEST_SERVER_URL/liquidity_pools?cursor=123456789&order=asc"},
+                "prev": {"href": "$TEST_SERVER_URL/liquidity_pools?cursor=123456789&order=desc"},
                 "self": {"href": "$TEST_SERVER_URL/liquidity_pools"}
             }
         }"""
@@ -406,9 +435,6 @@ class RequestBuilderExecuteTest {
                     "destination_amount": "9.9000000",
                     "path": []
                 }]
-            },
-            "_links": {
-                "self": {"href": "$TEST_SERVER_URL/paths/strict-send"}
             }
         }"""
 
@@ -461,6 +487,14 @@ class RequestBuilderExecuteTest {
 
         private const val ROOT_RESPONSE = """{
             "_links": {
+                "account_transactions": {"href": "https://horizon-testnet.stellar.org/accounts/{account_id}/transactions"},
+                "ledger": {"href": "https://horizon-testnet.stellar.org/ledgers/{sequence}"},
+                "offer": {"href": "https://horizon-testnet.stellar.org/offers/{offer_id}"},
+                "operation": {"href": "https://horizon-testnet.stellar.org/operations/{id}"},
+                "order_book": {"href": "https://horizon-testnet.stellar.org/order_book"},
+                "strict_receive_paths": {"href": "https://horizon-testnet.stellar.org/paths/strict-receive"},
+                "strict_send_paths": {"href": "https://horizon-testnet.stellar.org/paths/strict-send"},
+                "transaction": {"href": "https://horizon-testnet.stellar.org/transactions/{hash}"},
                 "self": {"href": "$TEST_SERVER_URL/"},
                 "account": {"href": "$TEST_SERVER_URL/accounts/{account_id}", "templated": true},
                 "accounts": {"href": "$TEST_SERVER_URL/accounts{?signer,sponsor,asset,cursor,limit,order}", "templated": true},

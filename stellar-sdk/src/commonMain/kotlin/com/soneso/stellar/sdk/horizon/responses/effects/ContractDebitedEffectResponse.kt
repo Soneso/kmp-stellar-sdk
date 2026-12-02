@@ -8,13 +8,15 @@ import kotlinx.serialization.Serializable
  *
  * This effect occurs when a contract is debited with an asset.
  *
+ * @property account The associated account address, which can be an empty string
+ *
  * @see [Effect Documentation](https://developers.stellar.org/docs/data/horizon/api-reference/resources/effects)
  */
 @Serializable
 @SerialName("contract_debited")
 data class ContractDebitedEffectResponse(
     override val id: String,
-    override val account: String?,
+    override val account: String,
     @SerialName("account_muxed")
     override val accountMuxed: String? = null,
     @SerialName("account_muxed_id")

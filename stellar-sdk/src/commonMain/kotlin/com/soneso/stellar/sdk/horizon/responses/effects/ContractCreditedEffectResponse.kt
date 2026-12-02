@@ -13,13 +13,15 @@ import kotlinx.serialization.Serializable
  * @property contractMuxedId The muxed id as the decimal string Horizon sends for a transfer or
  * mint to a muxed contract address. Null when no muxed destination is reported.
  *
+ * @property account The associated account address, which can be an empty string
+ *
  * @see [Effect Documentation](https://developers.stellar.org/docs/data/horizon/api-reference/resources/effects)
  */
 @Serializable
 @SerialName("contract_credited")
 data class ContractCreditedEffectResponse(
     override val id: String,
-    override val account: String?,
+    override val account: String,
     @SerialName("account_muxed")
     override val accountMuxed: String? = null,
     @SerialName("account_muxed_id")

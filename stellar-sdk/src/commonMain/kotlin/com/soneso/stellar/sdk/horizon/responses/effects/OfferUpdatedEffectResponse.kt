@@ -8,13 +8,15 @@ import kotlinx.serialization.Serializable
  *
  * This effect occurs when an offer is updated on the Stellar network.
  *
+ * @property account The associated account address, which can be an empty string
+ *
  * @see [Effect Documentation](https://developers.stellar.org/docs/data/horizon/api-reference/resources/effects)
  */
 @Serializable
 @SerialName("offer_updated")
 data class OfferUpdatedEffectResponse(
     override val id: String,
-    override val account: String?,
+    override val account: String,
     @SerialName("account_muxed")
     override val accountMuxed: String? = null,
     @SerialName("account_muxed_id")

@@ -19,7 +19,6 @@ class CreatePassiveSellOfferOperationResponseTest {
         transactionSuccessful = true,
         type = "create_passive_sell_offer",
         links = OperationTestHelpers.testLinks(),
-        offerId = 99999L,
         amount = "500.0000000",
         price = "10.0000000",
         priceR = Price(numerator = 10, denominator = 1),
@@ -32,7 +31,6 @@ class CreatePassiveSellOfferOperationResponseTest {
     @Test
     fun testConstruction() {
         val response = createResponse()
-        assertEquals(99999L, response.offerId)
         assertEquals("500.0000000", response.amount)
         assertEquals("10.0000000", response.price)
         assertEquals(10L, response.priceR.numerator)
@@ -55,7 +53,6 @@ class CreatePassiveSellOfferOperationResponseTest {
         val jsonString = """
         {
             ${OperationTestHelpers.baseFieldsJson("create_passive_sell_offer")},
-            "offer_id": 99999,
             "amount": "500.0000000",
             "price": "10.0000000",
             "price_r": {"n": 10, "d": 1},
@@ -66,7 +63,6 @@ class CreatePassiveSellOfferOperationResponseTest {
         }
         """
         val response = json.decodeFromString<CreatePassiveSellOfferOperationResponse>(jsonString)
-        assertEquals(99999L, response.offerId)
         assertEquals("EUR", response.buyingAssetCode)
     }
 
@@ -83,7 +79,6 @@ class CreatePassiveSellOfferOperationResponseTest {
         val jsonString = """
         {
             ${OperationTestHelpers.baseFieldsJson("create_passive_sell_offer")},
-            "offer_id": 99999,
             "amount": "500.0000000",
             "price": "10.0000000",
             "price_r": {"n": 10, "d": 1},
@@ -93,5 +88,26 @@ class CreatePassiveSellOfferOperationResponseTest {
         """
         val response = json.decodeFromString<OperationResponse>(jsonString)
         assertIs<CreatePassiveSellOfferOperationResponse>(response)
+    }
+
+    @Test
+    fun testUnknownOfferId() {
+        val response = json.decodeFromString<OperationResponse>("""
+            {${OperationTestHelpers.baseFieldsJson("create_passive_sell_offer")},
+             "offer_id": "99999", "amount": "5.0000000", "price": "1.0000000",
+             "price_r": {"n": 1, "d": 1}, "buying_asset_type": "native",
+             "selling_asset_type": "credit_alphanum4", "selling_asset_code": "USD",
+             "selling_asset_issuer": "${OperationTestHelpers.TEST_ACCOUNT_2}"}
+        """)
+        assertIs<CreatePassiveSellOfferOperationResponse>(response)
+        assertEquals("5.0000000", response.amount)
+        assertEquals("1.0000000", response.price)
+        assertEquals(Price(1, 1), response.priceR)
+        assertEquals("native", response.buyingAssetType)
+        assertNull(response.buyingAssetCode)
+        assertNull(response.buyingAssetIssuer)
+        assertEquals("credit_alphanum4", response.sellingAssetType)
+        assertEquals("USD", response.sellingAssetCode)
+        assertEquals(OperationTestHelpers.TEST_ACCOUNT_2, response.sellingAssetIssuer)
     }
 }

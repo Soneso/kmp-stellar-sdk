@@ -159,4 +159,30 @@ class RevokeSponsorshipOperationResponseTest {
         val response = json.decodeFromString<OperationResponse>(jsonString)
         assertIs<RevokeSponsorshipOperationResponse>(response)
     }
+
+    @Test
+    fun testPoolShareTrustlineTarget() {
+        val poolId = "dd7b1ab831c273310ddbec6f97870aa83c2fbd78ce22aded37ecbf4f3380fac7"
+        for ((field, expected) in listOf(
+            "" to null,
+            ", \"trustline_liquidity_pool_id\": null" to null,
+            ", \"trustline_liquidity_pool_id\": \"$poolId\"" to poolId
+        )) {
+            val response = json.decodeFromString<OperationResponse>("""
+                {${OperationTestHelpers.baseFieldsJson("revoke_sponsorship")},
+                 "trustline_account_id": "${OperationTestHelpers.TEST_ACCOUNT}"$field}
+            """)
+            assertIs<RevokeSponsorshipOperationResponse>(response)
+            assertEquals(expected, response.trustlineLiquidityPoolId)
+            assertEquals(OperationTestHelpers.TEST_ACCOUNT, response.trustlineAccountId)
+            assertNull(response.trustlineAsset)
+            assertNull(response.accountId)
+            assertNull(response.claimableBalanceId)
+            assertNull(response.dataAccountId)
+            assertNull(response.dataName)
+            assertNull(response.offerId)
+            assertNull(response.signerAccountId)
+            assertNull(response.signerKey)
+        }
+    }
 }

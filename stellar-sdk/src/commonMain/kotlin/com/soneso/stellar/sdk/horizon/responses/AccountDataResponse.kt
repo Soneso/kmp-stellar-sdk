@@ -31,13 +31,17 @@ import kotlin.io.encoding.ExperimentalEncodingApi
  * ```
  *
  * @property value The base64-encoded data value
+ * @property sponsor The sponsoring account ID, sent when the data entry is sponsored
  *
  * @see <a href="https://developers.stellar.org/api/resources/accounts/retrieve-account-data">Retrieve Account Data</a>
  */
 @Serializable
 data class AccountDataResponse(
     @SerialName("value")
-    val value: String
+    val value: String,
+
+    @SerialName("sponsor")
+    val sponsor: String? = null
 ) : Response() {
 
     /**
@@ -81,20 +85,7 @@ data class AccountDataResponse(
             null
         }
 
-    override fun equals(other: Any?): Boolean {
-        if (this === other) return true
-        if (other == null || this::class != other::class) return false
-
-        other as AccountDataResponse
-
-        return value == other.value
-    }
-
-    override fun hashCode(): Int {
-        return value.hashCode()
-    }
-
     override fun toString(): String {
-        return "AccountDataResponse(value='$value', decodedStringOrNull=${decodedStringOrNull?.let { "'$it'" } ?: "null"})"
+        return "AccountDataResponse(value='$value', decodedStringOrNull=${decodedStringOrNull?.let { "'$it'" } ?: "null"}, sponsor=${sponsor?.let { "'$it'" } ?: "null"})"
     }
 }

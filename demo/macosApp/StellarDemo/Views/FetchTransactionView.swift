@@ -447,18 +447,12 @@ struct HorizonTransactionView: View {
     private func buildXdrItems() -> [(String, String)] {
         var items: [(String, String)] = []
 
-        if let xdr = transaction.envelopeXdr {
-            items.append(("Envelope XDR", xdr))
-        }
-        if let xdr = transaction.resultXdr {
-            items.append(("Result XDR", xdr))
-        }
+        items.append(("Envelope XDR", transaction.envelopeXdr))
+        items.append(("Result XDR", transaction.resultXdr))
         if let xdr = transaction.resultMetaXdr {
             items.append(("Result Meta XDR", xdr))
         }
-        if let xdr = transaction.feeMetaXdr {
-            items.append(("Fee Meta XDR", xdr))
-        }
+        items.append(("Fee Meta XDR", transaction.feeMetaXdr))
 
         return items
     }
@@ -749,9 +743,7 @@ struct OperationDetails: View {
                 }
             } else if let invokeHost = operation as? InvokeHostFunctionOperationResponse {
                 InfoRow(label: "Function", value: invokeHost.function)
-                if let address = invokeHost.address {
-                    CopyableDetailRow(label: "Address", value: address)
-                }
+                CopyableDetailRow(label: "Address", value: invokeHost.address)
                 if let params = invokeHost.parameters {
                     Text("Parameters (\(params.count)):")
                         .font(.system(size: 11, weight: .bold))

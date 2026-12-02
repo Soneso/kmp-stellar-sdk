@@ -2,11 +2,15 @@ package com.soneso.stellar.sdk.unitTests.horizon.responses
 
 import com.soneso.stellar.sdk.horizon.responses.LedgerResponse
 import com.soneso.stellar.sdk.horizon.responses.Link
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -53,7 +57,8 @@ class LedgerResponseTest {
         assertEquals("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2", ledger.hash)
         assertEquals("f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5", ledger.prevHash)
         assertEquals(7505182L, ledger.sequence)
-        assertEquals(10, ledger.successfulTransactionCount)
+        val requiredSuccessfulTransactionCount: Int = ledger.successfulTransactionCount
+        assertEquals(10, requiredSuccessfulTransactionCount)
         assertEquals(2, ledger.failedTransactionCount)
         assertEquals(25, ledger.operationCount)
         assertEquals(30, ledger.txSetOperationCount)
@@ -81,6 +86,11 @@ class LedgerResponseTest {
     fun testMinimalDeserialization() {
         val minimalJson = """
         {
+            "successful_transaction_count": 0,
+            "operation_count": 0,
+            "max_tx_set_size": 0,
+            "protocol_version": 30,
+            "header_xdr": "",
             "id": "min123",
             "paging_token": "1",
             "hash": "aaa",
@@ -102,13 +112,13 @@ class LedgerResponseTest {
         val ledger = json.decodeFromString<LedgerResponse>(minimalJson)
         assertEquals("min123", ledger.id)
         assertNull(ledger.prevHash)
-        assertNull(ledger.successfulTransactionCount)
+        assertEquals(0, ledger.successfulTransactionCount)
         assertNull(ledger.failedTransactionCount)
-        assertNull(ledger.operationCount)
+        assertEquals(0, ledger.operationCount)
         assertNull(ledger.txSetOperationCount)
-        assertNull(ledger.maxTxSetSize)
-        assertNull(ledger.protocolVersion)
-        assertNull(ledger.headerXdr)
+        assertEquals(0, ledger.maxTxSetSize)
+        assertEquals(30, ledger.protocolVersion)
+        assertEquals("", ledger.headerXdr)
     }
 
     @Test
@@ -175,6 +185,11 @@ class LedgerResponseTest {
     fun testLedgerResponseWithNullableFields() {
         val minimalLedgerJson = """
         {
+            "successful_transaction_count": 0,
+            "operation_count": 0,
+            "max_tx_set_size": 0,
+            "protocol_version": 30,
+            "header_xdr": "",
             "id": "minimal123",
             "paging_token": "100",
             "hash": "minimalhash123",
@@ -207,13 +222,13 @@ class LedgerResponseTest {
         assertEquals("5000000", ledger.baseReserveInStroops)
 
         assertNull(ledger.prevHash)
-        assertNull(ledger.successfulTransactionCount)
+        assertEquals(0, ledger.successfulTransactionCount)
         assertNull(ledger.failedTransactionCount)
-        assertNull(ledger.operationCount)
+        assertEquals(0, ledger.operationCount)
         assertNull(ledger.txSetOperationCount)
-        assertNull(ledger.maxTxSetSize)
-        assertNull(ledger.protocolVersion)
-        assertNull(ledger.headerXdr)
+        assertEquals(0, ledger.maxTxSetSize)
+        assertEquals(30, ledger.protocolVersion)
+        assertEquals("", ledger.headerXdr)
 
         val links = ledger.links
         assertEquals("https://minimal.com/ledgers/1", links.self.href)
@@ -290,6 +305,11 @@ class LedgerResponseTest {
     fun testLedgerResponseEquality() {
         val equalityJson = """
         {
+            "successful_transaction_count": 0,
+            "operation_count": 0,
+            "max_tx_set_size": 0,
+            "protocol_version": 30,
+            "header_xdr": "",
             "id": "test123",
             "paging_token": "100",
             "hash": "testhash",
@@ -374,7 +394,7 @@ class LedgerResponseTest {
         assertEquals("10000000", ledger.baseReserveInStroops)
         assertEquals(5000, ledger.maxTxSetSize)
         assertEquals(100, ledger.protocolVersion)
-        assertTrue(ledger.headerXdr?.length!! > 50)
+        assertTrue(ledger.headerXdr.length > 50)
 
         val links = ledger.links
         assertTrue(links.self.href.contains("future-horizon"))
@@ -466,7 +486,12 @@ class LedgerResponseTest {
         feePool = "0.0000000",
         baseFeeInStroops = "100",
         baseReserveInStroops = "100000000",
-        links = directLinks()
+        links = directLinks(),
+        successfulTransactionCount = 0,
+        operationCount = 0,
+        maxTxSetSize = 0,
+        protocolVersion = 30,
+        headerXdr = ""
     )
 
     @Test
@@ -511,20 +536,19 @@ class LedgerResponseTest {
         val ledger = minimalLedger()
 
         assertNull(ledger.prevHash)
-        assertNull(ledger.successfulTransactionCount)
+        assertEquals(0, ledger.successfulTransactionCount)
         assertNull(ledger.failedTransactionCount)
-        assertNull(ledger.operationCount)
+        assertEquals(0, ledger.operationCount)
         assertNull(ledger.txSetOperationCount)
-        assertNull(ledger.maxTxSetSize)
-        assertNull(ledger.protocolVersion)
-        assertNull(ledger.headerXdr)
+        assertEquals(0, ledger.maxTxSetSize)
+        assertEquals(30, ledger.protocolVersion)
+        assertEquals("", ledger.headerXdr)
 
         val encoded = json.encodeToString(LedgerResponse.serializer(), ledger)
         assertEquals(
             setOf(
                 "id", "paging_token", "hash", "sequence", "closed_at", "total_coins",
-                "fee_pool", "base_fee_in_stroops", "base_reserve_in_stroops", "_links"
-            ),
+                "fee_pool", "base_fee_in_stroops", "base_reserve_in_stroops", "_links", "successful_transaction_count", "operation_count", "max_tx_set_size", "protocol_version", "header_xdr"),
             json.parseToJsonElement(encoded).jsonObject.keys
         )
         assertEquals(ledger, json.decodeFromString(LedgerResponse.serializer(), encoded))
@@ -534,9 +558,21 @@ class LedgerResponseTest {
     fun testInstancesWithDifferentFieldsAreNotEqual() {
         val ledger = directLedger()
         assertNotEquals(ledger, minimalLedger())
-        assertNotEquals(ledger, ledger.copy(headerXdr = null))
+        assertNotEquals(ledger, ledger.copy(headerXdr = ""))
         assertNotEquals(ledger, ledger.copy(sequence = ledger.sequence + 1))
         assertEquals(ledger, directLedger())
         assertEquals(ledger.hashCode(), directLedger().hashCode())
+    }
+
+    @Test
+    fun testRequiredFields() {
+        val requiredFields = json.parseToJsonElement(ledgerJson).jsonObject
+        for (field in listOf("successful_transaction_count", "operation_count", "max_tx_set_size", "protocol_version", "header_xdr")) {
+            for (payload in listOf(requiredFields - field, requiredFields + (field to JsonNull))) {
+                assertFailsWith<SerializationException>(field) {
+                    json.decodeFromString<LedgerResponse>(JsonObject(payload).toString())
+                }
+            }
+        }
     }
 }

@@ -26,6 +26,14 @@ Tests for account-related operations:
 | `testAccountDataEndpoint` | Retrieve account data via endpoint | AccountData API |
 | `testStreamTransactionsForAccount` | Stream transactions for an account | Transaction streaming |
 
+### AMMIntegrationTest.kt
+
+Tests for failed liquidity-pool operation responses:
+
+| Test | Description | Operations Tested |
+|------|-------------|-------------------|
+| `testFailedPoolOperationsWithUnknownReserveAssets` | Verify underfunded deposit and withdrawal results; read null reserve assets, requested amounts, zero received amounts and deposit shares, and requested withdrawal shares | LiquidityPoolDeposit, LiquidityPoolWithdraw |
+
 ### ClaimableBalanceIntegrationTest.kt
 
 Tests for claimable balance operations:
@@ -62,6 +70,14 @@ Tests for Soroban smart contract interactions:
 - Transaction simulation and submission
 
 See `contract/INTEGRATION_TESTS_README.md` for details.
+
+### PaymentsIntegrationTest.kt
+
+Tests for payment preconditions in Horizon responses:
+
+| Test | Description | Operations Tested |
+|------|-------------|-------------------|
+| `testSendNativePaymentWithPreconditions` | Read zero ledger and time minima and null unbounded maxima; verify the destination balance and sequence fields | Payment, transaction preconditions |
 
 ### SACClientIntegrationTest.kt
 
@@ -281,6 +297,17 @@ The atomic swap tests demonstrate a complete multi-party smart contract workflow
 
 **Prerequisites**: Network connectivity to Stellar testnet Soroban RPC server
 
+### SponsorshipIntegrationTest.kt
+
+Tests for sponsorship operations and their Horizon responses:
+
+| Test | Description | Operations Tested |
+|------|-------------|-------------------|
+| `testSponsorship` | Verify operation sponsors and nested predicate epochs in operations, effects and claimable balances | BeginSponsoringFutureReserves, CreateAccount, CreateClaimableBalance, EndSponsoringFutureReserves |
+| `testRevokePoolShareTrustLineSponsorship` | Read data and operation sponsors, revoke pool-share trustline sponsorship and verify its target account and pool ID | ManageData, RevokeSponsorship |
+| `testRevokeSignerSponsorshipWithEmptyPayloadFails` | Read a failed signer revocation and its result | RevokeSponsorship |
+| `testEndSponsoringWithoutBeginFails` | Verify the not-sponsored result and read a failed operation with a null begin sponsor | EndSponsoringFutureReserves |
+
 ### TradingIntegrationTest.kt
 
 Tests for Stellar trading operations including offers and order books:
@@ -289,7 +316,7 @@ Tests for Stellar trading operations including offers and order books:
 |------|-------------|-------------------|
 | `testManageBuyOffer` | Create, update, and delete buy offers | ManageBuyOffer, order book queries |
 | `testManageSellOffer` | Create, update, and delete sell offers | ManageSellOffer, offer queries |
-| `testCreatePassiveSellOffer` | Create and manage passive sell offers | CreatePassiveSellOffer, offer deletion |
+| `testCreatePassiveSellOffer` | Create and manage passive sell offers and read the operation by transaction hash | CreatePassiveSellOffer, operation query, offer deletion |
 | `testOfferTradesEndpoint` | Query trades for specific offers | Offer trades endpoint, trade history |
 
 **Trading Workflow Tests**:

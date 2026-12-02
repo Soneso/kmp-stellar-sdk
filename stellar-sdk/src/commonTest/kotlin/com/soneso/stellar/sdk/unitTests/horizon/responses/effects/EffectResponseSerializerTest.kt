@@ -9,7 +9,12 @@ import com.soneso.stellar.sdk.unitTests.horizon.responses.effects.EffectTestHelp
 import com.soneso.stellar.sdk.unitTests.horizon.responses.effects.EffectTestHelpers.TEST_ACCOUNT_3
 import com.soneso.stellar.sdk.unitTests.horizon.responses.effects.EffectTestHelpers.TEST_CREATED_AT
 import com.soneso.stellar.sdk.unitTests.horizon.responses.effects.EffectTestHelpers.TEST_PAGING_TOKEN
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.*
 
 /**
@@ -40,7 +45,11 @@ class EffectResponseSerializerTest {
     @Test
     fun testAccountCreatedDispatch() {
         val result = json.decodeFromString<EffectResponse>(buildJson("account_created", """"starting_balance": "10000.0""""))
+        val baseAccount: String = result.account
+        assertEquals(TEST_ACCOUNT, baseAccount)
         assertIs<AccountCreatedEffectResponse>(result)
+        val concreteAccount: String = result.account
+        assertEquals(TEST_ACCOUNT, concreteAccount)
     }
 
     @Test
@@ -127,25 +136,25 @@ class EffectResponseSerializerTest {
 
     @Test
     fun testTrustlineAuthorizedDispatch() {
-        val result = json.decodeFromString<EffectResponse>(buildJson("trustline_authorized", """"trustor": "$TEST_ACCOUNT_2", "asset_type": "credit_alphanum4""""))
+        val result = json.decodeFromString<EffectResponse>(buildJson("trustline_authorized", """"trustor": "$TEST_ACCOUNT_2", "asset_type": "credit_alphanum4", "asset_code": "USD""""))
         assertIs<TrustlineAuthorizedEffectResponse>(result)
     }
 
     @Test
     fun testTrustlineDeauthorizedDispatch() {
-        val result = json.decodeFromString<EffectResponse>(buildJson("trustline_deauthorized", """"trustor": "$TEST_ACCOUNT_2", "asset_type": "credit_alphanum4""""))
+        val result = json.decodeFromString<EffectResponse>(buildJson("trustline_deauthorized", """"trustor": "$TEST_ACCOUNT_2", "asset_type": "credit_alphanum4", "asset_code": "USD""""))
         assertIs<TrustlineDeauthorizedEffectResponse>(result)
     }
 
     @Test
     fun testTrustlineAuthorizedToMaintainLiabilitiesDispatch() {
-        val result = json.decodeFromString<EffectResponse>(buildJson("trustline_authorized_to_maintain_liabilities", """"trustor": "$TEST_ACCOUNT_2", "asset_type": "credit_alphanum4""""))
+        val result = json.decodeFromString<EffectResponse>(buildJson("trustline_authorized_to_maintain_liabilities", """"trustor": "$TEST_ACCOUNT_2", "asset_type": "credit_alphanum4", "asset_code": "USD""""))
         assertIs<TrustlineAuthorizedToMaintainLiabilitiesEffectResponse>(result)
     }
 
     @Test
     fun testTrustlineFlagsUpdatedDispatch() {
-        val result = json.decodeFromString<EffectResponse>(buildJson("trustline_flags_updated", """"trustor": "$TEST_ACCOUNT_2", "asset_type": "credit_alphanum4""""))
+        val result = json.decodeFromString<EffectResponse>(buildJson("trustline_flags_updated", """"trustor": "$TEST_ACCOUNT_2", "asset_type": "credit_alphanum4", "asset_code": "USD", "asset_issuer": "$TEST_ACCOUNT_3""""))
         assertIs<TrustlineFlagsUpdatedEffectResponse>(result)
     }
 
@@ -296,7 +305,7 @@ class EffectResponseSerializerTest {
 
     @Test
     fun testClaimableBalanceClaimantCreatedDispatch() {
-        val result = json.decodeFromString<EffectResponse>(buildJson("claimable_balance_claimant_created", """"asset": "native", "amount": "100.0", "balance_id": "bid1""""))
+        val result = json.decodeFromString<EffectResponse>(buildJson("claimable_balance_claimant_created", """"asset": "native", "amount": "100.0", "balance_id": "bid1", "predicate": {"unconditional": true}"""))
         assertIs<ClaimableBalanceClaimantCreatedEffectResponse>(result)
     }
 
@@ -454,5 +463,34 @@ class EffectResponseSerializerTest {
         val links2 = EffectTestHelpers.testLinks()
         assertEquals(links1, links2)
         assertEquals(links1.hashCode(), links2.hashCode())
+    }
+
+    @Test
+    fun testClaimantCreatedRejectsMissingPredicate() {
+        for (predicate in listOf("", ", \"predicate\": null")) {
+            assertFailsWith<SerializationException> {
+                json.decodeFromString<EffectResponse>(
+                    buildJson(
+                        "claimable_balance_claimant_created",
+                        """"asset": "native", "amount": "10.0000000", "balance_id": "bid1"$predicate"""
+                    )
+                )
+            }
+        }
+    }
+
+    @Test
+    fun testEffectAccountRequired() {
+        val fields = json.parseToJsonElement(
+            buildJson("account_created", "\"starting_balance\": \"10000.0\"")
+        ).jsonObject
+        for (payload in listOf(fields - "account", fields + ("account" to JsonNull))) {
+            assertFailsWith<SerializationException> {
+                json.decodeFromString<EffectResponse>(JsonObject(payload).toString())
+            }
+        }
+        val emptyAccount = JsonObject(fields + ("account" to JsonPrimitive("")))
+        val result = json.decodeFromString<EffectResponse>(emptyAccount.toString())
+        assertEquals("", result.account)
     }
 }

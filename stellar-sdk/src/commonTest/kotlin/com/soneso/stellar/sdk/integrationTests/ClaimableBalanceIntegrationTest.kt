@@ -82,7 +82,6 @@ class ClaimableBalanceIntegrationTest {
         val sourceAccountId = sourceAccountKeyPair.getAccountId()
 
         println("Source account ID: $sourceAccountId")
-        println("Source account seed: ${sourceAccountKeyPair.getSecretSeed()?.concatToString()}")
 
         fundTestAccountAndAwaitVisibility(
             sourceAccountId,
@@ -97,7 +96,6 @@ class ClaimableBalanceIntegrationTest {
         val firstClaimantId = firstClaimantKp.getAccountId()
 
         println("First claimant public key: $firstClaimantId")
-        println("First claimant seed: ${firstClaimantKp.getSecretSeed()?.concatToString()}")
 
         val firstClaimant = Claimant(
             destination = firstClaimantId,
@@ -298,7 +296,7 @@ class ClaimableBalanceIntegrationTest {
         realDelay(3000)
 
         val stored = horizonServer.transactions().transaction(response.hash)
-        val envelope = assertNotNull(stored.envelopeXdr, "Horizon should return the envelope")
+        val envelope: String = stored.envelopeXdr
         val parsed = AbstractTransaction.fromEnvelopeXdr(envelope, network) as Transaction
         val parsedOp = parsed.operations.single() as CreateClaimableBalanceOperation
         assertEquals(predicate, parsedOp.claimants.single().predicate)

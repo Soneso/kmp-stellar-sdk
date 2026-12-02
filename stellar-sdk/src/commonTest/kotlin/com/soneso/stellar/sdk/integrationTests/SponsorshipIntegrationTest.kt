@@ -4,6 +4,12 @@ import com.soneso.stellar.sdk.*
 import com.soneso.stellar.sdk.horizon.HorizonServer
 import com.soneso.stellar.sdk.horizon.exceptions.BadRequestException
 import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
+import com.soneso.stellar.sdk.horizon.responses.effects.ClaimableBalanceClaimantCreatedEffectResponse
+import com.soneso.stellar.sdk.horizon.responses.operations.CreateAccountOperationResponse
+import com.soneso.stellar.sdk.horizon.responses.operations.CreateClaimableBalanceOperationResponse
+import com.soneso.stellar.sdk.horizon.responses.operations.EndSponsoringFutureReservesOperationResponse
+import com.soneso.stellar.sdk.horizon.responses.operations.ManageDataOperationResponse
+import com.soneso.stellar.sdk.horizon.responses.operations.RevokeSponsorshipOperationResponse
 import com.soneso.stellar.sdk.xdr.*
 import kotlinx.coroutines.test.runTest
 import kotlin.test.*
@@ -168,7 +174,10 @@ class SponsorshipIntegrationTest {
         // CreateClaimableBalance operation - creates claimable balance for master account
         val claimant = Claimant(
             destination = masterAccountId,
-            predicate = ClaimPredicate.Unconditional
+            predicate = ClaimPredicate.Or(
+                ClaimPredicate.Unconditional,
+                ClaimPredicate.BeforeAbsoluteTime(2000000000L)
+            )
         )
         val createClaimableBalanceOp = CreateClaimableBalanceOperation(
             asset = richAsset,
@@ -275,15 +284,26 @@ class SponsorshipIntegrationTest {
         // 9. Test that operation and effect responses can be parsed
         val operationsPage = horizonServer.operations()
             .forTransaction(response.hash)
+            .limit(200)
             .execute()
         assertTrue(operationsPage.records.isNotEmpty(), "Should have operations")
+        val createdAccount = operationsPage.records.filterIsInstance<CreateAccountOperationResponse>().single()
+        assertEquals(masterAccountId, createdAccount.sponsor)
+        val createdBalance = operationsPage.records.filterIsInstance<CreateClaimableBalanceOperationResponse>().single()
+        assertEquals("2000000000", createdBalance.claimants.single().predicate.or?.get(1)?.absBeforeEpoch)
 
         println("Operations page has ${operationsPage.records.size} operations")
 
         val effectsPage = horizonServer.effects()
             .forTransaction(response.hash)
+            .limit(200)
             .execute()
         assertTrue(effectsPage.records.isNotEmpty(), "Should have effects")
+        val claimantEffect = effectsPage.records.filterIsInstance<ClaimableBalanceClaimantCreatedEffectResponse>().single()
+        assertEquals("2000000000", claimantEffect.predicate.or?.get(1)?.absBeforeEpoch)
+        val balanceId = assertNotNull(response.getCreatedClaimableBalanceId(6))
+        val balance = horizonServer.claimableBalances().claimableBalance(balanceId)
+        assertEquals("2000000000", balance.claimants.single().predicate.or?.get(1)?.absBeforeEpoch)
 
         println("Effects page has ${effectsPage.records.size} effects")
 
@@ -293,7 +313,7 @@ class SponsorshipIntegrationTest {
     /**
      * Test revoking the sponsorship of a liquidity pool share trustline.
      *
-     * The master account sponsors account A's trustlines to RICH and to the native/RICH pool share,
+     * The master account sponsors account A's data entry and trustlines to RICH and to the native/RICH pool share,
      * then revokes the sponsorship of the pool share trustline. The revoke is read back from Horizon
      * and names the pool.
      */
@@ -315,6 +335,7 @@ class SponsorshipIntegrationTest {
                     CreateAccountOperation(destination = accountAId, startingBalance = "100"),
                     ChangeTrustOperation(asset = richAsset, limit = "100000").apply { sourceAccount = accountAId },
                     ChangeTrustOperation(liquidityPool = pool).apply { sourceAccount = accountAId },
+                    ManageDataOperation.forString("sponsored-data", "test").apply { sourceAccount = accountAId },
                     EndSponsoringFutureReservesOperation().apply { sourceAccount = accountAId }
                 )
             )
@@ -323,7 +344,15 @@ class SponsorshipIntegrationTest {
             .build()
         setup.sign(masterKeyPair)
         setup.sign(accountAKeyPair)
-        assertTrue(horizonServer.submitTransaction(setup.toEnvelopeXdrBase64()).successful, "Setup should succeed")
+        val setupResponse = horizonServer.submitTransaction(setup.toEnvelopeXdrBase64())
+        assertTrue(setupResponse.successful, "Setup should succeed")
+        realDelay(3000)
+        val data = horizonServer.accounts().accountData(accountAId, "sponsored-data")
+        assertEquals(masterId, data.sponsor)
+        assertEquals("test", data.decodedString)
+        val dataOperation = horizonServer.operations().forTransaction(setupResponse.hash).execute()
+            .records.filterIsInstance<ManageDataOperationResponse>().single()
+        assertEquals(masterId, dataOperation.sponsor)
 
         val poolId = pool.getLiquidityPoolId()
         val revoke = TransactionBuilder(sourceAccount = master, network = network)
@@ -340,6 +369,11 @@ class SponsorshipIntegrationTest {
         val trustLine = (decoded.operations.single() as RevokeSponsorshipOperation).sponsorship as Sponsorship.TrustLine
         assertEquals(accountAId, trustLine.accountId)
         assertEquals(poolId, trustLine.liquidityPoolId)
+        val operation = horizonServer.operations().forTransaction(response.hash).execute().records.single()
+        assertIs<RevokeSponsorshipOperationResponse>(operation)
+        assertEquals(poolId, operation.trustlineLiquidityPoolId)
+        assertEquals(accountAId, operation.trustlineAccountId)
+        assertNull(operation.trustlineAsset)
     }
 
     /**
@@ -368,7 +402,7 @@ class SponsorshipIntegrationTest {
         val trx = horizonServer.transactions().transaction(transaction.hashHex())
         assertTrue(trx.ledger > 0, "The failed transaction should be in a ledger")
         assertFalse(trx.successful)
-        val result = TransactionResultXdr.fromXdrBase64(trx.resultXdr!!).result as TransactionResultResultXdr.Results
+        val result = TransactionResultXdr.fromXdrBase64(trx.resultXdr).result as TransactionResultResultXdr.Results
         assertEquals(TransactionResultCodeXdr.txFAILED, result.discriminant)
         val opResult = (result.value.single() as OperationResultXdr.Tr).value as OperationResultTrXdr.RevokeSponsorshipResult
         assertEquals(RevokeSponsorshipResultCodeXdr.REVOKE_SPONSORSHIP_DOES_NOT_EXIST, opResult.value.discriminant)
@@ -376,9 +410,38 @@ class SponsorshipIntegrationTest {
         assertEquals(signerKey, signer.signerKey)
     }
 
+    /** Checks the failed response when an account ends a sponsorship that has not begun. */
+    @Test
+    fun testEndSponsoringWithoutBeginFails() = runTest(timeout = 180.seconds) {
+        val keyPair = KeyPair.random()
+        val accountId = keyPair.getAccountId()
+        fundTestAccountAndAwaitVisibility(accountId, horizon = horizonServer, useFuturenet = testOn != "testnet")
+        val account = Account(accountId, horizonServer.accounts().account(accountId).sequenceNumber)
+        val transaction = TransactionBuilder(sourceAccount = account, network = network)
+            .addOperation(EndSponsoringFutureReservesOperation())
+            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
+            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
+            .build()
+        transaction.sign(keyPair)
+        assertFailsWith<BadRequestException> { horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64()) }
+        realDelay(3000)
+
+        val response = horizonServer.transactions().transaction(transaction.hashHex())
+        assertFalse(response.successful)
+        val result = TransactionResultXdr.fromXdrBase64(response.resultXdr).result as TransactionResultResultXdr.Results
+        assertEquals(TransactionResultCodeXdr.txFAILED, result.discriminant)
+        val operationResult = (result.value.single() as OperationResultXdr.Tr).value as OperationResultTrXdr.EndSponsoringFutureReservesResult
+        assertEquals(EndSponsoringFutureReservesResultCodeXdr.END_SPONSORING_FUTURE_RESERVES_NOT_SPONSORED, operationResult.value.discriminant)
+        val operation = horizonServer.operations().forTransaction(response.hash).includeFailed(true).execute().records.single()
+        assertIs<EndSponsoringFutureReservesOperationResponse>(operation)
+        assertFalse(operation.transactionSuccessful)
+        assertNull(operation.beginSponsor)
+        assertEquals(accountId, operation.sourceAccount)
+    }
+
     /** Decodes the envelope of [trx] and checks that it encodes to the same bytes and keeps Horizon's hash. */
     private suspend fun readBack(trx: TransactionResponse): Transaction {
-        val decoded = AbstractTransaction.fromEnvelopeXdr(trx.envelopeXdr!!, network) as Transaction
+        val decoded = AbstractTransaction.fromEnvelopeXdr(trx.envelopeXdr, network) as Transaction
         assertEquals(trx.envelopeXdr, decoded.toEnvelopeXdrBase64())
         assertEquals(trx.hash, decoded.hashHex())
         return decoded
