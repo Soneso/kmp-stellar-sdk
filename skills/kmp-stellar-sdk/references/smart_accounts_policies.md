@@ -760,6 +760,7 @@ Throws `ValidationException.InvalidInput` if the policy is not on the rule.
 - **`multiSignerTransfer`** — token transfer (SEP-41 `transfer` on a token contract) authorized by multiple signers.
 - **`multiSignerContractCall`**: arbitrary contract call authorized directly under a `CallContract(target)` rule or a Default rule.
 - **`multiSignerExecuteAndSubmit`** — arbitrary contract call routed through the smart account's own `execute(target, target_fn, target_args)` entry point; the target contract sees the smart account as the invoker.
+- **`multiSignerAdminContractCall`**: a wallet change that no manager method builds, such as `upgrade` or `batch_add_signer`, signed by several signers.
 
 ### SelectedSigner
 
@@ -894,6 +895,8 @@ if (result.success) println("Multi-sig transfer ok: ${result.hash}")
 
 Direct call to an external contract (authorized under a `CallContract` rule on the target or a Default rule).
 
+`multiSignerContractCall` refuses wallet changes, including changes nested in the simulated authorization tree. Submit the wallet function directly through [multiSignerAdminContractCall](#multisigneradmincontractcall), under its admin signing rules.
+
 ```kotlin
 suspend fun multiSignerContractCall(
     target: String,                       // C-address
@@ -924,9 +927,26 @@ kit.multiSignerManager.multiSignerContractCall(
 )
 ```
 
+### multiSignerAdminContractCall
+
+```kotlin
+suspend fun multiSignerAdminContractCall(
+    target: String,                       // C-address; the smart account for a wallet change
+    targetFn: String,
+    targetArgs: List<SCValXdr> = emptyList(),
+    selectedSigners: List<SelectedSigner>,
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
+): TransactionResult
+```
+
+The multi-signer form of [adminContractCall](./smart_accounts.md#admincontractcall): it signs a wallet change, such as `upgrade` or `batch_add_signer` on the smart account, under the same rules. `selectedSigners` lists every signer that must sign, as for `multiSignerContractCall`.
+
 ### multiSignerExecuteAndSubmit
 
 Routes the call through the smart account's `execute(target, target_fn, target_args)` entry point. The target contract sees `smart_account_contract_id` as `require_auth` caller, not the underlying signers. Use this for governance votes, multi-sig swaps, or any operation gated by a multi-signer rule on the smart account side.
+
+`multiSignerExecuteAndSubmit` signs on the admin path with `execute` as the one wallet change of the authorization entry; see [adminContractCall](./smart_accounts.md#admincontractcall), which also covers the connected wallet as `target`.
 
 ```kotlin
 suspend fun multiSignerExecuteAndSubmit(
@@ -970,7 +990,7 @@ Without the callback, the SDK resolves one rule ID for each invocation context o
 - When exactly one rule for the context remains, the SDK uses it, whatever its signers.
 - With several rules for the context, two steps compare the rules with the signers that sign. First, a rule whose signers are exactly those signers. Second, a rule without policies whose signers are all among those signers. Within a step, a rule for the specific context (`CallContract`, `CreateContract`, `CreateContractExternalRef`) is preferred over a `Default` rule. The first step that leaves exactly one rule decides.
 
-`transfer`, `contractCall`, `executeAndSubmit`, `submit`, and the multi-signer methods take the callback as the optional `resolveContextRuleIds` parameter, default `null`. The submitting methods of the signer, policy, and context rule managers take it too. Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution.
+`transfer`, `contractCall`, `adminContractCall`, `executeAndSubmit`, `submit`, and the multi-signer methods take the callback as the optional `resolveContextRuleIds` parameter, default `null`. The submitting methods of the signer, policy, and context rule managers take it too. Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution.
 
 ```kotlin
 // Use rule 2 for every auth entry of the smart account

@@ -595,7 +595,7 @@ Intended for backends and autonomous signers (for example a reference agent hold
 
 Before it clears the session, the call checks the code of the contract with the instance entry of the existence check. See [Code Identity](README.md#code-identity).
 
-**Operating boundary**: a headless connection holds no passkey credential, so the single-passkey signing paths -- `transactionOperations.submit`, `executeAndSubmit`, `transfer`, `contractCall`, and any manager operation left at the default empty `selectedSigners` -- reject it with `WalletException.HeadlessConnection`. Drive these through the multi-signer / external-signer pipeline (calls made with a non-empty `selectedSigners`) instead. `transactionOperations.fundWallet` is the exception: it works headlessly on testnet because it signs with a temporary keypair and never routes through the single-passkey submit path.
+**Operating boundary**: a headless connection holds no passkey credential. The single-passkey signing paths (`transactionOperations.submit`, `executeAndSubmit`, `transfer`, `contractCall`, `adminContractCall`, and any manager operation left at the default empty `selectedSigners`) therefore reject it with `WalletException.HeadlessConnection`. Drive these through the multi-signer / external-signer pipeline (calls made with a non-empty `selectedSigners`) instead. `transactionOperations.fundWallet` is the exception: it works headlessly on testnet because it signs with a temporary keypair and never routes through the single-passkey submit path.
 
 **Parameters**:
 - `contractId`: Smart account contract address (`C...` strkey) to attach to.
@@ -684,6 +684,7 @@ The kit's connected state and session are set before the deploy transaction is s
 **Throws**:
 - `CredentialException`: Credential not found in storage or missing required fields
 - `ValidationException`: `autoFund` is true but `nativeTokenContract` is null
+- `ValidationException.InvalidInput` (7003): with `autoSubmit` and `autoFund`, the simulated funding transfer through `nativeTokenContract` holds a wallet change. See [adminContractCall](#admincontractcall)
 - `TransactionException`: Building, simulating, or submitting the deploy transaction failed
 - `WalletException.CodeNotAccepted`: The deployed wallet runs code that is not in `acceptedWasmHashes`, checked only with `autoSubmit` and `autoFund`. The kit disconnects from the new wallet and removes its session. See [WalletException](#walletexception)
 
@@ -828,6 +829,7 @@ Transfers tokens from the smart account to a recipient. The amount is a decimal 
 **Throws**:
 - `WalletException.NotConnected`: Wallet is not connected
 - `ValidationException`: Invalid addresses, invalid amount, or more fractional digits than the token's decimals allow
+- `ValidationException.InvalidInput` (7003): the simulated token call holds a wallet change. See [adminContractCall](#admincontractcall)
 - `TransactionException`: Simulation, signing, or submission failed
 - `WebAuthnException`: Biometric authentication failed
 - `CredentialException`: Credential lookup failed during signing
@@ -898,6 +900,8 @@ Calls an arbitrary function on an external contract directly from the smart acco
 
 Use this for external contract interactions (e.g., token approve, DeFi protocol calls) where the smart account is the authorized party. For multi-signer authorization, see [multiSignerContractCall](#multisignercontractcall).
 
+The method refuses wallet changes, including changes nested in the simulated authorization tree. Submit the wallet function directly through [adminContractCall](#admincontractcall), under its admin signing rules.
+
 **Parameters**:
 - `target`: Contract address to call (C-address)
 - `targetFn`: Function name to invoke on the target contract
@@ -910,6 +914,7 @@ Use this for external contract interactions (e.g., token approve, DeFi protocol 
 **Throws**:
 - `WalletException.NotConnected`: Wallet is not connected
 - `ValidationException`: Invalid addresses or arguments
+- `ValidationException.InvalidInput` (7003): the call or its simulation holds a wallet change. See [adminContractCall](#admincontractcall)
 - `TransactionException`: Simulation, signing, or submission failed
 - `WebAuthnException`: Biometric authentication failed
 - `CredentialException`: Credential lookup failed during signing
@@ -941,6 +946,80 @@ if (result.success) {
 
 ---
 
+#### adminContractCall
+
+```kotlin
+suspend fun adminContractCall(
+    target: String,
+    targetFn: String,
+    targetArgs: List<SCValXdr> = emptyList(),
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
+): TransactionResult
+```
+
+Calls `target.targetFn(targetArgs)` as [contractCall](#contractcall) does and signs a wallet change. A wallet change is a call to one of eleven functions of the connected smart account, at any depth of an authorization entry of the smart account. The functions are `execute`, `upgrade`, `add_policy`, `remove_policy`, `add_signer`, `remove_signer`, `add_context_rule`, `remove_context_rule`, `batch_add_signer`, `update_context_rule_name`, and `update_context_rule_valid_until`.
+
+The methods of the generic signing path refuse a wallet change: `contractCall`, `transfer`, `submit`, `fundWallet`, `multiSignerContractCall`, `multiSignerTransfer`, and `submitWithMultipleSigners`. The refusal covers a call the app passes and a call the simulation shows inside the submitted call. It comes after the simulation and before the kit signs anything, as `ValidationException.InvalidInput` (7003) with this message:
+
+```text
+Refusing a smart-account mutation on a generic signing path. Use the dedicated admin signing method.
+```
+
+The admin signing path signs a wallet change. Pick the method by the change:
+
+- Signers, policies, and context rules: the methods of `kit.signerManager`, `kit.policyManager`, and `kit.contextRuleManager`.
+- `execute`: [executeAndSubmit](#executeandsubmit), or [multiSignerExecuteAndSubmit](#multisignerexecuteandsubmit) with several signers.
+- A function no manager builds, such as `upgrade` or `batch_add_signer`: `adminContractCall`, or [multiSignerAdminContractCall](#multisigneradmincontractcall) with several signers.
+
+On the admin path, each authorization entry of the smart account holds at most one wallet change, at the root of its invocation tree. That root equals the submitted call byte for byte. An entry without a wallet change passes. A nested or repeated wallet change, and a root that differs from the submitted call, throw `ValidationException.InvalidInput` (7003) with one of these messages:
+
+```text
+Refusing nested or multiple smart-account mutations in one authorization tree.
+The admin authorization root does not match the transaction host function.
+```
+
+An `upgrade` takes two arguments: the 32-byte WASM hash of the new build, and the smart account itself as operator. The kit connects only to wallets whose code is in `acceptedWasmHashes` (see [Code Identity](README.md#code-identity)), so a hash outside that list throws:
+
+```text
+newWasmHash <hex> is not in `acceptedWasmHashes`, so the SDK would refuse to connect to the wallet after the upgrade
+```
+
+`OZExternalSignerManager.signAuthEntry` and `signEd25519AuthDigest` produce signatures, and `SmartAccountAuth.signAuthEntry` and `addRawSignatureMapEntry` attach a supplied signature or map entry. None of the four checks whether the entry changes the smart account; the signing pipelines of the kit make that check.
+
+**Parameters** and **Returns**: as for [contractCall](#contractcall).
+
+**Throws**:
+- `WalletException.NotConnected`: Wallet is not connected
+- `ValidationException`: Invalid addresses or arguments
+- `ValidationException.InvalidInput` (7003): a nested or repeated wallet change, a root that differs from the submitted call, or an `upgrade` whose first argument is not a 32-byte hash in `acceptedWasmHashes` or whose operator is not the smart account
+- `TransactionException`: Simulation, signing, or submission failed
+- `WebAuthnException`: Biometric authentication failed
+- `CredentialException`: Credential lookup failed during signing
+
+**Example**:
+
+The example upgrades the wallet to a build the app ships. `kit` has a passkey connection to the wallet. `newWasmHash` is an app-supplied 32-byte `ByteArray` that identifies WASM already uploaded and available on the configured network, and the kit's `acceptedWasmHashes` lists its hexadecimal string.
+
+```kotlin
+// The wallet upgrades itself, so its address is both the target and the operator
+val walletAddress = kit.contractId!!
+val result = kit.transactionOperations.adminContractCall(
+    target = walletAddress,
+    targetFn = "upgrade",
+    targetArgs = listOf(
+        Scv.toBytes(newWasmHash),
+        Scv.toAddress(Address(walletAddress).toSCAddress())
+    )
+)
+
+if (result.success) {
+    println("Upgraded: ${result.hash}")
+}
+```
+
+---
+
 #### executeAndSubmit
 
 ```kotlin
@@ -956,6 +1035,8 @@ suspend fun executeAndSubmit(
 Executes a contract call through the smart account's `execute()` entry point. The smart account invokes the target contract on behalf of itself, making it the direct caller. This is required for contracts that check their invoker (e.g., policy contracts that verify the smart account is the caller).
 
 The auth context for `execute()` is `CallContract(smartAccountAddress)`, which means only Default rules (or rules targeting the smart account address) match. For external contract calls with contract-specific rules (e.g., `CallContract(tokenContract)`), use [contractCall](#contractcall) instead.
+
+The method signs on the admin path with `execute` as the one wallet change of the authorization entry; see [adminContractCall](#admincontractcall). Passing the connected wallet as `target` fails simulation with `TransactionException.SimulationFailed` (5001), because Soroban prohibits contract re-entry. Use the matching manager method, or submit the wallet function directly through `adminContractCall`.
 
 For the multi-signer equivalent, see [multiSignerExecuteAndSubmit](#multisignerexecuteandsubmit).
 
@@ -1014,7 +1095,7 @@ suspend fun submit(
 
 Low-level submission method. Accepts a pre-built host function and handles the full authorization lifecycle: simulation, auth entry extraction, WebAuthn signing, re-simulation, and submission.
 
-This is the building block used internally by `transfer`, `contractCall`, and `executeAndSubmit`. Use it directly when you need full control over the host function construction.
+`submit` signs on the generic path that `transfer` and `contractCall` use, so it refuses a wallet change; see [adminContractCall](#admincontractcall). Use it for a host function that the higher-level methods do not build.
 
 **Parameters**:
 - `hostFunction`: The Soroban host function to execute
@@ -1027,6 +1108,7 @@ This is the building block used internally by `transfer`, `contractCall`, and `e
 **Throws**:
 - `WalletException.NotConnected`: Wallet is not connected
 - `ValidationException`: Invalid configuration
+- `ValidationException.InvalidInput` (7003): the simulation of `hostFunction` holds a wallet change. See [adminContractCall](#admincontractcall)
 - `TransactionException`: Simulation, signing, or submission failed
 - `WebAuthnException`: Biometric authentication failed
 - `CredentialException`: Credential lookup failed during signing
@@ -1055,6 +1137,7 @@ Creates a temporary keypair, funds it via Friendbot, then transfers to the smart
 **Throws**:
 - `WalletException.NotConnected`: Wallet is not connected
 - `ValidationException`: Invalid contract address
+- `ValidationException.InvalidInput` (7003): the simulated transfer through `nativeTokenContract` holds a wallet change. See [adminContractCall](#admincontractcall)
 - `TransactionException`: Funding failed at any step
 
 **Example**:
@@ -2431,7 +2514,7 @@ Manages multi-signature operations including token transfers and arbitrary contr
 
 All three signer kinds — `SelectedSigner.Passkey`, `SelectedSigner.Wallet`, and `SelectedSigner.Ed25519` — may appear in the same `selectedSigners` list. The pipeline collects signatures for each signer in order: passkey entries trigger WebAuthn prompts, while wallet and Ed25519 entries are signed through the kit-owned `kit.externalSigners` manager.
 
-Note: The `selectedSigners` parameter is also available on individual manager methods (`signerManager`, `policyManager`, `contextRuleManager`). Use those methods directly instead of `multiSignerExecuteAndSubmit` when performing standard signer, policy, or rule operations with multi-signer authorization. The SDK handles argument encoding and routing internally.
+Note: The `selectedSigners` parameter is also available on individual manager methods (`signerManager`, `policyManager`, `contextRuleManager`). Use those methods for signer, policy, or rule changes with multi-signer authorization. The SDK handles argument encoding and routing internally.
 
 ```kotlin
 val multiMgr = kit.multiSignerManager
@@ -2511,6 +2594,8 @@ Calls an arbitrary function on an external contract directly with multi-signer a
 
 This is the multi-signer counterpart to [contractCall](#contractcall).
 
+The method refuses wallet changes, including changes nested in the simulated authorization tree. Submit the wallet function directly through [multiSignerAdminContractCall](#multisigneradmincontractcall), under its admin signing rules.
+
 **Parameters**:
 - `target`: Contract address to call (C-address)
 - `targetFn`: Function name to invoke on the target contract (must not be blank)
@@ -2521,7 +2606,7 @@ This is the multi-signer counterpart to [contractCall](#contractcall).
 
 **Returns**: `TransactionResult`
 
-**Throws**: `ValidationException` if `target` is not a valid C-address, `targetFn` is blank, or `selectedSigners` is empty. `SmartAccountException` if signing or submission fails.
+**Throws**: `ValidationException` if `target` is not a valid C-address, `targetFn` is blank, or `selectedSigners` is empty. `ValidationException.InvalidInput` (7003) if the call or its simulation holds a wallet change; see [adminContractCall](#admincontractcall). `SmartAccountException` if signing or submission fails.
 
 **Example**:
 
@@ -2549,6 +2634,25 @@ val result = kit.multiSignerManager.multiSignerContractCall(
 
 ---
 
+#### multiSignerAdminContractCall
+
+```kotlin
+suspend fun multiSignerAdminContractCall(
+    target: String,
+    targetFn: String,
+    targetArgs: List<SCValXdr> = emptyList(),
+    selectedSigners: List<SelectedSigner>,
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
+): TransactionResult
+```
+
+The multi-signer form of [adminContractCall](#admincontractcall): it signs a wallet change under the same rules. `selectedSigners` lists every signer that must sign, as for [multiSignerContractCall](#multisignercontractcall).
+
+**Throws**: `ValidationException` if `target` is not a valid C-address, `targetFn` is blank, or `selectedSigners` is empty. `ValidationException.InvalidInput` (7003) for a nested or repeated wallet change, a root that differs from the submitted call, or a refused `upgrade`, as for [adminContractCall](#admincontractcall). `SmartAccountException` if signing or submission fails.
+
+---
+
 #### multiSignerExecuteAndSubmit
 
 ```kotlin
@@ -2567,6 +2671,8 @@ Executes an arbitrary contract function through the smart account's `execute` en
 For standard signer, policy, and context rule operations, pass `selectedSigners` directly to the respective manager methods (see the note in the section intro).
 
 The method routes the call through the smart account contract's `execute(target, target_fn, target_args)` entry point and collects signatures from all `selectedSigners` before submission.
+
+The method signs on the admin path with `execute` as the one wallet change of the authorization entry; see [adminContractCall](#admincontractcall). Passing the connected wallet as `target` fails simulation with `TransactionException.SimulationFailed` (5001), because Soroban prohibits contract re-entry. Use the matching manager method with `selectedSigners`, or submit the wallet function directly through `multiSignerAdminContractCall`.
 
 **Parameters**:
 - `target`: Target contract address (C-address)
@@ -2614,7 +2720,7 @@ suspend fun submitWithMultipleSigners(
 
 Low-level multi-signer submission pipeline. Accepts a pre-built `HostFunctionXdr` and handles the full lifecycle: simulation, auth entry extraction, multi-signer signing (passkey, wallet, and Ed25519), re-simulation, and submission.
 
-This is the building block used internally by `multiSignerTransfer`, `multiSignerContractCall`, and `multiSignerExecuteAndSubmit`. Use it directly when you need full control over the host function construction.
+`submitWithMultipleSigners` signs on the generic path that `multiSignerTransfer` and `multiSignerContractCall` use, so it refuses a wallet change; see [multiSignerAdminContractCall](#multisigneradmincontractcall). Use it for a host function that the higher-level methods do not build.
 
 **Parameters**:
 - `hostFunction`: Pre-built host function to invoke
@@ -2624,7 +2730,7 @@ This is the building block used internally by `multiSignerTransfer`, `multiSigne
 
 **Returns**: `TransactionResult`
 
-**Throws**: `ValidationException` if `kit.externalSigners` has no signing source for a given wallet or Ed25519 signer (no in-memory key registered and no configured adapter that can sign for it). `SmartAccountException` if signing or submission fails.
+**Throws**: `ValidationException` if `kit.externalSigners` has no signing source for a given wallet or Ed25519 signer (no in-memory key registered and no configured adapter that can sign for it). `ValidationException.InvalidInput` (7003) if the simulation of `hostFunction` holds a wallet change; see [adminContractCall](#admincontractcall). `SmartAccountException` if signing or submission fails.
 
 ---
 ## External Signer Management
@@ -2786,7 +2892,7 @@ suspend fun signAuthEntry(
 ): SignAuthEntryResult
 ```
 
-Signs an authorization entry preimage with the appropriate signer.
+Signs an authorization entry preimage with the appropriate signer. It does not check whether the entry changes the smart account; the signing pipelines of the kit make that check (see [adminContractCall](#admincontractcall)).
 
 **Parameters**:
 - `address`: G-address identifying the signer
@@ -2885,6 +2991,8 @@ suspend fun signEd25519AuthDigest(
 ```
 
 Produces a 64-byte Ed25519 signature over `authDigest`. Resolves the signing source using adapter-first precedence: the adapter is checked first; if it declines, the in-memory registry is used. Throws when neither source is available.
+
+It does not check whether the authorization entry behind `authDigest` changes the smart account; the signing pipelines of the kit make that check (see [adminContractCall](#admincontractcall)).
 
 Adapter calls may take arbitrarily long (e.g., user confirmation on a hardware device) and may safely call back into the manager without deadlock.
 
@@ -3432,6 +3540,8 @@ object SmartAccountAuth {
 - `buildSourceAccountAuthPayloadHash(entry, address, nonce, expirationLedger, networkPassphrase, useUpgradedAuth = true)` — variant for source-account credentials, typically used when converting them to address credentials for relayer fee sponsoring. `useUpgradedAuth` selects the arm: true (the default) hashes the ADDRESS_V2 address-bound preimage, false the legacy ADDRESS preimage.
 - `signAuthEntry(entry, signer, signature, expirationLedger, contextRuleIds)` — attaches a pre-computed signature to an authorization entry. Does NOT perform cryptographic signing. Returns a fresh entry; when `contextRuleIds` is non-empty it overrides any existing identifiers in the payload.
 - `addRawSignatureMapEntry(entry, signerKey, signatureValue, contextRuleIds)` — adds a raw key/value entry to the auth entry's signature map. Used for delegated-signer placeholders where the value is `Bytes` rather than a signature.
+
+Neither `signAuthEntry` nor `addRawSignatureMapEntry` checks whether the entry changes the smart account; the signing pipelines of the kit make that check (see [adminContractCall](#admincontractcall)).
 
 ### SmartAccountAuthPayload
 
@@ -4394,7 +4504,7 @@ typealias ResolveContextRuleIds = suspend (
 
 Callback that resolves context rule IDs for a given authorization entry during transaction signing. Called once for each entry that matches the connected smart account. The `entry` is the authorization entry being signed, and `index` is its position in the authorization list. Return the list of context rule IDs the contract should evaluate for that entry.
 
-`transfer`, `contractCall`, `executeAndSubmit`, `submit`, and the multi-signer methods take the callback as the optional `resolveContextRuleIds` parameter, default `null`. The submitting methods of the signer, policy, and context rule managers take it too. Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution.
+`transfer`, `contractCall`, `adminContractCall`, `executeAndSubmit`, `submit`, and the multi-signer methods take the callback as the optional `resolveContextRuleIds` parameter, default `null`. The submitting methods of the signer, policy, and context rule managers take it too. Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution.
 
 Without a callback, the SDK resolves one rule for each invocation context of the entry. The contexts are listed root first, then depth-first through the sub-invocations. A context that occurs twice is listed twice. A callback returns one ID per context in this order. The signers that sign are the connected passkey, or the `selectedSigners` of a multi-signer call.
 

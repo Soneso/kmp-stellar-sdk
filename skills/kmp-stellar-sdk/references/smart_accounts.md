@@ -620,7 +620,7 @@ A headless connection sets `isHeadless` (`contractId != null && credentialId == 
 
 **Operating boundary.** A headless connection is usable ONLY through the multi-signer / external-signer pipeline — calls made with a non-empty `selectedSigners`. The single-passkey signing paths reject it with `WalletException.HeadlessConnection`, because they need a passkey credential to produce a WebAuthn signature and a headless connection holds none:
 
-- `transactionOperations.submit`, `executeAndSubmit`, `transfer`, `contractCall`
+- `transactionOperations.submit`, `executeAndSubmit`, `transfer`, `contractCall`, `adminContractCall`
 - any manager operation (signer / context-rule / policy) left at the default empty `selectedSigners`
 
 `fundWallet` is the exception: on testnet it signs with a temporary Friendbot keypair and never routes through the single-passkey submit path, so it works headlessly.
@@ -861,11 +861,13 @@ if (result.success) {
 
 To fetch a token's scale once and reuse it: `kit.transactionOperations.fetchTokenDecimals(tokenContract)` (suspend; throws `TransactionException.SimulationFailed` if the contract does not return a valid u32).
 
-`transfer` throws `WalletException.NotConnected` when no wallet is connected. `ValidationException.InvalidAddress` for bad recipient or token contract, `ValidationException.InvalidAmount` for invalid amount, `TransactionException.*` for simulation/submission failures, `WebAuthnException.*` for biometric cancellation.
+`transfer` throws `WalletException.NotConnected` when no wallet is connected. `ValidationException.InvalidAddress` for bad recipient or token contract, `ValidationException.InvalidAmount` for invalid amount, `ValidationException.InvalidInput` when the simulated token call holds a wallet change (see [adminContractCall](#admincontractcall)), `TransactionException.*` for simulation/submission failures, `WebAuthnException.*` for biometric cancellation.
 
 ### contractCall
 
 Calls an arbitrary function on an external contract, authorized by the smart account. The auth context is `CallContract(target)`, which a rule for the target or a Default rule matches.
+
+`contractCall` refuses wallet changes, including changes nested in the simulated authorization tree. Submit the wallet function directly through [adminContractCall](#admincontractcall), under its admin signing rules.
 
 ```kotlin
 suspend fun contractCall(
@@ -900,6 +902,66 @@ val result = kit.transactionOperations.contractCall(
 
 `ResolveContextRuleIds` is a typealias for `suspend (entry, index) -> List<UInt>`. Used to disambiguate which context rule authorizes an auth entry when multiple match — see [smart_accounts_policies.md](./smart_accounts_policies.md).
 
+### adminContractCall
+
+Signs a wallet change. A wallet change is a call to one of eleven functions of the connected smart account, at any depth of an authorization entry of the smart account. The functions are `execute`, `upgrade`, `add_policy`, `remove_policy`, `add_signer`, `remove_signer`, `add_context_rule`, `remove_context_rule`, `batch_add_signer`, `update_context_rule_name`, `update_context_rule_valid_until`.
+
+```kotlin
+suspend fun adminContractCall(
+    target: String,                    // C-address; the smart account for a wallet change
+    targetFn: String,
+    targetArgs: List<SCValXdr> = emptyList(),
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
+): TransactionResult
+```
+
+The methods of the generic signing path refuse a wallet change: `contractCall`, `transfer`, `submit`, `fundWallet`, `multiSignerContractCall`, `multiSignerTransfer`, and `submitWithMultipleSigners`. The refusal covers a call the app passes and a call the simulation shows inside the submitted call. It comes after the simulation and before the kit signs anything, as `ValidationException.InvalidInput` (code 7003) with this message:
+
+```text
+Refusing a smart-account mutation on a generic signing path. Use the dedicated admin signing method.
+```
+
+The admin signing path signs a wallet change. Pick the method by the change:
+
+- Signers, policies, context rules: the methods of `kit.signerManager`, `kit.policyManager`, and `kit.contextRuleManager`, with `selectedSigners` for several signers.
+- `execute`: `executeAndSubmit`, or `multiSignerExecuteAndSubmit` for several signers. Both sign with `execute` as the one wallet change of the authorization entry. Passing the connected wallet as `target` fails simulation with `TransactionException.SimulationFailed` (5001), because Soroban prohibits contract re-entry. Use the manager method, or submit the wallet function directly through `adminContractCall` or `multiSignerAdminContractCall`.
+- A function no manager builds, such as `upgrade` or `batch_add_signer`: `adminContractCall`, or [multiSignerAdminContractCall](./smart_accounts_policies.md#multisigneradmincontractcall) for several signers.
+
+On the admin path, each authorization entry of the smart account holds at most one wallet change, at the root of its invocation tree. That root equals the submitted call byte for byte. The kit signs an entry without a wallet change as on the generic path. A nested or repeated wallet change, and a root that differs from the submitted call, throw `ValidationException.InvalidInput` (7003) with one of these messages:
+
+```text
+Refusing nested or multiple smart-account mutations in one authorization tree.
+The admin authorization root does not match the transaction host function.
+```
+
+The contract function is `upgrade(new_wasm_hash: BytesN<32>, operator: Address)`. `acceptedWasmHashes` must list the hash, and the operator must be the smart account itself. The kit connects only to wallets whose code is in that list ([Code identity](#code-identity)), so another hash throws this message, `<hex>` in lowercase:
+
+```text
+newWasmHash <hex> is not in `acceptedWasmHashes`, so the SDK would refuse to connect to the wallet after the upgrade
+```
+
+In this example, `kit` has a passkey connection to the wallet. `newWasmHash` is an app-supplied 32-byte `ByteArray` that identifies WASM already uploaded and available on the configured network, and the kit's `acceptedWasmHashes` lists its hexadecimal string:
+
+```kotlin
+val walletId = kit.contractId!!
+val upgradeArgs = listOf(
+    Scv.toBytes(newWasmHash),                          // new_wasm_hash: BytesN<32>
+    Scv.toAddress(Address(walletId).toSCAddress())     // operator: the wallet itself
+)
+
+// WRONG: kit.transactionOperations.contractCall(target = walletId, targetFn = "upgrade", targetArgs = upgradeArgs)
+// Result: ValidationException.InvalidInput (7003) with the generic-path message above
+// CORRECT:
+val result = kit.transactionOperations.adminContractCall(
+    target = walletId,
+    targetFn = "upgrade",
+    targetArgs = upgradeArgs
+)
+```
+
+`kit.externalSigners.signAuthEntry` and `signEd25519AuthDigest` produce signatures, and `SmartAccountAuth.signAuthEntry` and `SmartAccountAuth.addRawSignatureMapEntry` attach a supplied signature or map entry. None of the four checks whether the entry changes the smart account; the signing pipelines of the kit make that check.
+
 ### executeAndSubmit
 
 Like `contractCall`, but routes through the smart account contract's `execute(target, target_fn, target_args)` entry point. Use this when the target contract should see the smart account as the invoker via `execute`, not via `require_auth`.
@@ -914,9 +976,11 @@ suspend fun executeAndSubmit(
 ): TransactionResult
 ```
 
+`executeAndSubmit` signs on the admin path with `execute` as the one wallet change of the authorization entry; see [adminContractCall](#admincontractcall), which also covers the connected wallet as `target`.
+
 ### submit
 
-Escape hatch for arbitrary host functions. `transfer`, `contractCall`, and `executeAndSubmit` all funnel into this method after building an `InvokeContract` host function. Use `submit` directly when the host function is not `InvokeContract` (e.g., `CreateContract`, `UploadContractWasm`) or when you need to hand-craft auth entries.
+Escape hatch for arbitrary host functions. `submit` signs on the generic path that `transfer` and `contractCall` use, so it refuses a wallet change (see [adminContractCall](#admincontractcall)). Use `submit` directly when the host function is not `InvokeContract` (e.g., `CreateContract`, `UploadContractWasm`) or when you need to hand-craft auth entries.
 
 ```kotlin
 suspend fun submit(
@@ -964,7 +1028,7 @@ val amount = kit.transactionOperations.fundWallet(
 println("Funded $amount XLM")
 ```
 
-Throws `WalletException.NotConnected` if no wallet is connected, `ValidationException.InvalidAddress` for an invalid SAC address, and `TransactionException.*` for Friendbot or submission failures.
+Throws `WalletException.NotConnected` if no wallet is connected, `ValidationException.InvalidAddress` for an invalid SAC address, `ValidationException.InvalidInput` when the simulated transfer through `nativeTokenContract` holds a wallet change (see [adminContractCall](#admincontractcall)), and `TransactionException.*` for Friendbot or submission failures.
 
 ### SubmissionMethod
 
