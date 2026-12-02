@@ -416,7 +416,7 @@ The desktop app runs on macOS, Windows, and Linux with the same Compose UI as An
 | Platform | UI Framework | Status | Min Version | Notes |
 |----------|--------------|--------|-------------|-------|
 | Android  | Compose | Production | API 24 (Android 7.0) | Fully tested |
-| iOS | Compose | Production | iOS 14.0 | Xcode 15+ required |
+| iOS | Compose | Production | iOS 15.0 | Xcode 15+ required |
 | macOS Native | SwiftUI | Production | macOS 11.0 | See comparison below |
 | Desktop (JVM) | Compose | Production | macOS/Windows/Linux | See comparison below |
 | Web (JS) | Compose | Production | Chrome 90+, Firefox 88+, Safari 15.4+ | Stable, production-ready |

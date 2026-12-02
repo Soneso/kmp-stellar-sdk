@@ -436,18 +436,12 @@ private fun HorizonTransactionCards(
         )
         HorizontalDivider(color = Color(0xFF0A4FD6).copy(alpha = 0.2f))
 
-        transaction.envelopeXdr?.let { xdr ->
-            CopyableDetailRow("Envelope XDR", xdr, onCopy)
-        }
-        transaction.resultXdr?.let { xdr ->
-            CopyableDetailRow("Result XDR", xdr, onCopy)
-        }
+        CopyableDetailRow("Envelope XDR", transaction.envelopeXdr, onCopy)
+        CopyableDetailRow("Result XDR", transaction.resultXdr, onCopy)
         transaction.resultMetaXdr?.let { xdr ->
             CopyableDetailRow("Result Meta XDR", xdr, onCopy)
         }
-        transaction.feeMetaXdr?.let { xdr ->
-            CopyableDetailRow("Fee Meta XDR", xdr, onCopy)
-        }
+        CopyableDetailRow("Fee Meta XDR", transaction.feeMetaXdr, onCopy)
     }
 }
 
@@ -681,7 +675,6 @@ private fun OperationDetails(
             operation.buyingAssetIssuer?.let { CopyableDetailRow("Buying Issuer", it, onCopy) }
         }
         is CreatePassiveSellOfferOperationResponse -> {
-            DetailRow("Offer ID", operation.offerId.toString())
             DetailRow("Amount", operation.amount)
             DetailRow("Price", operation.price)
             DetailRow("Selling Asset", operation.sellingAssetType)
@@ -717,40 +710,32 @@ private fun OperationDetails(
         }
         is ManageDataOperationResponse -> {
             DetailRow("Name", operation.name)
-            operation.value?.let { base64Value ->
-                // Decode and intelligently display the value
-                val (displayValue, formatDescription) = decodeManageDataValue(base64Value)
+            // Decode and intelligently display the value
+            val (displayValue, formatDescription) = decodeManageDataValue(operation.value)
 
-                // Show the format description
-                Text(
-                    text = "Value Format",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
-                )
-                Text(
-                    text = formatDescription,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontFamily = FontFamily.Default,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(bottom = 8.dp)
-                )
+            // Show the format description
+            Text(
+                text = "Value Format",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+            )
+            Text(
+                text = formatDescription,
+                style = MaterialTheme.typography.bodyMedium,
+                fontFamily = FontFamily.Default,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(bottom = 8.dp)
+            )
 
-                // Show the decoded or base64 value with copy button
-                CopyableDetailRow("Value", displayValue, onCopy)
-            } ?: run {
-                Text(
-                    text = "Value: null (data entry deletion)",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
-                )
-            }
+            // Show the decoded or base64 value with copy button
+            CopyableDetailRow("Value", displayValue, onCopy)
         }
         is BumpSequenceOperationResponse -> {
             DetailRow("Bump To", operation.bumpTo.toString())
         }
         is InvokeHostFunctionOperationResponse -> {
             DetailRow("Function", operation.function)
-            operation.address?.let { CopyableDetailRow("Address", it, onCopy) }
+            CopyableDetailRow("Address", operation.address, onCopy)
             operation.parameters?.let { params ->
                 if (params.isNotEmpty()) {
                     Text(
@@ -810,11 +795,9 @@ private fun OperationDetails(
             CopyableDetailRow("Trustor", operation.trustor, onCopy)
             CopyableDetailRow("Trustee", operation.trustee, onCopy)
             DetailRow("Asset Type", operation.assetType)
-            operation.assetCode?.let { DetailRow("Asset Code", it) }
+            DetailRow("Asset Code", operation.assetCode)
             DetailRow("Authorize", operation.authorize.toString())
-            operation.authorizeToMaintainLiabilities?.let {
-                DetailRow("Auth Liabilities", it.toString())
-            }
+            DetailRow("Auth Liabilities", operation.authorizeToMaintainLiabilities.toString())
         }
         is ClaimClaimableBalanceOperationResponse -> {
             CopyableDetailRow("Balance ID", operation.balanceId, onCopy)
@@ -836,8 +819,8 @@ private fun OperationDetails(
             CopyableDetailRow("From", operation.from, onCopy)
             DetailRow("Amount", operation.amount)
             DetailRow("Asset Type", operation.assetType)
-            operation.assetCode?.let { DetailRow("Asset Code", it) }
-            operation.assetIssuer?.let { CopyableDetailRow("Asset Issuer", it, onCopy) }
+            DetailRow("Asset Code", operation.assetCode)
+            CopyableDetailRow("Asset Issuer", operation.assetIssuer, onCopy)
         }
         is ClawbackClaimableBalanceOperationResponse -> {
             CopyableDetailRow("Balance ID", operation.balanceId, onCopy)
@@ -845,8 +828,8 @@ private fun OperationDetails(
         is SetTrustLineFlagsOperationResponse -> {
             CopyableDetailRow("Trustor", operation.trustor, onCopy)
             DetailRow("Asset Type", operation.assetType)
-            operation.assetCode?.let { DetailRow("Asset Code", it) }
-            operation.assetIssuer?.let { CopyableDetailRow("Asset Issuer", it, onCopy) }
+            DetailRow("Asset Code", operation.assetCode)
+            CopyableDetailRow("Asset Issuer", operation.assetIssuer, onCopy)
             operation.setFlagStrings?.let { flags ->
                 if (flags.isNotEmpty()) {
                     DetailRow("Set Flags", flags.joinToString(", "))
@@ -882,7 +865,7 @@ private fun OperationDetails(
             CopyableDetailRow("Sponsored ID", operation.sponsoredId, onCopy)
         }
         is EndSponsoringFutureReservesOperationResponse -> {
-            CopyableDetailRow("Begin Sponsor", operation.beginSponsor, onCopy)
+            operation.beginSponsor?.let { CopyableDetailRow("Begin Sponsor", it, onCopy) }
         }
         is RevokeSponsorshipOperationResponse -> {
             operation.accountId?.let { CopyableDetailRow("Account ID", it, onCopy) }

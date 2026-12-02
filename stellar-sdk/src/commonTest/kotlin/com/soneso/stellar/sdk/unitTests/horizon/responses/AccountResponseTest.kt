@@ -2,11 +2,15 @@ package com.soneso.stellar.sdk.unitTests.horizon.responses
 
 import com.soneso.stellar.sdk.horizon.responses.AccountResponse
 import com.soneso.stellar.sdk.horizon.responses.Link
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
@@ -100,7 +104,8 @@ class AccountResponseTest {
         assertEquals("example.com", account.homeDomain)
         assertEquals(7654321, account.lastModifiedLedger)
         assertEquals("2021-01-01T00:00:00Z", account.lastModifiedTime)
-        assertEquals(0, account.numSponsoring)
+        val requiredNumSponsoring: Int = account.numSponsoring
+        assertEquals(0, requiredNumSponsoring)
         assertEquals(0, account.numSponsored)
         assertNull(account.sponsor)
     }
@@ -112,6 +117,9 @@ class AccountResponseTest {
         // retention window). The field must deserialize to null rather than throwing.
         val accountJsonWithoutLastModifiedTime = """
         {
+            "num_sponsoring": 0,
+            "num_sponsored": 0,
+            "data": {},
             "id": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7",
             "account_id": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7",
             "sequence": 3298702387052545,
@@ -244,6 +252,9 @@ class AccountResponseTest {
     fun testMinimalAccountDeserialization() {
         val minimalJson = """
         {
+            "num_sponsoring": 0,
+            "num_sponsored": 0,
+            "data": {},
             "id": "GTEST",
             "account_id": "GTEST",
             "sequence": 100,
@@ -528,6 +539,8 @@ class AccountResponseTest {
     fun testAccountResponseWithNullableFields() {
         val minimalAccountJson = """
         {
+            "num_sponsoring": 0,
+            "num_sponsored": 0,
             "id": "GMINIMAL123456789012345678901234567890123456",
             "account_id": "GMINIMAL123456789012345678901234567890123456",
             "sequence": "100",
@@ -584,8 +597,8 @@ class AccountResponseTest {
         assertNull(account.sequenceTime)
         assertNull(account.inflationDestination)
         assertNull(account.homeDomain)
-        assertNull(account.numSponsoring)
-        assertNull(account.numSponsored)
+        assertEquals(0, account.numSponsoring)
+        assertEquals(0, account.numSponsored)
         assertNull(account.sponsor)
 
         val balance = account.balances[0]
@@ -692,6 +705,8 @@ class AccountResponseTest {
     fun testGetIncrementedSequenceNumberFunction() {
         val account1Json = """
         {
+            "num_sponsoring": 0,
+            "num_sponsored": 0,
             "id": "GTEST1",
             "account_id": "GTEST1",
             "sequence": "0",
@@ -731,6 +746,8 @@ class AccountResponseTest {
     fun testComplexBalanceTypes() {
         val complexBalancesJson = """
         {
+            "num_sponsoring": 0,
+            "num_sponsored": 0,
             "id": "GCOMPLEX",
             "account_id": "GCOMPLEX",
             "sequence": "100",
@@ -803,6 +820,8 @@ class AccountResponseTest {
     fun testMultipleSignerTypes() {
         val multiSignerJson = """
         {
+            "num_sponsoring": 0,
+            "num_sponsored": 0,
             "id": "GMULTISIG",
             "account_id": "GMULTISIG",
             "sequence": "500",
@@ -940,7 +959,10 @@ class AccountResponseTest {
         balances = listOf(AccountResponse.Balance(assetType = "native", balance = "0.0000000")),
         signers = listOf(AccountResponse.Signer(key = "GMINIMAL", type = "ed25519_public_key", weight = 1)),
         pagingToken = "GMINIMAL",
-        links = directLinks()
+        links = directLinks(),
+        numSponsoring = 0,
+        numSponsored = 0,
+        data = emptyMap()
     )
 
     @Test
@@ -988,8 +1010,8 @@ class AccountResponseTest {
         assertNull(account.inflationDestination)
         assertNull(account.homeDomain)
         assertNull(account.lastModifiedTime)
-        assertNull(account.numSponsoring)
-        assertNull(account.numSponsored)
+        assertEquals(0, account.numSponsoring)
+        assertEquals(0, account.numSponsored)
         assertNull(account.sponsor)
         assertTrue(account.data.isEmpty())
 
@@ -997,8 +1019,7 @@ class AccountResponseTest {
         assertEquals(
             setOf(
                 "id", "account_id", "sequence", "subentry_count", "last_modified_ledger",
-                "thresholds", "flags", "balances", "signers", "paging_token", "_links"
-            ),
+                "thresholds", "flags", "balances", "signers", "paging_token", "_links", "num_sponsoring", "num_sponsored", "data"),
             json.parseToJsonElement(encoded).jsonObject.keys
         )
 
@@ -1016,5 +1037,17 @@ class AccountResponseTest {
         assertNotEquals(account, account.copy(sequenceNumber = account.sequenceNumber + 1))
         assertEquals(account, directAccount())
         assertEquals(account.hashCode(), directAccount().hashCode())
+    }
+
+    @Test
+    fun testRequiredFields() {
+        val requiredFields = json.parseToJsonElement(accountJson).jsonObject
+        for (field in listOf("num_sponsoring", "num_sponsored", "data")) {
+            for (payload in listOf(requiredFields - field, requiredFields + (field to JsonNull))) {
+                assertFailsWith<SerializationException>(field) {
+                    json.decodeFromString<AccountResponse>(JsonObject(payload).toString())
+                }
+            }
+        }
     }
 }

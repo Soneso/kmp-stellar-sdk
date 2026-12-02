@@ -7,6 +7,8 @@ import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
 /**
  * Represents AccountMerge operation response.
  *
+ * @property sponsor The sponsoring account ID, sent when Horizon identifies sponsorship created by this operation
+ *
  * @see <a href="https://developers.stellar.org/docs/data/horizon/api-reference/resources/operations/object/account-merge">Operation documentation</a>
  */
 @Serializable
@@ -61,5 +63,8 @@ data class AccountMergeOperationResponse(
     val intoMuxed: String? = null,
 
     @SerialName("into_muxed_id")
-    val intoMuxedId: String? = null
+    val intoMuxedId: String? = null,
+
+    @SerialName("sponsor")
+    override val sponsor: String? = null
 ) : OperationResponse()

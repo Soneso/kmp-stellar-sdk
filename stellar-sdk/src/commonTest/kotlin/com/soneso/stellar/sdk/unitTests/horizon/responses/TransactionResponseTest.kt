@@ -2,11 +2,15 @@ package com.soneso.stellar.sdk.unitTests.horizon.responses
 
 import com.soneso.stellar.sdk.horizon.responses.Link
 import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
@@ -93,7 +97,8 @@ class TransactionResponseTest {
     @Test
     fun testXdrFields() {
         val tx = json.decodeFromString<TransactionResponse>(transactionJson)
-        assertEquals("AAAA", tx.envelopeXdr)
+        val requiredEnvelopeXdr: String = tx.envelopeXdr
+        assertEquals("AAAA", requiredEnvelopeXdr)
         assertEquals("BBBB", tx.resultXdr)
         assertEquals("CCCC", tx.resultMetaXdr)
         assertEquals("DDDD", tx.feeMetaXdr)
@@ -144,6 +149,9 @@ class TransactionResponseTest {
     fun testMinimalTransactionDeserialization() {
         val minimalJson = """
         {
+            "envelope_xdr": "AAAAAg==",
+            "result_xdr": "AAAAAAAAAGT/////AAAAAA==",
+            "fee_meta_xdr": "AAAAAA==",
             "id": "tx1",
             "paging_token": "tx1",
             "successful": false,
@@ -176,10 +184,10 @@ class TransactionResponseTest {
         assertNull(tx.accountMuxedId)
         assertNull(tx.feeAccountMuxed)
         assertNull(tx.feeAccountMuxedId)
-        assertNull(tx.envelopeXdr)
-        assertNull(tx.resultXdr)
+        assertEquals("AAAAAg==", tx.envelopeXdr)
+        assertEquals("AAAAAAAAAGT/////AAAAAA==", tx.resultXdr)
         assertNull(tx.resultMetaXdr)
-        assertNull(tx.feeMetaXdr)
+        assertEquals("AAAAAA==", tx.feeMetaXdr)
         assertNull(tx.preconditions)
         assertNull(tx.feeBumpTransaction)
         assertNull(tx.innerTransaction)
@@ -191,6 +199,9 @@ class TransactionResponseTest {
     fun testFeeBumpTransactionDeserialization() {
         val feeBumpJson = """
         {
+            "envelope_xdr": "AAAAAg==",
+            "result_xdr": "AAAAAAAAAGT/////AAAAAA==",
+            "fee_meta_xdr": "AAAAAA==",
             "id": "tx1",
             "paging_token": "tx1",
             "successful": true,
@@ -237,6 +248,9 @@ class TransactionResponseTest {
     fun testFeeAccountMuxedAndMemoBytes() {
         val txJson = """
         {
+            "envelope_xdr": "AAAAAg==",
+            "result_xdr": "AAAAAAAAAGT/////AAAAAA==",
+            "fee_meta_xdr": "AAAAAA==",
             "id": "abc123",
             "paging_token": "abc123",
             "successful": true,
@@ -298,7 +312,8 @@ class TransactionResponseTest {
             minTime = "1000",
             maxTime = "2000"
         )
-        assertEquals("1000", timeBounds.minTime)
+        val requiredMinTime: String = timeBounds.minTime
+        assertEquals("1000", requiredMinTime)
         assertEquals("2000", timeBounds.maxTime)
 
         val ledgerBounds = TransactionResponse.Preconditions.LedgerBounds(
@@ -348,6 +363,9 @@ class TransactionResponseTest {
     fun testPreconditionsWithNullFields() {
         val minimalPreconditionsJson = """
         {
+            "envelope_xdr": "AAAAAg==",
+            "result_xdr": "AAAAAAAAAGT/////AAAAAA==",
+            "fee_meta_xdr": "AAAAAA==",
             "id": "minimal123",
             "paging_token": "minimal123",
             "successful": false,
@@ -387,9 +405,12 @@ class TransactionResponseTest {
     }
 
     @Test
-    fun testTimeBoundsWithNullFields() {
-        val timeBoundsNullJson = """
+    fun testUnboundedTimeBounds() {
+        val unboundedTimeBoundsJson = """
         {
+            "envelope_xdr": "AAAAAg==",
+            "result_xdr": "AAAAAAAAAGT/////AAAAAA==",
+            "fee_meta_xdr": "AAAAAA==",
             "id": "time123",
             "paging_token": "time123",
             "successful": true,
@@ -405,7 +426,7 @@ class TransactionResponseTest {
             "signatures": [],
             "memo_type": "none",
             "preconditions": {
-                "timebounds": {}
+                "timebounds": {"min_time": "0"}
             },
             "_links": {
                 "self": {"href": "self"},
@@ -419,10 +440,10 @@ class TransactionResponseTest {
         }
         """.trimIndent()
 
-        val tx = json.decodeFromString<TransactionResponse>(timeBoundsNullJson)
+        val tx = json.decodeFromString<TransactionResponse>(unboundedTimeBoundsJson)
         val timeBounds = tx.preconditions?.timeBounds
         assertNotNull(timeBounds)
-        assertNull(timeBounds.minTime)
+        assertEquals("0", timeBounds.minTime)
         assertNull(timeBounds.maxTime)
     }
 
@@ -489,7 +510,10 @@ class TransactionResponseTest {
         operationCount = 0,
         signatures = emptyList(),
         memoType = "none",
-        links = directLinks()
+        links = directLinks(),
+        envelopeXdr = "AAAAAg==",
+        resultXdr = "AAAAAAAAAGT/////AAAAAA==",
+        feeMetaXdr = "AAAAAA=="
     )
 
     @Test
@@ -540,10 +564,10 @@ class TransactionResponseTest {
         assertNull(tx.accountMuxedId)
         assertNull(tx.feeAccountMuxed)
         assertNull(tx.feeAccountMuxedId)
-        assertNull(tx.envelopeXdr)
-        assertNull(tx.resultXdr)
+        assertEquals("AAAAAg==", tx.envelopeXdr)
+        assertEquals("AAAAAAAAAGT/////AAAAAA==", tx.resultXdr)
         assertNull(tx.resultMetaXdr)
-        assertNull(tx.feeMetaXdr)
+        assertEquals("AAAAAA==", tx.feeMetaXdr)
         assertNull(tx.preconditions)
         assertNull(tx.feeBumpTransaction)
         assertNull(tx.innerTransaction)
@@ -557,8 +581,7 @@ class TransactionResponseTest {
             setOf(
                 "id", "paging_token", "successful", "hash", "ledger", "created_at",
                 "source_account", "source_account_sequence", "fee_account", "fee_charged",
-                "max_fee", "operation_count", "signatures", "memo_type", "_links"
-            ),
+                "max_fee", "operation_count", "signatures", "memo_type", "_links", "envelope_xdr", "result_xdr", "fee_meta_xdr"),
             encodedObject.keys
         )
 
@@ -579,5 +602,39 @@ class TransactionResponseTest {
         assertNotEquals(tx, tx.copy(sourceAccountSequence = tx.sourceAccountSequence + 1))
         assertEquals(tx, directTransaction())
         assertEquals(tx.hashCode(), directTransaction().hashCode())
+    }
+
+    @Test
+    fun testUnboundedLedgerMaximum() {
+        for (maximum in listOf("", ", \"max_ledger\": null")) {
+            val payload = transactionJson.replace("\"min_ledger\": 100,", "\"min_ledger\": 100$maximum")
+                .replace("\"max_ledger\": 200", "")
+            val response = json.decodeFromString<TransactionResponse>(payload)
+            val bounds = assertNotNull(response.preconditions?.ledgerBounds)
+            assertEquals(100L, bounds.minLedger)
+            assertNull(bounds.maxLedger)
+        }
+    }
+
+    @Test
+    fun testRequiredFields() {
+        val requiredFields = json.parseToJsonElement(transactionJson).jsonObject
+        for (field in listOf("envelope_xdr", "result_xdr", "fee_meta_xdr")) {
+            for (payload in listOf(requiredFields - field, requiredFields + (field to JsonNull))) {
+                assertFailsWith<SerializationException>(field) {
+                    json.decodeFromString<TransactionResponse>(JsonObject(payload).toString())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun testRequiredTimeBounds() {
+        val requiredFields = json.parseToJsonElement(transactionJson).jsonObject["preconditions"]!!.jsonObject["timebounds"]!!.jsonObject
+        for (payload in listOf(requiredFields - "min_time", requiredFields + ("min_time" to JsonNull))) {
+            assertFailsWith<SerializationException>("min_time") {
+                json.decodeFromString<TransactionResponse.Preconditions.TimeBounds>(JsonObject(payload).toString())
+            }
+        }
     }
 }

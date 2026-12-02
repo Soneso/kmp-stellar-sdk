@@ -201,7 +201,7 @@ class PaymentsIntegrationTest {
 
             val trx = horizonServer.transactions().transaction(transaction.hashHex())
             assertTrue(trx.successful)
-            val decoded = AbstractTransaction.fromEnvelopeXdr(trx.envelopeXdr!!, network) as Transaction
+            val decoded = AbstractTransaction.fromEnvelopeXdr(trx.envelopeXdr, network) as Transaction
             assertEquals(trx.envelopeXdr, decoded.toEnvelopeXdrBase64())
             assertEquals(trx.hash, decoded.hashHex())
             assertEquals(precond, decoded.preconditions)
@@ -244,7 +244,7 @@ class PaymentsIntegrationTest {
 
         val trx = horizonServer.transactions().transaction(transaction.hashHex())
         assertEquals(envelope, trx.envelopeXdr)
-        val decoded = AbstractTransaction.fromEnvelopeXdr(trx.envelopeXdr!!, network) as Transaction
+        val decoded = AbstractTransaction.fromEnvelopeXdr(trx.envelopeXdr, network) as Transaction
         assertEquals(envelope, decoded.toEnvelopeXdrBase64())
         assertEquals(trx.hash, decoded.hashHex())
         assertContentEquals(memoBytes, assertIs<MemoText>(decoded.memo).bytes)
@@ -258,13 +258,13 @@ class PaymentsIntegrationTest {
      * This test:
      * 1. Creates and funds accounts A and C
      * 2. Builds a payment transaction with preconditions:
-     *    - Ledger bounds (dynamic maxLedger based on current network state)
+     *    - Ledger bounds with a zero minimum and an unbounded maximum
+     *    - Time bounds with a zero minimum and an unbounded maximum
      * 3. Submits the transaction
-     * 4. Verifies preconditions are stored correctly
+     * 4. Verifies Horizon returns zero minima and null maxima for both bounds
      * 5. Verifies account has sequence ledger and time fields
      *
-     * Note: This test uses simplified preconditions (ledger bounds only) to avoid
-     * timing issues with minSequenceAge/minSequenceLedgerGap in integration tests.
+     * Unbounded ledger and time bounds avoid timing dependencies on the current ledger or clock.
      */
     @Test
     fun testSendNativePaymentWithPreconditions() = runTest(timeout = 180.seconds) {
@@ -301,15 +301,9 @@ class PaymentsIntegrationTest {
 
         realDelay(3000)
 
-        // Get current ledger from Horizon to calculate safe maxLedger
-        val root = horizonServer.root().execute()
-        val currentLedger = root.historyLatestLedger
-        val maxLedger = (currentLedger + 1000000).toInt() // Far in the future
-
-        // Build preconditions - simplified to only test ledger bounds
         val precond = TransactionPreconditions(
-            timeBounds = TimeBounds(minTime = 0L, maxTime = 0L), // 0 means no bounds
-            ledgerBounds = LedgerBounds(minLedger = 0, maxLedger = maxLedger)
+            timeBounds = TimeBounds(minTime = 0L, maxTime = 0L),
+            ledgerBounds = LedgerBounds(minLedger = 0, maxLedger = 0)
         )
 
         realDelay(1000)
@@ -340,11 +334,11 @@ class PaymentsIntegrationTest {
         assertNotNull(trx.preconditions, "Preconditions should not be null")
 
         val conds = trx.preconditions
-        // Note: TimeBounds with 0 values means no time bounds, may not be returned by Horizon
-        // assertEquals("0", conds.timeBounds?.minTime, "Min time should match")
-        // assertEquals("0", conds.timeBounds?.maxTime, "Max time should match")
-        assertEquals(0L, conds.ledgerBounds?.minLedger, "Min ledger should match")
-        assertEquals(maxLedger.toLong(), conds.ledgerBounds?.maxLedger, "Max ledger should match")
+        assertEquals("0", assertNotNull(conds.timeBounds).minTime)
+        assertNull(conds.timeBounds.maxTime)
+        val ledgerBounds = assertNotNull(conds.ledgerBounds)
+        assertEquals(0L, ledgerBounds.minLedger, "Min ledger should match")
+        assertNull(ledgerBounds.maxLedger, "A zero maximum is unbounded")
 
         // Verify account C balance
         val accountC = horizonServer.accounts().account(accountCId)

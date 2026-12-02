@@ -31,22 +31,22 @@ data class LiquidityPoolResponse(
     override val pagingToken: String,
 
     @SerialName("fee_bp")
-    val feeBp: Int? = null,
+    val feeBp: Int,
 
     @SerialName("type")
     val type: String,
 
     @SerialName("total_trustlines")
-    val totalTrustlines: Long? = null,
+    val totalTrustlines: Long,
 
     @SerialName("total_shares")
     val totalShares: String,
 
     @SerialName("reserves")
-    val reserves: List<Reserve> = emptyList(),
+    val reserves: List<Reserve>,
 
     @SerialName("last_modified_ledger")
-    val lastModifiedLedger: Long? = null,
+    val lastModifiedLedger: Long,
 
     @SerialName("last_modified_time")
     val lastModifiedTime: String? = null,
@@ -85,9 +85,9 @@ data class LiquidityPoolResponse(
         val self: Link,
 
         @SerialName("operations")
-        val operations: Link? = null,
+        val operations: Link,
 
         @SerialName("transactions")
-        val transactions: Link? = null
+        val transactions: Link
     )
 }

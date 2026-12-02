@@ -8,13 +8,17 @@ import kotlinx.serialization.Serializable
  *
  * This effect occurs when trustline flags are updated.
  *
+ * @property account The associated account address, which can be an empty string
+ * @property assetCode The code of the credit asset whose trustline flags change
+ * @property assetIssuer The account ID of the credit asset issuer
+ *
  * @see [Effect Documentation](https://developers.stellar.org/docs/data/horizon/api-reference/resources/effects)
  */
 @Serializable
 @SerialName("trustline_flags_updated")
 data class TrustlineFlagsUpdatedEffectResponse(
     override val id: String,
-    override val account: String?,
+    override val account: String,
     @SerialName("account_muxed")
     override val accountMuxed: String? = null,
     @SerialName("account_muxed_id")
@@ -39,17 +43,11 @@ data class TrustlineFlagsUpdatedEffectResponse(
     @SerialName("asset_type")
     val assetType: String,
 
-    /**
-     * The asset code
-     */
     @SerialName("asset_code")
-    val assetCode: String? = null,
+    val assetCode: String,
 
-    /**
-     * The asset issuer
-     */
     @SerialName("asset_issuer")
-    val assetIssuer: String? = null,
+    val assetIssuer: String,
 
     /**
      * Whether the trustline is authorized

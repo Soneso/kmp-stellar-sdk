@@ -2,7 +2,7 @@ name: StellarDemo
 options:
   bundleIdPrefix: com.soneso.stellar.demo
   deploymentTarget:
-    iOS: 14.0
+    iOS: 15.0
 settings:
   base:
     ARCHS: arm64

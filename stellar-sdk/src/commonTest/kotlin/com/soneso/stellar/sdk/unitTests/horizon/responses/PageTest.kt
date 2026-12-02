@@ -4,9 +4,14 @@ import com.soneso.stellar.sdk.horizon.responses.Link
 import com.soneso.stellar.sdk.horizon.responses.Page
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -54,40 +59,27 @@ class PageTest {
         """.trimIndent()
 
         val page = json.decodeFromString<Page<TestRecord>>(pageJson)
-        assertNotNull(page.embedded)
-        assertEquals(2, page.embedded!!.records.size)
-        assertEquals("1", page.embedded!!.records[0].id)
-        assertEquals("test1", page.embedded!!.records[0].value)
-        assertEquals("2", page.embedded!!.records[1].id)
-        assertEquals("test2", page.embedded!!.records[1].value)
+        val embedded: Page.Embedded<TestRecord> = page.embedded
+        assertEquals(2, embedded.records.size)
+        assertEquals("1", page.embedded.records[0].id)
+        assertEquals("test1", page.embedded.records[0].value)
+        assertEquals("2", page.embedded.records[1].id)
+        assertEquals("test2", page.embedded.records[1].value)
 
         assertNotNull(page.links)
         assertTrue(page.links!!.self.href.contains("accounts"))
-        assertNotNull(page.links!!.next)
-        assertTrue(page.links!!.next!!.href.contains("next_token"))
-        assertNotNull(page.links!!.prev)
-        assertTrue(page.links!!.prev!!.href.contains("prev_token"))
+        val next: Link = page.links!!.next
+        assertTrue(next.href.contains("next_token"))
+        assertTrue(page.links!!.prev.href.contains("prev_token"))
     }
 
     @Test
-    fun testPageWithoutEmbedded() {
-        val pageJson = """
-        {
-            "_links": {
-                "self": {
-                    "href": "https://horizon.stellar.org/accounts"
-                }
+    fun testPageRequiresEmbedded() {
+        for (payload in listOf("{}", "{\"_embedded\":null}")) {
+            assertFailsWith<SerializationException> {
+                json.decodeFromString<Page<TestRecord>>(payload)
             }
         }
-        """.trimIndent()
-
-        val page = json.decodeFromString<Page<TestRecord>>(pageJson)
-        assertNull(page.embedded)
-        assertTrue(page.records.isEmpty())
-        assertNotNull(page.links)
-        assertTrue(page.links!!.self.href.contains("accounts"))
-        assertNull(page.links!!.next)
-        assertNull(page.links!!.prev)
     }
 
     @Test
@@ -103,6 +95,8 @@ class PageTest {
                 ]
             },
             "_links": {
+                "next": {"href": "https://horizon-testnet.stellar.org/?cursor=next"},
+                "prev": {"href": ""},
                 "self": {
                     "href": "https://example.com"
                 }
@@ -124,6 +118,8 @@ class PageTest {
                 "records": []
             },
             "_links": {
+                "next": {"href": "https://horizon-testnet.stellar.org/?cursor=next"},
+                "prev": {"href": ""},
                 "self": {
                     "href": "https://horizon.stellar.org/empty"
                 }
@@ -133,12 +129,11 @@ class PageTest {
 
         val page = json.decodeFromString<Page<TestRecord>>(pageJson)
         assertTrue(page.records.isEmpty())
-        assertNotNull(page.embedded)
-        assertTrue(page.embedded!!.records.isEmpty())
+        assertTrue(page.embedded.records.isEmpty())
     }
 
     @Test
-    fun testPageLinksWithoutNextPrev() {
+    fun testPageLinksRequireNextAndPrev() {
         val pageJson = """
         {
             "_embedded": {
@@ -150,6 +145,8 @@ class PageTest {
                 ]
             },
             "_links": {
+                "next": {"href": "https://horizon-testnet.stellar.org/?cursor=next"},
+                "prev": {"href": ""},
                 "self": {
                     "href": "https://horizon.stellar.org/single"
                 }
@@ -161,8 +158,16 @@ class PageTest {
         assertEquals(1, page.records.size)
         assertNotNull(page.links)
         assertNotNull(page.links!!.self)
-        assertNull(page.links!!.next)
-        assertNull(page.links!!.prev)
+        assertEquals("https://horizon-testnet.stellar.org/?cursor=next", page.links!!.next.href)
+        assertEquals("", page.links!!.prev.href)
+        val links = json.parseToJsonElement(pageJson).jsonObject["_links"]!!.jsonObject
+        for (field in listOf("next", "prev")) {
+            for (payload in listOf(links - field, links + (field to JsonNull))) {
+                assertFailsWith<SerializationException> {
+                    json.decodeFromString<Page.Links>(JsonObject(payload).toString())
+                }
+            }
+        }
     }
 
     @Test
@@ -223,6 +228,8 @@ class PageTest {
                 ]
             },
             "_links": {
+                "next": {"href": "https://horizon-testnet.stellar.org/?cursor=next"},
+                "prev": {"href": ""},
                 "self": {
                     "href": "https://example.com/complex"
                 }
@@ -242,12 +249,12 @@ class PageTest {
     @Test
     fun testMinimalPageStructure() {
         val pageJson = """
-        {}
+        {"_embedded":{"records":[]}}
         """.trimIndent()
 
         val page = json.decodeFromString<Page<TestRecord>>(pageJson)
         assertTrue(page.records.isEmpty())
-        assertNull(page.embedded)
+        assertTrue(page.embedded.records.isEmpty())
         assertNull(page.links)
     }
 
@@ -259,6 +266,8 @@ class PageTest {
                 "records": []
             },
             "_links": {
+                "next": {"href": "https://horizon-testnet.stellar.org/?cursor=next"},
+                "prev": {"href": ""},
                 "self": {
                     "href": "https://example.com"
                 }

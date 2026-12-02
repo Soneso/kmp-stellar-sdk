@@ -7,6 +7,8 @@ import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
 /**
  * Represents CreateAccount operation response.
  *
+ * @property sponsor The sponsoring account ID, sent when Horizon identifies sponsorship created by this operation
+ *
  * @see <a href="https://developers.stellar.org/docs/data/horizon/api-reference/resources/operations/object/create-account">Operation documentation</a>
  */
 @Serializable
@@ -58,5 +60,8 @@ data class CreateAccountOperationResponse(
     val funderMuxedId: String? = null,
 
     @SerialName("starting_balance")
-    val startingBalance: String
+    val startingBalance: String,
+
+    @SerialName("sponsor")
+    override val sponsor: String? = null
 ) : OperationResponse()

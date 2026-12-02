@@ -7,6 +7,8 @@ import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
 /**
  * Represents SetOptions operation response.
  *
+ * @property sponsor The sponsoring account ID, sent when Horizon identifies sponsorship created by this operation
+ *
  * @see <a href="https://developers.stellar.org/docs/data/horizon/api-reference/resources/operations/object/set-options">Operation documentation</a>
  */
 @Serializable
@@ -79,5 +81,8 @@ data class SetOptionsOperationResponse(
     val setFlags: List<Int>? = null,
 
     @SerialName("set_flags_s")
-    val setFlagStrings: List<String>? = null
+    val setFlagStrings: List<String>? = null,
+
+    @SerialName("sponsor")
+    override val sponsor: String? = null
 ) : OperationResponse()

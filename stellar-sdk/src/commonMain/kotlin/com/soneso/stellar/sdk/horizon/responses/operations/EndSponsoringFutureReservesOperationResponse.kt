@@ -7,6 +7,9 @@ import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
 /**
  * Represents EndSponsoringFutureReserves operation response.
  *
+ * @property sponsor The sponsoring account ID, sent when Horizon identifies sponsorship created by this operation
+ * @property beginSponsor The sponsoring account, or null when the transaction failed and Horizon cannot resolve it
+ *
  * @see <a href="https://developers.stellar.org/docs/data/horizon/api-reference/resources/operations/object/end-sponsoring-future-reserves">Operation documentation</a>
  */
 @Serializable
@@ -46,11 +49,14 @@ data class EndSponsoringFutureReservesOperationResponse(
     override val transaction: TransactionResponse? = null,
 
     @SerialName("begin_sponsor")
-    val beginSponsor: String,
+    val beginSponsor: String? = null,
 
     @SerialName("begin_sponsor_muxed")
     val beginSponsorMuxed: String? = null,
 
     @SerialName("begin_sponsor_muxed_id")
-    val beginSponsorMuxedId: String? = null
+    val beginSponsorMuxedId: String? = null,
+
+    @SerialName("sponsor")
+    override val sponsor: String? = null
 ) : OperationResponse()

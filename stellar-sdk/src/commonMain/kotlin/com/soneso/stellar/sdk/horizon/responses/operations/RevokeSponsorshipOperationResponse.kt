@@ -7,6 +7,9 @@ import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
 /**
  * Represents RevokeSponsorship operation response.
  *
+ * @property trustlineLiquidityPoolId The pool ID, sent when the revoked trustline holds liquidity pool shares
+ * @property sponsor The sponsoring account ID, sent when Horizon identifies sponsorship created by this operation
+ *
  * @see <a href="https://developers.stellar.org/docs/data/horizon/api-reference/resources/operations/object/revoke-sponsorship">Operation documentation</a>
  */
 @Serializable
@@ -70,5 +73,11 @@ data class RevokeSponsorshipOperationResponse(
     val signerAccountId: String? = null,
 
     @SerialName("signer_key")
-    val signerKey: String? = null
+    val signerKey: String? = null,
+
+    @SerialName("sponsor")
+    override val sponsor: String? = null,
+
+    @SerialName("trustline_liquidity_pool_id")
+    val trustlineLiquidityPoolId: String? = null
 ) : OperationResponse()

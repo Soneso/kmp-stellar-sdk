@@ -2,6 +2,7 @@ package com.soneso.stellar.sdk.integrationTests
 
 import com.soneso.stellar.sdk.*
 import com.soneso.stellar.sdk.horizon.HorizonServer
+import com.soneso.stellar.sdk.horizon.responses.operations.CreatePassiveSellOfferOperationResponse
 import kotlinx.coroutines.test.runTest
 import kotlin.test.*
 import kotlin.time.Duration.Companion.seconds
@@ -817,6 +818,15 @@ class TradingIntegrationTest {
         assertTrue(response.successful, "CreatePassiveSellOffer transaction should succeed")
 
         realDelay(3000)
+
+        val operation = horizonServer.operations().forTransaction(response.hash).execute().records.single()
+        assertIs<CreatePassiveSellOfferOperationResponse>(operation)
+        assertEquals("100.0000000", operation.amount)
+        assertEquals("0.5000000", operation.price)
+        assertEquals("MARS", operation.sellingAssetCode)
+        assertEquals(issuerAccountId, operation.sellingAssetIssuer)
+        assertEquals("native", operation.buyingAssetType)
+        assertTrue(operation.transactionSuccessful)
 
         // Verify offer appears in account's offers
         var offersPage = horizonServer.offers().forAccount(sellerAccountId).execute()

@@ -2,13 +2,17 @@ package com.soneso.stellar.sdk.unitTests.horizon.responses
 
 import com.soneso.stellar.sdk.horizon.responses.ClaimableBalanceResponse
 import com.soneso.stellar.sdk.horizon.responses.Claimant
+import com.soneso.stellar.sdk.horizon.responses.Link
 import com.soneso.stellar.sdk.horizon.responses.Predicate
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import com.soneso.stellar.sdk.horizon.responses.Link
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
@@ -61,7 +65,8 @@ class ClaimableBalanceResponseTest {
         assertEquals("00000000da0d57da7d4850e7fc10d2a9d0ebc731f7afb40574c03395b17d49149b91f5be", balance.id)
         assertEquals("native", balance.assetString)
         assertEquals("100.0000000", balance.amount)
-        assertEquals("GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGSNFHEBD9AFZQ7TM4JRS9", balance.sponsor)
+        val requiredSponsor: String = balance.sponsor
+        assertEquals("GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGSNFHEBD9AFZQ7TM4JRS9", requiredSponsor)
         assertEquals(28411995L, balance.lastModifiedLedger)
         assertEquals("2020-02-26T19:29:16Z", balance.lastModifiedTime)
     }
@@ -83,15 +88,17 @@ class ClaimableBalanceResponseTest {
     @Test
     fun testFlags() {
         val balance = json.decodeFromString<ClaimableBalanceResponse>(claimableBalanceJson)
-        assertEquals(false, balance.flags?.clawbackEnabled)
+        val requiredClawbackEnabled: Boolean = balance.flags.clawbackEnabled
+        assertEquals(false, requiredClawbackEnabled)
     }
 
     @Test
     fun testLinks() {
         val balance = json.decodeFromString<ClaimableBalanceResponse>(claimableBalanceJson)
         assertTrue(balance.links.self.href.contains("claimable_balances"))
-        assertTrue(balance.links.transactions?.href?.contains("transactions") == true)
-        assertTrue(balance.links.operations?.href?.contains("operations") == true)
+        val requiredTransactions: Link = balance.links.transactions
+        assertTrue(requiredTransactions.href.contains("transactions"))
+        assertTrue(balance.links.operations.href.contains("operations"))
     }
 
     @Test
@@ -104,11 +111,17 @@ class ClaimableBalanceResponseTest {
     fun testMinimalDeserialization() {
         val minimalJson = """
         {
+            "sponsor": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7",
+            "last_modified_ledger": 1,
+            "flags": {"clawback_enabled": false},
+            "claimants": [{"destination": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7", "predicate": {"unconditional": true}}],
             "id": "test-id",
             "asset": "USD:GTEST",
             "amount": "50.0",
             "paging_token": "token",
             "_links": {
+                "transactions": {"href": "https://horizon-testnet.stellar.org/transactions"},
+                "operations": {"href": "https://horizon-testnet.stellar.org/operations"},
                 "self": {"href": "https://example.com/self"}
             }
         }
@@ -116,13 +129,13 @@ class ClaimableBalanceResponseTest {
         val balance = json.decodeFromString<ClaimableBalanceResponse>(minimalJson)
         assertEquals("test-id", balance.id)
         assertEquals("USD:GTEST", balance.assetString)
-        assertNull(balance.sponsor)
-        assertNull(balance.lastModifiedLedger)
+        assertEquals("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7", balance.sponsor)
+        assertEquals(1L, balance.lastModifiedLedger)
         assertNull(balance.lastModifiedTime)
-        assertTrue(balance.claimants.isEmpty())
-        assertNull(balance.flags)
-        assertNull(balance.links.transactions)
-        assertNull(balance.links.operations)
+        assertEquals(1, balance.claimants.size)
+        assertEquals(ClaimableBalanceResponse.Flags(clawbackEnabled = false), balance.flags)
+        assertEquals(Link("https://horizon-testnet.stellar.org/transactions"), balance.links.transactions)
+        assertEquals(Link("https://horizon-testnet.stellar.org/operations"), balance.links.operations)
     }
 
     @Test
@@ -200,14 +213,14 @@ class ClaimableBalanceResponseTest {
         assertNull(secondClaimant.predicate.or)
         assertNull(secondClaimant.predicate.not)
 
-        assertEquals(true, claimableBalance.flags?.clawbackEnabled)
+        assertEquals(true, claimableBalance.flags.clawbackEnabled)
 
         assertEquals("https://horizon.stellar.org/claimable_balances/00000000929b20b72e5890ab51c24f1cc46fa01c4f318d8d33367d24dd614cfdf5491072", claimableBalance.links.self.href)
-        assertEquals("https://horizon.stellar.org/claimable_balances/00000000929b20b72e5890ab51c24f1cc46fa01c4f318d8d33367d24dd614cfdf5491072/transactions", claimableBalance.links.transactions?.href)
-        assertEquals("https://horizon.stellar.org/claimable_balances/00000000929b20b72e5890ab51c24f1cc46fa01c4f318d8d33367d24dd614cfdf5491072/operations", claimableBalance.links.operations?.href)
+        assertEquals("https://horizon.stellar.org/claimable_balances/00000000929b20b72e5890ab51c24f1cc46fa01c4f318d8d33367d24dd614cfdf5491072/transactions", claimableBalance.links.transactions.href)
+        assertEquals("https://horizon.stellar.org/claimable_balances/00000000929b20b72e5890ab51c24f1cc46fa01c4f318d8d33367d24dd614cfdf5491072/operations", claimableBalance.links.operations.href)
         assertNull(claimableBalance.links.self.templated)
-        assertEquals(true, claimableBalance.links.transactions?.templated)
-        assertEquals(false, claimableBalance.links.operations?.templated)
+        assertEquals(true, claimableBalance.links.transactions.templated)
+        assertEquals(false, claimableBalance.links.operations.templated)
     }
 
     @Test
@@ -217,18 +230,18 @@ class ClaimableBalanceResponseTest {
             "id": "minimal-claimable-balance-id",
             "asset": "native",
             "amount": "50.0000000",
-            "sponsor": null,
-            "last_modified_ledger": null,
+            "sponsor": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7",
+            "last_modified_ledger": 1,
             "last_modified_time": null,
             "claimants": [],
-            "flags": null,
+            "flags": {"clawback_enabled": false},
             "paging_token": "minimal-paging-token",
             "_links": {
                 "self": {
                     "href": "https://horizon.stellar.org/claimable_balances/minimal"
                 },
-                "transactions": null,
-                "operations": null
+                "transactions": {"href": "https://horizon-testnet.stellar.org/transactions"},
+                "operations": {"href": "https://horizon-testnet.stellar.org/operations"}
             }
         }
         """.trimIndent()
@@ -238,16 +251,16 @@ class ClaimableBalanceResponseTest {
         assertEquals("minimal-claimable-balance-id", claimableBalance.id)
         assertEquals("native", claimableBalance.assetString)
         assertEquals("50.0000000", claimableBalance.amount)
-        assertNull(claimableBalance.sponsor)
-        assertNull(claimableBalance.lastModifiedLedger)
+        assertEquals("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7", claimableBalance.sponsor)
+        assertEquals(1L, claimableBalance.lastModifiedLedger)
         assertNull(claimableBalance.lastModifiedTime)
         assertTrue(claimableBalance.claimants.isEmpty())
-        assertNull(claimableBalance.flags)
+        assertEquals(ClaimableBalanceResponse.Flags(clawbackEnabled = false), claimableBalance.flags)
         assertEquals("minimal-paging-token", claimableBalance.pagingToken)
 
         assertEquals("https://horizon.stellar.org/claimable_balances/minimal", claimableBalance.links.self.href)
-        assertNull(claimableBalance.links.transactions)
-        assertNull(claimableBalance.links.operations)
+        assertEquals(Link("https://horizon-testnet.stellar.org/transactions"), claimableBalance.links.transactions)
+        assertEquals(Link("https://horizon-testnet.stellar.org/operations"), claimableBalance.links.operations)
     }
 
     @Test
@@ -266,7 +279,7 @@ class ClaimableBalanceResponseTest {
                     "predicate": {
                         "and": [
                             {
-                                "abs_before": "2030-12-31T23:59:59Z"
+                                "abs_before": "2030-12-31T23:59:59Z", "abs_before_epoch": "1924991999"
                             },
                             {
                                 "not": {
@@ -327,6 +340,7 @@ class ClaimableBalanceResponseTest {
         assertNull(firstClaimant.predicate.unconditional)
         assertEquals(2, firstClaimant.predicate.and?.size)
         assertEquals("2030-12-31T23:59:59Z", firstClaimant.predicate.and?.get(0)?.absBefore)
+        assertEquals("1924991999", firstClaimant.predicate.and?.get(0)?.absBeforeEpoch)
         assertEquals("86400", firstClaimant.predicate.and?.get(1)?.not?.relBefore)
 
         val secondClaimant = claimableBalance.claimants[1]
@@ -335,14 +349,14 @@ class ClaimableBalanceResponseTest {
         assertEquals(true, secondClaimant.predicate.or?.get(0)?.unconditional)
         assertEquals("7200", secondClaimant.predicate.or?.get(1)?.relBefore)
 
-        assertFalse(claimableBalance.flags?.clawbackEnabled!!)
+        assertFalse(claimableBalance.flags.clawbackEnabled)
 
         assertEquals("https://horizon.stellar.org/claimable_balances/complex", claimableBalance.links.self.href)
         assertEquals(false, claimableBalance.links.self.templated)
-        assertEquals("https://horizon.stellar.org/claimable_balances/complex/transactions", claimableBalance.links.transactions?.href)
-        assertNull(claimableBalance.links.transactions?.templated)
-        assertEquals("https://horizon.stellar.org/claimable_balances/complex/operations", claimableBalance.links.operations?.href)
-        assertEquals(true, claimableBalance.links.operations?.templated)
+        assertEquals("https://horizon.stellar.org/claimable_balances/complex/transactions", claimableBalance.links.transactions.href)
+        assertNull(claimableBalance.links.transactions.templated)
+        assertEquals("https://horizon.stellar.org/claimable_balances/complex/operations", claimableBalance.links.operations.href)
+        assertEquals(true, claimableBalance.links.operations.templated)
     }
 
     @Test
@@ -350,8 +364,8 @@ class ClaimableBalanceResponseTest {
         val flags1 = ClaimableBalanceResponse.Flags(clawbackEnabled = true)
         assertEquals(true, flags1.clawbackEnabled)
         
-        val flags2 = ClaimableBalanceResponse.Flags(clawbackEnabled = null)
-        assertNull(flags2.clawbackEnabled)
+        val flags2 = ClaimableBalanceResponse.Flags(clawbackEnabled = false)
+        assertEquals(false, flags2.clawbackEnabled)
 
         val links = ClaimableBalanceResponse.Links(
             self = Link("https://test.self", true),
@@ -360,20 +374,20 @@ class ClaimableBalanceResponseTest {
         )
         assertEquals("https://test.self", links.self.href)
         assertEquals(true, links.self.templated)
-        assertEquals("https://test.transactions", links.transactions?.href)
-        assertEquals(false, links.transactions?.templated)
-        assertEquals("https://test.operations", links.operations?.href)
-        assertNull(links.operations?.templated)
+        assertEquals("https://test.transactions", links.transactions.href)
+        assertEquals(false, links.transactions.templated)
+        assertEquals("https://test.operations", links.operations.href)
+        assertNull(links.operations.templated)
         
-        val linksWithNulls = ClaimableBalanceResponse.Links(
+        val linksWithoutTemplates = ClaimableBalanceResponse.Links(
             self = Link("https://test.only.self", false),
-            transactions = null,
-            operations = null
+            transactions = Link("https://horizon-testnet.stellar.org/transactions"),
+            operations = Link("https://horizon-testnet.stellar.org/operations")
         )
-        assertEquals("https://test.only.self", linksWithNulls.self.href)
-        assertEquals(false, linksWithNulls.self.templated)
-        assertNull(linksWithNulls.transactions)
-        assertNull(linksWithNulls.operations)
+        assertEquals("https://test.only.self", linksWithoutTemplates.self.href)
+        assertEquals(false, linksWithoutTemplates.self.templated)
+        assertEquals(Link("https://horizon-testnet.stellar.org/transactions"), linksWithoutTemplates.transactions)
+        assertEquals(Link("https://horizon-testnet.stellar.org/operations"), linksWithoutTemplates.operations)
     }
 
     private fun directLinks() = ClaimableBalanceResponse.Links(
@@ -403,7 +417,15 @@ class ClaimableBalanceResponseTest {
         assetString = "native",
         amount = "1.0000000",
         pagingToken = "51004-00000000minimal",
-        links = ClaimableBalanceResponse.Links(self = Link("https://horizon.stellar.org/claimable_balances/minimal"))
+        links = ClaimableBalanceResponse.Links(
+            self = Link("https://horizon.stellar.org/claimable_balances/minimal"),
+            transactions = Link("https://horizon-testnet.stellar.org/transactions"),
+            operations = Link("https://horizon-testnet.stellar.org/operations")
+        ),
+        sponsor = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7",
+        lastModifiedLedger = 1L,
+        flags = ClaimableBalanceResponse.Flags(clawbackEnabled = false),
+        claimants = listOf(Claimant("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7", Predicate(unconditional = true)))
     )
 
     @Test
@@ -432,11 +454,11 @@ class ClaimableBalanceResponseTest {
         assertEquals("GCLAIMANT1", decoded.claimants[0].destination)
         assertTrue(decoded.claimants[0].predicate.unconditional == true)
         assertEquals("2025-01-01T00:00:00Z", decoded.claimants[1].predicate.absBefore)
-        assertEquals(true, decoded.flags?.clawbackEnabled)
+        assertEquals(true, decoded.flags.clawbackEnabled)
         assertEquals("2024-08-09T10:11:12Z", decoded.lastModifiedTime)
         assertEquals(
             "https://horizon.stellar.org/claimable_balances/direct/operations",
-            decoded.links.operations?.href
+            decoded.links.operations.href
         )
     }
 
@@ -444,23 +466,23 @@ class ClaimableBalanceResponseTest {
     fun testMinimalConstructionAppliesDefaults() {
         val balance = minimalClaimableBalance()
 
-        assertNull(balance.sponsor)
-        assertNull(balance.lastModifiedLedger)
+        assertEquals("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7", balance.sponsor)
+        assertEquals(1L, balance.lastModifiedLedger)
         assertNull(balance.lastModifiedTime)
-        assertNull(balance.flags)
-        assertTrue(balance.claimants.isEmpty())
-        assertNull(balance.links.transactions)
-        assertNull(balance.links.operations)
+        assertEquals(ClaimableBalanceResponse.Flags(clawbackEnabled = false), balance.flags)
+        assertEquals(1, balance.claimants.size)
+        assertEquals(Link("https://horizon-testnet.stellar.org/transactions"), balance.links.transactions)
+        assertEquals(Link("https://horizon-testnet.stellar.org/operations"), balance.links.operations)
 
         val encoded = json.encodeToString(ClaimableBalanceResponse.serializer(), balance)
         assertEquals(
-            setOf("id", "asset", "amount", "paging_token", "_links"),
+            setOf("id", "asset", "amount", "paging_token", "_links", "sponsor", "last_modified_ledger", "flags", "claimants"),
             json.parseToJsonElement(encoded).jsonObject.keys
         )
 
         val decoded = json.decodeFromString(ClaimableBalanceResponse.serializer(), encoded)
         assertEquals(balance, decoded)
-        assertTrue(decoded.claimants.isEmpty())
+        assertEquals(1, decoded.claimants.size)
     }
 
     @Test
@@ -471,5 +493,53 @@ class ClaimableBalanceResponseTest {
         assertNotEquals(balance, balance.copy(flags = ClaimableBalanceResponse.Flags(clawbackEnabled = false)))
         assertEquals(balance, directClaimableBalance())
         assertEquals(balance.hashCode(), directClaimableBalance().hashCode())
+    }
+
+    @Test
+    fun testPredicateEpochOptional() {
+        for (field in listOf("", ", \"abs_before_epoch\": null")) {
+            val predicate = json.decodeFromString<Predicate>("""{"unconditional":true$field}""")
+            assertEquals(true, predicate.unconditional)
+            assertNull(predicate.absBeforeEpoch)
+            assertNull(predicate.absBefore)
+            assertNull(predicate.relBefore)
+            assertNull(predicate.and)
+            assertNull(predicate.or)
+            assertNull(predicate.not)
+        }
+    }
+
+    @Test
+    fun testRequiredFields() {
+        val requiredFields = json.parseToJsonElement(claimableBalanceJson).jsonObject
+        for (field in listOf("sponsor", "last_modified_ledger", "flags", "claimants")) {
+            for (payload in listOf(requiredFields - field, requiredFields + (field to JsonNull))) {
+                assertFailsWith<SerializationException>(field) {
+                    json.decodeFromString<ClaimableBalanceResponse>(JsonObject(payload).toString())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun testRequiredFlags() {
+        val requiredFields = json.parseToJsonElement(claimableBalanceJson).jsonObject["flags"]!!.jsonObject
+        for (payload in listOf(requiredFields - "clawback_enabled", requiredFields + ("clawback_enabled" to JsonNull))) {
+            assertFailsWith<SerializationException>("clawback_enabled") {
+                json.decodeFromString<ClaimableBalanceResponse.Flags>(JsonObject(payload).toString())
+            }
+        }
+    }
+
+    @Test
+    fun testRequiredLinks() {
+        val requiredFields = json.parseToJsonElement(claimableBalanceJson).jsonObject["_links"]!!.jsonObject
+        for (field in listOf("transactions", "operations")) {
+            for (payload in listOf(requiredFields - field, requiredFields + (field to JsonNull))) {
+                assertFailsWith<SerializationException>(field) {
+                    json.decodeFromString<ClaimableBalanceResponse.Links>(JsonObject(payload).toString())
+                }
+            }
+        }
     }
 }

@@ -2,11 +2,15 @@ package com.soneso.stellar.sdk.unitTests.horizon.responses
 
 import com.soneso.stellar.sdk.horizon.responses.Link
 import com.soneso.stellar.sdk.horizon.responses.LiquidityPoolResponse
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -48,7 +52,8 @@ class LiquidityPoolResponseTest {
         val pool = json.decodeFromString<LiquidityPoolResponse>(poolJson)
         assertEquals("67260c4c1807b262ff851b0a3fe141194936bb0215b2f77447f1df11998eabb9", pool.id)
         assertEquals("67260c4c1807b262ff851b0a3fe141194936bb0215b2f77447f1df11998eabb9", pool.pagingToken)
-        assertEquals(30, pool.feeBp)
+        val requiredFeeBp: Int = pool.feeBp
+        assertEquals(30, requiredFeeBp)
         assertEquals("constant_product", pool.type)
         assertEquals(300L, pool.totalTrustlines)
         assertEquals("5000.0000000", pool.totalShares)
@@ -70,32 +75,39 @@ class LiquidityPoolResponseTest {
     fun testLinks() {
         val pool = json.decodeFromString<LiquidityPoolResponse>(poolJson)
         assertTrue(pool.links.self.href.contains("liquidity_pools"))
-        assertTrue(pool.links.operations?.href?.contains("operations") == true)
-        assertTrue(pool.links.transactions?.href?.contains("transactions") == true)
+        val requiredOperations: Link = pool.links.operations
+        assertTrue(requiredOperations.href.contains("operations"))
+        assertTrue(pool.links.transactions.href.contains("transactions"))
     }
 
     @Test
     fun testMinimalDeserialization() {
         val minimalJson = """
         {
+            "fee_bp": 30,
+            "total_trustlines": "0",
+            "last_modified_ledger": 1,
+            "reserves": [{"asset": "native", "amount": "0.0000000"}, {"asset": "USD:GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7", "amount": "0.0000000"}],
             "id": "abc123",
             "paging_token": "abc123",
             "type": "constant_product",
             "total_shares": "0.0000000",
             "_links": {
+                "transactions": {"href": "https://horizon-testnet.stellar.org/transactions"},
+                "operations": {"href": "https://horizon-testnet.stellar.org/operations"},
                 "self": {"href": "https://example.com/self"}
             }
         }
         """.trimIndent()
         val pool = json.decodeFromString<LiquidityPoolResponse>(minimalJson)
         assertEquals("abc123", pool.id)
-        assertNull(pool.feeBp)
-        assertNull(pool.totalTrustlines)
-        assertTrue(pool.reserves.isEmpty())
-        assertNull(pool.lastModifiedLedger)
+        assertEquals(30, pool.feeBp)
+        assertEquals(0L, pool.totalTrustlines)
+        assertEquals(2, pool.reserves.size)
+        assertEquals(1L, pool.lastModifiedLedger)
         assertNull(pool.lastModifiedTime)
-        assertNull(pool.links.operations)
-        assertNull(pool.links.transactions)
+        assertEquals(Link("https://horizon-testnet.stellar.org/operations"), pool.links.operations)
+        assertEquals(Link("https://horizon-testnet.stellar.org/transactions"), pool.links.transactions)
     }
 
     @Test
@@ -162,8 +174,8 @@ class LiquidityPoolResponseTest {
 
         assertEquals("https://horizon.stellar.org/liquidity_pools/67260c4c1807b262ff851b0a3fe141194936bb0215b2f77447f1df11998eabb9", liquidityPool.links.self.href)
         assertNull(liquidityPool.links.self.templated)
-        assertEquals(true, liquidityPool.links.operations?.templated)
-        assertEquals(false, liquidityPool.links.transactions?.templated)
+        assertEquals(true, liquidityPool.links.operations.templated)
+        assertEquals(false, liquidityPool.links.transactions.templated)
     }
 
     @Test
@@ -172,19 +184,19 @@ class LiquidityPoolResponseTest {
         {
             "id": "minimal-pool-id",
             "paging_token": "minimal-pool-paging",
-            "fee_bp": null,
+            "fee_bp": 30,
             "type": "constant_product",
-            "total_trustlines": null,
+            "total_trustlines": "0",
             "total_shares": "0.0000000",
             "reserves": [],
-            "last_modified_ledger": null,
+            "last_modified_ledger": 1,
             "last_modified_time": null,
             "_links": {
                 "self": {
                     "href": "https://horizon.stellar.org/liquidity_pools/minimal"
                 },
-                "operations": null,
-                "transactions": null
+                "operations": {"href": "https://horizon-testnet.stellar.org/operations"},
+                "transactions": {"href": "https://horizon-testnet.stellar.org/transactions"}
             }
         }
         """.trimIndent()
@@ -193,17 +205,17 @@ class LiquidityPoolResponseTest {
 
         assertEquals("minimal-pool-id", liquidityPool.id)
         assertEquals("minimal-pool-paging", liquidityPool.pagingToken)
-        assertNull(liquidityPool.feeBp)
+        assertEquals(30, liquidityPool.feeBp)
         assertEquals("constant_product", liquidityPool.type)
-        assertNull(liquidityPool.totalTrustlines)
+        assertEquals(0L, liquidityPool.totalTrustlines)
         assertEquals("0.0000000", liquidityPool.totalShares)
         assertTrue(liquidityPool.reserves.isEmpty())
-        assertNull(liquidityPool.lastModifiedLedger)
+        assertEquals(1L, liquidityPool.lastModifiedLedger)
         assertNull(liquidityPool.lastModifiedTime)
 
         assertEquals("https://horizon.stellar.org/liquidity_pools/minimal", liquidityPool.links.self.href)
-        assertNull(liquidityPool.links.operations)
-        assertNull(liquidityPool.links.transactions)
+        assertEquals(Link("https://horizon-testnet.stellar.org/operations"), liquidityPool.links.operations)
+        assertEquals(Link("https://horizon-testnet.stellar.org/transactions"), liquidityPool.links.transactions)
     }
 
     @Test
@@ -264,8 +276,8 @@ class LiquidityPoolResponseTest {
         assertEquals("LONGASSETCODE:GCDNJUBQSX7AJWLJACMJ7I4BC3Z47BQUTMHEICZLE6MU4KQBRYG5JY6B", liquidityPool.reserves[2].asset)
 
         assertEquals(false, liquidityPool.links.self.templated)
-        assertNull(liquidityPool.links.operations?.templated)
-        assertEquals(true, liquidityPool.links.transactions?.templated)
+        assertNull(liquidityPool.links.operations.templated)
+        assertEquals(true, liquidityPool.links.transactions.templated)
     }
 
     @Test
@@ -291,19 +303,19 @@ class LiquidityPoolResponseTest {
         )
         assertEquals("https://test.self", links.self.href)
         assertEquals(true, links.self.templated)
-        assertEquals("https://test.operations", links.operations?.href)
-        assertEquals(false, links.operations?.templated)
-        assertEquals("https://test.transactions", links.transactions?.href)
-        assertNull(links.transactions?.templated)
+        assertEquals("https://test.operations", links.operations.href)
+        assertEquals(false, links.operations.templated)
+        assertEquals("https://test.transactions", links.transactions.href)
+        assertNull(links.transactions.templated)
         
-        val linksWithNulls = LiquidityPoolResponse.Links(
+        val linksWithoutTemplates = LiquidityPoolResponse.Links(
             self = Link("https://test.only.self", false),
-            operations = null,
-            transactions = null
+            operations = Link("https://horizon-testnet.stellar.org/operations"),
+            transactions = Link("https://horizon-testnet.stellar.org/transactions")
         )
-        assertEquals("https://test.only.self", linksWithNulls.self.href)
-        assertNull(linksWithNulls.operations)
-        assertNull(linksWithNulls.transactions)
+        assertEquals("https://test.only.self", linksWithoutTemplates.self.href)
+        assertEquals(Link("https://horizon-testnet.stellar.org/operations"), linksWithoutTemplates.operations)
+        assertEquals(Link("https://horizon-testnet.stellar.org/transactions"), linksWithoutTemplates.transactions)
     }
 
     private fun directLinks() = LiquidityPoolResponse.Links(
@@ -333,7 +345,11 @@ class LiquidityPoolResponseTest {
         pagingToken = "minimal-pool-id",
         type = "constant_product",
         totalShares = "0.0000000",
-        links = LiquidityPoolResponse.Links(self = Link("https://horizon.stellar.org/liquidity_pools/minimal"))
+        links = LiquidityPoolResponse.Links(self = Link("https://horizon.stellar.org/liquidity_pools/minimal"), operations = Link("https://horizon-testnet.stellar.org/operations"), transactions = Link("https://horizon-testnet.stellar.org/transactions")),
+        feeBp = 30,
+        totalTrustlines = 0L,
+        lastModifiedLedger = 1L,
+        reserves = listOf(LiquidityPoolResponse.Reserve("0.0000000", "native"), LiquidityPoolResponse.Reserve("0.0000000", "USD:GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7"))
     )
 
     @Test
@@ -365,7 +381,7 @@ class LiquidityPoolResponseTest {
         assertEquals("2024-09-10T11:12:13Z", decoded.lastModifiedTime)
         assertEquals(
             "https://horizon.stellar.org/liquidity_pools/direct/transactions",
-            decoded.links.transactions?.href
+            decoded.links.transactions.href
         )
     }
 
@@ -373,23 +389,23 @@ class LiquidityPoolResponseTest {
     fun testMinimalConstructionAppliesDefaults() {
         val pool = minimalPool()
 
-        assertNull(pool.feeBp)
-        assertNull(pool.totalTrustlines)
-        assertNull(pool.lastModifiedLedger)
+        assertEquals(30, pool.feeBp)
+        assertEquals(0L, pool.totalTrustlines)
+        assertEquals(1L, pool.lastModifiedLedger)
         assertNull(pool.lastModifiedTime)
-        assertTrue(pool.reserves.isEmpty())
-        assertNull(pool.links.operations)
-        assertNull(pool.links.transactions)
+        assertEquals(2, pool.reserves.size)
+        assertEquals(Link("https://horizon-testnet.stellar.org/operations"), pool.links.operations)
+        assertEquals(Link("https://horizon-testnet.stellar.org/transactions"), pool.links.transactions)
 
         val encoded = json.encodeToString(LiquidityPoolResponse.serializer(), pool)
         assertEquals(
-            setOf("id", "paging_token", "type", "total_shares", "_links"),
+            setOf("id", "paging_token", "type", "total_shares", "_links", "fee_bp", "total_trustlines", "last_modified_ledger", "reserves"),
             json.parseToJsonElement(encoded).jsonObject.keys
         )
 
         val decoded = json.decodeFromString(LiquidityPoolResponse.serializer(), encoded)
         assertEquals(pool, decoded)
-        assertTrue(decoded.reserves.isEmpty())
+        assertEquals(2, decoded.reserves.size)
     }
 
     @Test
@@ -400,5 +416,29 @@ class LiquidityPoolResponseTest {
         assertNotEquals(pool, pool.copy(reserves = emptyList()))
         assertEquals(pool, directPool())
         assertEquals(pool.hashCode(), directPool().hashCode())
+    }
+
+    @Test
+    fun testRequiredFields() {
+        val requiredFields = json.parseToJsonElement(poolJson).jsonObject
+        for (field in listOf("fee_bp", "total_trustlines", "last_modified_ledger", "reserves")) {
+            for (payload in listOf(requiredFields - field, requiredFields + (field to JsonNull))) {
+                assertFailsWith<SerializationException>(field) {
+                    json.decodeFromString<LiquidityPoolResponse>(JsonObject(payload).toString())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun testRequiredLinks() {
+        val requiredFields = json.parseToJsonElement(poolJson).jsonObject["_links"]!!.jsonObject
+        for (field in listOf("operations", "transactions")) {
+            for (payload in listOf(requiredFields - field, requiredFields + (field to JsonNull))) {
+                assertFailsWith<SerializationException>(field) {
+                    json.decodeFromString<LiquidityPoolResponse.Links>(JsonObject(payload).toString())
+                }
+            }
+        }
     }
 }
