@@ -238,12 +238,10 @@ tx.sign(sponsoredKeyPair)
 val response = server.submitTransaction(tx.toEnvelopeXdrBase64())
 println("Sponsorship success: ${response.successful}")
 
-// Verify sponsorship counts (numSponsoring and numSponsored are Int? — nullable)
+// Verify sponsorship counts
 val sponsor = server.accounts().account(sponsorId)
-if (sponsor.numSponsoring != null) println("Sponsoring: ${sponsor.numSponsoring}")
-else println("Sponsoring: N/A")
-if (sponsor.numSponsored != null) println("Sponsored: ${sponsor.numSponsored}")
-else println("Sponsored: N/A")
+println("Sponsoring: ${sponsor.numSponsoring}")
+println("Sponsored: ${sponsor.numSponsored}")
 
 // Sponsored account exists with 0 XLM (reserves are sponsored)
 val sponsored = server.accounts().account(sponsoredId)

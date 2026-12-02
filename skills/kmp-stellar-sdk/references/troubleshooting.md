@@ -36,7 +36,7 @@ All Horizon HTTP exceptions extend `NetworkException`:
 |-----------|---------|----------------|
 | `NetworkException` | Base class for all network errors | `code: Int?`, `body: String?` |
 | `BadRequestException` | HTTP 4xx client errors (400, 404, etc.) | `code`, `body` (JSON with result codes) |
-| `BadResponseException` | HTTP 5xx server errors | `code`, `body` |
+| `BadResponseException` | HTTP 5xx server errors, except the HTTP 503 answer with status `TRY_AGAIN_LATER`, which `submitTransactionAsync()` returns as a response | `code`, `body` |
 | `TooManyRequestsException` | HTTP 429 rate limiting | `code`, `body` |
 | `RequestTimeoutException` | HTTP 504 or connection timeout | `code`, `body` |
 | `ConnectionErrorException` | DNS failure, connectivity loss | `cause` (original exception) |

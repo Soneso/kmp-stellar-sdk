@@ -1850,12 +1850,17 @@ if (response.successful) {
     println("Failed: ${response.resultXdr}")
 }
 
-// Submit asynchronously (returns immediately after Stellar Core acceptance)
-// Use this for fire-and-forget scenarios or when you want to poll separately
+// Submit asynchronously (returns Stellar Core's submission status)
+// PENDING: poll for the result below; TRY_AGAIN_LATER: submit the transaction again later
 // Faster response time but requires polling to confirm ledger inclusion
 val asyncResponse = server.submitTransactionAsync(transaction.toEnvelopeXdrBase64())
 println("TX Hash: ${asyncResponse.hash}")
 println("Status: ${asyncResponse.txStatus}")
+
+if (asyncResponse.txStatus == SubmitTransactionAsyncResponse.TransactionStatus.TRY_AGAIN_LATER) {
+    // Horizon returns this status with HTTP 503 when Stellar Core cannot accept the transaction at the moment
+    println("Submit the transaction again later")
+}
 
 // Poll for transaction completion when using async submission
 // Continue polling until transaction is included in a ledger
