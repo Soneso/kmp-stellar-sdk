@@ -218,7 +218,7 @@ fun parseHorizonErrorSimple(body: String?) {
 
 ### Async Submission (submitTransactionAsync)
 
-The async endpoint returns `SubmitTransactionAsyncResponse` with status codes instead of throwing:
+`submitTransactionAsync()` reports the submission outcome in `txStatus`. It still throws for the SEP-29 memo check, other HTTP errors and transport failures:
 
 ```kotlin
 // transaction: from the previous steps of this flow
@@ -719,7 +719,7 @@ try {
 
 **Forgetting to prepare Soroban transactions:** After simulating a Soroban transaction, you must apply the simulation results before signing. Use `rpcServer.prepareTransaction(tx)` which handles this automatically.
 
-**Confusing sync vs async submit:** `submitTransaction()` throws on failure (4xx becomes `BadRequestException`). `submitTransactionAsync()` returns a response object with a `txStatus` field -- check the status instead of catching exceptions.
+**Confusing sync vs async submit:** `submitTransaction()` throws when the transaction fails: `BadRequestException` for HTTP 4xx (result codes in the body), `TooManyRequestsException` for 429. `submitTransactionAsync()` reports the outcome in `txStatus`; it throws only for the SEP-29 memo check, other HTTP errors and transport failures.
 
 **Missing `suspend` on crypto calls:** `KeyPair.random()`, `KeyPair.fromSecretSeed()`, `transaction.sign()` are all `suspend` functions. Calling them outside a coroutine context causes a compile error:
 
