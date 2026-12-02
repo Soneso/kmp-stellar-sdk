@@ -991,7 +991,7 @@ suspend fun submit(
 ): TransactionResult
 ```
 
-The SDK simulates the host function, signs auth entries whose address matches the connected smart account, re-simulates, and submits. `auth` has no default — pass `emptyList()` in most cases; simulation produces the entries. Pre-supplied entries are forwarded unchanged.
+The SDK simulates the host function, signs auth entries whose address matches the connected smart account, re-simulates, and submits. `auth` has no default — pass `emptyList()` in most cases; simulation produces the entries. Supplied entries go into the first simulation. The SDK submits the entries the simulation returns and signs those of the connected smart account.
 
 Example — shape of the call for a non-`InvokeContract` host function (CreateContract, UploadWasm):
 
