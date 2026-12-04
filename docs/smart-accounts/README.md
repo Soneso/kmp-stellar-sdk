@@ -254,7 +254,7 @@ A headless connection is operable only through the multi-signer / external-signe
 
 ### Retrying Failed Deployments
 
-When `createWallet(autoSubmit = false)` is used, or if a deployment fails after the credential is created, use `deployPendingCredential()` to submit the deploy transaction later. The credential must exist in local storage. The `signedTransactionXdr` field on `CreateWalletResult` is always populated regardless of `autoSubmit`, so it can also be submitted externally.
+When `createWallet(autoSubmit = false)` is used, or if a deployment fails after the credential is created, use `deployPendingCredential()` to build and submit a new deploy transaction from the stored credential. Pass it the `policies` you passed to `createWallet`. The credential must exist in local storage. The `signedTransactionXdr` field on `CreateWalletResult` is always populated regardless of `autoSubmit`, so it can also be submitted externally. A transaction you submit yourself leaves the kit on its previous connection: once the network confirms it, connect to the new wallet with `connectWallet(OZWalletOperations.ConnectWalletOptions(credentialId = wallet.credentialId))`. See [createWallet](api-reference.md#createwallet).
 
 ```kotlin
 val result = kit.walletOperations.deployPendingCredential(
@@ -487,7 +487,7 @@ The command prints a hex string. Use it as `accountWasmHash` in your `OZSmartAcc
 
 ## How Wallet Deployment Works
 
-When `createWallet()` is called, the SDK deploys a Soroban smart account contract. The deployment involves two roles:
+When `createWallet()` is called, the SDK creates a signed transaction that deploys a Soroban smart account contract. With `autoSubmit = true`, the SDK submits it; with the default `autoSubmit = false`, your app submits it. The deployment involves two roles:
 
 **Deployer keypair**: The deployer is the source account of the deployment transaction. It serves two purposes:
 

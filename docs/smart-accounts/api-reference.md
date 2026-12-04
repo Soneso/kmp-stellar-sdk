@@ -446,6 +446,13 @@ suspend fun createWallet(
 
 Creates a new smart account wallet with WebAuthn passkey authentication.
 
+With `autoSubmit = true`, the call submits the transaction and waits for the network to confirm it. It then checks the transaction that the network confirmed under the hash the relayer or the RPC returned: that transaction must contain this wallet creation exactly once. Only then does the call connect the kit to the new wallet, emit `WalletConnected`, and save the session. Funding with `autoFund` follows, and the call tries to remove the stored credential last. When the submission or the confirmation fails, the kit keeps its previous connection and session, and the call tries to mark the credential `FAILED`. When the caller cancels the call before the confirmation, the kit also keeps them. An error from the funding leaves the kit connected to the new wallet and the credential status as it was.
+
+With `autoSubmit = false`, the call returns the signed transaction and leaves the kit's connection and session as they are, so `fundWallet` and the signing operations act on the previous wallet. The credential stays in storage with status `PENDING`. To deploy the wallet, take one of two ways:
+
+- Submit the returned `signedTransactionXdr` yourself. Once the network confirms it, connect with `connectWallet(ConnectWalletOptions(credentialId = credentialId))`, using the `credentialId` of the result.
+- Call [deployPendingCredential](#deploypendingcredential). It builds and signs a new transaction from the stored credential. Pass the `policies` of this call to it again; without them it installs `OZSmartAccountConfig.defaultPolicies`.
+
 **Parameters**:
 - `userName`: Display name for the user
 - `autoSubmit`: Whether to automatically submit the deploy transaction. When a relayer is configured, the transaction is submitted via the relayer which sponsors fees on behalf of the deployer. Without a relayer, the deployer account must be funded to pay fees directly.
@@ -460,6 +467,13 @@ Creates a new smart account wallet with WebAuthn passkey authentication.
 - `WebAuthnException.NotSupported`: No WebAuthn provider configured
 - `ValidationException`: Invalid inputs or missing required parameters
 - `TransactionException`: Deployment or funding failed
+- `TransactionException.SubmissionFailed` (5003): The funding with `autoFund` failed, or the deployment failed in one of these cases:
+  - The request to the relayer or the RPC failed, or the relayer reported an error.
+  - The relayer or the RPC returned no transaction hash or an empty one. For the hash a relayer returns, see [RelayerResponse](#relayerresponse).
+  - The RPC answered the send with `TRY_AGAIN_LATER` or `ERROR`. The message names the status and, when the RPC returns it, the result XDR.
+  - The transaction failed on-chain.
+  - The confirmed transaction is unavailable, has another hash, or does not contain this wallet creation exactly once.
+- `TransactionException.Timeout` (5004): The funding with `autoFund` timed out, or the network did not confirm the deployment within 10 status polls, 2 seconds apart. A poll that fails on the network counts as one of them
 - `WalletException.CodeNotAccepted`: The deployed wallet runs code that is not in `acceptedWasmHashes`, checked only with `autoSubmit` and `autoFund`. The kit disconnects from the new wallet and removes its session. See [WalletException](#walletexception)
 - `CredentialException`: Credential storage failed
 - `StorageException`: Storage write failed
@@ -518,7 +532,7 @@ The non-null result is one of two arms (see [ConnectWalletResult](#connectwallet
 
 **Contract lookup order** (when `credentialId` is provided or WebAuthn was triggered, and `contractId` is not supplied): storage → derivation → indexer.
 
-1. Storage hit: `FAILED` deployment status throws with a recovery hint pointing to `deployPendingCredential()`. `PENDING` entries are trusted.
+1. Storage hit: a `PENDING` or `FAILED` credential supplies its stored contract ID, which the on-chain verification and the code check then confirm. A `FAILED` credential without a stored contract ID, or whose contract is not on-chain, throws `WalletException.NotFound` with a message that suggests `deployPendingCredential()` or `deleteCredential()`. A successful connect tries to remove the stored credential.
 2. Derivation: derive the deterministic address under the configured deployer and verify on-chain. If no contract exists, fall through to the indexer.
 3. Indexer: 0 results → `WalletException.NotFound`. 1 result → verify on-chain and return `Connected`. N > 1 → return `Ambiguous(candidates)`.
 
@@ -527,7 +541,7 @@ The non-null result is one of two arms (see [ConnectWalletResult](#connectwallet
 **Throws**:
 - `WebAuthnException`: Authentication failed (only when WebAuthn is triggered)
 - `WalletException.CodeNotAccepted`: The contract runs code that is not in `acceptedWasmHashes`, or no WASM code. A session restore does not throw it
-- `WalletException.NotFound`: Contract not found at any cascade stage (no on-chain contract at the derived address and either no indexer or zero/missing indexer results), or `FAILED` storage entry detected
+- `WalletException.NotFound`: Contract not found at any cascade stage (no on-chain contract at the derived address and either no indexer or zero/missing indexer results), or a `FAILED` storage entry without a contract ID or whose contract is not on-chain
 - `ValidationException`: Invalid options, or malformed deployer config (from `deriveContractAddress`)
 - `TransactionException`: Internal XDR encoding failure (from `deriveContractAddress`)
 - `SorobanRpcException`: An RPC call (e.g. the on-chain contract-existence check) failed for transport or server reasons — propagated as-is so callers can distinguish "contract is not on-chain" from "lookup was inconclusive"
@@ -667,9 +681,9 @@ suspend fun deployPendingCredential(
 ): DeployPendingResult
 ```
 
-Deploys a wallet from a previously created pending credential. Use this to retry a failed deployment or to submit a wallet that was created with `createWallet(autoSubmit = false)`. The credential must exist in local storage with a valid public key and contract ID.
+Deploys a wallet from a previously created pending credential. Use this to retry a failed deployment or to deploy a wallet that was created with `createWallet(autoSubmit = false)`. It builds and signs a new deploy transaction from the stored credential. The credential must exist in local storage with a valid public key and contract ID. The stored contract ID must equal the address the kit derives from the credential ID, the configured deployer, and the network passphrase.
 
-The kit's connected state and session are set before the deploy transaction is submitted (matching `createWallet`), including when `autoSubmit = false`.
+With `autoSubmit = true`, the call submits the transaction and connects the kit to the wallet once the network confirms the wallet creation. The checks and their order are those of [createWallet](#createwallet). With `autoSubmit = false`, it returns the signed transaction and leaves the kit's connection, its session, and the stored credential as they are, so a `FAILED` credential keeps its status. Once the network confirms a transaction you submitted yourself, connect with `connectWallet(ConnectWalletOptions(credentialId = credentialId))`: [connectWallet](#connectwallet) connects a `PENDING` or `FAILED` credential whose wallet is on-chain with accepted code.
 
 **Parameters**:
 - `credentialId`: Base64URL-encoded credential ID of the pending credential
@@ -683,9 +697,11 @@ The kit's connected state and session are set before the deploy transaction is s
 
 **Throws**:
 - `CredentialException`: Credential not found in storage or missing required fields
+- `CredentialException.Invalid` (3003): The stored contract ID differs from the derived address, so the configured deployer or network is not the one that derives the stored address. The call throws before it builds the transaction. Configure the deployer and the network that `createWallet` used for this credential, or delete the credential and create a new wallet
 - `ValidationException`: `autoFund` is true but `nativeTokenContract` is null
 - `ValidationException.InvalidInput` (7003): with `autoSubmit` and `autoFund`, the simulated funding transfer through `nativeTokenContract` holds a wallet change. See [adminContractCall](#admincontractcall)
 - `TransactionException`: Building, simulating, or submitting the deploy transaction failed
+- `TransactionException.SubmissionFailed` (5003) and `TransactionException.Timeout` (5004): The cases and their effect on the connection are those of [createWallet](#createwallet)
 - `WalletException.CodeNotAccepted`: The deployed wallet runs code that is not in `acceptedWasmHashes`, checked only with `autoSubmit` and `autoFund`. The kit disconnects from the new wallet and removes its session. See [WalletException](#walletexception)
 
 **Example**:
@@ -1325,6 +1341,8 @@ suspend fun getForConnectedWallet(): List<StoredCredential>
 ```
 
 Retrieves credentials associated with the currently connected wallet's contract address. Returns an empty list if no wallet is connected or no credentials are found.
+
+After `createWallet` or `deployPendingCredential` with `autoSubmit = false`, the kit keeps its previous connection, so this returns the credentials of that wallet. Read the new credential with [getCredential](#getcredential) and its credential ID, before you connect to the new wallet: a successful connect tries to remove the credential from storage.
 
 **Returns**: List of credentials for the connected wallet (empty if none or not connected)
 
@@ -3452,7 +3470,7 @@ data class RelayerResponse(
 |----------|------|-------------|
 | `success` | `Boolean` | Whether the transaction was successfully submitted |
 | `transactionId` | `String?` | Transaction ID assigned by the relayer |
-| `hash` | `String?` | Transaction hash on the Stellar network |
+| `hash` | `String?` | Hash of the transaction the relayer submitted, which for a fee bump is the hash of the fee bump transaction. `createWallet` and `deployPendingCredential` look up their confirmation under this hash. A missing or empty hash fails the deployment with `TransactionException.SubmissionFailed` (5003). The RPC also finds a fee bump under its inner hash, so the inner hash fails the hash check with 5003 too. A hash the network never confirms ends in `TransactionException.Timeout` (5004) |
 | `status` | `String?` | Transaction status (e.g., "PENDING", "SUCCESS", "ERROR") |
 | `error` | `String?` | Error message if the request failed |
 | `errorCode` | `String?` | Error code for programmatic handling (see `RelayerErrorCodes`) |
@@ -3644,6 +3662,8 @@ sealed class SmartAccountEvent {
     ) : SmartAccountEvent()
 }
 ```
+
+The kit emits `WalletConnected` each time it connects to a wallet with a passkey credential. Wallet creation emits it only with `autoSubmit = true`, in the order that [createWallet](#createwallet) describes.
 
 ### SmartAccountEventEmitter
 
@@ -4403,10 +4423,10 @@ enum class CredentialDeploymentStatus {
 
 | Value | Description |
 |-------|-------------|
-| `PENDING` | Credential created but smart account contract not yet deployed |
-| `FAILED` | Deployment transaction failed |
+| `PENDING` | Stored with a new credential |
+| `FAILED` | Stored when a deployment by `createWallet` or `deployPendingCredential` failed or was not confirmed |
 
-Note: There is no `SUCCESS` status. On successful deployment the credential is removed from storage and the wallet connects using on-chain data.
+Note: There is no `SUCCESS` status. `createWallet` must store the new credential: when that write fails, the call throws before it builds the transaction. Marking a credential `FAILED`, and removing it within a deployment, `connectWallet`, or `sync`, are best effort. A `FAILED` credential can therefore belong to a deployed wallet, and a deployed wallet can keep its credential. After your own submission, the credential stays until `connectWallet` with its credential ID, or `sync`, finds the wallet on-chain.
 
 ---
 

@@ -287,7 +287,7 @@ try {
 >
 > A freshly-created wallet has exactly one signer: the passkey on the device that ran `createWallet`. If that device is lost, wiped, or the OS resets the authenticator (and iCloud/Google passkey sync is disabled or unavailable), the account and any funds it holds are **permanently inaccessible** — no one, including Soneso or OpenZeppelin, can recover it.
 >
-> Before funding a production smart account, add at least one backup signer via `signerManager.addNewPasskeySigner` (second device), `addDelegated` (a recovery G-address held offline), or `addEd25519` — see [Signer Management in smart_accounts_policies.md](./smart_accounts_policies.md#signer-management). Treat "first, add a backup signer" as the very next step after `createWallet`.
+> Before funding a production smart account, add at least one backup signer via `signerManager.addNewPasskeySigner` (second device), `addDelegated` (a recovery G-address held offline), or `addEd25519`. See [Signer Management in smart_accounts_policies.md](./smart_accounts_policies.md#signer-management). Treat "first, add a backup signer" as the very next step after `createWallet`. The signer manager acts on the connected wallet, so after `createWallet(autoSubmit = false)` that step waits until the network confirms the deployment and `connectWallet` with the new credential ID has connected the kit.
 
 ### Signature
 
@@ -328,10 +328,28 @@ These two flags are distinct and frequently confused:
 
 | Flag | Meaning |
 |------|---------|
-| `autoSubmit` | Submit the deploy transaction to the network immediately. When `false`, the result contains `signedTransactionXdr` only — submit externally with `deployPendingCredential()` or your own code. |
+| `autoSubmit` | Submit the deploy transaction to the network immediately and connect the kit to the new wallet once the network confirms it. When `false`, the call builds and signs only: the result carries `signedTransactionXdr` and `transactionHash = null`, and the kit's connection stays as it is. |
 | `autoFund` | After deploy, fund the new smart account using Friendbot (**testnet only**). Requires `autoSubmit = true` and a `nativeTokenContract` C-address. |
 
 When `autoFund = true`, the SDK runs [fundWallet](#fundwallet) after the deploy.
+
+With `autoSubmit = true`, `createWallet` checks the transaction that the network confirmed under the hash the relayer or the RPC returned: it must contain this wallet creation exactly once. Only then does it set the connection, emit `WalletConnected`, and save the session. Funding with `autoFund` follows, and the call tries to delete the stored credential last.
+
+With `autoSubmit = false`, `createWallet` returns the signed transaction and leaves the kit's connection and session as they are. It emits no `WalletConnected`, and the credential stays stored with `deploymentStatus = PENDING`. To deploy the wallet, take one of two ways:
+
+- Submit the returned `signedTransactionXdr` with your own code. Once the network confirms it, connect by credential ID as the example shows.
+- Call `deployPendingCredential` with the credential ID and the `policies` of the `createWallet` call. It builds and signs a new transaction from the stored credential. See [DeployPendingResult](#deploypendingresult).
+
+In the example, `kit` is your `OZSmartAccountKit` and `wallet` the result of `createWallet(autoSubmit = false)`:
+
+```kotlin
+// WRONG: right after your own submission, kit.transactionOperations.fundWallet(...) or
+//        connectWallet() without options: both act on the previous connection or session
+// CORRECT: once the network confirms the transaction, connect to the new wallet by credential ID
+kit.walletOperations.connectWallet(
+    OZWalletOperations.ConnectWalletOptions(credentialId = wallet.credentialId)
+)
+```
 
 ### Basic example
 
@@ -357,7 +375,8 @@ val wallet = kit.walletOperations.createWallet(
 // wallet.signedTransactionXdr is populated; wallet.transactionHash is null.
 // The credential is stored with deploymentStatus = PENDING.
 
-// Step 2: submit later via deployPendingCredential (uses the stored credential)
+// Step 2: later, deployPendingCredential builds, signs, and submits a new deploy transaction
+// from the stored credential
 val deploy: DeployPendingResult = kit.walletOperations.deployPendingCredential(
     credentialId = wallet.credentialId,
     autoSubmit = true
@@ -418,13 +437,27 @@ suspend fun deployPendingCredential(
 ): DeployPendingResult
 ```
 
-The credential must already exist in storage with a valid `publicKey` and `contractId` — created by a prior `createWallet(autoSubmit = false)` call. On successful deployment the credential is deleted from storage.
+The credential must already exist in storage with a valid `publicKey` and `contractId`, from a prior `createWallet(autoSubmit = false)` call or a failed deployment. The stored `contractId` must equal the address the kit derives from the credential ID, the configured deployer, and the network passphrase. Otherwise the call throws `CredentialException.Invalid` (3003) before it builds the transaction. Configure the deployer and the network that `createWallet` used for this credential, or delete the credential and create a new wallet.
+
+The call builds and signs a new deploy transaction from the stored credential. It installs the `policies` you pass, or the configured `defaultPolicies` when you pass none, so repeat the `policies` of the `createWallet` call.
+
+`deployPendingCredential` connects as `createWallet` does (see [autoSubmit vs autoFund](#autosubmit-vs-autofund)): with `autoSubmit = true` after the confirmation, with `autoSubmit = false` not at all. A build-only call leaves a `FAILED` credential `FAILED`; once the network confirms your own submission, `connectWallet` with its credential ID connects it (see [Contract lookup order](#contract-lookup-order-for-connectwallet)). With `autoSubmit = true`, the call tries to delete the credential as its last step.
 
 ### Failures
 
 Throws from `WebAuthnException`, `ValidationException`, `TransactionException`, `CredentialException`, or `StorageException`. See [Error Handling](#error-handling).
 
-`createWallet` and `deployPendingCredential` set the connection and save the session before the deployment. With `autoSubmit = true` and `autoFund = true` they read the instance entry of the new wallet and check its code. A refusal throws `WalletException.CodeNotAccepted`, disconnects the kit from the new wallet, and removes its session. See [Code identity](#code-identity).
+With `autoSubmit = true`, both methods throw `TransactionException.SubmissionFailed` (5003) in these cases:
+
+- The request to the relayer or the RPC fails, or the relayer reports an error.
+- The relayer or the RPC returns no transaction hash or an empty one.
+- The RPC answers the send with `TRY_AGAIN_LATER` or `ERROR`. The message names the status and, when the RPC returns it, the result XDR.
+- The transaction fails on-chain.
+- The transaction confirmed under the returned hash is unavailable, has another hash, or does not contain the built wallet creation exactly once.
+
+They throw `TransactionException.Timeout` (5004) when the network does not confirm the deployment within 10 status polls, 2 seconds apart. A poll that fails on the network counts as one of them. In each of these cases, the method tries to mark the credential `FAILED`; when that write fails, the original exception reaches the caller. The kit keeps its previous connection and session in these cases and when the caller cancels the call before the confirmation.
+
+Once the SDK has confirmed and checked the creation, the kit holds the new connection. A later error, such as a failed session write or a funding error with `autoFund`, leaves that connection and the credential status as they are. Funding errors include 5003 and 5004. With `autoSubmit = true` and `autoFund = true` both methods read the instance entry of the new wallet and check its code. A refusal throws `WalletException.CodeNotAccepted`, disconnects the kit from the new wallet, and removes its session. See [Code identity](#code-identity).
 
 ### WebAuthn provider required
 
@@ -579,11 +612,12 @@ val direct = kit.walletOperations.connectWallet(
 
 When `credentialId` is provided (or after WebAuthn), the SDK resolves the contract address in this order:
 
-1. **Local storage**. A storage hit means deployment is `PENDING` or `FAILED`
-   (successful deploy deletes the credential). `FAILED` entries throw
-   `WalletException.NotFound` with a message pointing to
-   `deployPendingCredential()` for retry. `PENDING` entries are trusted —
-   the stored `contractId` is used directly.
+1. **Local storage**. A stored credential has the status `PENDING` or `FAILED`
+   (see [Credential lifecycle](#credential-lifecycle)). The stored `contractId`
+   is used directly; the on-chain verification and the code check of every
+   connect apply to it. A `FAILED` entry without a `contractId`, or whose
+   contract is not on-chain, throws `WalletException.NotFound` with a message
+   that suggests `deployPendingCredential()` or `deleteCredential()`.
 2. **Deterministic address derivation** from the configured deployer. The
    derived address is verified on-chain via `getContractData`. If no
    contract exists at the derived address, the cascade falls through to
@@ -1057,6 +1091,8 @@ When a relayer is configured, the SDK picks between two submission modes based o
 
 The SDK handles this automatically — no caller intervention needed.
 
+A wallet deployment by `createWallet` or `deployPendingCredential` looks up its confirmation under the hash the relayer returns. A relayer you run must return the hash of the transaction it submits. For a fee bump, that is the hash of the fee bump transaction, not of the inner one. A missing or empty hash fails the deployment with `TransactionException.SubmissionFailed` (5003). The RPC also finds a fee bump under its inner hash, so the inner hash fails the hash check with 5003 too. A hash the network never confirms ends in `TransactionException.Timeout` (5004). In each case, the kit keeps its previous connection (see [Failures](#failures)).
+
 **Trust model.** The relayer receives the signed envelope (or host function + auth entries) and submits it on the user's behalf. It **cannot steal funds** because signatures are bound to the auth payload. It **can** see every transaction in plaintext, censor/drop/delay submissions, and reorder relative to other clients. For mainnet:
 
 - Use a relayer you operate or whose operator you trust contractually.
@@ -1095,19 +1131,21 @@ data class StoredCredential(
 
 ```kotlin
 enum class CredentialDeploymentStatus { PENDING, FAILED }
-// Note: no SUCCESS status. Credentials are deleted from storage after successful deployment.
+// Note: no SUCCESS status. See Credential lifecycle for when a credential leaves storage.
 ```
 
 ### Credential lifecycle
 
 ```text
-pending --[deploy success]--> deleted from storage
+pending --[createWallet or deployPendingCredential, autoSubmit = true, confirmed]--> deleted from storage
 pending --[deploy failure]--> failed (deploymentError set)
 pending --[sync discovers contract on-chain]--> deleted from storage
+failed  --[deployPendingCredential, autoSubmit = true, confirmed]--> deleted from storage
+pending, failed --[connectWallet finds the contract on-chain with accepted code]--> deleted from storage
 failed  --[deleteCredential]--> deleted from storage
 ```
 
-After deployment succeeds, the credential is removed from storage. Reconnection is via sessions (short-term) or the indexer (long-term). The public key stays on-chain as part of the context rule signers.
+`createWallet` must store the new credential: when that write fails, the call throws before it builds the transaction. Marking a credential `FAILED`, and deleting it within a deployment, `connectWallet`, or `sync`, are best effort. A `FAILED` credential can therefore belong to a deployed wallet, and a deployed wallet can keep its credential. A transaction you submit yourself changes nothing in storage: the credential keeps its status until a `connectWallet` call for its credential ID, or `sync`, finds the wallet on-chain. Reconnection is via sessions (short-term) or the indexer (long-term). The public key stays on-chain as part of the context rule signers.
 
 ### Common operations
 
@@ -1121,11 +1159,14 @@ val cred: StoredCredential = kit.credentialManager.saveCredential(
     contractId   = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
 )
 
-// Lookup
+// Lookup. Read a credential from createWallet or deployPendingCredential with autoSubmit = false
+// by its ID, before connectWallet connects its wallet and tries to remove it from storage.
 val found: StoredCredential? = kit.credentialManager.getCredential("abc123_...")
 val all:   List<StoredCredential> = kit.credentialManager.getAllCredentials()
 val byContract: List<StoredCredential> =
     kit.credentialManager.getCredentialsByContract("CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC")
+// Credentials of the wallet the kit is connected to: after a call with autoSubmit = false,
+// that is still the previous wallet, not the new one.
 val forCurrent: List<StoredCredential> = kit.credentialManager.getForConnectedWallet()
 val pending:    List<StoredCredential> = kit.credentialManager.getPendingCredentials()
 
@@ -1355,6 +1396,8 @@ sealed class SmartAccountEvent {
     data class TransactionSubmitted(val hash: String, val success: Boolean) : SmartAccountEvent()
 }
 ```
+
+`WalletConnected` fires each time the kit connects with a passkey credential. It fires on `connectWallet`, also for a session restore. `createWallet` and `deployPendingCredential` emit it only with `autoSubmit = true`, in the order that [autoSubmit vs autoFund](#autosubmit-vs-autofund) describes. In `createWallet`, `CredentialCreated` fires once the kit stores the new credential, before it builds the transaction, so it says nothing about the deployment or the connection.
 
 ### Type-safe subscription
 

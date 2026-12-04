@@ -306,8 +306,9 @@ Recall that authorization entries (defined in section 4) are how Soroban authori
 4. The public key and credential ID are passed from the platform's WebAuthn API to the SDK.
 5. The SDK computes the deterministic contract address: it hashes the credential ID (SHA-256) to produce a salt, then derives the address from the deployer's public key, the salt, and the network passphrase.
 6. A deployment transaction is built that creates the smart account contract on-chain. The contract is initialized with a Default context rule (ID 0) containing the passkey as its sole signer.
-7. The deployer signs the deployment transaction. It is submitted either directly to Soroban RPC or through a relayer for fee sponsoring.
-8. The smart account contract is now live on Stellar at the derived address. It can receive tokens and authorize transactions.
+7. The deployer signs the deployment transaction. The SDK submits it either directly to Soroban RPC or through a relayer for fee sponsoring, or returns it for the app to submit.
+8. Once the network confirms the transaction, the smart account contract is live on Stellar at the derived address. It can receive tokens and authorize transactions.
+9. After its own submission, the SDK checks the confirmed transaction, then connects to the new wallet and saves a session. After a submission by the app, the app connects with the credential ID once the network confirms the transaction (see [createWallet](api-reference.md#createwallet)).
 
 ### Sending Tokens
 
