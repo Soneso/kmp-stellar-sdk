@@ -24,6 +24,7 @@ import kotlinx.coroutines.withContext
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -139,6 +140,26 @@ class OZConstructorPoliciesIntegrationTest {
             )
         } finally {
             kit.close()
+        }
+    }
+
+    @Test
+    fun testDeployPendingCredential_connectsAfterConfirmedDeployment() = runTest(timeout = 300.seconds) {
+        // Keep confirmation waits on wall-clock time, outside the test dispatcher.
+        withContext(Dispatchers.Default) {
+            val kit = createKit()
+            try {
+                val created = kit.walletOperations.createWallet(autoSubmit = false)
+                assertFalse(kit.isConnected)
+
+                val result = kit.walletOperations.deployPendingCredential(created.credentialId)
+
+                assertTrue(kit.isConnected)
+                assertEquals(result.contractId, kit.contractId)
+                assertEquals(created.contractId, result.contractId)
+            } finally {
+                kit.close()
+            }
         }
     }
 }
