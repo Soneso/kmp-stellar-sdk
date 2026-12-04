@@ -388,15 +388,16 @@ println("Deployed: ${deploy.contractId}, tx: ${deploy.transactionHash}")
 
 On a fresh testnet (or after a reset), the default deployer G-account does not
 exist on-chain and the deploy transaction will fail. Fund it via Friendbot
-before calling `createWallet`. Skip this step if you configured a relayer
-(which pays deploy fees) or supplied your own funded `deployerKeypair`.
+before calling `createWallet`. A relayer pays only the deploy fee, so the
+deployer account must exist with a relayer too. Skip this step when the
+deployer account already exists.
 
 ```kotlin
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import kotlinx.coroutines.delay
 
-// Ensure the deployer exists on testnet — required when no relayer is
-// configured. kit.getDeployer() returns the configured deployer or the
+// Ensure the deployer exists on testnet, with or without a relayer.
+// kit.getDeployer() returns the configured deployer or the
 // deterministic default (SHA-256 of a well-known seed).
 val deployer = kit.getDeployer()
 try {
@@ -805,11 +806,13 @@ The factory validates `publicKey.size == 32` (`SmartAccountConstants.ED25519_PUB
 `SmartAccountBuilders` offers the same factories with type-safe names plus inspection helpers:
 
 ```kotlin
+// wallet: the CreateWalletResult of createWallet. publicKey32: a 32-byte Ed25519 public key,
+// from getPublicKey() of a KeyPair. otherSigner and listOfSigners: signers your app holds.
 val delegated = SmartAccountBuilders.createDelegatedSigner("GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ")
 val passkey   = SmartAccountBuilders.createWebAuthnSigner(
     webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5",
-    publicKey = publicKey65,
-    credentialId = credentialIdBytes
+    publicKey = wallet.publicKey,
+    credentialId = Util.base64urlDecode(wallet.credentialId)
 )
 val ed25519Signer = SmartAccountBuilders.createEd25519Signer("CAQCCIRDEQSSMJZIFEVCWLBNFYXTAMJSGM2DKNRXHA4TUOZ4HU7D7V6Z", publicKey32)
 
@@ -817,7 +820,7 @@ val ed25519Signer = SmartAccountBuilders.createEd25519Signer("CAQCCIRDEQSSMJZIFE
 val isPasskey: Boolean = SmartAccountBuilders.isExternalSigner(passkey)
 val credId: ByteArray? = SmartAccountBuilders.getCredentialIdFromSigner(passkey)
 val credIdStr: String? = SmartAccountBuilders.getCredentialIdStringFromSigner(passkey) // Base64URL
-val pubKey: ByteArray? = SmartAccountBuilders.getPublicKeyFromSigner(passkey) // 65B webAuthn, 32B ed25519, null delegated
+val pubKey: ByteArray? = SmartAccountBuilders.getPublicKeyFromSigner(passkey) // 65B for a WebAuthn signer; null for Ed25519 and delegated signers
 // describeSignerType is deprecated: map signer types to display labels in your app
 
 // Matching
@@ -1152,6 +1155,7 @@ failed  --[deleteCredential]--> deleted from storage
 ```kotlin
 val contractId = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
 // Save or upsert (no deployment metadata; overwrites existing by ID)
+// publicKey65: the 65-byte uncompressed secp256r1 public key from the passkey registration
 val cred: StoredCredential = kit.credentialManager.saveCredential(
     credentialId = "abc123_...",
     publicKey    = publicKey65,
@@ -1751,7 +1755,7 @@ Testnet examples throughout this file assume `Network.TESTNET.networkPassphrase`
 - Point `rpcUrl` at a mainnet Soroban RPC (not `https://soroban-testnet.stellar.org`).
 - Stop using FriendBot. `FriendBot.fundTestnetAccount(...)` does NOT throw on mainnet — it hard-codes the testnet friendbot URL and silently sends the request against testnet regardless of your network passphrase, so mainnet accounts never get funded and the call appears to succeed or fail against the wrong network. Fund mainnet accounts out-of-band with real XLM instead.
 - Set `autoFund = false` on `createWallet(...)` and `deployPendingCredential(...)`. `autoFund` runs [fundWallet](#fundwallet), which funds a temporary account through the testnet Friendbot and transfers its XLM to the new wallet. On mainnet the temporary account never appears on the RPC, so the call fails after the deployment, and the wallet stays unfunded. Fund mainnet wallets out-of-band.
-- Replace the default deployer with a custom `deployerKeypair` (see Custom deployer above). If you keep the default deployer, fund its G-address with real XLM or configure a relayer.
+- Replace the default deployer with a custom `deployerKeypair` (see Custom deployer above). If you keep the default deployer, its account must exist on mainnet. Configure a relayer to pay the fees, or fund the G-address with real XLM.
 - Use a mainnet relayer you operate or contractually trust. Every fee-bump costs real XLM — account for the operational budget.
 - Evaluate the default mainnet indexer. `OZIndexerClient.DEFAULT_INDEXER_URLS` ships with a mainnet entry (a Mercury-hosted `mercurydata.app` endpoint). The default works, but it is a third-party dependency in your data path — for production wallets with privacy or availability requirements, set `indexerUrl` to your own deployment or leave `indexerUrl = null` and rely on deterministic address derivation.
 - Replace any testnet-only contract addresses (WASM hash, WebAuthn verifier, policy contracts) with the corresponding mainnet values. Cross-check against the network passphrase before deploying.
