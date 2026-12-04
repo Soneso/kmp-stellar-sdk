@@ -18,6 +18,7 @@ import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.token.DemoTokenService
 import com.soneso.smartdemo.util.parseDemoBalance
+import com.soneso.smartdemo.util.withReadableRuleErrors
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.Util
@@ -86,11 +87,13 @@ suspend fun approveAllowance(
     val absoluteLedger = resolveAbsoluteLedger(expirationLedgerOffset)
     val args = buildApproveArgs(smartAccountAddress, spenderAddress, amount, absoluteLedger)
 
-    val result = kit.transactionOperations.contractCall(
-        target = tokenContract,
-        targetFn = "approve",
-        targetArgs = args
-    )
+    val result = withReadableRuleErrors {
+        kit.transactionOperations.contractCall(
+            target = tokenContract,
+            targetFn = "approve",
+            targetArgs = args
+        )
+    }
 
     if (result.success) {
         ActivityLogState.success("Approve successful! Hash: ${result.hash ?: "unknown"}")
@@ -139,12 +142,14 @@ suspend fun multiSignerApproveAllowance(
     val absoluteLedger = resolveAbsoluteLedger(expirationLedgerOffset)
     val args = buildApproveArgs(smartAccountAddress, spenderAddress, amount, absoluteLedger)
 
-    val result = kit.multiSignerManager.multiSignerContractCall(
-        target = tokenContract,
-        targetFn = "approve",
-        targetArgs = args,
-        selectedSigners = selectedSigners
-    )
+    val result = withReadableRuleErrors {
+        kit.multiSignerManager.multiSignerContractCall(
+            target = tokenContract,
+            targetFn = "approve",
+            targetArgs = args,
+            selectedSigners = selectedSigners
+        )
+    }
 
     if (result.success) {
         ActivityLogState.success("Multi-signer approve successful! Hash: ${result.hash ?: "unknown"}")

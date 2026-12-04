@@ -16,10 +16,10 @@ import shared
 /// 1. The user enters a passkey display name.
 /// 2. Tapping "Create Wallet" calls `MacOSBridge.createWallet(username:autoSubmit:onProgress:)`.
 /// 3. Progress messages are shown in a live card while the operation is in flight.
-/// 4. On success:
-///    - If autoSubmit=true: a green result card shows credentials, balances, and "Go to Main Screen".
-///    - If autoSubmit=false: a blue info card shows the passkey was registered but not deployed,
-///      with a "Deploy Now" button to retry deployment inline.
+/// 4. The result card follows this creation's outcome:
+///    - Deployed: credentials and balances, with "Go to Main Screen".
+///    - Confirmed with a later failure: the error message, without a Deploy action.
+///    - Pending: the passkey is registered and deployment signed, with a "Deploy Now" button.
 /// 5. User cancellation (Touch ID dismissed) is distinguished from genuine errors.
 struct WalletCreationScreen: View {
 
@@ -228,7 +228,7 @@ struct WalletCreationScreen: View {
     @ViewBuilder
     private func undeployedCard(result: WalletCreationResult) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Passkey Registered")
+            Text(result.laterStepError != nil ? "Deployment Confirmed" : "Passkey Registered")
                 .font(.headline)
                 .fontWeight(.semibold)
                 .foregroundStyle(Material3Colors.onSecondaryContainer)
@@ -243,7 +243,7 @@ struct WalletCreationScreen: View {
             )
 
             CopyableField(
-                label: "Contract Address (derived)",
+                label: result.laterStepError != nil ? "Contract Address" : "Contract Address (derived)",
                 value: result.contractId,
                 textColor: Material3Colors.onSecondaryContainer,
                 labelColor: Material3Colors.onSecondaryContainer,
@@ -253,8 +253,8 @@ struct WalletCreationScreen: View {
 
             // Warning message
             warningBanner(
-                text: "The wallet contract has not been deployed to the network yet. " +
-                      "Deploy it now or later from the Connect Wallet screen."
+                text: result.laterStepError ?? ("The wallet contract has not been deployed to the network yet. " +
+                      "Deploy it now or later from the Connect Wallet screen.")
             )
 
             // Deploy error
@@ -281,15 +281,17 @@ struct WalletCreationScreen: View {
                 .frame(maxWidth: .infinity)
             }
 
-            // Deploy Now button
-            LoadingButton(
-                action: deployFromCreationScreen,
-                isLoading: isDeploying,
-                isEnabled: !isDeploying,
-                text: "Deploy Now",
-                loadingText: "Deploying...",
-                style: .filled
-            )
+            if result.laterStepError == nil {
+                // Deploy Now button
+                LoadingButton(
+                    action: deployFromCreationScreen,
+                    isLoading: isDeploying,
+                    isEnabled: !isDeploying,
+                    text: "Deploy Now",
+                    loadingText: "Deploying...",
+                    style: .filled
+                )
+            }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -350,9 +352,11 @@ struct WalletCreationScreen: View {
                     self.createResult = result
                     self.isLoading = false
                     appState.sync(from: bridgeWrapper.bridge)
-                    self.deployedSuccessfully = appState.isDeployed
+                    self.deployedSuccessfully = result.transactionHash != nil
                     if self.deployedSuccessfully {
                         toastManager.show("Wallet created successfully")
+                    } else if let message = result.laterStepError {
+                        toastManager.show(message, isError: true)
                     } else {
                         toastManager.show("Passkey registered (deployment pending)")
                     }
@@ -371,7 +375,7 @@ struct WalletCreationScreen: View {
                             "to retry the deployment."
                         ActivityLogState.shared.error(message: message)
                     }
-                    appState.syncActivityLog(from: bridgeWrapper.bridge)
+                    appState.sync(from: bridgeWrapper.bridge)
                     self.isLoading = false
                 }
             }
@@ -404,9 +408,20 @@ struct WalletCreationScreen: View {
                             transactionHash: result.transactionHash,
                             nickname: result.nickname,
                             xlmBalance: provisionResult.xlmBalance,
-                            demoTokenBalance: provisionResult.demoTokenBalance
+                            demoTokenBalance: provisionResult.demoTokenBalance,
+                            laterStepError: nil
                         )
                         toastManager.show("Wallet deployed successfully")
+                    } else if provisionResult.deploymentConfirmed {
+                        self.createResult = WalletCreationResult(
+                            credentialId: result.credentialId,
+                            contractId: result.contractId,
+                            transactionHash: result.transactionHash,
+                            nickname: result.nickname,
+                            xlmBalance: result.xlmBalance,
+                            demoTokenBalance: result.demoTokenBalance,
+                            laterStepError: provisionResult.error
+                        )
                     } else {
                         self.deployErrorMessage = "Deployment failed: \(provisionResult.error ?? "Unknown error")"
                     }
@@ -416,7 +431,7 @@ struct WalletCreationScreen: View {
                 await MainActor.run {
                     self.deployErrorMessage = "Deployment failed: \(error.localizedDescription)"
                     self.isDeploying = false
-                    appState.syncActivityLog(from: bridgeWrapper.bridge)
+                    appState.sync(from: bridgeWrapper.bridge)
                 }
             }
         }

@@ -28,7 +28,7 @@ enum ContextTypeOption: String, CaseIterable {
 
     var description: String {
         switch self {
-        case .defaultType:               return "Matches any operation that does not match a more specific rule"
+        case .defaultType:               return "Fallback within a signer-matching tier; a specific rule takes precedence"
         case .callContract:              return "Matches invocations to a specific contract address"
         case .createContract:            return "Matches contract deployments using a specific WASM hash"
         case .createContractExternalRef: return "Matches contract deployments from the code an owner contract stores under a tag"
@@ -1271,7 +1271,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         }
 
         // A context-rule edit is an admin operation authorized by the wallet's signer set
-        // (the default rule governs it), not by the signers of the rule being edited. Gate
+        // (the SDK selects the authorizing rule), not by the signers of the rule being edited. Gate
         // multi-signer routing on the same all-rules signer list the picker offers, matching
         // the create path.
         let isSinglePasskey = !(signersForPickerLoaded && availableSignersForPicker.count > 1)

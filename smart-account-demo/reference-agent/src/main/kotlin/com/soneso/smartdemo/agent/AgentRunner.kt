@@ -71,7 +71,7 @@ sealed class AgentResult {
     /**
      * The escalated policy rejection was approved by the user. The agent learns
      * the outcome by polling and does not re-submit — the mobile app re-submits
-     * the call under the Default rule and reports `resultHash`.
+     * the call with the owner's passkey, lets the SDK select the rule, and reports `resultHash`.
      */
     data class EscalationApproved(
         val requestId: String,
@@ -246,7 +246,7 @@ class AgentRunner(
                     val resultHash = current.resultHash ?: ""
                     logger.success(
                         "Escalation approved by user. resultHash=$resultHash. " +
-                            "The mobile app re-submitted under the Default rule; the agent does not re-submit."
+                            "The app signed with the owner's passkey and the SDK selected the rule; the agent does not re-submit."
                     )
                     return AgentResult.EscalationApproved(requestId, resultHash, errorCode)
                 }

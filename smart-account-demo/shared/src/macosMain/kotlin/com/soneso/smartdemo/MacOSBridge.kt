@@ -245,9 +245,10 @@ class MacOSBridge {
     /**
      * Creates a new smart account wallet with passkey authentication.
      *
-     * Triggers a Touch ID / passkey registration sheet and deploys the smart account
-     * contract to the Stellar testnet. On success the wallet is connected and balances
-     * are refreshed in [DemoState].
+     * Registers a passkey and signs the deployment. With autoSubmit=false the wallet
+     * stays pending without changing the existing connection. It can be deployed from
+     * its creation result or Pending Deployments. The kit connects only after creation
+     * is confirmed and the wallet runs an accepted build; [DemoState] mirrors it.
      *
      * @param username Display name shown in the passkey registration prompt.
      * @param onProgress Callback for incremental progress messages (called on the coroutine dispatcher).
@@ -812,9 +813,6 @@ class MacOSBridge {
 
     /** Returns whether a wallet is currently connected. */
     fun isConnected(): Boolean = DemoState.isConnected
-
-    /** Returns whether the connected wallet's contract has been deployed on-chain. */
-    fun isWalletDeployed(): Boolean = DemoState.isDeployed
 
     /** Returns the connected wallet's contract address, or null if disconnected. */
     fun getContractId(): String? = DemoState.contractId

@@ -59,10 +59,6 @@ object DemoState {
     var isConnected: Boolean by mutableStateOf(false)
         private set
 
-    /** Whether the connected wallet's contract has been deployed on-chain. */
-    var isDeployed: Boolean by mutableStateOf(false)
-        private set
-
     /** The connected wallet's contract address (C-address), null if disconnected. */
     var contractId: String? by mutableStateOf(null)
         private set
@@ -156,18 +152,31 @@ object DemoState {
         walletConnector = connector
     }
 
-    fun setConnected(connected: Boolean, contract: String? = null, credential: String? = null) {
-        isConnected = connected
-        contractId = contract
-        credentialId = credential
-        if (!connected) {
+    /** Mirrors a kit connection, clearing wallet-specific values when its contract changes. */
+    fun applyConnection(contractId: String?, credentialId: String?) {
+        if (contractId == null || this.contractId != contractId) {
             balance = null
-            isDeployed = false
+            demoTokenBalance = null
+            pendingRequestCount = 0
+        }
+        isConnected = contractId != null
+        this.contractId = contractId
+        this.credentialId = if (contractId != null) credentialId else null
+    }
+
+    internal fun readKitConnection(): Pair<String?, String?> {
+        val currentKit = kit
+        return if (currentKit?.isConnected == true) {
+            currentKit.contractId to currentKit.credentialId
+        } else {
+            null to null
         }
     }
 
-    fun updateDeployed(deployed: Boolean) {
-        isDeployed = deployed
+    /** Reconciles the displayed connection with the kit's current connection. */
+    fun syncConnection() {
+        val (contract, credential) = readKitConnection()
+        applyConnection(contract, credential)
     }
 
     fun updateBalance(newBalance: String?) {
@@ -192,7 +201,6 @@ object DemoState {
         // injected at app startup. Wallet sessions are disconnected in the
         // disconnect flow before reset() is called.
         isConnected = false
-        isDeployed = false
         contractId = null
         credentialId = null
         balance = null

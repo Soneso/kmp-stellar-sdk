@@ -28,6 +28,7 @@ package com.soneso.smartdemo.flows
 import com.soneso.smartdemo.config.DemoConfig
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
+import com.soneso.smartdemo.util.withReadableRuleErrors
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
@@ -218,18 +219,22 @@ suspend fun submitContextRuleEdits(
                 )
 
                 val result = if (selectedSigners.isEmpty()) {
-                    kit.transactionOperations.executeAndSubmit(
-                        target = policyEntry.address,
-                        targetFn = "set_threshold",
-                        targetArgs = targetArgs
-                    )
+                    withReadableRuleErrors {
+                        kit.transactionOperations.executeAndSubmit(
+                            target = policyEntry.address,
+                            targetFn = "set_threshold",
+                            targetArgs = targetArgs
+                        )
+                    }
                 } else {
-                    kit.multiSignerManager.multiSignerExecuteAndSubmit(
-                        target = policyEntry.address,
-                        targetFn = "set_threshold",
-                        targetArgs = targetArgs,
-                        selectedSigners = selectedSigners
-                    )
+                    withReadableRuleErrors {
+                        kit.multiSignerManager.multiSignerExecuteAndSubmit(
+                            target = policyEntry.address,
+                            targetFn = "set_threshold",
+                            targetArgs = targetArgs,
+                            selectedSigners = selectedSigners
+                        )
+                    }
                 }
 
                 if (!result.success) {

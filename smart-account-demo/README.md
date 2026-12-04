@@ -14,14 +14,14 @@ The demo includes 10 screens:
 Wallet status display with XLM and DEMO token balances, navigation to all other screens, an approval-inbox bell that badges pending agent escalations, activity log showing SDK operations in real time, balance refresh, and wallet disconnect.
 
 ### 2. Wallet Creation
-Collects a username, registers a passkey via the platform's WebAuthn provider, deploys a smart account contract to testnet, funds the wallet with XLM via Friendbot, and mints 10,000 DEMO tokens. Displays the credential ID, contract address, transaction hash, and initial balances on completion.
+Collects a username, registers a passkey via the platform's WebAuthn provider, deploys a smart account contract to testnet, funds the wallet with XLM via Friendbot, and mints 10,000 DEMO tokens. Displays the credential ID, contract address, transaction hash, and initial balances on completion. With auto-deploy disabled, creation registers the passkey and signs the deployment without connecting the new wallet: an existing connection is preserved and a disconnected app stays disconnected. Deploy the pending wallet from its creation result or Connect Wallet, Pending Deployments. A confirmed deployment with a later failure shows that error without a Deploy action.
 
 ### 3. Wallet Connection
-Four connection strategies:
-- **Auto Connect** -- restores a saved session if one exists, otherwise authenticates with a passkey and tries to resolve the contract address automatically.
+The kit connects only after creation is confirmed and the wallet runs an accepted build. Four connection strategies:
+- **Auto Connect** -- restores a saved session if one exists, otherwise authenticates with a passkey and resolves the contract address. Every connect, including restore, verifies deployment and accepted code.
 - **Connect via Indexer** -- authenticates with a passkey first, then looks up the associated contract address through the indexer service.
-- **Connect with Address** -- recovery flow where the user provides a known contract address and authenticates with any registered passkey.
-- **Retry Pending Deployment** -- retries contract deployment for credentials where the passkey was registered but the on-chain deployment did not complete.
+- **Connect with Address** -- recovery flow where the user provides a known contract address and authenticates with a registered passkey; deployment and accepted code are verified.
+- **Retry Pending Deployment** -- deploys credentials from Pending Deployments where the passkey was registered but on-chain deployment did not complete; a confirmed wallet is connected even if subsequent funding fails.
 
 ### 4. Transfer
 Send XLM or DEMO tokens from the connected smart account to any Stellar address. When the account has multiple signers (from context rules), a signer picker allows selecting which signers co-authorize the transaction. Supports both single-passkey and multi-signer transfer paths. Signing with a passkey signer triggers a WebAuthn authentication ceremony to sign the Soroban authorization entry.
@@ -42,7 +42,7 @@ Grants a SEP-41 token spending allowance that delegates spending authority over 
 Reached from the Context Rules screen. Creates an on-chain context rule that scopes a raw Ed25519 agent key to a single token contract with a spending cap and an expiry, so an autonomous agent can sign transfers within that scope without a passkey. The result card displays the agent key and exposes the scoped token contract and the transaction hash as copyable values for wiring the reference agent.
 
 ### 10. Approval Inbox
-Reached from the bell on the Main Dashboard, which badges the count of pending escalations. When the agent attempts an over-cap call, the call is rejected on-chain and escalated to the coordination server; the inbox lists each pending request with its decoded call, and the user approves it (re-submitting it under the Default rule) or rejects it. An approved request shows its on-chain transaction hash as a copyable value.
+Reached from the bell on the Main Dashboard, which badges the count of pending escalations. When the agent attempts an over-cap call, the call is rejected on-chain and escalated to the coordination server; the inbox lists each pending request with its decoded call, and the user approves it (signing with the owner's passkey while the SDK selects the authorizing context rule) or rejects it. An approved request shows its on-chain transaction hash as a copyable value. Within a signer-matching tier, a specific rule takes precedence over a Default rule; a lone candidate is chosen whatever its signers. If the SDK cannot select one rule (error 7003), this transaction is not submitted and the inbox request stays pending.
 
 ## Architecture
 
@@ -227,6 +227,8 @@ All testnet configuration is centralized in `shared/src/commonMain/kotlin/com/so
 | `RPC_URL` | Soroban RPC endpoint |
 | `NETWORK_PASSPHRASE` | Stellar testnet passphrase |
 | `ACCOUNT_WASM_HASH` | Smart account contract WASM hash (OZ stellar-contracts v0.8.0) |
+| `ACCEPTED_WASM_HASHES` | Current `c514d35e...` (v0.8.0, PREIMAGE_V1) and `86b49fe0...` (v0.7.0) |
+| `AUTH_DIGEST_SCHEMES` | Maps the v0.7.0 build to LEGACY_CONCAT; the SDK table supplies the current build's digest |
 | `WEBAUTHN_VERIFIER_ADDRESS` | On-chain WebAuthn (secp256r1) signature verifier contract |
 | `ED25519_VERIFIER_ADDRESS` | On-chain Ed25519 signature verifier contract |
 | `NATIVE_TOKEN_CONTRACT` | XLM Stellar Asset Contract (SAC) address on testnet |
@@ -238,6 +240,8 @@ All testnet configuration is centralized in `shared/src/commonMain/kotlin/com/so
 | `MAX_CONTEXT_RULE_SCAN_ID` | Upper bound on rule-ID iteration when scanning the chain (default `25`) |
 
 DEMO token settings (`DEMO_TOKEN_*`) control the deterministic deployment and minting of a custom Soroban token used for testing transfers.
+
+The app and reference agent accept those two account builds. The agent adds a configured `--account-wasm-hash` to its accepted list; a build outside the SDK table requires an entry in `AgentDefaults.AUTH_DIGEST_SCHEMES`. A refused build stops connection with `WalletException.CodeNotAccepted` (2005). Refusal during agent connection aborts the run; rule or code refusal during its scoped call returns `CallFailed`. Neither escalates.
 
 Known policy contracts (threshold, spending limit, weighted threshold) are defined in `KNOWN_POLICIES` (the v0.8.0 deployments offered for new rules) and `RECOGNIZED_POLICIES` (those plus the v0.7.0 deployments that rules on v0.7.0 wallets use).
 

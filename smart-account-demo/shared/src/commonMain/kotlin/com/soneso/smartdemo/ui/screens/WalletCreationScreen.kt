@@ -6,7 +6,8 @@ package com.soneso.smartdemo.ui.screens
  *
  * When autoSubmit=false, the passkey is registered but the contract is not deployed on-chain.
  * In this case the screen shows an info card with a "Deploy Now" button instead of the full
- * success card with balances.
+ * success card with balances. A confirmed deployment with a later failure shows its error
+ * without a Deploy action. The card always follows this creation's result.
  */
 
 import androidx.compose.foundation.clickable
@@ -245,7 +246,7 @@ class WalletCreationScreen : Screen {
                                     val result = createWallet(username, autoSubmit) { progressMessage = it }
                                     createResult = result
                                     // If deployed, mark as such for the result card
-                                    deployedSuccessfully = DemoState.isDeployed
+                                    deployedSuccessfully = result.transactionHash != null
                                 } catch (e: Throwable) {
                                     val message = e.message ?: "Unknown error"
                                     if (isUserCancellation(message)) {
@@ -283,7 +284,7 @@ class WalletCreationScreen : Screen {
                             scope = scope
                         )
                     } else {
-                        // Not deployed: show passkey-registered card with deploy option
+                        // Pending or confirmed with a later failure; only pending results offer deployment.
                         UndeployedResultCard(
                             result = result,
                             clipboard = clipboard,
@@ -306,6 +307,8 @@ class WalletCreationScreen : Screen {
                                                 xlmBalance = provisionResult.xlmBalance,
                                                 demoTokenBalance = provisionResult.demoTokenBalance
                                             )
+                                        } else if (provisionResult.deploymentConfirmed) {
+                                            createResult = result.copy(laterStepError = provisionResult.error)
                                         } else {
                                             deployErrorMessage = "Deployment failed: ${provisionResult.error}"
                                             ActivityLogState.error("Deployment failed: ${provisionResult.error}")
@@ -436,7 +439,7 @@ class WalletCreationScreen : Screen {
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "Passkey Registered",
+                    text = if (result.laterStepError != null) "Deployment Confirmed" else "Passkey Registered",
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSecondaryContainer
                 )
@@ -451,7 +454,7 @@ class WalletCreationScreen : Screen {
                 )
 
                 ResultField(
-                    label = "Contract Address (derived)",
+                    label = if (result.laterStepError != null) "Contract Address" else "Contract Address (derived)",
                     value = result.contractId,
                     clipboard = clipboard,
                     snackbarHostState = snackbarHostState,
@@ -467,7 +470,7 @@ class WalletCreationScreen : Screen {
                     )
                 ) {
                     Text(
-                        text = "The wallet contract has not been deployed to the network yet. Deploy it now or later from the Connect Wallet screen.",
+                        text = result.laterStepError ?: "The wallet contract has not been deployed to the network yet. Deploy it now or later from the Connect Wallet screen.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = warningTextColor,
                         modifier = Modifier.padding(12.dp)
@@ -513,13 +516,15 @@ class WalletCreationScreen : Screen {
                     }
                 }
 
-                // Deploy Now button
-                Button(
-                    onClick = onDeploy,
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = !isDeploying
-                ) {
-                    Text(if (isDeploying) "Deploying..." else "Deploy Now")
+                if (result.laterStepError == null) {
+                    // Deploy Now button
+                    Button(
+                        onClick = onDeploy,
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !isDeploying
+                    ) {
+                        Text(if (isDeploying) "Deploying..." else "Deploy Now")
+                    }
                 }
             }
         }

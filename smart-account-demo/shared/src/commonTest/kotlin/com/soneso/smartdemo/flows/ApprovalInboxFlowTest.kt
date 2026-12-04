@@ -1,5 +1,10 @@
 package com.soneso.smartdemo.flows
 
+import com.soneso.smartdemo.util.isUserCancellation
+import com.soneso.stellar.sdk.smartaccount.core.ValidationException
+import kotlinx.coroutines.CancellationException
+import kotlin.test.assertFailsWith
+import kotlin.test.assertSame
 import com.ionspin.kotlin.bignum.integer.BigInteger
 import com.soneso.smartdemo.config.DemoConfig
 import com.soneso.smartdemo.util.CoordinationClient
@@ -154,6 +159,70 @@ class ApprovalInboxFlowTest {
         confirmedHashStore = store,
         resolveDecimals = resolveDecimals,
     )
+
+    @Test
+    fun ambiguousRuleErrorIsReadableAndNeverReported() = runTest {
+        assertRuleError(
+            "Unable to resolve a unique context rule for <context>. " +
+                "Pass the rule IDs through resolveContextRuleIds. Matched 2 rules: 1, 3."
+        )
+    }
+
+    @Test
+    fun missingRuleErrorIsReadableAndNeverReported() = runTest {
+        assertRuleError("No context rule matches <context>. Add a rule for this context type or a Default rule.")
+    }
+
+    private suspend fun assertRuleError(reason: String) {
+        val req = request()
+        val sdkError = ValidationException.invalidInput("contextRuleIds", reason)
+        val submitter = FakeSubmitter(throwable = sdkError)
+        val coord = FakeCoordination().apply { getResult = { req } }
+        val store = InMemoryHashStore().apply { put("other-request", "KEEP") }
+        val result = flow(coord, submitter, store = store).approveRequest(req)
+        assertFalse(result.success)
+        val message = result.error!!
+        assertTrue(message.startsWith(
+            "The SDK could not select one context rule for this operation. This transaction was not submitted."
+        ))
+        assertTrue(message.contains(reason))
+        assertFalse(isUserCancellation(message))
+        assertEquals(1, submitter.calls)
+        assertTrue(coord.approveCalls.isEmpty())
+        assertTrue(coord.rejectCalls.isEmpty())
+        assertNull(store.get(req.id))
+        assertEquals("KEEP", store.get("other-request"))
+    }
+
+    @Test
+    fun userCancellationKeepsReadablePasskeyMessage() = runTest {
+        val req = request()
+        val coord = FakeCoordination().apply { getResult = { req } }
+        val result = flow(coord, FakeSubmitter(throwable = Exception("The operation was cancelled")))
+            .approveRequest(req)
+        assertFalse(result.success)
+        assertEquals("Passkey authentication cancelled", result.error)
+    }
+
+    @Test
+    fun coroutineCancellationPropagatesUnchanged() = runTest {
+        val req = request()
+        val coord = FakeCoordination().apply { getResult = { req } }
+        val error = CancellationException("cancelled")
+        assertSame(error, assertFailsWith<CancellationException> {
+            flow(coord, FakeSubmitter(throwable = error)).approveRequest(req)
+        })
+    }
+
+    @Test
+    fun unrelatedInvalidInputKeepsSdkMessage() = runTest {
+        val req = request()
+        val coord = FakeCoordination().apply { getResult = { req } }
+        val error = ValidationException.invalidInput("amount", "Must be positive")
+        val result = flow(coord, FakeSubmitter(throwable = error)).approveRequest(req)
+        assertFalse(result.success)
+        assertEquals(error.message, result.error)
+    }
 
     // -------------------------------------------------------------------------
     // Decode

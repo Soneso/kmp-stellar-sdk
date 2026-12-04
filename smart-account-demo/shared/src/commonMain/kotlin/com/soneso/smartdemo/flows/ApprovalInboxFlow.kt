@@ -13,8 +13,9 @@ package com.soneso.smartdemo.flows
  *   from the stored base64 `SCValXdr` arguments that are actually re-submitted, NOT from
  *   the server-supplied display-only `amount`.
  * - [approveRequest] — rebuild the agent's EXACT call from the stored arguments and
- *   re-submit it under the user's Default rule (single-signer passkey path, gasless via
- *   the relayer when configured), then report the resulting transaction hash back.
+ *   sign with the owner's passkey and let the SDK select the authorizing context rule
+ *   (gasless via the relayer when configured), then report the transaction hash back.
+ *   If selection fails (7003), this transaction is not submitted and the request stays pending.
  * - [retryReport] — re-report a previously confirmed on-chain approval whose report-back
  *   failed, WITHOUT re-submitting on-chain.
  * - [rejectRequest] — decline the escalation with an optional note.
@@ -24,6 +25,7 @@ package com.soneso.smartdemo.flows
  * network or a live testnet.
  */
 
+import com.ionspin.kotlin.bignum.integer.BigInteger
 import com.soneso.smartdemo.config.DemoConfig
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
@@ -33,16 +35,16 @@ import com.soneso.smartdemo.util.CoordinationRequest
 import com.soneso.smartdemo.util.formatBaseUnitsAsDecimal
 import com.soneso.smartdemo.util.isUserCancellation
 import com.soneso.smartdemo.util.truncateAddress
+import com.soneso.smartdemo.util.withReadableRuleErrors
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.core.ContractErrorCodes
 import com.soneso.stellar.sdk.xdr.SCValTypeXdr
 import com.soneso.stellar.sdk.xdr.SCValXdr
 import com.soneso.stellar.sdk.xdr.XdrReader
-import com.ionspin.kotlin.bignum.integer.BigInteger
-import kotlinx.coroutines.CancellationException
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
+import kotlinx.coroutines.CancellationException
 
 /**
  * Maps an on-chain contract error [reason] code to a human-readable name.
@@ -205,7 +207,7 @@ fun approvedEntryFor(
     )
 }
 
-/** Result of a single-signer contract-call submission under the Default rule. */
+/** Result of a contract call signed with the owner's passkey under an SDK-selected rule. */
 data class ContractCallOutcome(
     val success: Boolean,
     val hash: String?,
@@ -213,7 +215,7 @@ data class ContractCallOutcome(
 )
 
 /**
- * Submits a single-signer contract call under the connected account's Default rule.
+ * Submits a contract call signed with the owner's passkey; the SDK selects the authorizing rule.
  *
  * The production adapter wraps `OZSmartAccountKit.transactionOperations`; tests inject a
  * fake that returns canned [ContractCallOutcome]s or throws.
@@ -470,11 +472,13 @@ class ApprovalInboxFlow(
             )
 
             val result: ContractCallOutcome = try {
-                contractCall.contractCall(
-                    target = request.target,
-                    targetFn = request.targetFn,
-                    targetArgs = targetArgs,
-                )
+                withReadableRuleErrors {
+                    contractCall.contractCall(
+                        target = request.target,
+                        targetFn = request.targetFn,
+                        targetArgs = targetArgs,
+                    )
+                }
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 val msg = e.message ?: "Unknown error"
@@ -745,7 +749,7 @@ class ApprovalInboxFlow(
 
 /**
  * Builds a [ContractCallSubmitter] over the connected kit's single-signer contract-call
- * path under the Default rule, or null when no wallet is connected.
+ * path with the owner's passkey and SDK rule selection, or null when no wallet is connected.
  *
  * The empty-signer single-signer path signs with the connected passkey and submits
  * through the relayer (gasless) when one is configured on the kit.

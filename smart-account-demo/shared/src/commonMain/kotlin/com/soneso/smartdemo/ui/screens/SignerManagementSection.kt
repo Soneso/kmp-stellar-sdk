@@ -521,8 +521,8 @@ fun SignerManagementSection(
                             }
 
                             // Load passkey signers from on-chain context rules, excluding
-                            // the wallet owner's passkey (it's on the Default rule and adding
-                            // it to another rule has no effect — Default already authorizes it).
+                            // the wallet owner's passkey to keep this picker focused on additional
+                            // signers. The SDK selects the authorizing rule for each operation.
                             // In edit mode, existingSigners are already displayed above, so
                             // this button loads passkey signers not already covered.
                             if (!isEditing) {

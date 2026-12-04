@@ -131,6 +131,8 @@ class WalletConnectionScreen : Screen {
         // Pending deployments
         val pendingCredentials = remember { mutableStateListOf<StoredCredential>() }
         var pendingActionInProgress by remember { mutableStateOf(false) }
+        var pendingDeployCredentialId by remember { mutableStateOf<String?>(null) }
+        var pendingDeployProgress by remember { mutableStateOf("") }
         var pendingActionError by remember { mutableStateOf<String?>(null) }
 
         fun clearAllErrors() {
@@ -152,9 +154,10 @@ class WalletConnectionScreen : Screen {
             nullResultMessage: String,
             connect: suspend () -> ConnectWalletResult?
         ) {
+            if (activeConnection != null || pendingActionInProgress) return
             clearAllErrors()
+            activeConnection = section
             scope.launch {
-                activeConnection = section
                 try {
                     when (val result = connect()) {
                         null -> setError(nullResultMessage)
@@ -234,7 +237,8 @@ class WalletConnectionScreen : Screen {
                         Text(
                             text = "Restores the last connected session if available. " +
                                 "If no session exists, triggers passkey authentication " +
-                                "and tries to resolve the contract address automatically via indexer.",
+                                "and resolves the contract address. Every connect, including restore, " +
+                                "verifies deployment and accepted code.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onPrimaryContainer
                         )
@@ -251,7 +255,7 @@ class WalletConnectionScreen : Screen {
                                 )
                             },
                             modifier = Modifier.fillMaxWidth(),
-                            enabled = activeConnection == null && DemoState.kit != null
+                            enabled = activeConnection == null && !pendingActionInProgress && DemoState.kit != null
                         ) {
                             LoadingButtonContent(
                                 text = "Auto Connect",
@@ -298,7 +302,7 @@ class WalletConnectionScreen : Screen {
                                 )
                             },
                             modifier = Modifier.fillMaxWidth(),
-                            enabled = activeConnection == null && DemoState.kit != null
+                            enabled = activeConnection == null && !pendingActionInProgress && DemoState.kit != null
                         ) {
                             LoadingButtonContent(
                                 text = "Connect via Indexer",
@@ -364,7 +368,7 @@ class WalletConnectionScreen : Screen {
                                 )
                             },
                             modifier = Modifier.fillMaxWidth(),
-                            enabled = activeConnection == null &&
+                            enabled = activeConnection == null && !pendingActionInProgress &&
                                 DemoState.kit != null &&
                                 isAddressValid
                         ) {
@@ -406,6 +410,7 @@ class WalletConnectionScreen : Screen {
                             Spacer(modifier = Modifier.height(12.dp))
 
                                 pendingCredentials.forEach { credential ->
+                                    val isDeploying = pendingDeployCredentialId == credential.credentialId
                                     Card(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -446,50 +451,55 @@ class WalletConnectionScreen : Screen {
                                                 modifier = Modifier.fillMaxWidth(),
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
-                                                Button(
-                                                    onClick = {
-                                                        scope.launch {
+                                                if (isDeploying || credential.credentialId != DemoState.credentialId) {
+                                                    Button(
+                                                        onClick = {
+                                                            if (activeConnection != null || pendingActionInProgress) return@Button
                                                             pendingActionInProgress = true
+                                                            pendingDeployCredentialId = credential.credentialId
+                                                            pendingDeployProgress = "Deploying..."
                                                             pendingActionError = null
-                                                            try {
-                                                                val result = deployPendingAndProvision(
-                                                                    credential.credentialId,
-                                                                )
-                                                                if (result.success) {
-                                                                    refreshPendingList()
-                                                                    navigator.pop()
-                                                                } else {
-                                                                    pendingActionError = "Deployment failed: ${result.error}"
-                                                                    ActivityLogState.error("Deployment failed: ${result.error}")
+                                                            scope.launch {
+                                                                try {
+                                                                    val result = deployPendingAndProvision(
+                                                                        credential.credentialId,
+                                                                        onProgress = { pendingDeployProgress = it }
+                                                                    )
+                                                                    if (result.success) {
+                                                                        refreshPendingList()
+                                                                        navigator.pop()
+                                                                    } else if (result.deploymentConfirmed) {
+                                                                        pendingActionError = result.error
+                                                                    } else {
+                                                                        pendingActionError = "Deployment failed: ${result.error}"
+                                                                        ActivityLogState.error("Deployment failed: ${result.error}")
+                                                                    }
+                                                                } catch (e: Throwable) {
+                                                                    ActivityLogState.error("Retry failed: ${e.message}")
+                                                                } finally {
+                                                                    pendingDeployCredentialId = null
+                                                                    pendingDeployProgress = ""
+                                                                    pendingActionInProgress = false
                                                                 }
-                                                            } catch (e: Throwable) {
-                                                                ActivityLogState.error("Retry failed: ${e.message}")
-                                                            } finally {
-                                                                pendingActionInProgress = false
                                                             }
-                                                        }
-                                                    },
-                                                    modifier = Modifier.weight(1f),
-                                                    enabled = !pendingActionInProgress
-                                                ) {
-                                                    if (pendingActionInProgress) {
-                                                        CircularProgressIndicator(
-                                                            modifier = Modifier.size(16.dp),
-                                                            strokeWidth = 2.dp,
-                                                            color = MaterialTheme.colorScheme.onPrimary
+                                                        },
+                                                        modifier = Modifier.weight(1f),
+                                                        enabled = activeConnection == null && !pendingActionInProgress
+                                                    ) {
+                                                        LoadingButtonContent(
+                                                            text = if (isDeploying) pendingDeployProgress else "Retry Deploy",
+                                                            isLoading = isDeploying,
+                                                            indicatorSize = 16.dp
                                                         )
-                                                        Spacer(modifier = Modifier.width(8.dp))
-                                                        Text("Deploying...")
-                                                    } else {
-                                                        Text("Retry Deploy")
                                                     }
                                                 }
 
                                                 OutlinedButton(
                                                     onClick = {
+                                                        if (activeConnection != null || pendingActionInProgress) return@OutlinedButton
+                                                        pendingActionInProgress = true
+                                                        pendingActionError = null
                                                         scope.launch {
-                                                            pendingActionInProgress = true
-                                                            pendingActionError = null
                                                             try {
                                                                 val deleted = deletePendingCredential(credential.credentialId)
                                                                 refreshPendingList()
@@ -504,7 +514,7 @@ class WalletConnectionScreen : Screen {
                                                         }
                                                     },
                                                     modifier = Modifier.weight(1f),
-                                                    enabled = !pendingActionInProgress
+                                                    enabled = activeConnection == null && !pendingActionInProgress
                                                 ) {
                                                     Text("Delete")
                                                 }

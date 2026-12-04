@@ -22,6 +22,7 @@ import com.soneso.smartdemo.util.SignerInfo
 import com.soneso.smartdemo.util.extractSignersFromRules
 import com.soneso.smartdemo.util.fetchAllContextRules
 import com.soneso.smartdemo.util.refreshAllBalances
+import com.soneso.smartdemo.util.withReadableRuleErrors
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
 import kotlinx.coroutines.sync.Mutex
@@ -90,12 +91,14 @@ suspend fun transfer(
 
     // Call transactionOperations.transfer — this triggers the WebAuthn ceremony on the device
     // to sign the Soroban authorization entry, then submits the transaction to the network.
-    val result = kit.transactionOperations.transfer(
-        tokenContract = tokenContract,
-        recipient = recipient,
-        amount = amount,
-        decimals = decimals
-    )
+    val result = withReadableRuleErrors {
+        kit.transactionOperations.transfer(
+            tokenContract = tokenContract,
+            recipient = recipient,
+            amount = amount,
+            decimals = decimals
+        )
+    }
 
     if (result.success) {
         ActivityLogState.success("Transfer successful! Hash: ${result.hash ?: "unknown"}")
@@ -148,13 +151,15 @@ suspend fun multiSignerTransfer(
     // multiSignerTransfer collects signatures from all listed signers in order,
     // then submits the transaction. Passkey signers trigger WebAuthn prompts;
     // wallet signers sign via kit.externalSigners (in-memory keypair or wallet adapter).
-    val result = kit.multiSignerManager.multiSignerTransfer(
-        tokenContract = tokenContract,
-        recipient = recipient,
-        amount = amount,
-        decimals = decimals,
-        selectedSigners = selectedSigners
-    )
+    val result = withReadableRuleErrors {
+        kit.multiSignerManager.multiSignerTransfer(
+            tokenContract = tokenContract,
+            recipient = recipient,
+            amount = amount,
+            decimals = decimals,
+            selectedSigners = selectedSigners
+        )
+    }
 
     if (result.success) {
         ActivityLogState.success("Multi-signer transfer successful! Hash: ${result.hash ?: "unknown"}")

@@ -18,7 +18,8 @@ private enum ConnectionSection {
     case autoConnect
     case indexer
     case address
-    case pending(String)
+    case pendingDeploy(String)
+    case pendingDelete
 }
 
 /// Captures the data needed to finalize an ambiguous-result connect: the
@@ -74,6 +75,9 @@ struct WalletConnectionScreen: View {
 
     /// Locally stored credentials with a pending deployment status.
     @State private var pendingCredentials: [StoredCredential] = []
+
+    /// Progress label shown on the active Retry Deploy button.
+    @State private var pendingDeployProgress: String = ""
 
     /// State surfaced when a connect flow returns an `Ambiguous` bridge
     /// result. While non-nil, the picker sheet is shown. The user's
@@ -146,7 +150,7 @@ struct WalletConnectionScreen: View {
                 Text(
                     "Restores the last connected session if available. " +
                     "If no session exists, triggers passkey authentication " +
-                    "and tries to resolve the contract address automatically via indexer."
+                    "and resolves the contract address. Every connect, including restore, verifies deployment and accepted code."
                 )
                 .font(.system(size: 13))
                 .foregroundColor(Material3Colors.onPrimaryContainer)
@@ -341,15 +345,19 @@ struct WalletConnectionScreen: View {
             }
 
             // Action buttons
+            let isDeploying = isPendingDeploying(credentialId: credential.credentialId)
             HStack(spacing: 8) {
-                LoadingButton(
-                    action: { performRetryDeploy(credential: credential) },
-                    isLoading: isPendingLoading(credentialId: credential.credentialId),
-                    isEnabled: activeSection == nil,
-                    text: "Retry Deploy",
-                    loadingText: "Deploying...",
-                    style: .filled
-                )
+                if isDeploying
+                    || credential.credentialId != appState.credentialId {
+                    LoadingButton(
+                        action: { performRetryDeploy(credential: credential) },
+                        isLoading: isDeploying,
+                        isEnabled: activeSection == nil,
+                        text: "Retry Deploy",
+                        loadingText: pendingDeployProgress,
+                        style: .filled
+                    )
+                }
 
                 LoadingButton(
                     action: { performDeleteCredential(credential: credential) },
@@ -367,8 +375,8 @@ struct WalletConnectionScreen: View {
         .cornerRadius(6)
     }
 
-    private func isPendingLoading(credentialId: String) -> Bool {
-        if case .pending(let id) = activeSection { return id == credentialId }
+    private func isPendingDeploying(credentialId: String) -> Bool {
+        if case .pendingDeploy(let id) = activeSection { return id == credentialId }
         return false
     }
 
@@ -390,6 +398,7 @@ struct WalletConnectionScreen: View {
     }
 
     private func performAutoConnect() {
+        guard activeSection == nil else { return }
         clearAllErrors()
         activeSection = .autoConnect
         Task {
@@ -413,6 +422,7 @@ struct WalletConnectionScreen: View {
     }
 
     private func performIndexerConnect() {
+        guard activeSection == nil else { return }
         clearAllErrors()
         activeSection = .indexer
         Task {
@@ -437,6 +447,7 @@ struct WalletConnectionScreen: View {
 
     /// Attempts to connect to the user-entered contract address.
     private func performAddressConnect() {
+        guard activeSection == nil else { return }
         clearAllErrors()
         let address = contractAddressInput.trimmingCharacters(in: .whitespaces)
         activeSection = .address
@@ -472,13 +483,13 @@ struct WalletConnectionScreen: View {
             errorSetter(msg)
             ActivityLogState.shared.error(message: "Connection failed: \(msg)")
         }
-        appState.syncActivityLog(from: bridgeWrapper.bridge)
+        appState.sync(from: bridgeWrapper.bridge)
     }
 
-    /// Handles a bridge connect result by routing to the right state update.
+    /// Syncs app state for every bridge connect result, then routes to the right state update.
     ///
     /// - `nil`: invokes `nullErrorSetter` with `nullErrorMessage`.
-    /// - `result.connected != nil`: syncs app state, shows a toast, dismisses.
+    /// - `result.connected != nil`: shows a toast, dismisses.
     /// - `result.ambiguous != nil`: sets `ambiguousCandidates`, which triggers
     ///   the picker sheet. Does NOT dismiss the screen.
     private func handleBridgeResult(
@@ -486,12 +497,12 @@ struct WalletConnectionScreen: View {
         nullErrorSetter: (String) -> Void,
         nullErrorMessage: String
     ) {
+        appState.sync(from: bridgeWrapper.bridge)
         guard let result = result else {
             nullErrorSetter(nullErrorMessage)
             return
         }
         if result.connected != nil {
-            appState.sync(from: bridgeWrapper.bridge)
             toastManager.show("Connected successfully")
             dismiss()
         } else if let ambiguous = result.ambiguous {
@@ -514,6 +525,7 @@ struct WalletConnectionScreen: View {
     /// authentication that produced the Ambiguous result, skipping a second
     /// WebAuthn prompt.
     private func performFinalizeConnect(credentialId: String, contractAddress: String) {
+        guard activeSection == nil else { return }
         clearAllErrors()
         activeSection = .address
         Task {
@@ -538,44 +550,53 @@ struct WalletConnectionScreen: View {
                     // Finalize has no WebAuthn ceremony, so there is no cancellation
                     // case to filter; every failure is logged.
                     ActivityLogState.shared.error(message: "Connection failed: \(msg)")
-                    appState.syncActivityLog(from: bridgeWrapper.bridge)
+                    appState.sync(from: bridgeWrapper.bridge)
                 }
             }
         }
     }
 
     private func performRetryDeploy(credential: StoredCredential) {
-        activeSection = .pending(credential.credentialId)
-        Task {
+        guard activeSection == nil else { return }
+        activeSection = .pendingDeploy(credential.credentialId)
+        pendingDeployProgress = "Deploying..."
+        Task { @MainActor in
+            defer {
+                activeSection = nil
+                pendingDeployProgress = ""
+            }
             do {
                 let result = try await bridgeWrapper.bridge.deployPendingAndProvision(
                     credentialId: credential.credentialId,
-                    onProgress: { _ in }
-                )
-                await MainActor.run {
-                    activeSection = nil
-                    appState.sync(from: bridgeWrapper.bridge)
-                    if result.success {
-                        toastManager.show("Connected successfully")
-                        dismiss()
-                    } else {
-                        toastManager.show(
-                            "Retry failed: \(result.error ?? "Unknown error")",
-                            isError: true
-                        )
+                    onProgress: { progress in
+                        DispatchQueue.main.async {
+                            guard isPendingDeploying(credentialId: credential.credentialId) else { return }
+                            pendingDeployProgress = progress
+                        }
                     }
+                )
+                appState.sync(from: bridgeWrapper.bridge)
+                if result.success {
+                    toastManager.show("Connected successfully")
+                    dismiss()
+                } else {
+                    toastManager.show(
+                        result.deploymentConfirmed
+                            ? (result.error ?? "Unknown error")
+                            : "Retry failed: \(result.error ?? "Unknown error")",
+                        isError: true
+                    )
                 }
             } catch {
-                await MainActor.run {
-                    activeSection = nil
-                    toastManager.show("Retry failed: \(error.localizedDescription)")
-                }
+                appState.sync(from: bridgeWrapper.bridge)
+                toastManager.show("Retry failed: \(error.localizedDescription)", isError: true)
             }
         }
     }
 
     private func performDeleteCredential(credential: StoredCredential) {
-        activeSection = .pending(credential.credentialId)
+        guard activeSection == nil else { return }
+        activeSection = .pendingDelete
         Task {
             do {
                 let deleted = try await bridgeWrapper.bridge.deletePendingCredential(
@@ -583,6 +604,7 @@ struct WalletConnectionScreen: View {
                 )
                 await MainActor.run {
                     activeSection = nil
+                    appState.sync(from: bridgeWrapper.bridge)
                     // The flow returns false when the credential could not be removed
                     // from local storage; surface it instead of silently keeping the row.
                     if !deleted.boolValue {
@@ -596,7 +618,8 @@ struct WalletConnectionScreen: View {
             } catch {
                 await MainActor.run {
                     activeSection = nil
-                    toastManager.show("Delete failed: \(error.localizedDescription)")
+                    appState.sync(from: bridgeWrapper.bridge)
+                    toastManager.show("Delete failed: \(error.localizedDescription)", isError: true)
                 }
             }
         }

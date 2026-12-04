@@ -8,8 +8,8 @@ package com.soneso.smartdemo.ui.screens
  * account, target contract, function, the decoded rejection reason, and — as the
  * authoritative consent data — the recipient and on-chain amount DECODED from the call
  * arguments that actually execute (never the server-supplied display amount). Approving
- * rebuilds the agent's exact call and re-submits it under the user's Default rule
- * (single-signer passkey), then reports the resulting transaction hash back.
+ * rebuilds the agent's exact call and signs with the owner's passkey. The SDK selects
+ * the authorizing context rule; a successful submission reports its transaction hash back.
  *
  * All SDK and HTTP interaction is delegated to [ApprovalInboxFlow]. This screen never
  * references SDK kit classes or the HTTP client directly.
@@ -302,8 +302,9 @@ class ApprovalInboxScreen : Screen {
                         )
                         Text(
                             text = "Calls the agent attempted that its on-chain policy rejected. Approving " +
-                                "re-submits the exact call under your Default rule (single-signer passkey); " +
-                                "rejecting declines it. The recipient and amount shown are decoded from the " +
+                                "signs the exact call with your owner passkey; the SDK selects the authorizing context rule. " +
+                                "If selection fails (7003), this transaction is not submitted and the request stays pending. " +
+                                "Rejecting declines it. The recipient and amount shown are decoded from the " +
                                 "call that executes.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant

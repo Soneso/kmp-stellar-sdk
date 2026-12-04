@@ -1110,7 +1110,7 @@ class ContextRuleBuilderScreen(
                                 editResult = null
 
                                 // A context-rule edit is an admin operation authorized by the
-                                // wallet's signer set (the default rule governs it), not by the
+                                // wallet's signer set (the SDK selects the authorizing rule), not by the
                                 // signers of the rule being edited. Gate on the same all-rules
                                 // signer list create mode uses; the edit picker offers that list.
                                 val needsMultiSigner = createSignersLoaded &&
@@ -1855,7 +1855,7 @@ private enum class ContextTypeOption(
 ) {
     DEFAULT(
         "Default (Any Operation)",
-        "Matches any operation that does not match a more specific rule"
+        "Fallback within a signer-matching tier; a specific rule takes precedence"
     ),
     CALL_CONTRACT(
         "Call Contract",
