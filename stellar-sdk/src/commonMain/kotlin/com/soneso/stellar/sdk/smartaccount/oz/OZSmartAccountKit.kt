@@ -414,7 +414,7 @@ class OZSmartAccountKit private constructor(
             val ctId = _contractId
             if (ctId == null) {
                 throw WalletException.notConnected(
-                    "No wallet connected. Call createWallet() or connectWallet() first."
+                    "No wallet connected. Call connectWallet() first."
                 )
             }
             Pair(cId, ctId)

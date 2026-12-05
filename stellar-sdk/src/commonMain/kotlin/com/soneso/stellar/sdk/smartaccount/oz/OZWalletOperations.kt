@@ -39,7 +39,10 @@ import com.soneso.stellar.sdk.xdr.TransactionEnvelopeXdr
 import com.soneso.stellar.sdk.xdr.TransactionSignaturePayloadTaggedTransactionXdr
 import com.soneso.stellar.sdk.xdr.XdrWriter
 import com.soneso.stellar.sdk.xdr.fromXdrBase64
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 
 // MARK: - Result Types
 
@@ -305,7 +308,9 @@ class OZWalletOperations internal constructor(
      *   uses [OZSmartAccountConfig.defaultPolicies]; a non-null map overrides it. Validated before
      *   the passkey ceremony. Maximum 5.
      * @return CreateWalletResult containing credential ID, contract address, signed transaction XDR, and optional transaction hash
-     * @throws WebAuthnException if WebAuthn registration fails or no provider configured
+     * @throws WebAuthnException if WebAuthn registration fails or no provider configured; a provider's own
+     *   [WebAuthnException], such as [WebAuthnException.Cancelled] for a dismissed prompt, arrives unchanged
+     * @throws CancellationException if the calling coroutine is cancelled, in place of any other exception
      * @throws ValidationException if public key extraction fails or nativeTokenContract is missing when autoFund is true
      * @throws TransactionException if deployment or funding fails
      * @throws CredentialException if credential storage fails
@@ -348,6 +353,17 @@ class OZWalletOperations internal constructor(
         nativeTokenContract: String? = null,
         forceMethod: SubmissionMethod? = null,
         policies: Map<String, SCValXdr>? = null
+    ): CreateWalletResult = preserveCallerCancellation {
+        createWalletInternal(userName, autoSubmit, autoFund, nativeTokenContract, forceMethod, policies)
+    }
+
+    private suspend fun createWalletInternal(
+        userName: String,
+        autoSubmit: Boolean,
+        autoFund: Boolean,
+        nativeTokenContract: String?,
+        forceMethod: SubmissionMethod?,
+        policies: Map<String, SCValXdr>?
     ): CreateWalletResult {
         // STEP 1: Check for WebAuthn provider
         val webauthnProvider = kit.config.webauthnProvider
@@ -372,12 +388,17 @@ class OZWalletOperations internal constructor(
         val userIdData = secureRandomBytes(32)
 
         // STEP 3: Call WebAuthn registration
+        currentCoroutineContext().ensureActive()
         val registrationResult = try {
             webauthnProvider.register(
                 challenge = challengeData,
                 userId = userIdData,
                 userName = userName
             )
+        } catch (e: WebAuthnException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             throw WebAuthnException.registrationFailed(
                 "WebAuthn registration failed: ${e.message}",
@@ -414,6 +435,8 @@ class OZWalletOperations internal constructor(
             throw e
         } catch (e: StorageException) {
             throw e
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             throw StorageException.writeFailed(
                 key = credentialIdBase64url,
@@ -424,6 +447,8 @@ class OZWalletOperations internal constructor(
         // Mark as primary — this is the wallet creation passkey
         try {
             credentialManager.setPrimary(credentialIdBase64url)
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             // Non-critical — isPrimary is metadata only
         }
@@ -439,13 +464,13 @@ class OZWalletOperations internal constructor(
                 policies = effectivePolicies,
                 forceMethod = forceMethod
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            try {
-                credentialManager.markDeploymentFailed(
-                    credentialId = credentialIdBase64url,
-                    error = e.message ?: "Build failed"
-                )
-            } catch (_: Exception) {}
+            markDeploymentFailedIfActive(
+                credentialId = credentialIdBase64url,
+                error = e.message ?: "Build failed"
+            )
             throw (e as? SmartAccountException) ?: TransactionException.submissionFailed(
                 "Failed to build deploy transaction: ${e.message}",
                 e
@@ -488,8 +513,12 @@ class OZWalletOperations internal constructor(
             }
 
             // Delete credential on successful deployment
+            // Cancellation keeps the transitional credential available for recovery.
+            currentCoroutineContext().ensureActive()
             try {
                 credentialManager.deleteCredential(credentialId = credentialIdBase64url)
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 // Non-critical - credential is transitional
             }
@@ -1612,6 +1641,7 @@ class OZWalletOperations internal constructor(
      * @throws CredentialException if the credential is not found or missing required fields
      * @throws ValidationException if autoFund is true but nativeTokenContract is null
      * @throws TransactionException if building, simulating, or submitting the deploy transaction fails
+     * @throws CancellationException if the calling coroutine is cancelled, in place of any other exception
      * @throws WalletException.CodeNotAccepted if the deployed account runs code that is not in
      *   [OZSmartAccountConfig.acceptedWasmHashes]; checked when funding waits for the deployed
      *   instance.
@@ -1647,6 +1677,17 @@ class OZWalletOperations internal constructor(
         nativeTokenContract: String? = null,
         forceMethod: SubmissionMethod? = null,
         policies: Map<String, SCValXdr>? = null
+    ): DeployPendingResult = preserveCallerCancellation {
+        deployPendingCredentialInternal(credentialId, autoSubmit, autoFund, nativeTokenContract, forceMethod, policies)
+    }
+
+    private suspend fun deployPendingCredentialInternal(
+        credentialId: String,
+        autoSubmit: Boolean,
+        autoFund: Boolean,
+        nativeTokenContract: String?,
+        forceMethod: SubmissionMethod?,
+        policies: Map<String, SCValXdr>?
     ): DeployPendingResult {
         // Validate autoFund requirements early (before any network calls)
         if (autoFund && nativeTokenContract == null) {
@@ -1660,6 +1701,7 @@ class OZWalletOperations internal constructor(
         requireValidPolicies(effectivePolicies)
 
         // Look up credential from storage
+        currentCoroutineContext().ensureActive()
         val credential = credentialManager.getCredential(credentialId = credentialId)
             ?: throw CredentialException.notFound(credentialId)
 
@@ -1705,13 +1747,13 @@ class OZWalletOperations internal constructor(
                 policies = effectivePolicies,
                 forceMethod = forceMethod
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            try {
-                credentialManager.markDeploymentFailed(
-                    credentialId = credentialId,
-                    error = e.message ?: "Build failed"
-                )
-            } catch (_: Exception) {}
+            markDeploymentFailedIfActive(
+                credentialId = credentialId,
+                error = e.message ?: "Build failed"
+            )
             throw (e as? SmartAccountException) ?: TransactionException.submissionFailed(
                 "Failed to build deploy transaction: ${e.message}",
                 e
@@ -1751,8 +1793,12 @@ class OZWalletOperations internal constructor(
         }
 
         // Delete credential on successful deployment
+        // Cancellation keeps the transitional credential available for recovery.
+        currentCoroutineContext().ensureActive()
         try {
             credentialManager.deleteCredential(credentialId = credentialId)
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             // Non-critical - credential is transitional
         }
@@ -1766,6 +1812,30 @@ class OZWalletOperations internal constructor(
 
     // MARK: - Private Helpers
 
+    private suspend fun <T> preserveCallerCancellation(block: suspend () -> T): T {
+        // Shared dependencies may wrap cancellation or return after the caller cancels.
+        return try {
+            val result = block()
+            currentCoroutineContext().ensureActive()
+            result
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            throw e
+        }
+    }
+
+    private suspend fun markDeploymentFailedIfActive(credentialId: String, error: String) {
+        // Cancellation must not replace the credential's last deployment status and error.
+        currentCoroutineContext().ensureActive()
+        try {
+            credentialManager.markDeploymentFailed(credentialId = credentialId, error = error)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {}
+    }
+
     private suspend fun deriveDeploymentAddress(credentialId: ByteArray): String {
         val deployer = kit.getDeployer()
         return try {
@@ -1778,6 +1848,8 @@ class OZWalletOperations internal constructor(
             throw e
         } catch (e: TransactionException) {
             throw e
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             throw TransactionException.signingFailed(
                 "Failed to derive contract address: ${e.message}",
@@ -1787,6 +1859,8 @@ class OZWalletOperations internal constructor(
     }
 
     private suspend fun connectConfirmedWallet(credentialId: String, contractId: String) {
+        // A cancelled deployment must preserve the previous connection and session.
+        currentCoroutineContext().ensureActive()
         kit.setConnectedState(credentialId = credentialId, contractId = contractId)
         kit.events.emit(
             SmartAccountEvent.WalletConnected(contractId = contractId, credentialId = credentialId)
@@ -1813,7 +1887,7 @@ class OZWalletOperations internal constructor(
      * @param credentialId The WebAuthn credential ID (raw bytes)
      * @param forceMethod Optional override to force relayer or RPC submission. When null, auto-detects based on relayer configuration.
      * @return The signed [Transaction] and the wallet creation arguments ready for confirmation
-     * @throws TransactionException if building or simulation fails
+     * @throws TransactionException if building or simulation fails; cancellation propagates unchanged
      */
     private suspend fun buildDeployTransaction(
         publicKey: ByteArray,
@@ -1901,6 +1975,8 @@ class OZWalletOperations internal constructor(
         // Get deployer account
         val deployerAccount = try {
             kit.sorobanServer.getAccount(address = deployer.getAccountId())
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             throw TransactionException.submissionFailed(
                 "Failed to fetch deployer account: ${e.message}",
@@ -1932,6 +2008,8 @@ class OZWalletOperations internal constructor(
                 transaction = transaction,
                 useUpgradedAuth = kit.config.useUpgradedAuth
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             throw TransactionException.simulationFailed(
                 "Failed to simulate deployment transaction: ${e.message}",
@@ -1987,6 +2065,8 @@ class OZWalletOperations internal constructor(
         // Sign with deployer
         try {
             updatedTransaction.sign(signer = deployer)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             throw TransactionException.signingFailed(
                 "Failed to sign transaction: ${e.message}",
@@ -2001,7 +2081,7 @@ class OZWalletOperations internal constructor(
      * Submits a pre-built and signed deploy transaction via relayer or direct RPC.
      *
      * Respects [forceMethod]: when null, auto-detects (relayer if configured, otherwise RPC).
-     * Marks the credential as failed on submission or confirmation errors.
+     * Marks the credential as failed on submission or confirmation errors while the caller is active.
      * Polls for on-chain confirmation and returns the transaction hash.
      * Returns only after the confirmed transaction holds exactly the built wallet creation.
      *
@@ -2030,29 +2110,14 @@ class OZWalletOperations internal constructor(
                 )
             // Use relayer XDR mode: relayer fee-bumps the signed transaction
             val txEnvelope = transaction.toEnvelopeXdr()
-            val relayerResponse = try {
-                relayer.sendXdr(txEnvelope)
-            } catch (e: Exception) {
-                try {
-                    credentialManager.markDeploymentFailed(
-                        credentialId = credentialIdBase64url,
-                        error = "Relayer submission failed: ${e.message}"
-                    )
-                } catch (_: Exception) {}
-                throw TransactionException.submissionFailed(
-                    "Failed to submit deployment via relayer: ${e.message}",
-                    e
-                )
-            }
+            val relayerResponse = relayer.sendXdr(txEnvelope)
 
             if (!relayerResponse.success) {
                 val errorMsg = relayerResponse.error ?: "Relayer submission failed"
-                try {
-                    credentialManager.markDeploymentFailed(
-                        credentialId = credentialIdBase64url,
-                        error = "Relayer error: $errorMsg"
-                    )
-                } catch (_: Exception) {}
+                markDeploymentFailedIfActive(
+                    credentialId = credentialIdBase64url,
+                    error = "Relayer error: $errorMsg"
+                )
                 throw TransactionException.submissionFailed(
                     "Deployment relayer error: $errorMsg"
                 )
@@ -2065,13 +2130,13 @@ class OZWalletOperations internal constructor(
             // NOTE: The deployer account must be funded with XLM to pay fees.
             val sendResult = try {
                 kit.sorobanServer.sendTransaction(transaction = transaction)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                try {
-                    credentialManager.markDeploymentFailed(
-                        credentialId = credentialIdBase64url,
-                        error = "Failed to send transaction: ${e.message}"
-                    )
-                } catch (_: Exception) {}
+                markDeploymentFailedIfActive(
+                    credentialId = credentialIdBase64url,
+                    error = "Failed to send transaction: ${e.message}"
+                )
                 throw TransactionException.submissionFailed(
                     "Failed to send deployment transaction: ${e.message}",
                     e
@@ -2101,17 +2166,17 @@ class OZWalletOperations internal constructor(
 
             val txStatus = try {
                 kit.sorobanServer.getTransaction(hash = transactionHash)
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 // Network error, retry
                 if (attempt < 10) {
                     continue
                 }
-                try {
-                    credentialManager.markDeploymentFailed(
-                        credentialId = credentialIdBase64url,
-                        error = "Deployment confirmation timed out"
-                    )
-                } catch (_: Exception) {}
+                markDeploymentFailedIfActive(
+                    credentialId = credentialIdBase64url,
+                    error = "Deployment confirmation timed out"
+                )
                 throw TransactionException.timeout(
                     "Deployment confirmation timed out"
                 )
@@ -2125,12 +2190,10 @@ class OZWalletOperations internal constructor(
                     confirmed = true
                 }
                 GetTransactionStatus.FAILED -> {
-                    try {
-                        credentialManager.markDeploymentFailed(
-                            credentialId = credentialIdBase64url,
-                            error = txStatus.resultXdr ?: "Deployment failed on-chain"
-                        )
-                    } catch (_: Exception) {}
+                    markDeploymentFailedIfActive(
+                        credentialId = credentialIdBase64url,
+                        error = txStatus.resultXdr ?: "Deployment failed on-chain"
+                    )
                     throw TransactionException.submissionFailed(
                         "Deployment failed: ${txStatus.resultXdr ?: "unknown"}"
                     )
@@ -2145,12 +2208,10 @@ class OZWalletOperations internal constructor(
         }
 
         if (!confirmed) {
-            try {
-                credentialManager.markDeploymentFailed(
-                    credentialId = credentialIdBase64url,
-                    error = "Deployment confirmation timed out"
-                )
-            } catch (_: Exception) {}
+            markDeploymentFailedIfActive(
+                credentialId = credentialIdBase64url,
+                error = "Deployment confirmation timed out"
+            )
             throw TransactionException.timeout(
                 "Deployment confirmation timed out"
             )
@@ -2160,9 +2221,7 @@ class OZWalletOperations internal constructor(
     }
 
     private suspend fun failDeployment(credentialId: String, reason: String): Nothing {
-        try {
-            credentialManager.markDeploymentFailed(credentialId = credentialId, error = reason)
-        } catch (_: Exception) {}
+        markDeploymentFailedIfActive(credentialId, reason)
         throw TransactionException.submissionFailed(reason)
     }
 
@@ -2180,7 +2239,7 @@ class OZWalletOperations internal constructor(
         if (envelope == null) {
             failDeployment(
                 credentialId,
-                "The confirmed deployment transaction is unavailable or has the wrong ledger (transaction $transactionHash)"
+                "The confirmed deployment transaction is unavailable (transaction $transactionHash)"
             )
         }
 
