@@ -342,7 +342,7 @@ See the [API Reference](api-reference.md#multi-signer-operations) for `SelectedS
 
 ### Error Handling
 
-All operations throw typed exceptions from the `SmartAccountException` hierarchy:
+Operations throw typed exceptions from the `SmartAccountException` hierarchy:
 
 ```kotlin
 try {
@@ -364,6 +364,8 @@ try {
     }
 }
 ```
+
+When the app cancels the coroutine that runs `createWallet`, the call throws `CancellationException`, which this catch lets through. See [createWallet](api-reference.md#createwallet) for the state a canceled call leaves.
 
 ## Configuration Reference
 

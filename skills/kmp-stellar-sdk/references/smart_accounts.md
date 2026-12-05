@@ -446,7 +446,7 @@ The call builds and signs a new deploy transaction from the stored credential. I
 
 ### Failures
 
-Throws from `WebAuthnException`, `ValidationException`, `TransactionException`, `CredentialException`, or `StorageException`. See [Error Handling](#error-handling).
+Throws from `WebAuthnException`, `ValidationException`, `TransactionException`, `CredentialException`, or `StorageException`. Throws `CancellationException` when the app cancels the coroutine that runs the call. See [Error Handling](#error-handling).
 
 With `autoSubmit = true`, both methods throw `TransactionException.SubmissionFailed` (5003) in these cases:
 
@@ -456,9 +456,11 @@ With `autoSubmit = true`, both methods throw `TransactionException.SubmissionFai
 - The transaction fails on-chain.
 - The transaction confirmed under the returned hash is unavailable, has another hash, or does not contain the built wallet creation exactly once.
 
-They throw `TransactionException.Timeout` (5004) when the network does not confirm the deployment within 10 status polls, 2 seconds apart. A poll that fails on the network counts as one of them. In each of these cases, the method tries to mark the credential `FAILED`; when that write fails, the original exception reaches the caller. The kit keeps its previous connection and session in these cases and when the caller cancels the call before the confirmation.
+They throw `TransactionException.Timeout` (5004) when the network does not confirm the deployment within 10 status polls, 2 seconds apart. A poll that fails on the network counts as one of them. In each of these cases, the method tries to mark the credential `FAILED`. When that write fails, the original exception reaches the caller; a call canceled during the write ends with `CancellationException`. The kit keeps its previous connection and session in these cases.
 
 Once the SDK has confirmed and checked the creation, the kit holds the new connection. A later error, such as a failed session write or a funding error with `autoFund`, leaves that connection and the credential status as they are. Funding errors include 5003 and 5004. With `autoSubmit = true` and `autoFund = true` both methods read the instance entry of the new wallet and check its code. A refusal throws `WalletException.CodeNotAccepted`, disconnects the kit from the new wallet, and removes its session. See [Code identity](#code-identity).
+
+A call canceled before it starts shows no passkey prompt and reads or stores no credential. A call canceled later does not mark the credential `FAILED`, connect the kit, or delete the credential. A connection the call has already made stays, unless the code check refuses the wallet. A credential update that has already started may complete, and a submitted transaction stays submitted.
 
 ### WebAuthn provider required
 
@@ -1766,7 +1768,7 @@ Testnet examples throughout this file assume `Network.TESTNET.networkPassphrase`
 
 ## Error Handling
 
-All SDK errors are subclasses of `SmartAccountException` and carry a `code: SmartAccountErrorCode` plus a `message: String`.
+All SDK errors are subclasses of `SmartAccountException` and carry a `code: SmartAccountErrorCode` plus a `message: String`. A call whose coroutine the app cancels can also end with `CancellationException`, which is outside this hierarchy; for wallet creation see [Failures](#failures).
 
 ```kotlin
 sealed class SmartAccountException(
@@ -1804,10 +1806,9 @@ try {
         is WebAuthnException.Cancelled ->
             // The sole branch for "user dismissed the prompt" on all platforms.
             println("User cancelled biometric prompt")
-        is WebAuthnException.AuthenticationFailed ->
-            // Non-cancellation failures: no matching credential, rpId mismatch,
-            // user verification failed, timeout.
-            println("WebAuthn authentication failed: ${e.message}")
+        is WebAuthnException.RegistrationFailed ->
+            // Non-cancellation failures: rpId mismatch, authenticator error, timeout.
+            println("Passkey registration failed: ${e.message}")
         is WebAuthnException.NotSupported ->
             println("WebAuthn not configured: ${e.message}")
         is ConfigurationException.MissingConfig ->

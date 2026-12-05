@@ -446,12 +446,14 @@ suspend fun createWallet(
 
 Creates a new smart account wallet with WebAuthn passkey authentication.
 
-With `autoSubmit = true`, the call submits the transaction and waits for the network to confirm it. It then checks the transaction that the network confirmed under the hash the relayer or the RPC returned: that transaction must contain this wallet creation exactly once. Only then does the call connect the kit to the new wallet, emit `WalletConnected`, and save the session. Funding with `autoFund` follows, and the call tries to remove the stored credential last. When the submission or the confirmation fails, the kit keeps its previous connection and session, and the call tries to mark the credential `FAILED`. When the caller cancels the call before the confirmation, the kit also keeps them. An error from the funding leaves the kit connected to the new wallet and the credential status as it was.
+With `autoSubmit = true`, the call submits the transaction and waits for the network to confirm it. It then checks the transaction that the network confirmed under the hash the relayer or the RPC returned: that transaction must contain this wallet creation exactly once. Only then does the call connect the kit to the new wallet, emit `WalletConnected`, and save the session. Funding with `autoFund` follows, and the call tries to remove the stored credential last. When the submission or the confirmation fails, the kit keeps its previous connection and session, and the call tries to mark the credential `FAILED`. An error from the funding leaves the kit connected to the new wallet and the credential status as it was.
 
 With `autoSubmit = false`, the call returns the signed transaction and leaves the kit's connection and session as they are, so `fundWallet` and the signing operations act on the previous wallet. The credential stays in storage with status `PENDING`. To deploy the wallet, take one of two ways:
 
 - Submit the returned `signedTransactionXdr` yourself. Once the network confirms it, connect with `connectWallet(ConnectWalletOptions(credentialId = credentialId))`, using the `credentialId` of the result.
 - Call [deployPendingCredential](#deploypendingcredential). It builds and signs a new transaction from the stored credential. Pass the `policies` of this call to it again; without them it installs `OZSmartAccountConfig.defaultPolicies`.
+
+When the app cancels the coroutine that runs the call, the call throws `CancellationException`. A call canceled before it starts shows no passkey prompt and stores no credential. A call canceled later does not mark the credential `FAILED`, connect the kit, or remove the credential. A connection the call has already made stays, unless the code check refuses the wallet. A credential update that has already started may complete, and a submitted transaction stays submitted.
 
 **Parameters**:
 - `userName`: Display name for the user
@@ -465,6 +467,8 @@ With `autoSubmit = false`, the call returns the signed transaction and leaves th
 
 **Throws**:
 - `WebAuthnException.NotSupported`: No WebAuthn provider configured
+- `WebAuthnException.Cancelled` (4004): The user dismissed the passkey prompt
+- `WebAuthnException.RegistrationFailed` (4001): The passkey registration failed. Other `WebAuthnException` types from the provider reach the caller unchanged
 - `ValidationException`: Invalid inputs or missing required parameters
 - `TransactionException`: Deployment or funding failed
 - `TransactionException.SubmissionFailed` (5003): The funding with `autoFund` failed, or the deployment failed in one of these cases:
@@ -477,6 +481,7 @@ With `autoSubmit = false`, the call returns the signed transaction and leaves th
 - `WalletException.CodeNotAccepted`: The deployed wallet runs code that is not in `acceptedWasmHashes`, checked only with `autoSubmit` and `autoFund`. The kit disconnects from the new wallet and removes its session. See [WalletException](#walletexception)
 - `CredentialException`: Credential storage failed
 - `StorageException`: Storage write failed
+- `CancellationException`: The app canceled the coroutine that runs the call
 
 **Example**:
 
@@ -703,6 +708,7 @@ With `autoSubmit = true`, the call submits the transaction and connects the kit 
 - `TransactionException`: Building, simulating, or submitting the deploy transaction failed
 - `TransactionException.SubmissionFailed` (5003) and `TransactionException.Timeout` (5004): The cases and their effect on the connection are those of [createWallet](#createwallet)
 - `WalletException.CodeNotAccepted`: The deployed wallet runs code that is not in `acceptedWasmHashes`, checked only with `autoSubmit` and `autoFund`. The kit disconnects from the new wallet and removes its session. See [WalletException](#walletexception)
+- `CancellationException`: The app canceled the coroutine that runs the call. The effect on the credential and the connection is that of [createWallet](#createwallet)
 
 **Example**:
 
@@ -3792,7 +3798,7 @@ Functional interface for event listeners. Used by `addListener` for cross-langua
 
 ## Errors
 
-All Smart Account exceptions extend `SmartAccountException` and include an error code and message.
+All Smart Account exceptions extend `SmartAccountException` and include an error code and message. A call whose coroutine the app cancels can also end with `CancellationException`, which is outside this hierarchy.
 
 ### SmartAccountException
 
