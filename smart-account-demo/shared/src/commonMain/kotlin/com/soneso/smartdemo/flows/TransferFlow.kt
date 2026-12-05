@@ -25,6 +25,7 @@ import com.soneso.smartdemo.util.refreshAllBalances
 import com.soneso.smartdemo.util.withReadableRuleErrors
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -191,7 +192,8 @@ suspend fun loadAvailableSigners(): List<SignerInfo> {
             connectedCredentialId = DemoState.credentialId,
             externalSigners = kit.externalSigners
         )
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
         emptyList()
     }
 }

@@ -46,6 +46,7 @@ import com.soneso.stellar.sdk.smartaccount.oz.ParsedContextRule
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
 import com.soneso.stellar.sdk.xdr.LedgerEntryDataXdr
 import com.soneso.stellar.sdk.xdr.SCValXdr
+import kotlinx.coroutines.CancellationException
 
 /**
  * Result of a context rule modification (add, remove, update).
@@ -156,6 +157,7 @@ suspend fun removeContextRule(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Failed to remove rule: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -238,6 +240,7 @@ suspend fun addContextRule(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Transaction failed: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -289,6 +292,7 @@ suspend fun updateContextRuleName(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Transaction failed: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -339,6 +343,7 @@ suspend fun updateContextRuleValidUntil(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Transaction failed: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -390,6 +395,7 @@ suspend fun addDelegatedSignerToRule(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Failed to add delegated signer: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -440,6 +446,7 @@ suspend fun addEd25519SignerToRule(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Failed to add Ed25519 signer: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -492,6 +499,7 @@ suspend fun addPasskeySignerToRule(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Failed to add passkey signer: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -587,6 +595,7 @@ suspend fun removeSignerFromRule(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Failed to remove signer: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -641,6 +650,7 @@ suspend fun addPolicyToRule(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Failed to add policy: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -690,6 +700,7 @@ suspend fun removePolicyFromRule(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Failed to remove policy: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -722,6 +733,7 @@ suspend fun readPolicyParams(
             readPolicyParamsWithServer(server, smartAccountContractId, policyAddress, policyType, contextRuleId)
         }
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         ActivityLogState.info("Could not read $policyType policy params: ${e.message}")
         null
     }
@@ -782,6 +794,7 @@ internal suspend fun readPolicyParamsWithServer(
             else -> null
         }
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         ActivityLogState.info("Could not read $policyType policy params from $policyAddress: ${e.message}")
         null
     }

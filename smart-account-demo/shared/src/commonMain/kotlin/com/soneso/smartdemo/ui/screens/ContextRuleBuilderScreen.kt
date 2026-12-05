@@ -111,6 +111,7 @@ import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
 import com.soneso.stellar.sdk.smartaccount.oz.OZBuilders
 import com.soneso.stellar.sdk.smartaccount.oz.OZConstants
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
@@ -300,6 +301,7 @@ class ContextRuleBuilderScreen(
                 try {
                     populateEditState(editRuleId)
                 } catch (e: Exception) {
+                    if (e is CancellationException) throw e
                     errorMessage = "Failed to load rule #$editRuleId: ${e.message}"
                     ActivityLogState.error("Failed to load rule: ${e.message}")
                 } finally {
@@ -317,7 +319,8 @@ class ContextRuleBuilderScreen(
                     val signerInfos = loadAvailableSigners()
                     createAvailableSigners = signerInfos.map { it.signer }
                     createSignersLoaded = true
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
                     createSignersLoaded = true
                 }
             }
@@ -1148,6 +1151,7 @@ class ContextRuleBuilderScreen(
                                                         try {
                                                             populateEditState(editRuleId!!)
                                                         } catch (e: Exception) {
+                                                            if (e is CancellationException) throw e
                                                             errorMessage = "Failed to reload rule: ${e.message}"
                                                         } finally {
                                                             isReloadingRule = false
@@ -1157,6 +1161,7 @@ class ContextRuleBuilderScreen(
                                                 onError = { errorMessage = it }
                                             )
                                         } catch (e: Throwable) {
+                                            if (e is CancellationException) throw e
                                             val msg = e.message ?: "Unknown error"
                                             if (isUserCancellation(msg)) {
                                                 editResult = ContextRuleEditResult(
@@ -1232,6 +1237,7 @@ class ContextRuleBuilderScreen(
 
                                         submissionResult = result
                                     } catch (e: Throwable) {
+                                        if (e is CancellationException) throw e
                                         submissionResult = ContextRuleResult(
                                             success = false,
                                             hash = null,
@@ -1331,6 +1337,7 @@ class ContextRuleBuilderScreen(
                             }
                             submissionResult = result
                         } catch (e: Throwable) {
+                            if (e is CancellationException) throw e
                             val msg = e.message ?: "Unknown error"
                             if (isUserCancellation(msg)) {
                                 submissionResult = ContextRuleResult(
@@ -1404,6 +1411,7 @@ class ContextRuleBuilderScreen(
                                         try {
                                             populateEditState(editRuleId!!)
                                         } catch (e: Exception) {
+                                            if (e is CancellationException) throw e
                                             errorMessage = "Failed to reload rule: ${e.message}"
                                         } finally {
                                             isReloadingRule = false
@@ -1413,6 +1421,7 @@ class ContextRuleBuilderScreen(
                                 onError = { errorMessage = it }
                             )
                         } catch (e: Throwable) {
+                            if (e is CancellationException) throw e
                             val msg = e.message ?: "Unknown error"
                             if (isUserCancellation(msg)) {
                                 editResult = ContextRuleEditResult(

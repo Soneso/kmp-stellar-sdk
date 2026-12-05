@@ -368,6 +368,7 @@ struct MainScreen: View {
         } catch {
             // The bridge logs the failure to the activity log; the card adds a Retry path.
             await MainActor.run {
+                guard KotlinInterop.operationError(error) != .cancelled else { return }
                 initErrorMessage = "Failed to initialize: \(error.localizedDescription)"
             }
         }
@@ -385,6 +386,7 @@ struct MainScreen: View {
                 try await bridge.refreshBalances()
             } catch {
                 await MainActor.run {
+                    guard KotlinInterop.operationError(error) != .cancelled else { return }
                     ActivityLogState.shared.error(
                         message: "Failed to refresh balance: \(error.localizedDescription)"
                     )
@@ -405,6 +407,7 @@ struct MainScreen: View {
                 try await bridge.disconnect()
             } catch {
                 await MainActor.run {
+                    guard KotlinInterop.operationError(error) != .cancelled else { return }
                     ActivityLogState.shared.error(
                         message: "Disconnect failed: \(error.localizedDescription)"
                     )

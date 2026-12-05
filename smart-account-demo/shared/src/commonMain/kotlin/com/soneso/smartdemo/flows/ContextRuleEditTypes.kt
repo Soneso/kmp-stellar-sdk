@@ -23,6 +23,7 @@ import com.soneso.stellar.sdk.smartaccount.core.SmartAccountConstants
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
 import com.soneso.stellar.sdk.xdr.SCValXdr
+import kotlinx.coroutines.CancellationException
 
 /**
  * A signer in the edit form, tracking its on-chain state.
@@ -190,7 +191,10 @@ suspend fun buildSelectedSigners(signers: List<SmartAccountSigner>): List<Select
                         // for credentials not in local storage.
                         val transports = try {
                             storage?.get(credIdStr)?.transports
-                        } catch (_: Exception) { null }
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            null
+                        }
                         result.add(
                             SelectedSigner.Passkey(
                                 credentialId = credIdStr,

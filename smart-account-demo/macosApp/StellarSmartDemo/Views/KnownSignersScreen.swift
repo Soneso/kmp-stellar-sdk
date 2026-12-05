@@ -216,9 +216,12 @@ struct KnownSignersScreen: View {
             }
         } catch {
             await MainActor.run {
+                defer {
+                    appState.syncActivityLog(from: bridgeWrapper.bridge)
+                    isLoading = false
+                }
+                guard KotlinInterop.operationError(error) != .cancelled else { return }
                 errorMessage = "Failed to load signers: \(error.localizedDescription)"
-                appState.syncActivityLog(from: bridgeWrapper.bridge)
-                isLoading = false
             }
         }
     }

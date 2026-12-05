@@ -473,17 +473,19 @@ struct WalletConnectionScreen: View {
 
     /// Routes a thrown connect error to the section's inline error and the activity log.
     ///
-    /// User cancellation is logged informationally and shows no inline error; any other
-    /// failure sets the inline error and logs it.
+    /// Kotlin cancellation is silent; passkey dismissal is logged informationally.
+    /// Other failures set the inline error and are logged.
     private func handleConnectError(_ error: Error, errorSetter: (String) -> Void) {
+        defer { appState.sync(from: bridgeWrapper.bridge) }
         let msg = error.localizedDescription
-        if bridgeWrapper.bridge.isUserCancellation(message: msg) {
+        let kind = KotlinInterop.operationError(error)
+        guard kind != .cancelled else { return }
+        if kind == .dismissed {
             ActivityLogState.shared.info(message: "Passkey authentication cancelled")
         } else {
             errorSetter(msg)
             ActivityLogState.shared.error(message: "Connection failed: \(msg)")
         }
-        appState.sync(from: bridgeWrapper.bridge)
     }
 
     /// Syncs app state for every bridge connect result, then routes to the right state update.
@@ -545,12 +547,13 @@ struct WalletConnectionScreen: View {
             } catch {
                 await MainActor.run {
                     activeSection = nil
+                    defer { appState.sync(from: bridgeWrapper.bridge) }
+                    let kind = KotlinInterop.operationError(error)
+                    guard kind != .cancelled else { return }
                     let msg = error.localizedDescription
                     addressError = msg
-                    // Finalize has no WebAuthn ceremony, so there is no cancellation
-                    // case to filter; every failure is logged.
+                    // Finalize has no passkey prompt, so remaining errors are failures.
                     ActivityLogState.shared.error(message: "Connection failed: \(msg)")
-                    appState.sync(from: bridgeWrapper.bridge)
                 }
             }
         }
@@ -589,6 +592,8 @@ struct WalletConnectionScreen: View {
                 }
             } catch {
                 appState.sync(from: bridgeWrapper.bridge)
+                let kind = KotlinInterop.operationError(error)
+                guard kind != .cancelled else { return }
                 toastManager.show("Retry failed: \(error.localizedDescription)", isError: true)
             }
         }
@@ -619,6 +624,8 @@ struct WalletConnectionScreen: View {
                 await MainActor.run {
                     activeSection = nil
                     appState.sync(from: bridgeWrapper.bridge)
+                    let kind = KotlinInterop.operationError(error)
+                    guard kind != .cancelled else { return }
                     toastManager.show("Delete failed: \(error.localizedDescription)", isError: true)
                 }
             }
@@ -633,6 +640,8 @@ struct WalletConnectionScreen: View {
             let list = try await bridgeWrapper.bridge.loadPendingCredentials()
             pendingCredentials = KotlinInterop.toArray(list, as: StoredCredential.self)
         } catch {
+            let kind = KotlinInterop.operationError(error)
+            guard kind != .cancelled else { return }
             // Non-fatal — the section simply stays hidden; record the cause.
             ActivityLogState.shared.error(
                 message: "Failed to load pending credentials: \(error.localizedDescription)"

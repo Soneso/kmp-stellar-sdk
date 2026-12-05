@@ -56,10 +56,10 @@ import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.util.buildSimpleThresholdScVal
 import com.soneso.smartdemo.util.buildSpendingLimitScVal
 import com.soneso.smartdemo.util.buildWeightedThresholdScVal
+import com.soneso.smartdemo.util.classifyWalletOperationError
 import com.soneso.smartdemo.util.describeSignerType
 import com.soneso.smartdemo.util.formatContextType
 import com.soneso.smartdemo.util.hexToByteArray
-import com.soneso.smartdemo.util.isUserCancellation
 import com.soneso.smartdemo.util.toHexString
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.smartaccount.AppleWebAuthnProvider
@@ -74,6 +74,7 @@ import com.soneso.stellar.sdk.smartaccount.oz.OZBuilders
 import com.soneso.stellar.sdk.smartaccount.oz.ParsedContextRule
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
 import com.soneso.stellar.sdk.smartaccount.oz.StoredCredential
+import kotlinx.coroutines.CancellationException
 import platform.AppKit.NSApplication
 import platform.AppKit.NSWindow
 import platform.AuthenticationServices.ASAuthorizationController
@@ -233,6 +234,7 @@ class MacOSBridge {
 
             initializeKit(webauthnProvider, storage)
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             ActivityLogState.error("Failed to initialize: ${e.message}")
             throw e
         }
@@ -254,7 +256,8 @@ class MacOSBridge {
      * @param onProgress Callback for incremental progress messages (called on the coroutine dispatcher).
      * @return [WalletCreationResult] with credential ID, contract address, and initial balances.
      * @throws Exception if the passkey ceremony fails, the network is unreachable, or
-     *   deployment fails. Use [isUserCancellation] to distinguish deliberate cancellations.
+     *   deployment fails. Use [classifyWalletOperationError] to distinguish coroutine cancellation,
+     *   passkey dismissal, and failure.
      */
     @Throws(Exception::class)
     suspend fun createWallet(

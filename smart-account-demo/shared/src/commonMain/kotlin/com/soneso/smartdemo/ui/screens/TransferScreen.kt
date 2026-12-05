@@ -74,6 +74,7 @@ import com.soneso.smartdemo.ui.components.SignerPickerDialog
 import com.soneso.smartdemo.util.SignerInfo
 import com.soneso.smartdemo.util.isUserCancellation
 import com.ionspin.kotlin.bignum.decimal.BigDecimal
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 class TransferScreen : Screen {
@@ -406,6 +407,7 @@ class TransferScreen : Screen {
                                             throw Exception(result.error ?: "Transfer failed")
                                         }
                                     } catch (e: Throwable) {
+                                        if (e is CancellationException) throw e
                                         handleTransferError(e.message ?: "Unknown error")
                                     } finally {
                                         isLoading = false
@@ -630,6 +632,7 @@ class TransferScreen : Screen {
                                 }
                             }
                         } catch (e: Throwable) {
+                            if (e is CancellationException) throw e
                             handleTransferError(e.message ?: "Unknown error")
                         } finally {
                             isLoading = false

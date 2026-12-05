@@ -633,8 +633,9 @@ struct ContextRulesScreen: View {
             }
         } catch {
             await MainActor.run {
+                defer { isLoading = false }
+                guard KotlinInterop.operationError(error) != .cancelled else { return }
                 errorMessage = "\(failureMessage): \(error.localizedDescription)"
-                isLoading = false
             }
         }
     }
@@ -689,12 +690,13 @@ struct ContextRulesScreen: View {
         } catch {
             let msg = error.localizedDescription
             await MainActor.run {
+                defer { isRemoving = false }
+                guard KotlinInterop.operationError(error) != .cancelled else { return }
                 if bridge.isUserCancellation(message: msg) {
                     errorMessage = "Passkey authentication cancelled"
                 } else {
                     errorMessage = "Failed to remove rule: \(msg)"
                 }
-                isRemoving = false
             }
         }
     }
@@ -703,7 +705,7 @@ struct ContextRulesScreen: View {
     /// usable; the load-failed flag drives the multi-signer-unavailable warning.
     private func loadSigners() async {
         guard appState.isConnected else { return }
-        let result = await SignerSelectionSupport.loadAvailableSigners(bridge: bridgeWrapper.bridge)
+        guard let result = await SignerSelectionSupport.loadAvailableSigners(bridge: bridgeWrapper.bridge) else { return }
         await MainActor.run {
             if !result.loadFailed {
                 availableSigners = result.signers

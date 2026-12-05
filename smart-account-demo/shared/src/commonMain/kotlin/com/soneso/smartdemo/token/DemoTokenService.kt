@@ -11,6 +11,7 @@ import com.soneso.stellar.sdk.crypto.getSha256Crypto
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.rpc.exception.AccountNotFoundException
 import com.soneso.stellar.sdk.scval.Scv
+import kotlinx.coroutines.CancellationException
 
 /**
  * Manages a deterministic demo token (DEMO) for the smart account demo app.
@@ -42,7 +43,7 @@ class DemoTokenService(
      * to the recipient. This is intentional for a demo — wallets accumulate tokens across
      * creation attempts.
      *
-     * All errors are caught and returned gracefully. Token failures must not break wallet creation.
+     * Provisioning callers handle token failures without failing wallet creation; cancellation propagates.
      *
      * @param recipientContractId The smart account contract address to receive DEMO tokens (C-address)
      * @return [DemoTokenResult] with the token contract ID, amount minted, and whether it already existed
@@ -155,6 +156,7 @@ class DemoTokenService(
             )
             entry != null
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             // Any RPC error (e.g., contract not found) means it does not exist yet
             false
         }

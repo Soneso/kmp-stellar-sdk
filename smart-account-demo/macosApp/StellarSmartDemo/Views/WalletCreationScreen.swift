@@ -158,11 +158,16 @@ struct WalletCreationScreen: View {
 
     @ViewBuilder
     private func resultSection(result: WalletCreationResult) -> some View {
+        let cardState = WalletCreationFlowKt.walletCreationCardState(
+            result: result,
+            deployedSuccessfully: deployedSuccessfully,
+            connectedContractId: appState.contractId
+        )
         VStack(spacing: 16) {
-            if deployedSuccessfully {
+            if cardState == .provisioned {
                 deployedCard(result: result)
             } else {
-                undeployedCard(result: result)
+                undeployedCard(result: result, cardState: cardState)
             }
 
             LoadingButton(
@@ -226,9 +231,9 @@ struct WalletCreationScreen: View {
     // MARK: - Undeployed Card
 
     @ViewBuilder
-    private func undeployedCard(result: WalletCreationResult) -> some View {
+    private func undeployedCard(result: WalletCreationResult, cardState: WalletCreationCardState) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(result.laterStepError != nil ? "Deployment Confirmed" : "Passkey Registered")
+            Text(cardState == .confirmed ? "Deployment Confirmed" : "Passkey Registered")
                 .font(.headline)
                 .fontWeight(.semibold)
                 .foregroundStyle(Material3Colors.onSecondaryContainer)
@@ -243,7 +248,7 @@ struct WalletCreationScreen: View {
             )
 
             CopyableField(
-                label: result.laterStepError != nil ? "Contract Address" : "Contract Address (derived)",
+                label: cardState == .confirmed ? "Contract Address" : "Contract Address (derived)",
                 value: result.contractId,
                 textColor: Material3Colors.onSecondaryContainer,
                 labelColor: Material3Colors.onSecondaryContainer,
@@ -251,11 +256,13 @@ struct WalletCreationScreen: View {
                 onCopy: { toastManager.show("Contract address copied to clipboard") }
             )
 
-            // Warning message
-            warningBanner(
-                text: result.laterStepError ?? ("The wallet contract has not been deployed to the network yet. " +
-                      "Deploy it now or later from the Connect Wallet screen.")
-            )
+            if result.laterStepError != nil || cardState == .pending {
+                // Warning message
+                warningBanner(
+                    text: result.laterStepError ?? ("The wallet contract has not been deployed to the network yet. " +
+                          "Deploy it now or later from the Connect Wallet screen.")
+                )
+            }
 
             // Deploy error
             if let error = deployErrorMessage {
@@ -281,7 +288,7 @@ struct WalletCreationScreen: View {
                 .frame(maxWidth: .infinity)
             }
 
-            if result.laterStepError == nil {
+            if cardState == .pending {
                 // Deploy Now button
                 LoadingButton(
                     action: deployFromCreationScreen,
@@ -363,8 +370,14 @@ struct WalletCreationScreen: View {
                 }
             } catch {
                 await MainActor.run {
+                    defer {
+                        appState.sync(from: bridgeWrapper.bridge)
+                        self.isLoading = false
+                    }
                     let message = error.localizedDescription
-                    if bridgeWrapper.bridge.isUserCancellation(message: message) {
+                    let kind = KotlinInterop.operationError(error)
+                    guard kind != .cancelled else { return }
+                    if kind == .dismissed {
                         self.infoMessage = "Passkey registration cancelled by user"
                         ActivityLogState.shared.info(message: "User cancelled passkey registration")
                     } else {
@@ -375,8 +388,6 @@ struct WalletCreationScreen: View {
                             "to retry the deployment."
                         ActivityLogState.shared.error(message: message)
                     }
-                    appState.sync(from: bridgeWrapper.bridge)
-                    self.isLoading = false
                 }
             }
         }
@@ -429,9 +440,13 @@ struct WalletCreationScreen: View {
                 }
             } catch {
                 await MainActor.run {
+                    defer {
+                        self.isDeploying = false
+                        appState.sync(from: bridgeWrapper.bridge)
+                    }
+                    let kind = KotlinInterop.operationError(error)
+                    guard kind != .cancelled else { return }
                     self.deployErrorMessage = "Deployment failed: \(error.localizedDescription)"
-                    self.isDeploying = false
-                    appState.sync(from: bridgeWrapper.bridge)
                 }
             }
         }

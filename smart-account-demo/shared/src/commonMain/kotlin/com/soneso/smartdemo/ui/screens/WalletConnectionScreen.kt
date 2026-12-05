@@ -62,10 +62,13 @@ import com.soneso.smartdemo.flows.deployPendingAndProvision
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.ui.components.ContractPickerDialog
-import com.soneso.smartdemo.util.isUserCancellation
+import com.soneso.smartdemo.util.WalletOperationError
+import com.soneso.smartdemo.util.classifyWalletOperationError
 import com.soneso.smartdemo.util.isValidContractAddress
+import com.soneso.smartdemo.util.runWalletOperation
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectWalletResult
 import com.soneso.stellar.sdk.smartaccount.oz.StoredCredential
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 private enum class ConnectionSection { AUTO, INDEXER, ADDRESS }
@@ -158,7 +161,7 @@ class WalletConnectionScreen : Screen {
             clearAllErrors()
             activeConnection = section
             scope.launch {
-                try {
+                runWalletOperation(call = {
                     when (val result = connect()) {
                         null -> setError(nullResultMessage)
                         is ConnectWalletResult.Connected -> navigator.pop()
@@ -169,17 +172,17 @@ class WalletConnectionScreen : Screen {
                             ambiguousResult = result
                         }
                     }
-                } catch (e: Throwable) {
+                }, onFailure = { e ->
                     val message = e.message ?: "Unknown error"
-                    if (isUserCancellation(message)) {
+                    if (classifyWalletOperationError(e, message) == WalletOperationError.DISMISSED) {
                         ActivityLogState.info("Passkey authentication cancelled")
                     } else {
                         setError(message)
                         ActivityLogState.error("Connection failed: $message")
                     }
-                } finally {
+                }, cleanup = {
                     activeConnection = null
-                }
+                })
             }
         }
 
@@ -187,6 +190,8 @@ class WalletConnectionScreen : Screen {
         LaunchedEffect(Unit) {
             try {
                 refreshPendingList()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 ActivityLogState.error("Failed to load pending credentials: ${e.message}")
             }
@@ -460,7 +465,7 @@ class WalletConnectionScreen : Screen {
                                                             pendingDeployProgress = "Deploying..."
                                                             pendingActionError = null
                                                             scope.launch {
-                                                                try {
+                                                                runWalletOperation(call = {
                                                                     val result = deployPendingAndProvision(
                                                                         credential.credentialId,
                                                                         onProgress = { pendingDeployProgress = it }
@@ -474,13 +479,13 @@ class WalletConnectionScreen : Screen {
                                                                         pendingActionError = "Deployment failed: ${result.error}"
                                                                         ActivityLogState.error("Deployment failed: ${result.error}")
                                                                     }
-                                                                } catch (e: Throwable) {
+                                                                }, onFailure = { e ->
                                                                     ActivityLogState.error("Retry failed: ${e.message}")
-                                                                } finally {
+                                                                }, cleanup = {
                                                                     pendingDeployCredentialId = null
                                                                     pendingDeployProgress = ""
                                                                     pendingActionInProgress = false
-                                                                }
+                                                                })
                                                             }
                                                         },
                                                         modifier = Modifier.weight(1f),
@@ -500,17 +505,17 @@ class WalletConnectionScreen : Screen {
                                                         pendingActionInProgress = true
                                                         pendingActionError = null
                                                         scope.launch {
-                                                            try {
+                                                            runWalletOperation(call = {
                                                                 val deleted = deletePendingCredential(credential.credentialId)
                                                                 refreshPendingList()
                                                                 if (!deleted) {
                                                                     pendingActionError = "Delete failed: credential could not be removed from storage"
                                                                 }
-                                                            } catch (e: Throwable) {
+                                                            }, onFailure = { e ->
                                                                 ActivityLogState.error("Delete failed: ${e.message}")
-                                                            } finally {
+                                                            }, cleanup = {
                                                                 pendingActionInProgress = false
-                                                            }
+                                                            })
                                                         }
                                                     },
                                                     modifier = Modifier.weight(1f),

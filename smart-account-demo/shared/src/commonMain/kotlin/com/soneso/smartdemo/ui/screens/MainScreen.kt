@@ -65,6 +65,7 @@ import com.soneso.smartdemo.state.LogEntry
 import com.soneso.smartdemo.state.LogLevel
 import com.soneso.smartdemo.ui.pushOnce
 import kotlin.time.ExperimentalTime
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.datetime.TimeZone
@@ -89,6 +90,7 @@ class MainScreen : Screen {
                 try {
                     initializeKit(DemoState.webauthnProvider, DemoState.storage)
                 } catch (e: Exception) {
+                    if (e is CancellationException) throw e
                     ActivityLogState.error("Failed to initialize SDK: ${e.message}")
                 }
             }
@@ -254,6 +256,7 @@ class MainScreen : Screen {
                                             try {
                                                 refreshBalances()
                                             } catch (e: Throwable) {
+                                                if (e is CancellationException) throw e
                                                 ActivityLogState.error("Failed to refresh balance: ${e.message}")
                                             } finally {
                                                 isRefreshingBalance = false
@@ -310,6 +313,7 @@ class MainScreen : Screen {
                                             try {
                                                 disconnect()
                                             } catch (e: Throwable) {
+                                                if (e is CancellationException) throw e
                                                 ActivityLogState.error("Disconnect failed: ${e.message}")
                                             }
                                         }

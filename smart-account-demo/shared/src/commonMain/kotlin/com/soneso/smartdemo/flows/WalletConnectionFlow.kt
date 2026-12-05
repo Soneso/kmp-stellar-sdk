@@ -430,17 +430,27 @@ suspend fun loadPendingCredentials(): List<StoredCredential> {
  *
  * @param credentialId The Base64URL-encoded credential ID to delete.
  * @return True on success, false if the deletion failed.
+ * @throws CancellationException if the SDK call is cancelled.
  */
 suspend fun deletePendingCredential(credentialId: String): Boolean {
     val kit = DemoState.kit
         ?: throw IllegalStateException("SDK not initialized")
 
+    return deletePendingCredential(credentialId, kit.credentialManager::deleteCredential)
+}
+
+// Inject the SDK boundary to test cancellation without platform storage or network I/O.
+internal suspend fun deletePendingCredential(
+    credentialId: String,
+    sdkCall: suspend (String) -> Unit
+): Boolean {
     return try {
         // deleteCredential removes the credential from the platform's storage adapter.
-        kit.credentialManager.deleteCredential(credentialId)
+        sdkCall(credentialId)
         ActivityLogState.info("Deleted pending credential")
         true
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         ActivityLogState.error("Delete failed: ${e.message}")
         false
     }

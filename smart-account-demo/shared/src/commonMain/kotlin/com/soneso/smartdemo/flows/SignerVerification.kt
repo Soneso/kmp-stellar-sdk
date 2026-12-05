@@ -3,6 +3,7 @@ package com.soneso.smartdemo.flows
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountConstants
 import com.soneso.smartdemo.util.hexToByteArray
+import kotlinx.coroutines.CancellationException
 
 /**
  * Result of verifying a user-supplied secret against an expected signer identity.
@@ -52,6 +53,7 @@ suspend fun verifyDelegatedSecret(
             VerificationResult.Success(keypair = keypair, publicKey = keypair.getPublicKey())
         }
     } catch (e: Throwable) {
+        if (e is CancellationException) throw e
         VerificationResult.Failure("Invalid secret key: ${e.message}")
     }
 }
@@ -90,6 +92,7 @@ suspend fun verifyEd25519Seed(
             VerificationResult.Success(keypair = keypair, publicKey = derivedPublicKey, seedBytes = seedBytes)
         }
     } catch (e: Throwable) {
+        if (e is CancellationException) throw e
         VerificationResult.Failure("Verification failed: ${e.message}")
     }
 }

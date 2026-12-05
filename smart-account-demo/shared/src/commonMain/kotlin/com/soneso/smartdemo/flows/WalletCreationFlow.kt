@@ -48,6 +48,20 @@ data class WalletCreationResult(
     val laterStepError: String? = null
 )
 
+/** The creation card's deployment and provisioning evidence. */
+enum class WalletCreationCardState { PENDING, CONFIRMED, PROVISIONED }
+
+/** Combines this creation's result with its reconciled connection, without assuming provisioning finished. */
+fun walletCreationCardState(
+    result: WalletCreationResult,
+    deployedSuccessfully: Boolean,
+    connectedContractId: String?
+): WalletCreationCardState = when {
+    deployedSuccessfully -> WalletCreationCardState.PROVISIONED
+    result.laterStepError != null || connectedContractId == result.contractId -> WalletCreationCardState.CONFIRMED
+    else -> WalletCreationCardState.PENDING
+}
+
 /**
  * Creates a new smart account wallet with passkey authentication.
  *

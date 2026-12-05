@@ -376,7 +376,7 @@ struct ApproveScreen: View {
     /// the load-failed flag drives the multi-signer-unavailable warning.
     private func loadSigners() async {
         guard appState.isConnected else { return }
-        let result = await SignerSelectionSupport.loadAvailableSigners(bridge: bridgeWrapper.bridge)
+        guard let result = await SignerSelectionSupport.loadAvailableSigners(bridge: bridgeWrapper.bridge) else { return }
         await MainActor.run {
             if !result.loadFailed {
                 availableSigners = result.signers
@@ -438,8 +438,9 @@ struct ApproveScreen: View {
                 }
             } catch {
                 await MainActor.run {
+                    defer { isLoading = false }
+                    guard KotlinInterop.operationError(error) != .cancelled else { return }
                     handleApproveError(error.localizedDescription)
-                    isLoading = false
                 }
             }
         }
@@ -520,8 +521,9 @@ struct ApproveScreen: View {
                 }
             } catch {
                 await MainActor.run {
+                    defer { isLoading = false }
+                    guard KotlinInterop.operationError(error) != .cancelled else { return }
                     handleApproveError(error.localizedDescription)
-                    isLoading = false
                 }
             }
         }
@@ -554,10 +556,16 @@ struct ApproveScreen: View {
     /// Fetches the current allowance after a successful approve and updates the UI.
     private func fetchCurrentAllowance(tokenContract: String, spenderAddress: String) {
         Task {
-            let allowance = try? await bridgeWrapper.bridge.fetchAllowance(
-                tokenContract: tokenContract,
-                spenderAddress: spenderAddress
-            )
+            let allowance: String?
+            do {
+                allowance = try await bridgeWrapper.bridge.fetchAllowance(
+                    tokenContract: tokenContract,
+                    spenderAddress: spenderAddress
+                )
+            } catch {
+                guard KotlinInterop.operationError(error) != .cancelled else { return }
+                allowance = nil
+            }
             await MainActor.run {
                 currentAllowance = allowance
                 allowanceFetched = true

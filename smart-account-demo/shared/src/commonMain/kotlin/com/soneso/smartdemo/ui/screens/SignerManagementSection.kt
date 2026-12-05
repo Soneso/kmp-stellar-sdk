@@ -68,6 +68,7 @@ import com.soneso.stellar.sdk.smartaccount.core.ExternalSigner
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountBuilders
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
 import com.soneso.stellar.sdk.smartaccount.oz.OZConstants
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -301,9 +302,12 @@ fun SignerManagementSection(
                                             // Ephemeral connection — fetch address only, then clean up
                                             try {
                                                 DemoState.walletConnector?.disconnect(connection.address)
-                                            } catch (_: Exception) { }
+                                            } catch (e: Exception) {
+                                                if (e is CancellationException) throw e
+                                            }
                                         }
                                     } catch (e: Exception) {
+                                        if (e is CancellationException) throw e
                                         onFieldErrorsChanged(
                                             fieldErrors + ("delegatedAddress" to
                                                     "Failed to get address from wallet: ${e.message}")
@@ -541,6 +545,7 @@ fun SignerManagementSection(
                                                     ActivityLogState.info("No additional passkey signers found")
                                                 }
                                             } catch (e: Throwable) {
+                                                if (e is CancellationException) throw e
                                                 ActivityLogState.error("Failed to load passkeys: ${e.message}")
                                             } finally {
                                                 onIsLoadingPasskeysChanged(false)
@@ -654,6 +659,7 @@ fun SignerManagementSection(
                                                 ActivityLogState.success("Registered and added new passkey signer")
                                             }
                                         } catch (e: Throwable) {
+                                            if (e is CancellationException) throw e
                                             val message = e.message ?: "Unknown error"
                                             if (isUserCancellation(message)) {
                                                 ActivityLogState.info("Passkey registration cancelled")

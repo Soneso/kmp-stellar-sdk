@@ -1,6 +1,40 @@
 package com.soneso.smartdemo.util
 
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
+import com.soneso.stellar.sdk.smartaccount.core.WebAuthnException
+import kotlinx.coroutines.CancellationException
+
+/** Distinguishes caller cancellation, passkey dismissal, and an operation failure. */
+enum class WalletOperationError { CANCELLED, DISMISSED, FAILED }
+
+/** Classifies the original Kotlin [error], using [fallbackMessage] when no message is available. */
+fun classifyWalletOperationError(error: Throwable?, fallbackMessage: String): WalletOperationError {
+    // Coroutine cancellation ends the call; it is not a dismissed passkey prompt.
+    if (error is CancellationException) return WalletOperationError.CANCELLED
+    if (error is WebAuthnException.Cancelled) return WalletOperationError.DISMISSED
+    return if (isUserCancellation(error?.message ?: fallbackMessage)) {
+        WalletOperationError.DISMISSED
+    } else {
+        WalletOperationError.FAILED
+    }
+}
+
+/** Runs a screen operation, reports failures other than coroutine cancellation, and always releases its busy state. */
+internal suspend fun runWalletOperation(
+    call: suspend () -> Unit,
+    onFailure: (Throwable) -> Unit,
+    cleanup: () -> Unit
+) {
+    try {
+        call()
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Throwable) {
+        onFailure(error)
+    } finally {
+        cleanup()
+    }
+}
 
 /**
  * Returns true if [message] indicates a user-initiated cancellation of a passkey operation.

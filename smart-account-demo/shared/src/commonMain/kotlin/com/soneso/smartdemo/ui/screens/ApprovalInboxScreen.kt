@@ -81,6 +81,7 @@ import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.util.CoordinationException
 import com.soneso.smartdemo.util.CoordinationRequest
 import com.soneso.smartdemo.util.truncateAddress
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 class ApprovalInboxScreen : Screen {
@@ -132,6 +133,7 @@ class ApprovalInboxScreen : Screen {
             } catch (e: CoordinationException) {
                 loadError = "Could not reach the coordination server: ${e.message}"
             } catch (e: Throwable) {
+                if (e is CancellationException) throw e
                 loadError = "Could not load pending approvals: ${e.message ?: "Unknown error"}"
             } finally {
                 isLoading = false
