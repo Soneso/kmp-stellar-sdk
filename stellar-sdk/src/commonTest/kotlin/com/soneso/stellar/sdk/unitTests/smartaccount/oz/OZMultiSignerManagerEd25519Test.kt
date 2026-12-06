@@ -926,9 +926,9 @@ class OZMultiSignerManagerEd25519Test {
                 )
             )
         }
-        assertTrue(
-            ex.message.contains("target must be a valid contract address"),
-            "The target-address guard must fire before any signer or network work; got: ${ex.message}"
+        assertEquals(
+            "Invalid address: target must be a contract (C...) address: \"not-a-contract-address\"",
+            ex.message
         )
     }
 

@@ -21,6 +21,7 @@ import com.soneso.stellar.sdk.FeeBumpTransactionBuilder
 import com.soneso.stellar.sdk.InvokeHostFunctionOperation
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Network
+import com.soneso.stellar.sdk.StrKey
 import com.soneso.stellar.sdk.Transaction
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.currentTimeMillis
@@ -67,6 +68,7 @@ import kotlin.test.assertTrue
 import kotlin.test.fail
 
 private const val PREVIOUS_DEPLOYMENT_ERROR = "previous attempt failed"
+private const val MALFORMED_LOOKUP_RESPONSE = """{"jsonrpc":"2.0","id":1,"result":{"entries":"x"}}"""
 
 /**
  * Unit tests for [OZWalletOperations]: the wallet lifecycle end to end, its result types, and the
@@ -1632,6 +1634,94 @@ class WalletOperationsValidationTest {
     }
 
     @Test
+    fun testConnectWallet_sessionRestore_parseFailure_keepsSession() = runTest {
+        val kit = mockKit(buildConstantResponseMockServer(MALFORMED_LOOKUP_RESPONSE))
+        val now = currentTimeMillis()
+        val session = StoredSession(
+            credentialId = "saved-credential",
+            contractId = validContractAddress,
+            connectedAt = now,
+            expiresAt = now + 3_600_000L
+        )
+        kit.getStorage().saveSession(session)
+
+        val exception = assertFailsWith<IllegalArgumentException> { kit.walletOperations.connectWallet() }
+
+        assertTrue(exception.message!!.startsWith("Failed to parse response for method getLedgerEntries:"))
+        assertEquals(session, kit.getStorage().getSession())
+        assertFalse(kit.isConnected)
+    }
+
+    @Test
+    fun testConnectToContract_parseFailure_propagates() = runTest {
+        val kit = mockKit(buildConstantResponseMockServer(MALFORMED_LOOKUP_RESPONSE))
+
+        val exception = assertFailsWith<IllegalArgumentException> {
+            kit.walletOperations.connectToContract(validContractAddress)
+        }
+
+        assertTrue(exception.message!!.startsWith("Failed to parse response for method getLedgerEntries:"))
+        assertFalse(kit.isConnected)
+    }
+
+    @Test
+    fun testConnectWallet_secretSeedContractId_notFoundDoesNotExposeSeed() = runTest {
+        val kit = mockKit(buildNoRpcMockServer())
+        val seed = StrKey.encodeEd25519SecretSeed(ByteArray(32)).concatToString()
+
+        val exception = assertFailsWith<WalletException.NotFound> {
+            kit.walletOperations.connectWallet(
+                OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64, contractId = seed)
+            )
+        }
+
+        assertFalse(exception.message.contains(seed))
+        assertEquals(
+            "Wallet not found: Invalid contract address: The contract data owner must be a contract (C...) " +
+                "address, got a secret seed (S...) instead of an address",
+            exception.message
+        )
+        assertFalse(kit.isConnected)
+    }
+
+    @Test
+    fun testConnectToContract_secretSeedContractId_invalidAddressDoesNotExposeSeed() = runTest {
+        val kit = mockKit(buildNoRpcMockServer())
+        val seed = StrKey.encodeEd25519SecretSeed(ByteArray(32)).concatToString()
+
+        val exception = assertFailsWith<ValidationException.InvalidAddress> {
+            kit.walletOperations.connectToContract(seed)
+        }
+
+        assertFalse(exception.message.contains(seed))
+        assertEquals(
+            "Invalid address: contractId must be a contract (C...) address, " +
+                "got a secret seed (S...) instead of an address",
+            exception.message
+        )
+        assertFalse(kit.isConnected)
+    }
+
+    @Test
+    fun testConnectWallet_sessionRestore_malformedContractId_clearsSession_guard() = runTest {
+        // Guard: a malformed saved address cannot identify an on-chain contract.
+        val kit = mockKit(buildNoRpcMockServer())
+        val now = currentTimeMillis()
+        kit.getStorage().saveSession(
+            StoredSession(
+                credentialId = "saved-credential",
+                contractId = "malformed-contract",
+                connectedAt = now,
+                expiresAt = now + 3_600_000L
+            )
+        )
+
+        assertNull(kit.walletOperations.connectWallet())
+        assertNull(kit.getStorage().getSession())
+        assertFalse(kit.isConnected)
+    }
+
+    @Test
     fun testConnectWallet_sessionRestore_unacceptedCode_clearsSessionAndContinues() = runTest {
         val unacceptedExecutable = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes("f".repeat(64))))
         val now = currentTimeMillis()
@@ -2325,6 +2415,7 @@ class WalletOperationsValidationTest {
 
     @Test
     fun testConnectWallet_explicitContractId_notOnChain_throwsNotFound() = runTest {
+        // Guard: an empty ledger answer authoritatively reports a missing contract.
         // An explicit contractId bypasses the cascade, so the end-of-flow on-chain check is the
         // only thing standing between the caller and a connection to a non-existent contract.
         val kit = mockKit(buildConstantResponseMockServer(emptyLedgerEntriesResponseJson()))
@@ -2337,7 +2428,7 @@ class WalletOperationsValidationTest {
                 )
             )
         }
-        assertTrue(exception.message.contains(otherContractAddress), "got: ${exception.message}")
+        assertEquals("Wallet not found: Contract not found at address: $otherContractAddress", exception.message)
         assertFalse(kit.isConnected)
     }
 

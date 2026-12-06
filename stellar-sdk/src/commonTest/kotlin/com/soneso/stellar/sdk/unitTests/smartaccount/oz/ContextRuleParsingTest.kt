@@ -1132,13 +1132,10 @@ class ContextRuleParsingTest {
                 policies = mapOf(validAccountAddress to Scv.toVoid())
             )
         }
-        assertTrue(
-            ex.message.contains("policyAddress must be a valid contract address"),
-            "The policy key must be rejected as a non-contract address; got: ${ex.message}"
-        )
-        assertTrue(
-            ex.message.contains(validAccountAddress),
-            "Exception message must echo the rejected G-address; got: ${ex.message}"
+        assertEquals(
+            "Invalid address: policyAddress must be a contract (C...) address, " +
+                "got an account (G...) address: $validAccountAddress",
+            ex.message
         )
     }
 

@@ -11,6 +11,7 @@ import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.StrKey
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.addressCredentials
+import com.soneso.stellar.sdk.requireContractStrKey
 import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
 import com.soneso.stellar.sdk.smartaccount.core.ExternalSigner
 import com.soneso.stellar.sdk.smartaccount.core.SignerScValFields
@@ -31,17 +32,17 @@ import com.soneso.stellar.sdk.xdr.XdrWriter
 
 /**
  * Validates that the given string is a valid Stellar contract address (C...).
- * Uses full StrKey validation including CRC16 checksum.
+ * Uses [requireContractStrKey] for full StrKey validation and diagnostics that redact secret seeds.
  *
  * @param address The address string to validate.
  * @param fieldName The field name used in the error message.
  * @throws ValidationException.InvalidAddress if the address is not a valid contract address.
  */
 internal fun requireContractAddress(address: String, fieldName: String) {
-    if (!StrKey.isValidContract(address)) {
-        throw ValidationException.invalidAddress(
-            "$fieldName must be a valid contract address (C...), got: $address"
-        )
+    try {
+        requireContractStrKey(address, fieldName)
+    } catch (e: IllegalArgumentException) {
+        throw ValidationException.invalidAddress(e.message!!)
     }
 }
 

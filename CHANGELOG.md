@@ -45,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Operations that need a connected wallet throw `WalletException.NotConnected` with the message "No wallet connected. Call connectWallet() first." In 1.19.0, the message read "No wallet connected. Call createWallet() or connectWallet() first."
 
 ### Fixed
+- `connectWallet` keeps the stored session when the RPC server answers the wallet lookup with a response that cannot be parsed, for example the error page of a gateway. It throws the `IllegalArgumentException` of `SorobanServer` ("Failed to parse response …"), and so does `connectToContract`; the app can retry later. In 1.19.0, both methods threw `WalletException.NotFound` for such a response, and a session restore deleted the stored session. `NotFound` remains for a missing contract instance and, in `connectWallet`, for an invalid contract address.
+- The message for an invalid contract address names the kind of key that was passed, such as an account (G...), and no longer repeats a secret seed passed by mistake. This holds for the methods that take a wallet, token, target, or policy contract address; they throw the same exception types as in 1.19.0.
 - Passive sell offer operation responses decode the fields Horizon sends for the operation.
 - Claimant-created effects decode structured predicates, including nested logical conditions.
 - Transaction responses decode unbounded ledger preconditions with a null `maxLedger`.

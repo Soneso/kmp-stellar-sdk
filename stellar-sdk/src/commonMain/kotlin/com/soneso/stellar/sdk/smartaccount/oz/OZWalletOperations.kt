@@ -17,6 +17,7 @@ import com.soneso.stellar.sdk.MemoNone
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.Transaction
 import com.soneso.stellar.sdk.TransactionBuilder
+import com.soneso.stellar.sdk.requireContractStrKey
 import com.soneso.stellar.sdk.secureRandomBytes
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.rpc.assembleTransaction
@@ -712,12 +713,14 @@ class OZWalletOperations internal constructor(
      *   is malformed.
      * @throws TransactionException if XDR encoding of the contract-id
      *   preimage fails (an internal SDK bug).
-     * @throws com.soneso.stellar.sdk.rpc.SorobanRpcException if a Soroban
+     * @throws com.soneso.stellar.sdk.rpc.exception.SorobanRpcException if a Soroban
      *   RPC call (e.g. the on-chain `verifyContractExists` check) fails
      *   for transport / server reasons. RPC errors propagate as their
      *   original type rather than being laundered to NotFound, so callers
      *   can distinguish "contract is not on-chain" from "lookup was
      *   inconclusive."
+     * @throws IllegalArgumentException if the wallet lookup response cannot be parsed.
+     *   The lookup has failed and a session restore preserves the stored session.
      * @throws com.soneso.stellar.sdk.smartaccount.core.IndexerException
      *   if the indexer call fails for transport / server reasons.
      * @throws WalletException.CodeNotAccepted if the smart account runs
@@ -1190,12 +1193,13 @@ class OZWalletOperations internal constructor(
      *   derived address, indexer returns zero results, or the explicit `contractId` is not on-chain).
      * @throws TransactionException if XDR encoding of the contract-id
      *   preimage fails (an internal SDK bug).
-     * @throws com.soneso.stellar.sdk.rpc.SorobanRpcException if a Soroban
+     * @throws com.soneso.stellar.sdk.rpc.exception.SorobanRpcException if a Soroban
      *   RPC call (e.g. the on-chain `verifyContractExists` check) fails
      *   for transport / server reasons. RPC errors propagate as their
      *   original type rather than being laundered to NotFound, so callers
      *   can distinguish "contract is not on-chain" from "lookup was
      *   inconclusive."
+     * @throws IllegalArgumentException if the wallet lookup response cannot be parsed.
      * @throws com.soneso.stellar.sdk.smartaccount.core.IndexerException
      *   if the indexer call fails for transport / server reasons.
      * @throws WalletException.CodeNotAccepted if the smart account runs
@@ -1420,6 +1424,9 @@ class OZWalletOperations internal constructor(
      * @return The connected contract address (the validated [contractId]).
      * @throws ValidationException.InvalidAddress if [contractId] is not a valid C-address.
      * @throws WalletException.NotFound if no contract instance exists at [contractId].
+     * @throws IllegalArgumentException if the wallet lookup response cannot be parsed.
+     * @throws com.soneso.stellar.sdk.rpc.exception.SorobanRpcException if the wallet lookup
+     *   fails for transport / server reasons.
      * @throws WalletException.CodeNotAccepted if the smart account runs code that is not in
      *   [OZSmartAccountConfig.acceptedWasmHashes], or no WASM code.
      * @throws TransactionException.SubmissionFailed if the contract instance entry cannot be
@@ -1470,12 +1477,13 @@ class OZWalletOperations internal constructor(
      *   archived state); a state-archived contract therefore passes this check.
      *   The next operation against the contract auto-restores the entry on
      *   Protocol 23+.
-     * - **Malformed address** (`IllegalArgumentException` from `Address(contractId)`)
+     * - **Malformed address** ([IllegalArgumentException] from [requireContractStrKey])
      *   or **no entry on-chain** (`getContractData` returns `null` because
      *   the RPC reports the key as `NotFound`): throws [WalletException.NotFound].
      *   Both mean "no contract exists at this address" -- a malformed
      *   address by definition cannot have one.
-     * - **Lookup failed** (network / RPC exception from `SorobanServer.getContractData`):
+     * - **Lookup failed** (network failure, [com.soneso.stellar.sdk.rpc.exception.SorobanRpcException],
+     *   or [IllegalArgumentException] for a response [SorobanServer.getContractData] cannot parse):
      *   the original exception propagates as its original type. The caller
      *   knows the lookup was inconclusive rather than authoritatively "not found."
      *
@@ -1484,15 +1492,16 @@ class OZWalletOperations internal constructor(
      * @throws WalletException.NotFound if the contract does not exist on-chain
      */
     private suspend fun verifyContractExists(contractId: String): GetLedgerEntriesResponse.LedgerEntryResult {
-        val instanceEntry = try {
-            getContractInstanceEntry(contractId)
+        try {
+            requireContractStrKey(contractId, "The contract data owner")
         } catch (e: IllegalArgumentException) {
             // Malformed C-address. By definition no contract exists at it.
             throw WalletException.notFound(
-                "Invalid contract address: $contractId (${e.message})"
+                "Invalid contract address: ${e.message}"
             )
         }
 
+        val instanceEntry = getContractInstanceEntry(contractId)
         if (instanceEntry == null) {
             throw WalletException.notFound(
                 "Contract not found at address: $contractId"
