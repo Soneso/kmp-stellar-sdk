@@ -307,6 +307,7 @@ class OZAuthDigestLiveIntegrationTest {
         // under its credential.
         val indexer = assertNotNull(OZIndexerClient.forNetwork(network.networkPassphrase))
         try {
+            assumeIndexerReachable(assertNotNull(OZIndexerClient.getDefaultUrl(network.networkPassphrase)))
             awaitIndexed("smoke-indexer-address", ed25519Wallet) {
                 indexer.lookupByAddress(ed25519Verifier).contracts.map { it.contractId }
             }
