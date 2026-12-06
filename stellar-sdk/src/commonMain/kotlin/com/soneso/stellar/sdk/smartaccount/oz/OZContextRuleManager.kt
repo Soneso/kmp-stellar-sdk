@@ -6,6 +6,7 @@
 //
 
 package com.soneso.stellar.sdk.smartaccount.oz
+import com.soneso.stellar.sdk.SecretSeedRedaction
 import com.soneso.stellar.sdk.smartaccount.core.*
 
 import com.soneso.stellar.sdk.Address
@@ -136,7 +137,7 @@ sealed class ContextRuleType {
                         Scv.toAddress(scAddress)
                     ))
                 } catch (e: Exception) {
-                    throw ValidationException.invalidAddress(contractAddress, e)
+                    throw ValidationException.invalidAddress(SecretSeedRedaction.keyPositionText(contractAddress), e)
                 }
             }
 
@@ -151,7 +152,7 @@ sealed class ContextRuleType {
                 val scAddress = try {
                     Address(owner).toSCAddress()
                 } catch (e: Exception) {
-                    throw ValidationException.invalidAddress(owner, e)
+                    throw ValidationException.invalidAddress(SecretSeedRedaction.keyPositionText(owner), e)
                 }
                 Scv.toVec(listOf(
                     Scv.toSymbol("CreateContractExternalRef"),

@@ -7,6 +7,7 @@
 
 package com.soneso.stellar.sdk.smartaccount
 
+import com.soneso.stellar.sdk.SecretSeedRedaction
 import com.soneso.stellar.sdk.smartaccount.core.CredentialException
 import com.soneso.stellar.sdk.smartaccount.core.StorageException
 import com.soneso.stellar.sdk.smartaccount.oz.CredentialIndex
@@ -124,7 +125,7 @@ class UserDefaultsStorageAdapter(
         } catch (e: Exception) {
             if (e is StorageException) throw e
             throw StorageException.ReadFailed(
-                "Storage read failed for contract: $contractId", e
+                "Storage read failed for contract: ${SecretSeedRedaction.keyPositionText(contractId)}", e
             )
         }
     }

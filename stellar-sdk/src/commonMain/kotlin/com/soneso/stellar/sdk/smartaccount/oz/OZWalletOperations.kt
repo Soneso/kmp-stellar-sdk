@@ -6,6 +6,7 @@
 //
 
 package com.soneso.stellar.sdk.smartaccount.oz
+import com.soneso.stellar.sdk.SecretSeedRedaction
 import com.soneso.stellar.sdk.smartaccount.core.*
 
 import com.soneso.stellar.sdk.AbstractTransaction
@@ -1501,6 +1502,9 @@ class OZWalletOperations internal constructor(
      */
     private suspend fun verifyContractExists(contractId: String): GetLedgerEntriesResponse.LedgerEntryResult {
         try {
+            SecretSeedRedaction.seedKind(contractId)?.let { kind ->
+                throw IllegalArgumentException("The contract data owner must be a contract (C...) address, got $kind instead of an address")
+            }
             requireContractStrKey(contractId, "The contract data owner")
         } catch (e: IllegalArgumentException) {
             // Malformed C-address. By definition no contract exists at it.
@@ -1752,7 +1756,7 @@ class OZWalletOperations internal constructor(
         // a stored address from another deployer names another contract.
         if (contractId != derivedContractId) {
             throw CredentialException.invalid(
-                "Stored credential '$credentialId' contractId ($contractId) does not match deterministically " +
+                "Stored credential '$credentialId' contractId (${SecretSeedRedaction.keyPositionText(contractId)}) does not match deterministically " +
                     "derived contractId ($derivedContractId); refusing to deploy against a divergent address."
             )
         }

@@ -6,6 +6,7 @@
 //
 
 package com.soneso.stellar.sdk.smartaccount.oz
+import com.soneso.stellar.sdk.SecretSeedRedaction
 import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.currentTimeMillis
 import com.soneso.stellar.sdk.rpc.SorobanServer
@@ -545,7 +546,7 @@ class OZCredentialManager internal constructor(
             throw e
         } catch (e: Exception) {
             throw StorageException.readFailed(
-                key = "contract:$contractId",
+                key = "contract:${SecretSeedRedaction.keyPositionText(contractId)}",
                 cause = e
             )
         }

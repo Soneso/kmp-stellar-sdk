@@ -6,6 +6,7 @@
 //
 
 package com.soneso.stellar.sdk.smartaccount.oz
+import com.soneso.stellar.sdk.SecretSeedRedaction
 import com.soneso.stellar.sdk.smartaccount.core.*
 
 import com.soneso.stellar.sdk.AbstractTransaction
@@ -747,7 +748,7 @@ class OZMultiSignerManager internal constructor(
             if (!canSign) {
                 throw ValidationException.invalidInput(
                     "selectedSigners",
-                    "No signer available for address: ${walletSigner.address}. " +
+                    "No signer available for address: ${SecretSeedRedaction.keyPositionText(walletSigner.address)}. " +
                         "Register an in-memory keypair via kit.externalSigners.addFromSecret(<S-strkey>), " +
                         "or supply a wallet adapter that can sign for this address via config.externalWallet " +
                         "when constructing the kit."
@@ -767,7 +768,7 @@ class OZMultiSignerManager internal constructor(
                 throw ValidationException.invalidInput(
                     "selectedSigners",
                     "Ed25519 signer verifierAddress must be a valid contract address (C...), " +
-                        "got: ${ed25519Signer.verifierAddress}"
+                        "got: ${SecretSeedRedaction.keyPositionText(ed25519Signer.verifierAddress)}"
                 )
             }
             if (!kit.externalSigners.canSignEd25519For(ed25519Signer.verifierAddress, ed25519Signer.publicKey)) {

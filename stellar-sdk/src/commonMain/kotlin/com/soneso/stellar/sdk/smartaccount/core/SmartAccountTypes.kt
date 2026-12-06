@@ -8,6 +8,7 @@
 package com.soneso.stellar.sdk.smartaccount.core
 
 import com.soneso.stellar.sdk.Address
+import com.soneso.stellar.sdk.SecretSeedRedaction
 import com.soneso.stellar.sdk.StrKey
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.scval.Scv
@@ -91,7 +92,7 @@ data class DelegatedSigner(
     init {
         if (!StrKey.isValidEd25519PublicKey(address) && !StrKey.isValidContract(address)) {
             throw ValidationException.invalidAddress(
-                "Address must be a valid Stellar address (G... or C...), got: $address"
+                "Address must be a valid Stellar address (G... or C...), got: ${SecretSeedRedaction.keyPositionText(address)}"
             )
         }
     }
@@ -167,7 +168,7 @@ data class ExternalSigner(
     init {
         if (!StrKey.isValidContract(verifierAddress)) {
             throw ValidationException.invalidAddress(
-                "Verifier address must be a valid contract address (C...), got: $verifierAddress"
+                "Verifier address must be a valid contract address (C...), got: ${SecretSeedRedaction.keyPositionText(verifierAddress)}"
             )
         }
         if (keyData.isEmpty()) {

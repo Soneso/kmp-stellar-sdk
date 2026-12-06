@@ -1,9 +1,13 @@
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import kotlinx.coroutines.test.runTest
+import com.soneso.stellar.sdk.StrKey
+import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
 import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
 import com.soneso.stellar.sdk.smartaccount.oz.OZBuilders
 import kotlin.test.Test
+import kotlin.test.assertFalse
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
@@ -33,9 +37,24 @@ class OZBuildersTest {
     }
 
     @Test
-    fun createCallContractContext_invalidAddress_throws() {
+    fun createCallContractContext_invalidAddress_throws() = runTest {
         assertFailsWith<ValidationException> {
             OZBuilders.createCallContractContextType("GABC...")
+        }
+
+        val validSeed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val seed = validSeed.dropLast(1) + if (validSeed.last() == 'A') 'B' else 'A'
+        assertFalse(StrKey.isValidEd25519SecretSeed(seed.toCharArray()))
+        val cases: List<Pair<kotlin.reflect.KClass<out Throwable>, suspend () -> Unit>> = listOf(
+            ValidationException.InvalidAddress::class to { OZBuilders.createCallContractContextType(seed) },
+            ValidationException.InvalidAddress::class to { ContextRuleType.CallContract(seed).toScVal() },
+            ValidationException.InvalidAddress::class to { ContextRuleType.CreateContractExternalRef(seed, "tag").toScVal() }
+        )
+        for ((type, action) in cases) {
+            val error = runCatching { action() }.exceptionOrNull()
+            assertTrue(error != null && error::class == type)
+            assertTrue(error.message?.contains(seed) == false)
+            assertTrue(error.message?.contains("a value starting with S (not shown, it may be a secret seed)") == true)
         }
     }
 

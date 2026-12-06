@@ -8,6 +8,7 @@
 package com.soneso.stellar.sdk.smartaccount.oz
 
 import com.soneso.stellar.sdk.Address
+import com.soneso.stellar.sdk.SecretSeedRedaction
 import com.soneso.stellar.sdk.StrKey
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.addressCredentials
@@ -40,6 +41,9 @@ import com.soneso.stellar.sdk.xdr.XdrWriter
  */
 internal fun requireContractAddress(address: String, fieldName: String) {
     try {
+        SecretSeedRedaction.seedKind(address)?.let { kind ->
+            throw IllegalArgumentException("$fieldName must be a contract (C...) address, got $kind instead of an address")
+        }
         requireContractStrKey(address, fieldName)
     } catch (e: IllegalArgumentException) {
         throw ValidationException.invalidAddress(e.message!!)
@@ -69,7 +73,7 @@ internal fun isLocalhostUrl(url: String): Boolean {
 internal fun requireStellarAddress(address: String, fieldName: String) {
     if (!StrKey.isValidEd25519PublicKey(address) && !StrKey.isValidContract(address)) {
         throw ValidationException.invalidAddress(
-            "$fieldName must be a valid Stellar address (G... or C...), got: $address"
+            "$fieldName must be a valid Stellar address (G... or C...), got: ${SecretSeedRedaction.keyPositionText(address)}"
         )
     }
 }

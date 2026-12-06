@@ -7,6 +7,7 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.KeyPair
 import kotlin.coroutines.cancellation.CancellationException
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertCancellationBoundaries
@@ -1081,6 +1082,12 @@ class CredentialManagerTest {
             "The error must name the contract-scoped key; got: ${ex.message}"
         )
         assertEquals("keychain locked", ex.cause?.message)
+
+        val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val error = runCatching { kit.credentialManager.getCredentialsByContract(seed) }.exceptionOrNull()
+        assertTrue(error is StorageException.ReadFailed)
+        assertTrue(error.message?.contains(seed) == false)
+        assertTrue(error.message?.contains("a secret seed (S...)") == true)
     }
 
     @Test

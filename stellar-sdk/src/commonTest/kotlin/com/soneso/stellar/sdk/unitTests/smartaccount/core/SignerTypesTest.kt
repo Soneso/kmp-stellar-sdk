@@ -7,6 +7,8 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.core
 
+import kotlinx.coroutines.test.runTest
+import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.unitTests.smartaccount.secp256r1Key
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
@@ -173,9 +175,21 @@ class SignerTypesTest {
     }
 
     @Test
-    fun testExternalSignerInit_invalidVerifier_throws() {
+    fun testExternalSignerInit_invalidVerifier_throws() = runTest {
         assertFailsWith<ValidationException.InvalidAddress> {
             ExternalSigner("bad", ByteArray(10) { 0x01 })
+        }
+
+        val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val cases: List<Pair<kotlin.reflect.KClass<out Throwable>, suspend () -> Unit>> = listOf(
+            ValidationException.InvalidAddress::class to { DelegatedSigner(seed) },
+            ValidationException.InvalidAddress::class to { ExternalSigner(seed, byteArrayOf(1)) }
+        )
+        for ((type, action) in cases) {
+            val error = runCatching { action() }.exceptionOrNull()
+            assertTrue(error != null && error::class == type)
+            assertTrue(error.message?.contains(seed) == false)
+            assertTrue(error.message?.contains("a secret seed (S...)") == true)
         }
     }
 

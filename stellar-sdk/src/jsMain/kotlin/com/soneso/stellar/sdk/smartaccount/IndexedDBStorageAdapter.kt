@@ -7,6 +7,7 @@
 
 package com.soneso.stellar.sdk.smartaccount
 
+import com.soneso.stellar.sdk.SecretSeedRedaction
 import com.soneso.stellar.sdk.smartaccount.core.CredentialException
 import com.soneso.stellar.sdk.smartaccount.core.StorageException
 import com.soneso.stellar.sdk.smartaccount.oz.CredentialDeploymentStatus
@@ -227,7 +228,7 @@ class IndexedDBStorageAdapter(
                 index.getAll(contractId)
             }
         } catch (e: Throwable) {
-            throw StorageException.readFailed("credentials:contractId=$contractId", e)
+            throw StorageException.readFailed("credentials:contractId=${SecretSeedRedaction.keyPositionText(contractId)}", e)
         }
         jsArrayToCredentials(results)
     }

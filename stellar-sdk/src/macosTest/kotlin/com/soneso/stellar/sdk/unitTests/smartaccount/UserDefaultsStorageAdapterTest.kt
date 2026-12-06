@@ -7,6 +7,8 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount
 
+import com.soneso.stellar.sdk.KeyPair
+import com.soneso.stellar.sdk.smartaccount.core.StorageException
 import com.soneso.stellar.sdk.smartaccount.UserDefaultsStorageAdapter
 import com.soneso.stellar.sdk.smartaccount.core.CredentialException
 import com.soneso.stellar.sdk.smartaccount.oz.CredentialDeploymentStatus
@@ -35,6 +37,17 @@ import kotlin.test.assertTrue
  * NSUserDefaults is available in the macOS test environment without additional setup.
  */
 class UserDefaultsStorageAdapterTest {
+    @Test
+    fun keyPositionMessagesHideSeeds() = runTest {
+        val defaults = NSUserDefaults(suiteName = testSuiteName)!!
+        defaults.setObject("invalid-json", forKey = "credential_index")
+        val adapter = newAdapter()
+        val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val error = runCatching { adapter.getByContract(seed) }.exceptionOrNull()
+        assertTrue(error is StorageException.ReadFailed)
+        assertTrue(error.message?.contains(seed) == false)
+        assertTrue(error.message?.contains("a secret seed (S...)") == true)
+    }
 
     // Use a unique suite name per test run to avoid collisions
     private val testSuiteName = "com.soneso.stellar.test.${kotlin.random.Random.nextInt(100000)}"

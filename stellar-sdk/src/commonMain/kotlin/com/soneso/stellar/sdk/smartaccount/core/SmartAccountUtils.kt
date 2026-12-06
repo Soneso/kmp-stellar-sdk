@@ -7,6 +7,7 @@
 
 package com.soneso.stellar.sdk.smartaccount.core
 
+import com.soneso.stellar.sdk.SecretSeedRedaction
 import com.ionspin.kotlin.bignum.integer.BigInteger
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.StrKey
@@ -627,7 +628,7 @@ object SmartAccountUtils {
             SCAddressXdr.AccountId(keyPair.getXdrAccountId())
         } catch (e: Exception) {
             throw ValidationException.invalidAddress(
-                deployerPublicKey,
+                SecretSeedRedaction.keyPositionText(deployerPublicKey),
                 e
             )
         }

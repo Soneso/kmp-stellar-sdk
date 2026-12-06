@@ -7,6 +7,7 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.Util
@@ -110,7 +111,7 @@ class ConfigValidationTest {
     }
 
     @Test
-    fun testWebauthnVerifierAddress_startsWithGThrows() {
+    fun testWebauthnVerifierAddress_startsWithGThrows() = runTest {
         assertFailsWith<ConfigurationException.InvalidConfig> {
             OZSmartAccountConfig(
                 rpcUrl = validRpcUrl,
@@ -119,6 +120,12 @@ class ConfigValidationTest {
                 webauthnVerifierAddress = "G" + "A".repeat(55) // account address, not contract
             )
         }
+
+        val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val error = runCatching { validConfig(webauthnVerifierAddress = seed) }.exceptionOrNull()
+        assertTrue(error is ConfigurationException.InvalidConfig)
+        assertTrue(error.message?.contains(seed) == false)
+        assertTrue(error.message?.contains("a secret seed (S...)") == true)
     }
 
     @Test

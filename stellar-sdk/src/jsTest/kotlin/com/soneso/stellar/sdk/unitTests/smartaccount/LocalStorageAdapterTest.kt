@@ -7,6 +7,9 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount
 
+import com.soneso.stellar.sdk.KeyPair
+import com.soneso.stellar.sdk.smartaccount.core.StorageException
+import com.soneso.stellar.sdk.smartaccount.IndexedDBStorageAdapter
 import com.soneso.stellar.sdk.smartaccount.LocalStorageAdapter
 import com.soneso.stellar.sdk.smartaccount.core.CredentialException
 import com.soneso.stellar.sdk.smartaccount.oz.CredentialDeploymentStatus
@@ -34,6 +37,34 @@ import kotlin.test.assertTrue
  * Note: JS browser tests require Chrome to be installed (configured via Karma in Gradle).
  */
 class LocalStorageAdapterTest {
+    @Test
+    fun indexedDbKeyPositionMessagesHideSeeds() = runTest {
+        val descriptor = js("Object.getOwnPropertyDescriptor(globalThis, 'indexedDB')")
+        val database = js("({})")
+        database.transaction = { _: dynamic, _: dynamic -> throw IllegalStateException("index failed") }
+        val fakeIndexedDb = js("({})")
+        fakeIndexedDb.open = { _: dynamic, _: dynamic ->
+            val request = js("({})")
+            request.result = database
+            kotlin.js.Promise.resolve(Unit).then {
+                request.onsuccess(null)
+                Unit
+            }
+            request
+        }
+        js("Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: fakeIndexedDb })")
+        try {
+            val adapter = IndexedDBStorageAdapter()
+            val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+            val error = runCatching { adapter.getByContract(seed) }.exceptionOrNull()
+            assertTrue(error is StorageException.ReadFailed)
+            assertTrue(error.message?.contains(seed) == false)
+            assertTrue(error.message?.contains("a secret seed (S...)") == true)
+        } finally {
+            if (descriptor == null) js("delete globalThis.indexedDB")
+            else js("Object.defineProperty(globalThis, 'indexedDB', descriptor)")
+        }
+    }
 
     companion object {
         /** Returns true if we are running in a browser environment with localStorage available. */

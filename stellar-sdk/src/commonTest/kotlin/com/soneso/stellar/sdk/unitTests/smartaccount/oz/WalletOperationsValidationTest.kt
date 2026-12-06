@@ -7,6 +7,7 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.smartaccount.oz.requireStellarAddress
 import com.soneso.stellar.sdk.unitTests.smartaccount.yieldingStorage
 import com.soneso.stellar.sdk.unitTests.smartaccount.RawSessionStorage
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertCancellationBoundaries
@@ -1833,39 +1834,26 @@ class WalletOperationsValidationTest {
     @Test
     fun testConnectWallet_secretSeedContractId_notFoundDoesNotExposeSeed() = runTest {
         val kit = mockKit(buildNoRpcMockServer())
-        val seed = StrKey.encodeEd25519SecretSeed(ByteArray(32)).concatToString()
-
-        val exception = assertFailsWith<WalletException.NotFound> {
-            kit.walletOperations.connectWallet(
-                OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64, contractId = seed)
-            )
-        }
-
-        assertFalse(exception.message.contains(seed))
-        assertEquals(
-            "Wallet not found: Invalid contract address: The contract data owner must be a contract (C...) " +
-                "address, got a secret seed (S...) instead of an address",
-            exception.message
+        val validSeed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val seed = validSeed.dropLast(1) + if (validSeed.last() == 'A') 'B' else 'A'
+        assertFalse(StrKey.isValidEd25519SecretSeed(seed.toCharArray()))
+        val cases: List<Pair<kotlin.reflect.KClass<out Throwable>, suspend () -> Unit>> = listOf(
+            WalletException.NotFound::class to {
+                kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64, contractId = seed))
+            },
+            CredentialException.Invalid::class to {
+                kit.getStorage().save(StoredCredential(credentialIdB64, registrationPublicKey(), contractId = seed))
+                kit.walletOperations.deployPendingCredential(credentialIdB64)
+            },
+            ValidationException.InvalidAddress::class to { kit.walletOperations.connectToContract(seed) },
+            ValidationException.InvalidAddress::class to { requireStellarAddress(seed, "recipient") }
         )
-        assertFalse(kit.isConnected)
-    }
-
-    @Test
-    fun testConnectToContract_secretSeedContractId_invalidAddressDoesNotExposeSeed() = runTest {
-        val kit = mockKit(buildNoRpcMockServer())
-        val seed = StrKey.encodeEd25519SecretSeed(ByteArray(32)).concatToString()
-
-        val exception = assertFailsWith<ValidationException.InvalidAddress> {
-            kit.walletOperations.connectToContract(seed)
+        for ((type, action) in cases) {
+            val error = runCatching { action() }.exceptionOrNull()
+            assertTrue(error != null && error::class == type)
+            assertTrue(error.message?.contains(seed) == false)
+            assertTrue(error.message?.contains("a value starting with S (not shown, it may be a secret seed)") == true)
         }
-
-        assertFalse(exception.message.contains(seed))
-        assertEquals(
-            "Invalid address: contractId must be a contract (C...) address, " +
-                "got a secret seed (S...) instead of an address",
-            exception.message
-        )
-        assertFalse(kit.isConnected)
     }
 
     @Test

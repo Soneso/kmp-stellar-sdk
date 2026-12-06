@@ -1134,14 +1134,11 @@ class SmartAccountUtilsTest {
 
     @Test
     fun deriveContractAddress_invalidDeployerKeyThrows() = runTest {
-        val ex = assertFailsWith<ValidationException.InvalidAddress> {
-            SmartAccountUtils.deriveContractAddress(
-                byteArrayOf(0x01),
-                "INVALID_KEY",
-                Network.TESTNET.networkPassphrase
-            )
-        }
-        assertTrue(ex.message!!.contains("Invalid address"))
+        val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val error = runCatching { SmartAccountUtils.deriveContractAddress(byteArrayOf(1), seed, Network.TESTNET.networkPassphrase) }.exceptionOrNull()
+        assertTrue(error is ValidationException.InvalidAddress)
+        assertTrue(error.message?.contains(seed) == false)
+        assertTrue(error.message?.contains("a secret seed (S...)") == true)
     }
 
     // ========================================================================

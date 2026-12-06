@@ -7,6 +7,7 @@
 
 package com.soneso.stellar.sdk.smartaccount.oz
 
+import com.soneso.stellar.sdk.SecretSeedRedaction
 import com.soneso.stellar.sdk.smartaccount.core.*
 
 import com.soneso.stellar.sdk.KeyPair
@@ -504,7 +505,7 @@ class OZExternalSignerManager(
                 )
             } catch (e: Exception) {
                 throw TransactionException.signingFailed(
-                    "External wallet signing failed for $address: ${e.message}",
+                    "External wallet signing failed for ${SecretSeedRedaction.keyPositionText(address)}: ${e.message}",
                     e
                 )
             }
@@ -515,7 +516,7 @@ class OZExternalSignerManager(
             )
         }
 
-        throw SignerException.notFound(address)
+        throw SignerException.notFound(SecretSeedRedaction.keyPositionText(address))
     }
 
     // MARK: - Remove Signers
@@ -717,7 +718,7 @@ class OZExternalSignerManager(
                 adapter.signAuthDigest(authDigest, publicKey)
             } catch (e: Exception) {
                 throw TransactionException.signingFailed(
-                    "Ed25519 adapter signing failed for verifier $verifierAddress: ${e.message}",
+                    "Ed25519 adapter signing failed for verifier ${SecretSeedRedaction.keyPositionText(verifierAddress)}: ${e.message}",
                     e
                 )
             }
@@ -731,10 +732,11 @@ class OZExternalSignerManager(
         val keypair = platformSynchronized(registryLock) { ed25519Signers[storeKey] }
 
         if (keypair == null) {
-            val prefix = verifierAddress.take(SmartAccountConstants.ADDRESS_PREFIX_LENGTH)
+            val prefix = SecretSeedRedaction.seedKind(verifierAddress)
+                ?: (verifierAddress.take(SmartAccountConstants.ADDRESS_PREFIX_LENGTH) + "...")
             throw ValidationException.invalidInput(
                 "selectedSigners",
-                "Ed25519 signer (verifier=${prefix}...) has no registered keypair or adapter. " +
+                "Ed25519 signer (verifier=$prefix) has no registered keypair or adapter. " +
                     "Register an in-memory key via kit.externalSigners.addEd25519FromRawKey(...), " +
                     "or supply config.externalEd25519Adapter when constructing the kit."
             )

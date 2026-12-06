@@ -7,6 +7,25 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount
 
+import com.soneso.stellar.sdk.KeyPair
+import com.soneso.stellar.sdk.smartaccount.core.StorageException
+import kotlinx.cinterop.interpretObjCPointerOrNull
+import platform.CoreFoundation.CFDictionaryRef
+import platform.CoreFoundation.CFStringRef
+import platform.CoreFoundation.CFRelease
+import platform.Foundation.CFBridgingRetain
+import platform.Foundation.NSMutableDictionary
+import platform.Foundation.NSString
+import platform.Foundation.NSUTF8StringEncoding
+import platform.Foundation.dataUsingEncoding
+import platform.Security.SecItemAdd
+import platform.Security.SecItemDelete
+import platform.Security.errSecSuccess
+import platform.Security.kSecClass
+import platform.Security.kSecClassGenericPassword
+import platform.Security.kSecAttrService
+import platform.Security.kSecAttrAccount
+import platform.Security.kSecValueData
 import com.soneso.stellar.sdk.smartaccount.KeychainStorageAdapter
 import com.soneso.stellar.sdk.smartaccount.core.CredentialException
 import com.soneso.stellar.sdk.smartaccount.oz.CredentialDeploymentStatus
@@ -35,6 +54,38 @@ import kotlin.test.assertTrue
  * configuration when running under `macosArm64Test` or `macosX64Test`.
  */
 class KeychainStorageAdapterTest {
+    @OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, kotlinx.cinterop.BetaInteropApi::class)
+    @Test
+    fun keyPositionMessagesHideSeeds() = runTest {
+        fun CFStringRef?.string(): NSString = interpretObjCPointerOrNull<NSString>(this!!.rawValue)!!
+        fun query(): NSMutableDictionary = NSMutableDictionary().apply {
+            setObject(kSecClassGenericPassword.string(), forKey = kSecClass.string())
+            setObject(testServiceName, forKey = kSecAttrService.string())
+            setObject("credential_index", forKey = kSecAttrAccount.string())
+        }
+        val data = ("invalid-json" as NSString).dataUsingEncoding(NSUTF8StringEncoding)!!
+        val addQuery = CFBridgingRetain(query().apply { setObject(data, forKey = kSecValueData.string()) })!!
+        val deleteQuery = CFBridgingRetain(query())!!
+        var added = false
+        try {
+            assertEquals(errSecSuccess, SecItemAdd(addQuery as CFDictionaryRef, null))
+            added = true
+            val adapter = newAdapter()
+            val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+            val error = runCatching { adapter.getByContract(seed) }.exceptionOrNull()
+            assertTrue(error is StorageException.ReadFailed)
+            assertTrue(error.message?.contains(seed) == false)
+            assertTrue(error.message?.contains("a secret seed (S...)") == true)
+        } finally {
+            try {
+                if (added) assertEquals(errSecSuccess, SecItemDelete(deleteQuery as CFDictionaryRef))
+            } finally {
+                CFRelease(addQuery)
+                CFRelease(deleteQuery)
+            }
+        }
+    }
+
 
     // Unique service name per test class instance to prevent Keychain collisions
     private val testServiceName =

@@ -448,13 +448,18 @@ class ExternalSignerManagerTest {
 
     @Test
     fun testSignAuthEntry_noSignerThrows() = runTest {
-        val manager = createManager()
-
-        assertFailsWith<SignerException.NotFound> {
-            manager.signAuthEntry(
-                address = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
-                authEntry = "AAAA" // dummy base64
-            )
+        val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val cases: List<Pair<kotlin.reflect.KClass<out Throwable>, suspend () -> Unit>> = listOf(
+            SignerException.NotFound::class to { createManager().signAuthEntry(seed, "preimage") },
+            TransactionException.SigningFailed::class to {
+                createManager(RecordingWalletAdapter(wallets = listOf(ConnectedWallet(seed, walletId = "test", walletName = "Test")), signFailure = IllegalStateException("adapter failed"))).signAuthEntry(seed, "preimage")
+            }
+        )
+        for ((type, action) in cases) {
+            val error = runCatching { action() }.exceptionOrNull()
+            assertTrue(error != null && error::class == type)
+            assertTrue(error.message?.contains(seed) == false)
+            assertTrue(error.message?.contains("a secret seed (S...)") == true)
         }
     }
 

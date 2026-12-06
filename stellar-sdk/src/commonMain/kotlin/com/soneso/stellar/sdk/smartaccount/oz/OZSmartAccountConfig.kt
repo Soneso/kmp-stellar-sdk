@@ -6,6 +6,7 @@
 //
 
 package com.soneso.stellar.sdk.smartaccount.oz
+import com.soneso.stellar.sdk.SecretSeedRedaction
 import com.soneso.stellar.sdk.smartaccount.core.*
 
 import com.soneso.stellar.sdk.KeyPair
@@ -295,7 +296,7 @@ data class OZSmartAccountConfig(
         )
 
         if (!StrKey.isValidContract(webauthnVerifierAddress)) throw ConfigurationException.invalidConfig(
-            "webauthnVerifierAddress must be a valid contract address (C...), got: $webauthnVerifierAddress"
+            "webauthnVerifierAddress must be a valid contract address (C...), got: ${SecretSeedRedaction.keyPositionText(webauthnVerifierAddress)}"
         )
 
         val authDigestSchemeTable = mergeAuthDigestSchemes(authDigestSchemes)

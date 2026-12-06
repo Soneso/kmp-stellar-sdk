@@ -258,22 +258,21 @@ class OZMultiSignerManagerEd25519Test {
     @Test
     fun test_validateSelectedSigners_ed25519InvalidVerifierAddress_throws() = runTest {
         val kit = OZSmartAccountKit.create(buildConfig())
-        val rawSeed = ByteArray(32) { (it + 1).toByte() }
-        val publicKey = kit.externalSigners.addEd25519FromRawKey(rawSeed, VERIFIER_A)
         kit.setConnectedState("test-credential-id", VERIFIER_B)
-
-        val manager = kit.multiSignerManager
-
-        assertFailsWith<ValidationException.InvalidInput> {
-            manager.submitWithMultipleSigners(
-                hostFunction = stubHostFunction(VERIFIER_B),
-                selectedSigners = listOf(
-                    SelectedSigner.Ed25519(
-                        verifierAddress = "G" + "A".repeat(55), // G-address, not a C-address
-                        publicKey = publicKey
-                    )
-                )
-            )
+        val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val cases: List<Pair<kotlin.reflect.KClass<out Throwable>, suspend () -> Unit>> = listOf(
+            ValidationException.InvalidInput::class to {
+                kit.multiSignerManager.submitWithMultipleSigners(stubHostFunction(VERIFIER_B), selectedSigners = listOf(SelectedSigner.Ed25519(seed, ByteArray(32))))
+            },
+            ValidationException.InvalidInput::class to {
+                kit.multiSignerManager.submitWithMultipleSigners(stubHostFunction(VERIFIER_B), selectedSigners = listOf(SelectedSigner.Wallet(seed)))
+            }
+        )
+        for ((type, action) in cases) {
+            val error = runCatching { action() }.exceptionOrNull()
+            assertTrue(error != null && error::class == type)
+            assertTrue(error.message?.contains(seed) == false)
+            assertTrue(error.message?.contains("a secret seed (S...)") == true)
         }
     }
 
