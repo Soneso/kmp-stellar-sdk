@@ -75,6 +75,9 @@ data class RelayerResponse(
 /**
  * Client for submitting transactions to an OpenZeppelin Smart Account relayer.
  *
+ * A public suspend call whose coroutine is cancelled ends with
+ * [kotlin.coroutines.cancellation.CancellationException].
+ *
  * The relayer provides fee sponsoring by wrapping user transactions with fee bumps,
  * enabling gasless onboarding and transactions for users with empty wallets.
  *
@@ -177,6 +180,14 @@ class OZRelayerClient(
         hostFunction: HostFunctionXdr,
         authEntries: List<SorobanAuthorizationEntryXdr>,
         perRequestTimeoutMs: Long? = null
+    ): RelayerResponse = preserveCallerCancellation {
+        sendInternal(hostFunction, authEntries, perRequestTimeoutMs)
+    }
+
+    internal suspend fun sendInternal(
+        hostFunction: HostFunctionXdr,
+        authEntries: List<SorobanAuthorizationEntryXdr>,
+        perRequestTimeoutMs: Long?
     ): RelayerResponse {
         // Encode host function to base64
         val funcBase64 = try {
@@ -227,6 +238,13 @@ class OZRelayerClient(
     suspend fun sendXdr(
         transactionEnvelope: TransactionEnvelopeXdr,
         perRequestTimeoutMs: Long? = null
+    ): RelayerResponse = preserveCallerCancellation {
+        sendXdrInternal(transactionEnvelope, perRequestTimeoutMs)
+    }
+
+    internal suspend fun sendXdrInternal(
+        transactionEnvelope: TransactionEnvelopeXdr,
+        perRequestTimeoutMs: Long?
     ): RelayerResponse {
         // Encode transaction envelope to base64
         val xdrBase64 = try {

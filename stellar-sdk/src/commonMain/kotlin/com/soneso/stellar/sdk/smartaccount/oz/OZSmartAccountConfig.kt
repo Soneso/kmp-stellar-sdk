@@ -17,6 +17,9 @@ import com.soneso.stellar.sdk.xdr.SCValXdr
 /**
  * Configuration for OpenZeppelin Smart Account operations.
  *
+ * A public suspend call whose coroutine is cancelled ends with
+ * [kotlin.coroutines.cancellation.CancellationException].
+ *
  * This configuration data class defines all parameters required to interact with OpenZeppelin
  * smart accounts on Stellar/Soroban. It includes network connectivity settings, contract
  * addresses, and operational parameters.
@@ -376,8 +379,8 @@ data class OZSmartAccountConfig(
          * @return A deterministic KeyPair for contract deployment
          * @throws ConfigurationException if seed generation fails
          */
-        suspend fun createDefaultDeployer(): KeyPair {
-            return try {
+        suspend fun createDefaultDeployer(): KeyPair = preserveCallerCancellation {
+            try {
                 val seedString = "openzeppelin-smart-account-kit"
                 val seedHash = getSha256Crypto().hash(seedString.encodeToByteArray())
                 KeyPair.fromSecretSeed(seedHash)
@@ -430,8 +433,8 @@ data class OZSmartAccountConfig(
      * @return The configured deployer or the default deterministic deployer
      * @throws ConfigurationException if default deployer creation fails
      */
-    suspend fun effectiveDeployer(): KeyPair {
-        return deployerKeypair ?: createDefaultDeployer()
+    suspend fun effectiveDeployer(): KeyPair = preserveCallerCancellation {
+        deployerKeypair ?: createDefaultDeployer()
     }
 
     /**

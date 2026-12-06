@@ -32,6 +32,8 @@ import com.soneso.stellar.sdk.xdr.SorobanAuthorizedFunctionXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizedInvocationXdr
 import com.soneso.stellar.sdk.xdr.Uint32Xdr
 import com.soneso.stellar.sdk.xdr.XdrWriter
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * Specifies a signer to participate in a multi-signature operation.
@@ -139,6 +141,13 @@ sealed class SelectedSigner {
 
 /**
  * Manager for multi-signature smart account operations.
+ *
+ * A public suspend call whose coroutine is cancelled ends with
+ * [kotlin.coroutines.cancellation.CancellationException].
+ * Work already started may complete; cancellation does not undo a submitted transaction.
+ * [SmartAccountEvent.TransactionSubmitted] carries its hash for
+ * [multiSignerTransfer], [multiSignerContractCall], [multiSignerAdminContractCall],
+ * [multiSignerExecuteAndSubmit], and [submitWithMultipleSigners].
  *
  * OZMultiSignerManager provides functionality for executing multi-signature operations —
  * including token transfers and arbitrary contract calls — collecting signatures from both
@@ -248,6 +257,7 @@ class OZMultiSignerManager internal constructor(
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         val (_, contractId) = kit.requireConnected()
 
         requireContractAddress(tokenContract, "tokenContract")
@@ -378,6 +388,7 @@ class OZMultiSignerManager internal constructor(
         resolveContextRuleIds: ResolveContextRuleIds?,
         mutationIntent: OZMutationIntent
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         kit.requireConnected()
         validateContractCallArgs(target, targetFn, selectedSigners)
 
@@ -463,6 +474,7 @@ class OZMultiSignerManager internal constructor(
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         val (_, contractId) = kit.requireConnected()
         validateContractCallArgs(target, targetFn, selectedSigners)
 
@@ -532,6 +544,16 @@ class OZMultiSignerManager internal constructor(
         selectedSigners: List<SelectedSigner>,
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null,
+        mutationIntent: OZMutationIntent
+    ): TransactionResult = preserveCallerCancellation {
+        submitWithMultipleSignersWithIntentInternal(hostFunction, selectedSigners, forceMethod, resolveContextRuleIds, mutationIntent)
+    }
+
+    private suspend fun submitWithMultipleSignersWithIntentInternal(
+        hostFunction: HostFunctionXdr,
+        selectedSigners: List<SelectedSigner>,
+        forceMethod: SubmissionMethod?,
+        resolveContextRuleIds: ResolveContextRuleIds?,
         mutationIntent: OZMutationIntent
     ): TransactionResult {
         // Freeze the host function before any suspension point so caller mutations cannot
@@ -809,8 +831,12 @@ class OZMultiSignerManager internal constructor(
             listOf(AllowCredential(id = idBytes, transports = signer.transports))
         }
 
+        // Cancellation from a prior signer or context-rule resolver must not open a passkey prompt.
+        currentCoroutineContext().ensureActive()
         val authResult = try {
             webauthnProvider.authenticate(authDigest, allowCredentials)
+        } catch (e: WebAuthnException) {
+            throw e
         } catch (e: Exception) {
             throw WebAuthnException.authenticationFailed(
                 "WebAuthn authentication failed for passkey signer " +
@@ -967,15 +993,17 @@ class OZMultiSignerManager internal constructor(
 
     /**
      * Updates the last-used timestamp for each passkey signer that participated in the transaction.
-     * Best-effort: failures are silently ignored.
+     * Storage failures are ignored while the caller remains active.
      */
     private suspend fun updatePasskeyLastUsed(selectedSigners: List<SelectedSigner>) {
         for (signer in selectedSigners) {
             if (signer is SelectedSigner.Passkey) {
                 val credId = signer.credentialId ?: continue
+                currentCoroutineContext().ensureActive()
                 try {
                     kit.credentialManager.updateLastUsed(credId)
                 } catch (_: Exception) {
+                    currentCoroutineContext().ensureActive()
                     // Non-critical — credential tracking is best-effort
                 }
             }

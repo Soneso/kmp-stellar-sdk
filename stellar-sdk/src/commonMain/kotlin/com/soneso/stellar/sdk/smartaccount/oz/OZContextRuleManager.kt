@@ -19,6 +19,8 @@ import com.soneso.stellar.sdk.xdr.ContractExecutableXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizationEntryXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizedFunctionXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizedInvocationXdr
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * Type of context rule that determines which operations it applies to.
@@ -190,6 +192,12 @@ data class ParsedContextRule(
 /**
  * Manages context rules for OpenZeppelin Smart Accounts.
  *
+ * A public suspend call whose coroutine is cancelled ends with
+ * [kotlin.coroutines.cancellation.CancellationException].
+ * Work already started may complete; cancellation does not undo a submitted transaction.
+ * [SmartAccountEvent.TransactionSubmitted] carries its hash for
+ * [addContextRule], [updateName], [updateValidUntil], and [removeContextRule].
+ *
  * Context rules define authorization requirements for different types of operations.
  * Each rule specifies:
  * - Context type: What operations does this rule apply to (default, call contract, create contract)
@@ -307,6 +315,7 @@ class OZContextRuleManager internal constructor(
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         val (_, contractId) = kit.requireConnected()
 
         // Validate inputs
@@ -401,6 +410,7 @@ class OZContextRuleManager internal constructor(
      * ```
      */
     suspend fun getContextRule(id: UInt): SCValXdr {
+        currentCoroutineContext().ensureActive()
         val (_, contractId) = kit.requireConnected()
 
         // Build invocation
@@ -440,6 +450,7 @@ class OZContextRuleManager internal constructor(
      * ```
      */
     suspend fun getContextRulesCount(): UInt {
+        currentCoroutineContext().ensureActive()
         val (_, contractId) = kit.requireConnected()
 
         // Build invocation (no arguments)
@@ -998,6 +1009,7 @@ class OZContextRuleManager internal constructor(
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         val (_, contractId) = kit.requireConnected()
 
         // Validate input
@@ -1077,6 +1089,7 @@ class OZContextRuleManager internal constructor(
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         val (_, contractId) = kit.requireConnected()
 
         // Build valid_until ScVal (Option<u32>)
@@ -1151,6 +1164,7 @@ class OZContextRuleManager internal constructor(
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         val (_, contractId) = kit.requireConnected()
 
         // Build invocation

@@ -24,6 +24,8 @@ import io.ktor.serialization.kotlinx.json.*
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 // MARK: - Response Models
 
@@ -192,6 +194,9 @@ data class HealthCheckResponse(
 /**
  * Client for interacting with the OpenZeppelin Smart Account indexer service.
  *
+ * A public suspend call whose coroutine is cancelled ends with
+ * [kotlin.coroutines.cancellation.CancellationException].
+ *
  * The indexer maps WebAuthn credential IDs and signer addresses to deployed smart account
  * contract addresses, enabling "Connect Wallet" discovery and contract exploration.
  *
@@ -335,6 +340,7 @@ class OZIndexerClient(
      * @throws IndexerException.Timeout if the request times out.
      */
     suspend fun lookupByCredentialId(credentialId: String): CredentialLookupResponse {
+        currentCoroutineContext().ensureActive()
         val hexCredentialId = base64UrlToHex(credentialId)
         val url = "$baseUrl/api/lookup/$hexCredentialId"
         return performRequest(url)
@@ -353,6 +359,7 @@ class OZIndexerClient(
      * @throws IndexerException.Timeout if the request times out.
      */
     suspend fun lookupByAddress(address: String): AddressLookupResponse {
+        currentCoroutineContext().ensureActive()
         requireStellarAddress(address, "address")
 
         val url = "$baseUrl/api/lookup/address/$address"
@@ -372,6 +379,7 @@ class OZIndexerClient(
      * @throws IndexerException.Timeout if the request times out.
      */
     suspend fun getContract(contractId: String): ContractDetailsResponse {
+        currentCoroutineContext().ensureActive()
         requireContractAddress(contractId, "contractId")
 
         val url = "$baseUrl/api/contract/$contractId"
@@ -415,7 +423,11 @@ class OZIndexerClient(
      *
      * @return true if the indexer is healthy and reachable, false otherwise
      */
-    suspend fun isHealthy(): Boolean {
+    suspend fun isHealthy(): Boolean = preserveCallerCancellation {
+        isHealthyInternal()
+    }
+
+    private suspend fun isHealthyInternal(): Boolean {
         return try {
             val response: HttpResponse = effectiveClient.get("$baseUrl/") {
                 headers {
@@ -458,7 +470,7 @@ class OZIndexerClient(
      * @throws IndexerException.RequestFailed for non-success HTTP status or network/decoding errors
      * @throws IndexerException.Timeout if the request times out
      */
-    private suspend inline fun <reified T> performRequest(url: String): T {
+    private suspend inline fun <reified T> performRequest(url: String): T = preserveCallerCancellation {
         try {
             val response: HttpResponse = effectiveClient.get(url) {
                 headers {
@@ -475,7 +487,7 @@ class OZIndexerClient(
                 )
             }
 
-            return response.body()
+            response.body<T>()
         } catch (e: HttpRequestTimeoutException) {
             throw IndexerException.timeout(url, e)
         } catch (e: SmartAccountException) {

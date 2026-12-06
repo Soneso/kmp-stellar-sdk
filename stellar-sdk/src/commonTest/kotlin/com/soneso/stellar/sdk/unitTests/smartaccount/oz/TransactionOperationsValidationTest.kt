@@ -7,6 +7,10 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertLastUsedCancellation
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertNoSigningPromptAfterCancellation
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCancellationBoundaries
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.unitTests.smartaccount.DEFAULT_TEST_ACCOUNT_EXECUTABLE
 import com.soneso.stellar.sdk.unitTests.smartaccount.IndependentAuthDigest
 import com.soneso.stellar.sdk.unitTests.smartaccount.MockRelayer
@@ -100,6 +104,8 @@ import com.soneso.stellar.sdk.xdr.fromXdrBase64
 import com.soneso.stellar.sdk.xdr.toXdrBase64
 import com.ionspin.kotlin.bignum.integer.BigInteger
 import io.ktor.client.HttpClient
+import io.ktor.client.plugins.HttpResponseValidator
+import io.ktor.client.statement.HttpResponsePipeline
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.MockEngineConfig
 import io.ktor.client.engine.mock.respond
@@ -189,6 +195,107 @@ import kotlin.test.assertTrue
  * about 90 seconds.
  */
 class TransactionOperationsValidationTest {
+    @Test
+    fun testLastUsed_cancelledCaller_stopsBeforeWriteAndSubmission() = runTest {
+        assertLastUsedCancellation(false)
+    }
+
+
+    @Test
+    fun testSigningPrompt_cancelledByStorage_isNotShown() = runTest {
+        assertNoSigningPromptAfterCancellation(false)
+    }
+
+
+    @Test
+    fun transfer_cancelledRelayerReply_emitsSubmittedHash() = runTest {
+        for (sourceAuth in listOf(false, true)) {
+            val deployer = KeyPair.random()
+            val account = ledgerEntriesResponseJson(buildAccountEntryXdr(deployer).toXdrBase64())
+            val sorobanData = buildMinimalSorobanData().toXdrBase64()
+            val auth = if (sourceAuth) listOf(sourceAccountAuthEntry().toXdrBase64()) else emptyList()
+            val simulation = simulateAuthResponseJson(auth, sorobanData)
+            val responses = if (sourceAuth) listOf(
+                account, simulation, latestLedgerResponseJson(), account,
+                simulateValueResponseJson(Scv.toUint32(0u).toXdrBase64(), sorobanData), account, simulation
+            ) else listOf(account, simulation, account, simulation)
+            val hash = "81b2c3d4e5f60718293a4b5c6d7e8f900112233445566778899aabbccddeeff0"
+            var cancel: () -> Unit = {}
+            val http = buildMockHttpClient(MockEngine(MockEngineConfig().apply {
+                dispatcher = Dispatchers.Unconfined
+                addHandler { respond(relayerSuccessJson(hash), headers = headersOf(HttpHeaders.ContentType, "application/json")) }
+            }))
+            http.responsePipeline.intercept(HttpResponsePipeline.Receive) {
+                proceed()
+                cancel()
+            }
+            val relayer = OZRelayerClient("https://relayer.example.com", injectedClient = http)
+            val kit = createSigningKit(
+                deployer, responses, relayerClient = relayer
+            )
+            val submitted = mutableListOf<SmartAccountEvent.TransactionSubmitted>()
+            kit.events.on<SmartAccountEvent.TransactionSubmitted> { submitted.add(it) }
+            assertCallerCancellation { cancelCall ->
+                cancel = cancelCall
+                kit.transactionOperations.transfer(validContractAddress, validAccountAddress, "1", decimals = 7)
+            }
+            assertEquals(listOf(hash), submitted.map { it.hash }, "source-account authorization=$sourceAuth")
+            assertTrue(submitted.single().success)
+            kit.close()
+            http.close()
+        }
+    }
+
+    @Test
+    fun testCallerCancellationOnEntry_precedesValidation() = runTest {
+        // Disconnected fixture or invalid input: only the entry check can win.
+        assertCancellationBoundaries(
+            "transfer entry" to { f -> f.kit.transactionOperations.transfer(f.contract, f.contract, "1", decimals = 7) },
+            "fetchTokenDecimals entry" to { f -> f.kit.transactionOperations.fetchTokenDecimals("invalid") },
+            "contractCall entry" to { f -> f.kit.transactionOperations.contractCall(f.contract, "noop") },
+            "executeAndSubmit entry" to { f -> f.kit.transactionOperations.executeAndSubmit(f.contract, "noop") },
+            onEntryOnly = true
+        )
+    }
+
+    @Test
+    fun testCallerCancellationBoundaries() = runTest {
+        // Guards: valid connected calls also encounter inner cancellation boundaries.
+        assertCancellationBoundaries(
+            // Delegating guard: cancellation is also enforced by the called operation.
+            "transfer" to { f -> f.kit.transactionOperations.transfer(f.contract, f.contract, "1", decimals = 7) },
+            "fetchTokenDecimals" to { f -> f.kit.transactionOperations.fetchTokenDecimals(f.contract) },
+            "contractCall" to { f -> f.kit.transactionOperations.contractCall(f.contract, "noop") },
+            "adminContractCall" to { f -> f.kit.transactionOperations.adminContractCall(f.contract, "noop") },
+            "executeAndSubmit" to { f -> f.kit.transactionOperations.executeAndSubmit(f.contract, "noop") },
+            "submit" to { f -> f.kit.transactionOperations.submit(stubHostFunction(f.contract), emptyList()) },
+            "fundWallet" to { f ->
+                val http = HttpClient(MockEngine(MockEngineConfig().apply {
+                    dispatcher = Dispatchers.Unconfined
+                    addHandler {
+                        f.calls.add("friendbot")
+                        respond("{}", HttpStatusCode.BadRequest)
+                    }
+                })) {
+                    expectSuccess = true
+                    HttpResponseValidator {
+                        // Fail after request processing so Ktor cannot mask the SDK's cancellation boundary.
+                        handleResponseExceptionWithRequest { _, _ ->
+                            f.cancel()
+                            throw IllegalStateException("Friendbot response failed")
+                        }
+                    }
+                }
+                FriendBot.httpClientOverride = http
+                try {
+                    f.kit.transactionOperations.fundWallet(f.contract)
+                } finally {
+                    FriendBot.httpClientOverride = null
+                    http.close()
+                }
+            }
+        )
+    }
 
     // ========================================================================
     // Test Fixtures

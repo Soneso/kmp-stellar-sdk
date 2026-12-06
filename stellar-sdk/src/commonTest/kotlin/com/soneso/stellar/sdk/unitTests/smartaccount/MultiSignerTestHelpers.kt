@@ -361,7 +361,10 @@ private fun buildMockHttpClient(engine: MockEngine): HttpClient = HttpClient(eng
  * headless connect tests whose successful path makes exactly one `getLedgerEntries` call
  * (the contract-existence check).
  */
-internal fun buildConstantResponseMockServer(responseBody: String): SorobanServer {
+internal fun buildConstantResponseMockServer(
+    responseBody: String,
+    onBody: (() -> Unit)? = null
+): SorobanServer {
     val mockEngine = MockEngine { _ ->
         respond(
             content = ByteReadChannel(responseBody),
@@ -369,7 +372,14 @@ internal fun buildConstantResponseMockServer(responseBody: String): SorobanServe
             headers = headersOf(HttpHeaders.ContentType, "application/json")
         )
     }
-    return SorobanServer("https://soroban-testnet.stellar.org", buildMockHttpClient(mockEngine))
+    val client = buildMockHttpClient(mockEngine)
+    if (onBody != null) {
+        client.responsePipeline.intercept(io.ktor.client.statement.HttpResponsePipeline.Receive) {
+            proceed()
+            onBody()
+        }
+    }
+    return SorobanServer("https://soroban-testnet.stellar.org", client)
 }
 
 /**
@@ -541,6 +551,7 @@ internal fun buildSequentialMockServerWithSubmission(
     sorobanDataBase64: String,
     countXdrBase64: String,
     txHash: String,
+    onRequest: (() -> Unit)? = null,
     onSendTransaction: ((String) -> Unit)? = null
 ): SorobanServer {
     var requestIndex = 0
@@ -566,7 +577,15 @@ internal fun buildSequentialMockServerWithSubmission(
             headers = headersOf(HttpHeaders.ContentType, "application/json")
         )
     }
-    return SorobanServer("https://soroban-testnet.stellar.org", buildMockHttpClient(mockEngine))
+    val client = buildMockHttpClient(mockEngine)
+    if (onRequest != null) {
+        // Observe an attempted request even when Ktor stops it before the mock engine.
+        client.requestPipeline.intercept(io.ktor.client.request.HttpRequestPipeline.Before) {
+            onRequest()
+            proceed()
+        }
+    }
+    return SorobanServer("https://soroban-testnet.stellar.org", client)
 }
 
 // ---------------------------------------------------------------------------

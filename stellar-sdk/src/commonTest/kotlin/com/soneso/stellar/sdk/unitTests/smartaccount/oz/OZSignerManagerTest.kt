@@ -7,6 +7,12 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.cancellationCredentialId
+import com.soneso.stellar.sdk.unitTests.smartaccount.yieldingStorage
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
+import kotlin.test.assertSame
+import com.soneso.stellar.sdk.unitTests.smartaccount.cancellationSigningKit
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCancellationBoundaries
 import com.soneso.stellar.sdk.unitTests.smartaccount.MockWebAuthnProvider
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountEntryXdr
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildMinimalSorobanData
@@ -166,6 +172,73 @@ private class MessagelessFailureWebAuthnProvider : WebAuthnProvider {
  * submission pipelines.
  */
 class OZSignerManagerTest {
+    @Test
+    fun testAddNewPasskeySigner_completedCancelledRegistration_savesPendingBeforeStopping() = runTest {
+        var cancel: () -> Unit = {}
+        val backing = InMemoryStorageAdapter()
+        val delegate = MockWebAuthnProvider()
+        val provider = object : WebAuthnProvider by delegate {
+            override suspend fun register(challenge: ByteArray, userId: ByteArray, userName: String): WebAuthnRegistrationResult {
+                val result = delegate.register(challenge, userId, userName)
+                cancel()
+                return result
+            }
+        }
+        var requests = 0
+        val kit = cancellationSigningKit(yieldingStorage(backing), provider) { requests++ }
+        assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.signerManager.addNewPasskeySigner(0u, "new passkey") }
+        assertEquals(CredentialDeploymentStatus.PENDING, assertNotNull(backing.get(cancellationCredentialId)).deploymentStatus)
+        assertEquals(0, requests)
+        kit.close()
+    }
+
+
+    @Test
+    fun testPasskeyProviderException_preservesWebAuthnException() = runTest {
+        for (typed in listOf(false, true)) {
+            val failure = if (typed) WebAuthnException.cancelled() else IllegalStateException("provider failed")
+            val provider = object : WebAuthnProvider by MockWebAuthnProvider() {
+                override suspend fun register(challenge: ByteArray, userId: ByteArray, userName: String): WebAuthnRegistrationResult = throw failure
+            }
+            val kit = cancellationSigningKit(InMemoryStorageAdapter(), provider) {}
+            if (typed) {
+                val caught = assertFailsWith<WebAuthnException.Cancelled> { kit.signerManager.addNewPasskeySigner(0u, "new passkey") }
+                assertSame(failure, caught)
+                assertEquals(4004, caught.code.code)
+            } else {
+                // Guard: an ordinary provider exception keeps its wrapper and cause.
+                assertSame(failure, assertFailsWith<WebAuthnException.RegistrationFailed> { kit.signerManager.addNewPasskeySigner(0u, "new passkey") }.cause)
+            }
+            kit.close()
+        }
+    }
+
+
+    @Test
+    fun testCallerCancellationOnEntry_precedesValidation() = runTest {
+        // Disconnected fixture or invalid input: only the entry check can win.
+        assertCancellationBoundaries(
+            "addPasskey entry" to { f -> f.kit.signerManager.addPasskey(0u, f.publicKey, f.credentialId) },
+            "addDelegated entry" to { f -> f.kit.signerManager.addDelegated(0u, f.account) },
+            "addEd25519 entry" to { f -> f.kit.signerManager.addEd25519(0u, f.contract, ByteArray(32)) },
+            "removeSignerById entry" to { f -> f.kit.signerManager.removeSigner(0u, 1u) },
+            onEntryOnly = true
+        )
+    }
+
+    @Test
+    fun testCallerCancellationBoundaries() = runTest {
+        // Guards: valid connected calls also encounter inner cancellation boundaries.
+        assertCancellationBoundaries(
+            "addNewPasskeySigner" to { f -> f.kit.signerManager.addNewPasskeySigner(0u, "user") },
+            "addPasskey" to { f -> f.kit.signerManager.addPasskey(0u, f.publicKey, f.credentialId) },
+            "addDelegated" to { f -> f.kit.signerManager.addDelegated(0u, f.account) },
+            "addEd25519" to { f -> f.kit.signerManager.addEd25519(0u, f.contract, ByteArray(32)) },
+            "removeSignerById" to { f -> f.kit.signerManager.removeSigner(0u, 1u) },
+            // Delegating guard: cancellation is also enforced by the called operation.
+            "removeSigner" to { f -> f.kit.signerManager.removeSigner(0u, DelegatedSigner(f.account)) }
+        )
+    }
 
     // ========================================================================
     // Fixtures

@@ -24,9 +24,14 @@ import com.soneso.stellar.sdk.xdr.SorobanAuthorizationEntryXdr
 import kotlinx.coroutines.sync.Mutex
 import kotlin.concurrent.Volatile
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * Main orchestrator for OpenZeppelin Smart Account operations on Stellar/Soroban.
+ *
+ * A public suspend call whose coroutine is cancelled ends with
+ * [kotlin.coroutines.cancellation.CancellationException].
  *
  * OZSmartAccountKit is the primary entry point for creating and managing smart accounts
  * with WebAuthn/passkey authentication. It provides a high-level interface for:
@@ -301,7 +306,11 @@ class OZSmartAccountKit private constructor(
      * println("Disconnected. isConnected: ${kit.isConnected}") // false
      * ```
      */
-    suspend fun disconnect() {
+    suspend fun disconnect() = preserveCallerCancellation {
+        disconnectInternal()
+    }
+
+    private suspend fun disconnectInternal() {
         val contractIdToEmit = stateLock.withLock {
             val currentContractId = _contractId
             _credentialId = null
@@ -319,12 +328,14 @@ class OZSmartAccountKit private constructor(
     /**
      * Removes the stored session when it names this contract.
      */
-    internal suspend fun removeSessionIfFor(contractId: String) {
+    internal suspend fun removeSessionIfFor(contractId: String, checkActive: Boolean = false) {
         // The comparison keeps the session of another wallet. A connect that saves its session
         // between the read and the clear still loses it; smart-account-kit clears without a
         // comparison.
         val stored = storage.getSession()
         if (stored?.contractId == contractId) {
+            // Restore cleanup must not start a write after the session read cancels its caller.
+            if (checkActive) currentCoroutineContext().ensureActive()
             storage.clearSession()
         }
     }
@@ -558,8 +569,8 @@ class OZSmartAccountKit private constructor(
      * @return The configured or default deployer keypair
      * @throws ConfigurationException if default deployer creation fails
      */
-    suspend fun getDeployer(): KeyPair {
-        return cachedDeployer ?: config.effectiveDeployer().also { cachedDeployer = it }
+    suspend fun getDeployer(): KeyPair = preserveCallerCancellation {
+        cachedDeployer ?: config.effectiveDeployer().also { cachedDeployer = it }
     }
 
     /**

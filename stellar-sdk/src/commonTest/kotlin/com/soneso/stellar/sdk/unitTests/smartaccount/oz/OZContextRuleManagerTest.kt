@@ -7,6 +7,7 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCancellationBoundaries
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountEntryXdr
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildMinimalSorobanData
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildNoRpcMockServer
@@ -151,6 +152,36 @@ private fun submittedAuthEntries(requestBody: String): List<SorobanAuthorization
  * what the manager sends to the network, what it returns, and which events it emits.
  */
 class OZContextRuleManagerTest {
+    @Test
+    fun testCallerCancellationOnEntry_precedesValidation() = runTest {
+        // Disconnected fixture or invalid input: only the entry check can win.
+        assertCancellationBoundaries(
+            "addContextRule entry" to { f -> f.kit.contextRuleManager.addContextRule(ContextRuleType.Default, "rule", signers = listOf(DelegatedSigner(f.account))) },
+            "getContextRule entry" to { f -> f.kit.contextRuleManager.getContextRule(0u) },
+            "getContextRulesCount entry" to { f -> f.kit.contextRuleManager.getContextRulesCount() },
+            "updateName entry" to { f -> f.kit.contextRuleManager.updateName(0u, "rule") },
+            "updateValidUntil entry" to { f -> f.kit.contextRuleManager.updateValidUntil(0u, null) },
+            "removeContextRule entry" to { f -> f.kit.contextRuleManager.removeContextRule(0u) },
+            onEntryOnly = true
+        )
+    }
+
+    @Test
+    fun testCallerCancellationBoundaries() = runTest {
+        // Guards: valid connected calls also encounter inner cancellation boundaries.
+        assertCancellationBoundaries(
+            "addContextRule" to { f -> f.kit.contextRuleManager.addContextRule(ContextRuleType.Default, "rule", signers = listOf(DelegatedSigner(f.account))) },
+            "getContextRule" to { f -> f.kit.contextRuleManager.getContextRule(0u) },
+            "getContextRulesCount" to { f -> f.kit.contextRuleManager.getContextRulesCount() },
+            // Delegating guard: cancellation is also enforced by the called operation.
+            "getAllContextRules" to { f -> f.kit.contextRuleManager.getAllContextRules() },
+            // Delegating guard: cancellation is also enforced by the called operation.
+            "listContextRules" to { f -> f.kit.contextRuleManager.listContextRules() },
+            "updateName" to { f -> f.kit.contextRuleManager.updateName(0u, "rule") },
+            "updateValidUntil" to { f -> f.kit.contextRuleManager.updateValidUntil(0u, null) },
+            "removeContextRule" to { f -> f.kit.contextRuleManager.removeContextRule(0u) }
+        )
+    }
 
     // ========================================================================
     // Fixtures

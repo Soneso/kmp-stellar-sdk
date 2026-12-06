@@ -7,6 +7,7 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.smartaccount.core.*
@@ -39,6 +40,14 @@ import kotlin.test.assertTrue
  * - Builder produces identical config to constructor
  */
 class ConfigValidationTest {
+    @Test
+    fun testCallerCancellationBoundaries() = runTest {
+        val config = validConfig().copy(deployerKeypair = OZSmartAccountConfig.createDefaultDeployer())
+        val calls: List<suspend () -> Unit> = listOf(
+            { OZSmartAccountConfig.createDefaultDeployer() }, { config.effectiveDeployer() }
+        )
+        for (call in calls) assertCallerCancellation { cancel -> cancel(); call() }
+    }
 
     // MARK: - Test Fixtures
 

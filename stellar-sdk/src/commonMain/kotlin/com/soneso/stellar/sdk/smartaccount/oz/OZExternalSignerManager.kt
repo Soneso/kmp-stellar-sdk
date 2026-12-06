@@ -13,6 +13,8 @@ import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.crypto.getSha256Crypto
 import com.soneso.stellar.sdk.platformSynchronized
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 // MARK: - Ed25519 Adapter Interface
 
@@ -144,6 +146,9 @@ data class ExternalSignerInfo(
 /**
  * Manager for external (non-passkey) signers for multi-signature smart account operations.
  *
+ * A public suspend call whose coroutine is cancelled ends with
+ * [kotlin.coroutines.cancellation.CancellationException].
+ *
  * OZExternalSignerManager provides a unified interface for managing Stellar account signers
  * that originate from Ed25519 secret keys or external wallet connections (e.g., Freighter,
  * LOBSTR). It supports two methods of adding signers:
@@ -252,7 +257,11 @@ class OZExternalSignerManager(
      * println("Added signer: $address")
      * ```
      */
-    suspend fun addFromSecret(secretKey: String): String {
+    suspend fun addFromSecret(secretKey: String): String = preserveCallerCancellation {
+        addFromSecretInternal(secretKey)
+    }
+
+    private suspend fun addFromSecretInternal(secretKey: String): String {
         // Validate and create keypair
         val keypair: KeyPair = try {
             KeyPair.fromSecretSeed(secretKey)
@@ -290,7 +299,11 @@ class OZExternalSignerManager(
      * }
      * ```
      */
-    suspend fun canSignFor(address: String): Boolean {
+    suspend fun canSignFor(address: String): Boolean = preserveCallerCancellation {
+        canSignForInternal(address)
+    }
+
+    private suspend fun canSignForInternal(address: String): Boolean {
         // Check keypair signers first
         val hasKeypair = platformSynchronized(registryLock) {
             keypairSigners.containsKey(address)
@@ -321,7 +334,11 @@ class OZExternalSignerManager(
      * }
      * ```
      */
-    suspend fun get(address: String): ExternalSignerInfo? {
+    suspend fun get(address: String): ExternalSignerInfo? = preserveCallerCancellation {
+        getInternal(address)
+    }
+
+    private suspend fun getInternal(address: String): ExternalSignerInfo? {
         // Check keypair signers
         val hasKeypair = platformSynchronized(registryLock) {
             keypairSigners.containsKey(address)
@@ -365,7 +382,11 @@ class OZExternalSignerManager(
      * }
      * ```
      */
-    suspend fun getAll(): List<ExternalSignerInfo> {
+    suspend fun getAll(): List<ExternalSignerInfo> = preserveCallerCancellation {
+        getAllInternal()
+    }
+
+    private suspend fun getAllInternal(): List<ExternalSignerInfo> {
         val signers = mutableListOf<ExternalSignerInfo>()
 
         // Add keypair signers (snapshot taken under the registry lock)
@@ -406,7 +427,11 @@ class OZExternalSignerManager(
      *
      * @return True if at least one signer is managed
      */
-    suspend fun hasSigners(): Boolean {
+    suspend fun hasSigners(): Boolean = preserveCallerCancellation {
+        hasSignersInternal()
+    }
+
+    private suspend fun hasSignersInternal(): Boolean {
         val hasKeypairs = platformSynchronized(registryLock) {
             keypairSigners.isNotEmpty()
         }
@@ -448,6 +473,13 @@ class OZExternalSignerManager(
      */
     @OptIn(kotlin.io.encoding.ExperimentalEncodingApi::class)
     suspend fun signAuthEntry(
+        address: String,
+        authEntry: String
+    ): SignAuthEntryResult = preserveCallerCancellation {
+        signAuthEntryInternal(address, authEntry)
+    }
+
+    private suspend fun signAuthEntryInternal(
         address: String,
         authEntry: String
     ): SignAuthEntryResult {
@@ -503,7 +535,11 @@ class OZExternalSignerManager(
      * println("Signer removed")
      * ```
      */
-    suspend fun remove(address: String) {
+    suspend fun remove(address: String) = preserveCallerCancellation {
+        removeInternal(address)
+    }
+
+    private suspend fun removeInternal(address: String) {
         // Remove from keypair signers
         platformSynchronized(registryLock) {
             keypairSigners.remove(address)
@@ -525,7 +561,11 @@ class OZExternalSignerManager(
      * println("All signers removed")
      * ```
      */
-    suspend fun removeAll() {
+    suspend fun removeAll() = preserveCallerCancellation {
+        removeAllInternal()
+    }
+
+    private suspend fun removeAllInternal() {
         clearInMemorySigners()
 
         // Disconnect all wallets
@@ -571,7 +611,11 @@ class OZExternalSignerManager(
      * @throws ValidationException.InvalidInput when [secretKeyBytes] is not exactly 32 bytes.
      * @throws SignerException.Invalid when keypair construction fails.
      */
-    suspend fun addEd25519FromRawKey(secretKeyBytes: ByteArray, verifierAddress: String): ByteArray {
+    suspend fun addEd25519FromRawKey(secretKeyBytes: ByteArray, verifierAddress: String): ByteArray = preserveCallerCancellation {
+        addEd25519FromRawKeyInternal(secretKeyBytes, verifierAddress)
+    }
+
+    private suspend fun addEd25519FromRawKeyInternal(secretKeyBytes: ByteArray, verifierAddress: String): ByteArray {
         if (secretKeyBytes.size != SmartAccountConstants.ED25519_SECRET_KEY_SIZE) {
             throw ValidationException.invalidInput(
                 "secretKeyBytes",
@@ -654,6 +698,14 @@ class OZExternalSignerManager(
         verifierAddress: String,
         publicKey: ByteArray,
         authDigest: ByteArray,
+    ): ByteArray = preserveCallerCancellation {
+        signEd25519AuthDigestInternal(verifierAddress, publicKey, authDigest)
+    }
+
+    private suspend fun signEd25519AuthDigestInternal(
+        verifierAddress: String,
+        publicKey: ByteArray,
+        authDigest: ByteArray
     ): ByteArray {
         val adapter = ed25519Adapter
 
@@ -707,6 +759,7 @@ class OZExternalSignerManager(
      * @param publicKey The 32-byte Ed25519 public key identifying the signer slot to remove.
      */
     suspend fun removeEd25519(verifierAddress: String, publicKey: ByteArray) {
+        currentCoroutineContext().ensureActive()
         val storeKey = Ed25519SignerKey(
             verifierAddress = verifierAddress,
             publicKeyHex = Util.bytesToHex(publicKey)

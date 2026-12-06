@@ -10,9 +10,14 @@ import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.currentTimeMillis
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.scval.Scv
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * Manages the lifecycle of smart account credentials.
+ *
+ * A public suspend call whose coroutine is cancelled ends with
+ * [kotlin.coroutines.cancellation.CancellationException].
  *
  * OZCredentialManager provides operations for creating, querying, updating, and deleting
  * stored credentials. It handles credential deployment state transitions and ensures
@@ -108,6 +113,18 @@ class OZCredentialManager internal constructor(
         transports: List<String>? = null,
         deviceType: String? = null,
         backedUp: Boolean? = null
+    ): StoredCredential = preserveCallerCancellation {
+        createPendingCredentialInternal(credentialId, publicKey, contractId, nickname, transports, deviceType, backedUp)
+    }
+
+    private suspend fun createPendingCredentialInternal(
+        credentialId: String,
+        publicKey: ByteArray,
+        contractId: String,
+        nickname: String?,
+        transports: List<String>?,
+        deviceType: String?,
+        backedUp: Boolean?
     ): StoredCredential {
         // Validate public key size
         if (publicKey.size != SmartAccountConstants.SECP256R1_PUBLIC_KEY_SIZE) {
@@ -146,6 +163,7 @@ class OZCredentialManager internal constructor(
         )
 
         // Save to storage
+        currentCoroutineContext().ensureActive()
         try {
             storage.save(credential)
         } catch (e: CredentialException) {
@@ -196,6 +214,15 @@ class OZCredentialManager internal constructor(
         publicKey: ByteArray,
         nickname: String? = null,
         contractId: String? = null
+    ): StoredCredential = preserveCallerCancellation {
+        saveCredentialInternal(credentialId, publicKey, nickname, contractId)
+    }
+
+    private suspend fun saveCredentialInternal(
+        credentialId: String,
+        publicKey: ByteArray,
+        nickname: String?,
+        contractId: String?
     ): StoredCredential {
         // Validate credential ID is not empty
         if (credentialId.isEmpty()) {
@@ -310,7 +337,11 @@ class OZCredentialManager internal constructor(
      * }
      * ```
      */
-    suspend fun sync(credentialId: String): Boolean {
+    suspend fun sync(credentialId: String): Boolean = preserveCallerCancellation {
+        syncInternal(credentialId)
+    }
+
+    private suspend fun syncInternal(credentialId: String): Boolean {
         val credential = try {
             storage.get(credentialId)
         } catch (e: StorageException) {
@@ -336,6 +367,7 @@ class OZCredentialManager internal constructor(
             )
             if (result != null) {
                 // Contract exists on-chain -- remove credential from storage
+                currentCoroutineContext().ensureActive()
                 storage.delete(credentialId)
                 true
             } else {
@@ -363,7 +395,11 @@ class OZCredentialManager internal constructor(
      * println("Deployed: ${result.deployed}, Pending: ${result.pending}, Failed: ${result.failed}")
      * ```
      */
-    suspend fun syncAll(): SyncResult {
+    suspend fun syncAll(): SyncResult = preserveCallerCancellation {
+        syncAllInternal()
+    }
+
+    private suspend fun syncAllInternal(): SyncResult {
         val all = try {
             storage.getAll()
         } catch (e: StorageException) {
@@ -416,7 +452,11 @@ class OZCredentialManager internal constructor(
      * manager.deleteCredential(credentialId = "abc123")
      * ```
      */
-    suspend fun deleteCredential(credentialId: String) {
+    suspend fun deleteCredential(credentialId: String) = preserveCallerCancellation {
+        deleteCredentialInternal(credentialId)
+    }
+
+    private suspend fun deleteCredentialInternal(credentialId: String) {
         // Verify credential exists before sync
         val credential = try {
             storage.get(credentialId)
@@ -469,8 +509,8 @@ class OZCredentialManager internal constructor(
      * }
      * ```
      */
-    suspend fun getCredential(credentialId: String): StoredCredential? {
-        return try {
+    suspend fun getCredential(credentialId: String): StoredCredential? = preserveCallerCancellation {
+        try {
             storage.get(credentialId)
         } catch (e: StorageException) {
             throw e
@@ -498,8 +538,8 @@ class OZCredentialManager internal constructor(
      * println("Found ${credentials.size} credential(s) for this contract")
      * ```
      */
-    suspend fun getCredentialsByContract(contractId: String): List<StoredCredential> {
-        return try {
+    suspend fun getCredentialsByContract(contractId: String): List<StoredCredential> = preserveCallerCancellation {
+        try {
             storage.getByContract(contractId)
         } catch (e: StorageException) {
             throw e
@@ -526,8 +566,8 @@ class OZCredentialManager internal constructor(
      * println("Total credentials: ${allCredentials.size}")
      * ```
      */
-    suspend fun getAllCredentials(): List<StoredCredential> {
-        return try {
+    suspend fun getAllCredentials(): List<StoredCredential> = preserveCallerCancellation {
+        try {
             storage.getAll()
         } catch (e: StorageException) {
             throw e
@@ -555,6 +595,7 @@ class OZCredentialManager internal constructor(
      * ```
      */
     suspend fun getForConnectedWallet(): List<StoredCredential> {
+        currentCoroutineContext().ensureActive()
         val contractId = kit.contractId ?: return emptyList()
         return getCredentialsByContract(contractId)
     }
@@ -578,16 +619,7 @@ class OZCredentialManager internal constructor(
      * ```
      */
     suspend fun getPendingCredentials(): List<StoredCredential> {
-        val all = try {
-            storage.getAll()
-        } catch (e: StorageException) {
-            throw e
-        } catch (e: Exception) {
-            throw StorageException.readFailed(
-                key = "all",
-                cause = e
-            )
-        }
+        val all = getAllCredentials()
 
         return all.filter {
             it.deploymentStatus == CredentialDeploymentStatus.PENDING ||
@@ -620,6 +652,7 @@ class OZCredentialManager internal constructor(
         storage.get(credentialId) ?: throw CredentialException.notFound(credentialId)
 
         // Apply update
+        currentCoroutineContext().ensureActive()
         try {
             storage.update(credentialId, updates)
         } catch (e: CredentialException) {
@@ -666,7 +699,7 @@ class OZCredentialManager internal constructor(
      * manager.updateNickname(credentialId = "abc123", nickname = "MacBook Pro Touch ID")
      * ```
      */
-    suspend fun updateNickname(credentialId: String, nickname: String?) {
+    suspend fun updateNickname(credentialId: String, nickname: String?) = preserveCallerCancellation {
         val update = StoredCredentialUpdate(nickname = nickname)
         updateCredential(credentialId, update)
     }
@@ -700,6 +733,7 @@ class OZCredentialManager internal constructor(
         }
         for (cred in allCredentials) {
             if (cred.isPrimary && cred.credentialId != credentialId) {
+                currentCoroutineContext().ensureActive()
                 try {
                     storage.update(
                         cred.credentialId,
@@ -715,6 +749,7 @@ class OZCredentialManager internal constructor(
 
         // Set this credential as primary
         val update = StoredCredentialUpdate(isPrimary = true)
+        currentCoroutineContext().ensureActive()
         try {
             storage.update(credentialId, update)
         } catch (e: CredentialException) {
@@ -742,7 +777,7 @@ class OZCredentialManager internal constructor(
      * manager.clearAll()
      * ```
      */
-    suspend fun clearAll() {
+    suspend fun clearAll() = preserveCallerCancellation {
         try {
             storage.clear()
         } catch (e: StorageException) {

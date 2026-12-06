@@ -7,6 +7,7 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.smartaccount.oz.*
 import com.soneso.stellar.sdk.KeyPair
@@ -57,6 +58,41 @@ import kotlin.test.assertTrue
  */
 @OptIn(kotlin.time.ExperimentalTime::class)
 class SmartAccountKitTest {
+    @Test
+    fun testCallerCancellationBoundaries() = runTest {
+        val backing = InMemoryStorageAdapter()
+        var clears = 0
+        var cancelOnClear: () -> Unit = {}
+        val storage = object : StorageAdapter by backing {
+            override suspend fun clearSession() { clears++; cancelOnClear(); backing.clearSession() }
+        }
+        val config = createTestConfig().copy(storage = storage)
+        val kit = OZSmartAccountKit.createWithServer(config, buildNoRpcMockServer())
+        val contract = config.webauthnVerifierAddress
+        kit.setConnectedState("credential", contract)
+        val session = StoredSession("credential", contract, 1L, Long.MAX_VALUE)
+        backing.saveSession(session)
+        // Cache the deployer so this row has no dependency to inject.
+        kit.getDeployer()
+        val calls: List<Pair<String, suspend () -> Unit>> = listOf(
+            "disconnect" to { kit.disconnect() }, "getDeployer" to { kit.getDeployer() }
+        )
+        for ((name, call) in calls) for (onEntry in if (name == "disconnect") listOf(true, false) else listOf(true)) {
+            kit.setConnectedState("credential", contract)
+            backing.saveSession(session)
+            clears = 0
+            assertCallerCancellation { cancel ->
+                cancelOnClear = if (onEntry) ({}) else cancel
+                if (onEntry) cancel()
+                call()
+            }
+            assertEquals(if (onEntry) 0 else 1, clears)
+            assertEquals(if (onEntry) session else null, backing.getSession())
+            assertEquals(if (onEntry) contract else null, kit.contractId)
+            assertEquals(if (onEntry) "credential" else null, kit.credentialId)
+        }
+        kit.close()
+    }
 
     // MARK: - Test Fixtures
 

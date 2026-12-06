@@ -44,6 +44,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 
 // MARK: - Result Types
 
@@ -212,6 +214,9 @@ data class AuthenticatePasskeyResult(
 
 /**
  * Operations for creating and connecting smart account wallets.
+ *
+ * A public suspend call whose coroutine is cancelled ends with
+ * [kotlin.coroutines.cancellation.CancellationException].
  *
  * OZWalletOperations provides high-level wallet lifecycle management:
  *
@@ -398,8 +403,6 @@ class OZWalletOperations internal constructor(
             )
         } catch (e: WebAuthnException) {
             throw e
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Exception) {
             throw WebAuthnException.registrationFailed(
                 "WebAuthn registration failed: ${e.message}",
@@ -415,34 +418,38 @@ class OZWalletOperations internal constructor(
             attestationObject = registrationResult.attestationObject
         )
 
-        // STEP 5: Derive contract address
-        val contractId = deriveDeploymentAddress(registrationResult.credentialId)
+        // Save the completed ceremony even when the caller cancelled during the prompt.
+        val (contractId, credentialIdBase64url, credential) = withContext(NonCancellable) {
+            // STEP 5: Derive contract address
+            val contractId = deriveDeploymentAddress(registrationResult.credentialId)
 
-        // STEP 6: Base64URL-encode credential ID
-        val credentialIdBase64url = Util.base64urlEncode(registrationResult.credentialId)
+            // STEP 6: Base64URL-encode credential ID
+            val credentialIdBase64url = Util.base64urlEncode(registrationResult.credentialId)
 
-        // STEP 7: Save credential as pending (with metadata from registration)
-        val credential = try {
-            credentialManager.createPendingCredential(
-                credentialId = credentialIdBase64url,
-                publicKey = publicKey,
-                contractId = contractId,
-                nickname = userName,
-                transports = registrationResult.transports,
-                deviceType = registrationResult.deviceType,
-                backedUp = registrationResult.backedUp
-            )
-        } catch (e: CredentialException) {
-            throw e
-        } catch (e: StorageException) {
-            throw e
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            throw StorageException.writeFailed(
-                key = credentialIdBase64url,
-                cause = e
-            )
+            // STEP 7: Save credential as pending (with metadata from registration)
+            val credential = try {
+                credentialManager.createPendingCredential(
+                    credentialId = credentialIdBase64url,
+                    publicKey = publicKey,
+                    contractId = contractId,
+                    nickname = userName,
+                    transports = registrationResult.transports,
+                    deviceType = registrationResult.deviceType,
+                    backedUp = registrationResult.backedUp
+                )
+            } catch (e: CredentialException) {
+                throw e
+            } catch (e: StorageException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw StorageException.writeFailed(
+                    key = credentialIdBase64url,
+                    cause = e
+                )
+            }
+            Triple(contractId, credentialIdBase64url, credential)
         }
 
         // Mark as primary — this is the wallet creation passkey
@@ -489,7 +496,7 @@ class OZWalletOperations internal constructor(
                 credentialIdBase64url = credentialIdBase64url,
                 forceMethod = forceMethod
             )
-            connectConfirmedWallet(credentialIdBase64url, contractId)
+            connectAndSaveSession(credentialIdBase64url, contractId)
 
             // Fund wallet if requested
             if (autoFund) {
@@ -733,7 +740,11 @@ class OZWalletOperations internal constructor(
      */
     suspend fun connectWallet(
         options: ConnectWalletOptions = ConnectWalletOptions()
-    ): ConnectWalletResult? {
+    ): ConnectWalletResult? = preserveCallerCancellation {
+        connectWalletInternal(options)
+    }
+
+    private suspend fun connectWalletInternal(options: ConnectWalletOptions): ConnectWalletResult? {
         // STEP 1: If credentialId or contractId provided, connect directly
         if (options.credentialId != null || options.contractId != null) {
             return connectWithCredentials(
@@ -785,8 +796,9 @@ class OZWalletOperations internal constructor(
                     // Other exceptions (network/RPC errors) propagate to the
                     // caller; the saved session is preserved so the user can
                     // retry once their network is healthy.
+                    currentCoroutineContext().ensureActive()
                     try {
-                        kit.removeSessionIfFor(session.contractId)
+                        kit.removeSessionIfFor(session.contractId, checkActive = true)
                     } catch (_: Exception) {
                         // Non-critical
                     }
@@ -804,6 +816,7 @@ class OZWalletOperations internal constructor(
                     )
                 )
 
+                currentCoroutineContext().ensureActive()
                 try {
                     kit.getStorage().clearSession()
                 } catch (_: Exception) {
@@ -827,10 +840,14 @@ class OZWalletOperations internal constructor(
         val challengeData = secureRandomBytes(32)
 
         // STEP 4: Call WebAuthn authentication (no credential filter - allow all)
+        // A cancelled lookup must not open a passkey prompt.
+        currentCoroutineContext().ensureActive()
         val authenticationResult = try {
             webauthnProvider.authenticate(
                 challenge = challengeData
             )
+        } catch (e: WebAuthnException) {
+            throw e
         } catch (e: Exception) {
             throw WebAuthnException.authenticationFailed(
                 "WebAuthn authentication failed: ${e.message}",
@@ -970,20 +987,7 @@ class OZWalletOperations internal constructor(
             // Non-critical - credential is transitional
         }
 
-        // Set connected state
-        kit.setConnectedState(
-            credentialId = credentialIdBase64url,
-            contractId = finalContractId
-        )
-
-        kit.events.emit(
-            SmartAccountEvent.WalletConnected(
-                contractId = finalContractId,
-                credentialId = credentialIdBase64url
-            )
-        )
-
-        saveSession(credentialId = credentialIdBase64url, contractId = finalContractId)
+        connectAndSaveSession(credentialId = credentialIdBase64url, contractId = finalContractId)
 
         return ConnectWalletResult.Connected(
             credentialId = credentialIdBase64url,
@@ -1055,6 +1059,13 @@ class OZWalletOperations internal constructor(
     suspend fun authenticatePasskey(
         challenge: ByteArray? = null,
         credentialIds: List<String>? = null
+    ): AuthenticatePasskeyResult = preserveCallerCancellation {
+        authenticatePasskeyInternal(challenge, credentialIds)
+    }
+
+    private suspend fun authenticatePasskeyInternal(
+        challenge: ByteArray?,
+        credentialIds: List<String>?
     ): AuthenticatePasskeyResult {
         // STEP 1: Check for WebAuthn provider
         val webauthnProvider = kit.config.webauthnProvider
@@ -1076,11 +1087,15 @@ class OZWalletOperations internal constructor(
             AllowCredential(id = idBytes, transports = stored?.transports)
         }
 
+        // A cancelled lookup must not open a passkey prompt.
+        currentCoroutineContext().ensureActive()
         val authenticationResult = try {
             webauthnProvider.authenticate(
                 challenge = challengeData,
                 allowCredentials = allowCredentials
             )
+        } catch (e: WebAuthnException) {
+            throw e
         } catch (e: Exception) {
             throw WebAuthnException.authenticationFailed(
                 "WebAuthn authentication failed: ${e.message}",
@@ -1350,20 +1365,7 @@ class OZWalletOperations internal constructor(
             // Non-critical - credential is transitional
         }
 
-        // Set connected state
-        kit.setConnectedState(
-            credentialId = credentialId,
-            contractId = finalContractId
-        )
-
-        kit.events.emit(
-            SmartAccountEvent.WalletConnected(
-                contractId = finalContractId,
-                credentialId = credentialId
-            )
-        )
-
-        saveSession(credentialId = credentialId, contractId = finalContractId)
+        connectAndSaveSession(credentialId = credentialId, contractId = finalContractId)
 
         return ConnectWalletResult.Connected(
             credentialId = credentialId,
@@ -1432,7 +1434,11 @@ class OZWalletOperations internal constructor(
      * @throws TransactionException.SubmissionFailed if the contract instance entry cannot be
      *   decoded.
      */
-    suspend fun connectToContract(contractId: String): String {
+    suspend fun connectToContract(contractId: String): String = preserveCallerCancellation {
+        connectToContractInternal(contractId)
+    }
+
+    private suspend fun connectToContractInternal(contractId: String): String {
         // Validate the address is a contract address (C...), before any network call.
         requireContractAddress(contractId, "contractId")
 
@@ -1445,6 +1451,7 @@ class OZWalletOperations internal constructor(
         // resurrect a stale passkey session over this headless in-memory state. Best-effort: a
         // persistent-storage write failure must not leave the kit unconnected, so it is swallowed
         // here (a later connectWallet() could then still restore a stale session).
+        currentCoroutineContext().ensureActive()
         try {
             kit.getStorage().clearSession()
         } catch (_: Exception) {
@@ -1453,6 +1460,7 @@ class OZWalletOperations internal constructor(
 
         // Set connected state with the real contractId and a null credential, marking the
         // connection headless.
+        currentCoroutineContext().ensureActive()
         kit.setConnectedState(
             credentialId = null,
             contractId = contractId
@@ -1541,6 +1549,7 @@ class OZWalletOperations internal constructor(
         try {
             kit.requireAcceptedCode(contractId, extractExecutable(contractId, instanceEntry))
         } catch (e: WalletException.CodeNotAccepted) {
+            currentCoroutineContext().ensureActive()
             kit.dropRefusedWallet(contractId)
             throw e
         }
@@ -1784,7 +1793,7 @@ class OZWalletOperations internal constructor(
             credentialIdBase64url = credentialId,
             forceMethod = forceMethod
         )
-        connectConfirmedWallet(credentialId, contractId)
+        connectAndSaveSession(credentialId, contractId)
 
         // Fund wallet if requested
         if (autoFund) {
@@ -1821,20 +1830,6 @@ class OZWalletOperations internal constructor(
 
     // MARK: - Private Helpers
 
-    private suspend fun <T> preserveCallerCancellation(block: suspend () -> T): T {
-        // Shared dependencies may wrap cancellation or return after the caller cancels.
-        return try {
-            val result = block()
-            currentCoroutineContext().ensureActive()
-            result
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            currentCoroutineContext().ensureActive()
-            throw e
-        }
-    }
-
     private suspend fun markDeploymentFailedIfActive(credentialId: String, error: String) {
         // Cancellation must not replace the credential's last deployment status and error.
         currentCoroutineContext().ensureActive()
@@ -1867,13 +1862,15 @@ class OZWalletOperations internal constructor(
         }
     }
 
-    private suspend fun connectConfirmedWallet(credentialId: String, contractId: String) {
-        // A cancelled deployment must preserve the previous connection and session.
+    private suspend fun connectAndSaveSession(credentialId: String, contractId: String) {
+        // A cancelled call keeps the previous connection and session.
         currentCoroutineContext().ensureActive()
         kit.setConnectedState(credentialId = credentialId, contractId = contractId)
         kit.events.emit(
             SmartAccountEvent.WalletConnected(contractId = contractId, credentialId = credentialId)
         )
+        // Event listeners may cancel the caller without throwing to the emitter.
+        currentCoroutineContext().ensureActive()
         saveSession(credentialId = credentialId, contractId = contractId)
     }
 

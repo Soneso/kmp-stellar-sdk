@@ -7,17 +7,20 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.unitTests.smartaccount.createMockClient
 import com.soneso.stellar.sdk.unitTests.smartaccount.createThrowingMockClient
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.smartaccount.oz.*
+import io.ktor.client.statement.HttpResponsePipeline
 import io.ktor.client.*
 import io.ktor.client.engine.mock.*
 import io.ktor.client.plugins.*
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -38,6 +41,54 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class IndexerClientTest {
+    @Test
+    fun testCallerCancellationOnEntry_precedesValidation() = runTest {
+        val rows: List<Pair<String, suspend (OZIndexerClient) -> Unit>> = listOf(
+            "lookupByCredentialId entry" to { it.lookupByCredentialId("!") },
+            "lookupByAddress entry" to { it.lookupByAddress("invalid") },
+            "getContract entry" to { it.getContract("invalid") }
+        )
+        for ((name, call) in rows) {
+            var requests = 0
+            val http = createCapturingMockClient("{}") { requests++ }
+            val client = OZIndexerClient("https://indexer.example.com", injectedClient = http)
+            try {
+                assertCallerCancellation { cancel -> cancel(); call(client) }
+                assertEquals(0, requests, name)
+            } finally {
+                client.close()
+                http.close()
+            }
+        }
+    }
+
+    @Test
+    fun testCallerCancellationBoundaries() = runTest {
+        // Guards: valid inputs also encounter the request cancellation boundary.
+        val methods: List<suspend (OZIndexerClient) -> Unit> = listOf(
+            { it.lookupByCredentialId("AQIDBA") }, { it.lookupByAddress(testAccountId) },
+            { it.getContract(testContractId) }, { it.getStats() }, { it.isHealthy() }
+        )
+        for ((index, call) in methods.withIndex()) for (onEntry in listOf(true, false)) {
+            var requests = 0
+            var cancel: () -> Unit = {}
+            val http = createCapturingMockClient(
+                """{"status":"ok"}""",
+                if (index == 4) HttpStatusCode.OK else HttpStatusCode.InternalServerError,
+                unconfined = true
+            ) { requests++ }
+            http.responsePipeline.intercept(HttpResponsePipeline.Receive) { proceed(); cancel() }
+            val client = OZIndexerClient("https://indexer.example.com", injectedClient = http)
+            assertCallerCancellation { cancelCall ->
+                cancel = cancelCall
+                if (onEntry) cancel()
+                call(client)
+            }
+            assertEquals(if (onEntry) 0 else 1, requests)
+            client.close()
+            http.close()
+        }
+    }
 
     // Valid Stellar test addresses (56 characters with valid checksum)
     private val testAccountId = "GCZHXL5HXQX5ABDM26LHYRCQZ5OJFHLOPLZX47WEBP3V2PF5AVFK2A5D"
@@ -60,6 +111,7 @@ class IndexerClientTest {
         private fun createCapturingMockClient(
             responseBody: String,
             statusCode: HttpStatusCode = HttpStatusCode.OK,
+            unconfined: Boolean = false,
             onRequestUrl: (String) -> Unit
         ): HttpClient {
             return HttpClient(MockEngine) {
@@ -67,6 +119,7 @@ class IndexerClientTest {
                     json(Json { ignoreUnknownKeys = true; isLenient = true })
                 }
                 engine {
+                    if (unconfined) dispatcher = Dispatchers.Unconfined
                     addHandler { request ->
                         onRequestUrl(request.url.toString())
                         respond(

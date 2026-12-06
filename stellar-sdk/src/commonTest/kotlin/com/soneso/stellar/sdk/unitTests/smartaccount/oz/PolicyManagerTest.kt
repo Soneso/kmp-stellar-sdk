@@ -7,6 +7,7 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCancellationBoundaries
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertKeysAreInHostOrder
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountEntryXdr
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildMinimalSorobanData
@@ -149,6 +150,39 @@ private fun policySubmittedAuth(requestBody: String): List<SorobanAuthorizationE
  * the multi-signer submission pipelines.
  */
 class PolicyManagerTest {
+    @Test
+    fun testCallerCancellationOnEntry_precedesValidation() = runTest {
+        // Disconnected fixture or invalid input: only the entry check can win.
+        assertCancellationBoundaries(
+            "addSimpleThreshold entry" to { f -> f.kit.policyManager.addSimpleThreshold(0u, f.contract, 0u) },
+            "addWeightedThreshold entry" to { f -> f.kit.policyManager.addWeightedThreshold(0u, f.contract, mapOf(DelegatedSigner(f.account) to 1u), 0u) },
+            "addSpendingLimit entry" to { f -> f.kit.policyManager.addSpendingLimit(0u, f.contract, "invalid", 10u) },
+            "removePolicyById entry" to { f -> f.kit.policyManager.removePolicy(0u, 1u) },
+            "removePolicy entry" to { f -> f.kit.policyManager.removePolicy(0u, "invalid") },
+            "addPolicyRaw entry" to { f -> f.kit.policyManager.addPolicy(0u, f.contract, Scv.toVoid()) },
+            "addPolicy entry" to { f -> f.kit.policyManager.addPolicy(0u, f.contract, PolicyInstallParams.SimpleThreshold(0u)) },
+            onEntryOnly = true
+        )
+    }
+
+    @Test
+    fun testCallerCancellationBoundaries() = runTest {
+        // Guards: valid connected calls also encounter inner cancellation boundaries.
+        assertCancellationBoundaries(
+            // Delegating guard: cancellation is also enforced by the called operation.
+            "addSimpleThreshold" to { f -> f.kit.policyManager.addSimpleThreshold(0u, f.contract, 1u) },
+            // Delegating guard: cancellation is also enforced by the called operation.
+            "addWeightedThreshold" to { f -> f.kit.policyManager.addWeightedThreshold(0u, f.contract, mapOf(DelegatedSigner(f.account) to 1u), 1u) },
+            // Delegating guard: cancellation is also enforced by the called operation.
+            "addSpendingLimit" to { f -> f.kit.policyManager.addSpendingLimit(0u, f.contract, "1", 10u) },
+            "removePolicyById" to { f -> f.kit.policyManager.removePolicy(0u, 1u) },
+            // Delegating guard: cancellation is also enforced by the called operation.
+            "removePolicy" to { f -> f.kit.policyManager.removePolicy(0u, f.contract) },
+            "addPolicyRaw" to { f -> f.kit.policyManager.addPolicy(0u, f.contract, Scv.toVoid()) },
+            // Delegating guard: cancellation is also enforced by the called operation.
+            "addPolicy" to { f -> f.kit.policyManager.addPolicy(0u, f.contract, PolicyInstallParams.SimpleThreshold(1u)) }
+        )
+    }
 
     // MARK: - SimpleThreshold Tests
 

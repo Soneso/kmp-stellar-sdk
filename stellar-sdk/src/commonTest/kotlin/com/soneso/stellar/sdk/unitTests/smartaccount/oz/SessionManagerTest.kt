@@ -7,6 +7,8 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.RawSessionStorage
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.smartaccount.oz.*
@@ -34,13 +36,27 @@ import kotlin.test.assertTrue
  * - Kit disconnect clears session
  */
 class SessionManagerTest {
+    @Test
+    fun testExpiredSession_cancelledEvent_keepsSession() = runTest {
+        val (kit, storage) = createKit(storage = RawSessionStorage())
+        val session = StoredSession("credential", testContractId, 0, 0)
+        storage.saveSession(session)
+        var cancel: () -> Unit = {}
+        kit.events.on<SmartAccountEvent.SessionExpired> { cancel() }
+        assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.walletOperations.connectWallet() }
+        assertEquals(session, storage.getSession())
+        assertFalse(kit.isConnected)
+        kit.close()
+    }
+
+
 
     // MARK: - Test Fixtures
 
     private suspend fun createKit(
-        sessionExpiryMs: Long = OZConstants.DEFAULT_SESSION_EXPIRY_MS
-    ): Pair<OZSmartAccountKit, InMemoryStorageAdapter> {
-        val storage = InMemoryStorageAdapter()
+        sessionExpiryMs: Long = OZConstants.DEFAULT_SESSION_EXPIRY_MS,
+        storage: StorageAdapter = InMemoryStorageAdapter()
+    ): Pair<OZSmartAccountKit, StorageAdapter> {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,

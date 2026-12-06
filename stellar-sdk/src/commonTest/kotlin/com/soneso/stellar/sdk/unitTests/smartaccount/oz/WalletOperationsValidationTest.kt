@@ -7,6 +7,10 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.yieldingStorage
+import com.soneso.stellar.sdk.unitTests.smartaccount.RawSessionStorage
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCancellationBoundaries
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.unitTests.smartaccount.MockWebAuthnProvider
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountEntryXdr
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildConstantResponseMockServer
@@ -47,8 +51,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CopyableThrowable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.job
-import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -105,6 +107,190 @@ private const val MALFORMED_LOOKUP_RESPONSE = """{"jsonrpc":"2.0","id":1,"result
  * arms and the indexer cascade arms run against scripted responses.
  */
 class WalletOperationsValidationTest {
+    @Test
+    fun testCreateWallet_completedCancelledRegistration_savesPendingBeforeStopping() = runTest {
+        var cancel: () -> Unit = {}
+        val backing = InMemoryStorageAdapter()
+        val delegate = registeringProvider()
+        val provider = object : WebAuthnProvider by delegate {
+            override suspend fun register(challenge: ByteArray, userId: ByteArray, userName: String): WebAuthnRegistrationResult {
+                val result = delegate.register(challenge, userId, userName)
+                cancel()
+                return result
+            }
+        }
+        val rpc = MockRpc { index, _ -> unexpected(index, "cancelled registration must not deploy") }
+        val kit = mockKit(rpc.server, provider, KeyPair.random(), yieldingStorage(backing))
+        assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.walletOperations.createWallet() }
+        val stored = assertNotNull(backing.get(credentialIdB64))
+        assertEquals(CredentialDeploymentStatus.PENDING, stored.deploymentStatus)
+        assertFalse(stored.isPrimary)
+        assertFalse(kit.isConnected)
+        assertTrue(rpc.calls.isEmpty())
+        rpc.assertNoUnexpectedRequests()
+        kit.close()
+    }
+
+
+    @Test
+    fun testAuthentication_plainProviderFailure_staysWrapped() = runTest {
+        // Guards: ordinary provider failures retain their authentication wrapper.
+        for (connect in listOf(false, true)) {
+            val failure = IllegalStateException("provider failed")
+            val provider = object : WebAuthnProvider by authenticatingProvider() {
+                override suspend fun authenticate(challenge: ByteArray, allowCredentials: List<AllowCredential>?): WebAuthnAuthenticationResult = throw failure
+            }
+            val kit = mockKit(buildNoRpcMockServer(), provider)
+            val caught = assertFailsWith<WebAuthnException.AuthenticationFailed> {
+                if (connect) kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
+                else kit.walletOperations.authenticatePasskey()
+            }
+            assertSame(failure, caught.cause)
+            kit.close()
+        }
+    }
+
+
+    @Test
+    fun testConnectWallet_cancelledSessionReread_keepsSessionAndConnection() = runTest {
+        var cancel: () -> Unit = {}
+        var reads = 0
+        var clears = 0
+        val backing = InMemoryStorageAdapter()
+        val storage = object : StorageAdapter by backing {
+            override suspend fun getSession(): StoredSession? {
+                if (++reads == 2) cancel()
+                return backing.getSession()
+            }
+            override suspend fun clearSession() { clears++; backing.clearSession() }
+        }
+        val kit = mockKit(buildConstantResponseMockServer(emptyLedgerEntriesResponseJson()), storage = storage)
+        val previous = seedPreviousConnection(kit)
+        val connected = recordConnections(kit)
+        try {
+            assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.walletOperations.connectWallet() }
+            assertEquals(2, reads)
+            assertEquals(0, clears)
+            assertPreviousConnection(kit, previous, connected)
+        } finally {
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testConnectWallet_cancelledMissingReply_keepsSessionAndConnection() = runTest {
+        assertCancelledLookupKeepsConnection(refused = false)
+    }
+
+    @Test
+    fun testConnectWallet_cancelledRefusal_keepsSessionAndConnection() = runTest {
+        assertCancelledLookupKeepsConnection(refused = true)
+    }
+
+    private suspend fun assertCancelledLookupKeepsConnection(refused: Boolean) {
+        var cancel: () -> Unit = {}
+        val response = if (refused) contractInstanceEntriesResponseJson(
+            otherContractAddress, ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes("f".repeat(64))))
+        ) else emptyLedgerEntriesResponseJson()
+        var reads = 0
+        val backing = InMemoryStorageAdapter()
+        val storage = object : StorageAdapter by backing {
+            override suspend fun getSession(): StoredSession? {
+                reads++
+                return backing.getSession()
+            }
+        }
+        val kit = mockKit(buildConstantResponseMockServer(response) { cancel() }, storage = storage)
+        val previous = seedPreviousConnection(kit)
+        val connected = recordConnections(kit)
+        reads = 0
+        assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.walletOperations.connectWallet() }
+        assertEquals(1, reads, "cancelled lookup must stop before cleanup rereads the session")
+        assertPreviousConnection(kit, previous, connected)
+        kit.close()
+    }
+
+    @Test
+    fun testConnectWallet_explicitCancelledVerification_keepsPreviousConnection() = runTest {
+        assertCancelledVerificationKeepsConnection(prompt = false)
+    }
+
+    @Test
+    fun testConnectWallet_promptCancelledVerification_keepsPreviousConnection() = runTest {
+        assertCancelledVerificationKeepsConnection(prompt = true)
+    }
+
+    private suspend fun assertCancelledVerificationKeepsConnection(prompt: Boolean) {
+        var cancel: () -> Unit = {}
+        val kit = mockKit(buildConstantResponseMockServer(
+            contractInstanceEntriesResponseJson(validContractAddress)
+        ) { cancel() }, authenticatingProvider())
+        kit.getStorage().save(StoredCredential(credentialIdB64, registrationPublicKey(), validContractAddress))
+        val previous = seedPreviousConnection(kit)
+        val connected = recordConnections(kit)
+        assertCallerCancellation { cancelCall ->
+            cancel = cancelCall
+            kit.walletOperations.connectWallet(if (prompt) OZWalletOperations.ConnectWalletOptions(fresh = true)
+            else OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64, contractId = validContractAddress))
+        }
+        assertPreviousConnection(kit, previous, connected)
+        kit.close()
+    }
+
+    @Test
+    fun testConnectWallet_cancelledConnectedEvent_doesNotSaveSession() = runTest {
+        var cancel: () -> Unit = {}
+        val kit = mockKit(buildConstantResponseMockServer(contractInstanceEntriesResponseJson(validContractAddress)))
+        kit.events.on<SmartAccountEvent.WalletConnected> { cancel() }
+        assertCallerCancellation { cancelCall ->
+            cancel = cancelCall
+            kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(
+                credentialId = credentialIdB64, contractId = validContractAddress
+            ))
+        }
+        assertTrue(kit.isConnected)
+        assertEquals(validContractAddress, kit.contractId)
+        assertNull(kit.getStorage().getSession())
+        kit.close()
+    }
+
+
+    @Test
+    fun testConnectPrompt_cancelledByStorage_isNotShown() = runTest {
+        assertPromptNotShown(authenticateOnly = false)
+    }
+
+    @Test
+    fun testAuthenticatePrompt_cancelledByStorage_isNotShown() = runTest {
+        assertPromptNotShown(authenticateOnly = true)
+    }
+
+    private suspend fun assertPromptNotShown(authenticateOnly: Boolean) {
+        var cancel: () -> Unit = {}
+        val storage = object : StorageAdapter by InMemoryStorageAdapter() {
+            override suspend fun getSession(): StoredSession? { cancel(); return null }
+            override suspend fun get(credentialId: String): StoredCredential? { cancel(); return null }
+        }
+        val provider = registeringProvider()
+        val kit = mockKit(buildNoRpcMockServer(), provider, storage = storage)
+        assertCallerCancellation { cancelCall ->
+            cancel = cancelCall
+            if (authenticateOnly) kit.walletOperations.authenticatePasskey(credentialIds = listOf(credentialIdB64))
+            else kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
+        }
+        assertEquals(0, provider.authenticateCallCount)
+        assertFalse(kit.isConnected)
+        kit.close()
+    }
+
+    @Test
+    fun testCallerCancellationBoundaries() = runTest {
+        assertCancellationBoundaries(
+            "connectWallet" to { f -> f.kit.walletOperations.connectWallet() },
+            "authenticatePasskey" to { f -> f.kit.walletOperations.authenticatePasskey() },
+            "connectToContract" to { f -> f.kit.walletOperations.connectToContract(f.contract) }
+        )
+    }
 
     // MARK: - Test Fixtures
 
@@ -518,26 +704,6 @@ class WalletOperationsValidationTest {
         assertEquals(credentialIdB64, connectedEvents.single().credentialId)
     }
 
-    /**
-     * Storage adapter that returns the saved session verbatim, including once it has expired.
-     *
-     * The adapters bundled with the SDK drop expired sessions inside `getSession()`. This one
-     * models a third-party adapter that leaves the expiry decision to the caller, which is what
-     * drives [OZWalletOperations.connectWallet]'s own expired-session handling.
-     */
-    private class RawSessionStorage : StorageAdapter by InMemoryStorageAdapter() {
-        private var stored: StoredSession? = null
-
-        override suspend fun saveSession(session: StoredSession) {
-            stored = session
-        }
-
-        override suspend fun getSession(): StoredSession? = stored
-
-        override suspend fun clearSession() {
-            stored = null
-        }
-    }
 
     /** Storage adapter whose credential reads fail, modelling a broken persistence backend. */
     private class FailingReadStorage : StorageAdapter by InMemoryStorageAdapter() {
@@ -1860,19 +2026,18 @@ class WalletOperationsValidationTest {
     }
 
     @Test
-    fun testConnectWallet_promptTrue_authenticationFailure_wrappedAsAuthenticationFailed() = runTest {
+    fun testConnectWallet_promptTrue_providerCancellation_preservesInstance() = runTest {
+        val cancelled = WebAuthnException.cancelled()
         val provider = MockWebAuthnProvider().apply {
-            authenticationException = WebAuthnException.cancelled()
+            authenticationException = cancelled
         }
         val kit = mockKit(buildNoRpcMockServer(), provider)
 
-        val exception = assertFailsWith<WebAuthnException.AuthenticationFailed> {
+        val exception = assertFailsWith<WebAuthnException.Cancelled> {
             kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
         }
-        assertTrue(
-            exception.message.contains("User cancelled WebAuthn operation"),
-            "the wrapper must carry the provider's failure detail; got: ${exception.message}"
-        )
+        assertSame(cancelled, exception)
+        assertEquals(4004, exception.code.code)
         assertFalse(kit.isConnected)
     }
 
@@ -2684,19 +2849,18 @@ class WalletOperationsValidationTest {
     }
 
     @Test
-    fun testAuthenticatePasskey_authenticationFailure_wrappedAsAuthenticationFailed() = runTest {
+    fun testAuthenticatePasskey_providerCancellation_preservesInstance() = runTest {
+        val cancelled = WebAuthnException.cancelled()
         val provider = MockWebAuthnProvider().apply {
-            authenticationException = WebAuthnException.cancelled()
+            authenticationException = cancelled
         }
         val kit = mockKit(buildNoRpcMockServer(), provider)
 
-        val exception = assertFailsWith<WebAuthnException.AuthenticationFailed> {
+        val exception = assertFailsWith<WebAuthnException.Cancelled> {
             kit.walletOperations.authenticatePasskey()
         }
-        assertTrue(
-            exception.message.contains("User cancelled WebAuthn operation"),
-            "got: ${exception.message}"
-        )
+        assertSame(cancelled, exception)
+        assertEquals(4004, exception.code.code)
     }
 
     @Test
@@ -4134,27 +4298,6 @@ class WalletOperationsValidationTest {
         assertNoConnection(kit, connected)
     }
 
-    // A Deferred is cancelled even if its body returns: inspect the method outcome inside it too.
-    private suspend fun assertCallerCancellation(block: suspend (cancel: () -> Unit) -> Unit) {
-        var returned = false
-        var thrown: Exception? = null
-        supervisorScope {
-            val call = async {
-                val callerJob = coroutineContext.job
-                try {
-                    block { callerJob.cancel() }
-                    returned = true
-                } catch (e: Exception) {
-                    thrown = e
-                    throw e
-                }
-            }
-            assertFailsWith<CancellationException> { call.await() }
-        }
-        assertFalse(returned, "the wallet method must not return normally from a cancelled Job")
-        assertIs<CancellationException>(thrown, "the wallet method must throw the Job's cancellation")
-    }
-
     private suspend fun callDeployment(
         kit: OZSmartAccountKit,
         retry: Boolean,
@@ -4179,7 +4322,7 @@ class WalletOperationsValidationTest {
     }
 
     @Test
-    fun testCreateWallet_registrationThrowsCancellation_preservesInstance() = runTest {
+    fun testCreateWallet_registrationCancellationWithActiveCaller_wrapsCause() = runTest {
         val cancelled = CancellationException("registration cancelled")
         val provider = object : WebAuthnProvider by registeringProvider() {
             override suspend fun register(
@@ -4188,9 +4331,26 @@ class WalletOperationsValidationTest {
         }
         val kit = mockKit(buildNoRpcMockServer(), provider)
         val connected = recordConnections(kit)
-        assertSame(cancelled, assertFailsWith<CancellationException> { kit.walletOperations.createWallet() })
+        assertSame(cancelled, assertFailsWith<WebAuthnException.RegistrationFailed> { kit.walletOperations.createWallet() }.cause)
         assertTrue(kit.getStorage().getAll().isEmpty())
         assertNoConnection(kit, connected)
+    }
+
+    @Test
+    fun testCreateWallet_registrationCancellationWithCancelledCaller_endsAsCancellation() = runTest {
+        var cancel: () -> Unit = {}
+        val provider = object : WebAuthnProvider by registeringProvider() {
+            override suspend fun register(challenge: ByteArray, userId: ByteArray, userName: String): WebAuthnRegistrationResult {
+                cancel()
+                throw CancellationException("registration cancelled")
+            }
+        }
+        val kit = mockKit(buildNoRpcMockServer(), provider)
+        // Guard: cancellation of the caller still wins over a provider failure.
+        assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.walletOperations.createWallet() }
+        assertTrue(kit.getStorage().getAll().isEmpty())
+        assertFalse(kit.isConnected)
+        kit.close()
     }
 
     @Test
@@ -4312,7 +4472,7 @@ class WalletOperationsValidationTest {
 
     @Test
     fun testCreateWallet_duplicateReadCancellation_preservesInstance() = runTest {
-        val cancelled = CancellationException("duplicate read cancelled")
+        val cancelled = DependencyCancellation("duplicate read")
         val backing = InMemoryStorageAdapter()
         val storage = object : StorageAdapter by backing {
             override suspend fun get(credentialId: String): StoredCredential? = throw cancelled

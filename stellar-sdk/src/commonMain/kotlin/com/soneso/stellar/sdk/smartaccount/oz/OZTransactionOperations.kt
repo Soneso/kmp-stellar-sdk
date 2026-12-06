@@ -40,6 +40,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.currentCoroutineContext
 
 /**
  * Result of a transaction submission and polling operation.
@@ -105,6 +106,13 @@ typealias ResolveContextRuleIds = suspend (
 
 /**
  * Transaction operations for OpenZeppelin Smart Accounts.
+ *
+ * A public suspend call whose coroutine is cancelled ends with
+ * [kotlin.coroutines.cancellation.CancellationException].
+ * Work already started may complete; cancellation does not undo a submitted transaction.
+ * [SmartAccountEvent.TransactionSubmitted] carries its hash for
+ * [transfer], [contractCall], [adminContractCall], [executeAndSubmit], and [submit].
+ * [fundWallet] emits no such event, so a cancelled call may already have funded the wallet.
  *
  * Provides high-level transaction building, signing, and submission capabilities
  * for smart account operations. Handles:
@@ -221,6 +229,7 @@ class OZTransactionOperations internal constructor(
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         val (_, contractId) = kit.requireConnected()
 
         requireStellarAddress(recipient, "recipient")
@@ -263,6 +272,7 @@ class OZTransactionOperations internal constructor(
      *   does not return a valid u32 value
      */
     suspend fun fetchTokenDecimals(tokenContract: String): Int {
+        currentCoroutineContext().ensureActive()
         requireContractAddress(tokenContract, "tokenContract")
 
         val invokeArgs = InvokeContractArgsXdr(
@@ -365,6 +375,7 @@ class OZTransactionOperations internal constructor(
         resolveContextRuleIds: ResolveContextRuleIds?,
         mutationIntent: OZMutationIntent
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         kit.requireConnected()
 
         requireContractAddress(target, "target")
@@ -420,6 +431,7 @@ class OZTransactionOperations internal constructor(
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         val (_, contractId) = kit.requireConnected()
 
         // Validate target address (must be C-address)
@@ -545,6 +557,16 @@ class OZTransactionOperations internal constructor(
         auth: List<SorobanAuthorizationEntryXdr>,
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null,
+        mutationIntent: OZMutationIntent
+    ): TransactionResult = preserveCallerCancellation {
+        submitWithIntentInternal(hostFunction, auth, forceMethod, resolveContextRuleIds, mutationIntent)
+    }
+
+    private suspend fun submitWithIntentInternal(
+        hostFunction: HostFunctionXdr,
+        auth: List<SorobanAuthorizationEntryXdr>,
+        forceMethod: SubmissionMethod?,
+        resolveContextRuleIds: ResolveContextRuleIds?,
         mutationIntent: OZMutationIntent
     ): TransactionResult {
         // Freeze the host function before any suspension point so caller mutations cannot
@@ -693,6 +715,7 @@ class OZTransactionOperations internal constructor(
                 // Transport hints from storage allow the OS/browser to route to the correct authenticator
                 // without an extra discovery step. null transports is the correct fallback when the
                 // credential is not in local storage (e.g. cross-device credential).
+                currentCoroutineContext().ensureActive()
                 val authResult = webauthnProvider.authenticate(
                     authDigest,
                     allowCredentials = listOf(AllowCredential(id = credIdBytes, transports = stored?.transports))
@@ -728,9 +751,11 @@ class OZTransactionOperations internal constructor(
 
         // Update lastUsedAt timestamp after successful signing (once per transaction)
         if (signedAny) {
+            currentCoroutineContext().ensureActive()
             try {
                 kit.credentialManager.updateLastUsed(credentialId)
             } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
                 // Non-critical — credential tracking is best-effort
             }
         }
@@ -908,6 +933,13 @@ class OZTransactionOperations internal constructor(
     suspend fun fundWallet(
         nativeTokenContract: String,
         forceMethod: SubmissionMethod? = null
+    ): String = preserveCallerCancellation {
+        fundWalletInternal(nativeTokenContract, forceMethod)
+    }
+
+    private suspend fun fundWalletInternal(
+        nativeTokenContract: String,
+        forceMethod: SubmissionMethod?
     ): String {
         val (_, contractId) = kit.requireConnected()
 
@@ -1130,6 +1162,12 @@ class OZTransactionOperations internal constructor(
      * @throws TransactionException if simulation fails or result extraction fails
      */
     internal suspend fun simulateAndExtractResult(
+        hostFunction: HostFunctionXdr
+    ): SCValXdr = preserveCallerCancellation {
+        simulateAndExtractResultInternal(hostFunction)
+    }
+
+    private suspend fun simulateAndExtractResultInternal(
         hostFunction: HostFunctionXdr
     ): SCValXdr {
         val deployer = kit.getDeployer()
@@ -1439,10 +1477,11 @@ class OZTransactionOperations internal constructor(
 
             // Mode 2: source_account auth — submit signed transaction XDR
             // Mode 1: no source_account auth — relayer builds the envelope
+            // Emit the submitted hash before the public operation observes cancellation.
             val relayerResponse = if (hasSourceAuth) {
-                relayer.sendXdr(transaction.toEnvelopeXdr())
+                relayer.sendXdrInternal(transaction.toEnvelopeXdr(), null)
             } else {
-                relayer.send(hostFunction, signedAuthEntries)
+                relayer.sendInternal(hostFunction, signedAuthEntries, null)
             }
 
             if (emitEvents && relayerResponse.hash != null) {

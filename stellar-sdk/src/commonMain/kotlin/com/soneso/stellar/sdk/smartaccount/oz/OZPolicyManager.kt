@@ -18,6 +18,8 @@ import com.ionspin.kotlin.bignum.integer.BigInteger
 import com.soneso.stellar.sdk.xdr.SCSymbolXdr
 import com.soneso.stellar.sdk.xdr.SCValXdr
 import com.soneso.stellar.sdk.xdr.XdrWriter
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 // MARK: - Policy Type Definitions
 
@@ -222,6 +224,13 @@ sealed class PolicyInstallParams {
 /**
  * Manager for policy operations on OpenZeppelin Smart Accounts.
  *
+ * A public suspend call whose coroutine is cancelled ends with
+ * [kotlin.coroutines.cancellation.CancellationException].
+ * Work already started may complete; cancellation does not undo a submitted transaction.
+ * [SmartAccountEvent.TransactionSubmitted] carries its hash for
+ * [addSimpleThreshold], [addWeightedThreshold], [addSpendingLimit], [addPolicy], and
+ * [removePolicy].
+ *
  * Provides functionality to add and remove policies on context rules. Policies
  * define authorization rules that must be satisfied for transactions to execute.
  *
@@ -346,6 +355,7 @@ class OZPolicyManager internal constructor(
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         val params = PolicyInstallParams.SimpleThreshold(threshold)
         return addPolicy(contextRuleId, policyAddress, params.toScVal(), selectedSigners, forceMethod, resolveContextRuleIds = resolveContextRuleIds)
     }
@@ -414,6 +424,7 @@ class OZPolicyManager internal constructor(
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         val params = PolicyInstallParams.WeightedThreshold(signerWeights, threshold)
         return addPolicy(contextRuleId, policyAddress, params.toScVal(), selectedSigners, forceMethod, resolveContextRuleIds = resolveContextRuleIds)
     }
@@ -487,6 +498,7 @@ class OZPolicyManager internal constructor(
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         val baseUnits = try {
             OZTransactionOperations.amountToBaseUnits(spendingLimit, decimals)
         } catch (e: ValidationException.InvalidAmount) {
@@ -560,6 +572,7 @@ class OZPolicyManager internal constructor(
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         // Validate wallet is connected
         val (_, contractId) = kit.requireConnected()
 
@@ -614,6 +627,7 @@ class OZPolicyManager internal constructor(
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         requireContractAddress(policyAddress, "policyAddress")
 
         // Fetch only the target context rule (single RPC call) and parse it
@@ -715,6 +729,7 @@ class OZPolicyManager internal constructor(
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         // Validate wallet is connected
         val (_, contractId) = kit.requireConnected()
 
@@ -775,6 +790,7 @@ class OZPolicyManager internal constructor(
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         return addPolicy(
             contextRuleId = contextRuleId,
             policyAddress = policyAddress,

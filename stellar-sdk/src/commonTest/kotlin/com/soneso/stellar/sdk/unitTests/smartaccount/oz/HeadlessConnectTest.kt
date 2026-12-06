@@ -7,6 +7,7 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountEntryXdr
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAuthEntry
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildConstantResponseMockServer
@@ -74,6 +75,39 @@ import kotlin.test.assertTrue
  * that fails on the unexpected request.
  */
 class HeadlessConnectTest {
+    @Test
+    fun testConnectToContract_cancelledVerify_keepsSession() = runTest {
+        assertCancelledHeadlessConnect(duringClear = false)
+    }
+
+    @Test
+    fun testConnectToContract_cancelledClear_doesNotConnect() = runTest {
+        assertCancelledHeadlessConnect(duringClear = true)
+    }
+
+    private suspend fun assertCancelledHeadlessConnect(duringClear: Boolean) {
+        var cancel: () -> Unit = {}
+        val backing = InMemoryStorageAdapter()
+        val session = StoredSession("credential", contractId, 0, Long.MAX_VALUE)
+        backing.saveSession(session)
+        var clears = 0
+        val storage = object : StorageAdapter by backing {
+            override suspend fun clearSession() {
+                clears++
+                backing.clearSession()
+                if (duringClear) cancel()
+            }
+        }
+        val kit = buildKit(buildConstantResponseMockServer(contractInstanceEntriesResponseJson(contractId)) {
+            if (!duringClear) cancel()
+        }, storage = storage)
+        assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.walletOperations.connectToContract(contractId) }
+        assertFalse(kit.isConnected)
+        assertEquals(if (duringClear) 1 else 0, clears)
+        assertEquals(if (duringClear) null else session, backing.getSession())
+        kit.close()
+    }
+
 
     // The connected smart account contract address.
     private val contractId = VERIFIER_B

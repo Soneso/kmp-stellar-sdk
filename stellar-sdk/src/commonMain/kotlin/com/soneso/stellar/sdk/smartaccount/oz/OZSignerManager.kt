@@ -15,6 +15,10 @@ import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.xdr.HostFunctionXdr
 import com.soneso.stellar.sdk.xdr.InvokeContractArgsXdr
 import com.soneso.stellar.sdk.xdr.SCSymbolXdr
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * Result of the [OZSignerManager.addNewPasskeySigner] operation.
@@ -61,6 +65,12 @@ data class AddPasskeySignerResult(
 
 /**
  * Manager for smart account signer operations.
+ *
+ * A public suspend call whose coroutine is cancelled ends with
+ * [kotlin.coroutines.cancellation.CancellationException].
+ * Work already started may complete; cancellation does not undo a submitted transaction.
+ * [SmartAccountEvent.TransactionSubmitted] carries its hash for
+ * [addNewPasskeySigner], [addPasskey], [addDelegated], [addEd25519], and [removeSigner].
  *
  * OZSignerManager provides high-level operations for managing signers on a smart account.
  * It handles adding and removing different types of signers (passkeys, delegated accounts,
@@ -167,6 +177,16 @@ class OZSignerManager internal constructor(
         selectedSigners: List<SelectedSigner> = emptyList(),
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
+    ): AddPasskeySignerResult = preserveCallerCancellation {
+        addNewPasskeySignerInternal(contextRuleId, userName, selectedSigners, forceMethod, resolveContextRuleIds)
+    }
+
+    private suspend fun addNewPasskeySignerInternal(
+        contextRuleId: UInt,
+        userName: String,
+        selectedSigners: List<SelectedSigner>,
+        forceMethod: SubmissionMethod?,
+        resolveContextRuleIds: ResolveContextRuleIds?
     ): AddPasskeySignerResult {
         // Step 1: Validate wallet is connected
         val (_, contractId) = kit.requireConnected()
@@ -189,6 +209,8 @@ class OZSignerManager internal constructor(
                 userId = userIdData,
                 userName = userName
             )
+        } catch (e: WebAuthnException) {
+            throw e
         } catch (e: Exception) {
             throw WebAuthnException.registrationFailed(
                 e.message ?: "Unknown error",
@@ -200,14 +222,17 @@ class OZSignerManager internal constructor(
         val credentialIdBase64url = Util.base64urlEncode(registrationResult.credentialId)
 
         // Step 6: Save credential locally as pending (isPrimary defaults to false)
-        val credential = kit.credentialManager.createPendingCredential(
-            credentialId = credentialIdBase64url,
-            publicKey = registrationResult.publicKey,
-            contractId = contractId,
-            transports = registrationResult.transports,
-            deviceType = registrationResult.deviceType,
-            backedUp = registrationResult.backedUp
-        )
+        // Save the completed ceremony even when the caller cancelled during the prompt.
+        val credential = withContext(NonCancellable) {
+            kit.credentialManager.createPendingCredential(
+                credentialId = credentialIdBase64url,
+                publicKey = registrationResult.publicKey,
+                contractId = contractId,
+                transports = registrationResult.transports,
+                deviceType = registrationResult.deviceType,
+                backedUp = registrationResult.backedUp
+            )
+        }
 
         // Step 7: Emit credential created event
         kit.events.emit(SmartAccountEvent.CredentialCreated(credential = credential))
@@ -279,6 +304,7 @@ class OZSignerManager internal constructor(
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         // Validate inputs
         kit.requireConnected()
 
@@ -369,6 +395,7 @@ class OZSignerManager internal constructor(
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         // Validate inputs
         kit.requireConnected()
 
@@ -428,6 +455,7 @@ class OZSignerManager internal constructor(
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         // Validate inputs
         kit.requireConnected()
 
@@ -492,6 +520,7 @@ class OZSignerManager internal constructor(
         forceMethod: SubmissionMethod? = null,
         resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         // Validate inputs
         val (_, contractId) = kit.requireConnected()
 

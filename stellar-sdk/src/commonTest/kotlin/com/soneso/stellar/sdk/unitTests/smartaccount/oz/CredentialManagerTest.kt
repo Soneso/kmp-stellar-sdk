@@ -7,6 +7,9 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import kotlin.coroutines.cancellation.CancellationException
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCancellationBoundaries
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.smartaccount.core.*
@@ -55,6 +58,158 @@ import kotlin.test.assertTrue
  * [OZCredentialManager.sync] are served by a Ktor MockEngine.
  */
 class CredentialManagerTest {
+    @Test
+    fun testSetPrimary_cancelledBeforeDemotion_doesNotWrite() = runTest {
+        assertPrimaryWriteCancellation(existingPrimary = true)
+    }
+
+    @Test
+    fun testSetPrimary_cancelledBeforePromotion_doesNotWrite() = runTest {
+        assertPrimaryWriteCancellation(existingPrimary = false)
+    }
+
+    private suspend fun assertPrimaryWriteCancellation(existingPrimary: Boolean) {
+        var cancel: () -> Unit = {}
+        var writes = 0
+        val storage = object : StorageAdapter by InMemoryStorageAdapter() {
+            override suspend fun get(credentialId: String) = storedCredential(credentialId)
+            override suspend fun getByContract(contractId: String): List<StoredCredential> {
+                cancel()
+                return if (existingPrimary) listOf(storedCredential("previous", isPrimary = true)) else emptyList()
+            }
+            override suspend fun update(credentialId: String, updates: StoredCredentialUpdate) { writes++ }
+        }
+        val kit = createKitWith(storage)
+        assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.credentialManager.setPrimary("credential") }
+        assertEquals(0, writes)
+        kit.close()
+    }
+
+    @Test
+    fun testCredentialWrites_cancelledOnEntry_keepStoredData() = runTest {
+        // Guards: the entry boundary protects writes without an earlier suspension.
+        for (clear in listOf(false, true)) {
+            val storage = InMemoryStorageAdapter()
+            val previous = storedCredential("previous")
+            storage.save(previous)
+            val kit = createKitWith(storage)
+            assertCallerCancellation { cancel ->
+                cancel()
+                if (clear) kit.credentialManager.clearAll()
+                else kit.credentialManager.saveCredential("new", testPublicKey())
+            }
+            assertEquals(listOf(previous), storage.getAll())
+            kit.close()
+        }
+    }
+
+
+    @Test
+    fun testSync_cancelledReply_keepsCredential() = runTest {
+        assertCancelledCredentialLookup(deployed = true)
+    }
+
+    @Test
+    fun testDeleteCredential_cancelledEmptyReply_keepsCredential() = runTest {
+        // Guard: the public sync boundary already stops the delete after an empty reply.
+        assertCancelledCredentialLookup(deployed = false)
+    }
+
+    private suspend fun assertCancelledCredentialLookup(deployed: Boolean) {
+        var cancel: () -> Unit = {}
+        val storage = InMemoryStorageAdapter()
+        val credential = storedCredential("credential")
+        storage.save(credential)
+        val reply = if (deployed) contractInstanceEntriesResponseJson(deployedContractId) else emptyLedgerEntriesResponseJson()
+        val kit = createKitWith(storage, buildConstantResponseMockServer(reply) { cancel() })
+        assertCallerCancellation { cancelCall ->
+            cancel = cancelCall
+            if (deployed) kit.credentialManager.sync(credential.credentialId)
+            else kit.credentialManager.deleteCredential(credential.credentialId)
+        }
+        assertEquals(credential, storage.get(credential.credentialId))
+        kit.close()
+    }
+
+    @Test
+    fun testSync_dependencyCancellationWithActiveCaller_returnsFalse() = runTest {
+        // Guard: a dependency cancellation keeps the existing best-effort result.
+        val storage = InMemoryStorageAdapter()
+        storage.save(storedCredential("credential"))
+        val kit = createKitWith(storage, buildConstantResponseMockServer(
+            contractInstanceEntriesResponseJson(deployedContractId)
+        ) { throw CancellationException("RPC cancelled") })
+        assertFalse(kit.credentialManager.sync("credential"))
+        assertNotNull(storage.get("credential"))
+        kit.close()
+    }
+
+    @Test
+    fun testCreatePendingCredential_cancelledDuplicateRead_doesNotSave() = runTest {
+        var cancel: () -> Unit = {}
+        var saves = 0
+        val storage = object : StorageAdapter by InMemoryStorageAdapter() {
+            override suspend fun get(credentialId: String): StoredCredential? { cancel(); return null }
+            override suspend fun save(credential: StoredCredential) { saves++ }
+        }
+        val kit = createKitWith(storage)
+        assertCallerCancellation { cancelCall ->
+            cancel = cancelCall
+            kit.credentialManager.createPendingCredential("credential", testPublicKey(), deployedContractId)
+        }
+        assertEquals(0, saves)
+        kit.close()
+    }
+
+    @Test
+    fun testUpdateNickname_cancelledRead_doesNotWrite() = runTest {
+        for (answer in listOf("credential", "null", "error")) {
+            var cancel: () -> Unit = {}
+            var writes = 0
+            val storage = object : StorageAdapter by InMemoryStorageAdapter() {
+                override suspend fun get(credentialId: String): StoredCredential? {
+                    cancel()
+                    // Null and error are guards for the public boundary.
+                    return when (answer) {
+                        "null" -> null
+                        "error" -> throw IllegalStateException("read failed")
+                        else -> storedCredential(credentialId)
+                    }
+                }
+                override suspend fun update(credentialId: String, updates: StoredCredentialUpdate) { writes++ }
+            }
+            val kit = createKitWith(storage)
+            assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.credentialManager.updateNickname("credential", "new") }
+            assertEquals(0, writes, answer)
+            kit.close()
+        }
+    }
+
+
+    @Test
+    fun testCallerCancellationBoundaries() = runTest {
+        val disconnected = createKit()
+        try {
+            assertCallerCancellation { cancel -> cancel(); disconnected.credentialManager.getForConnectedWallet() }
+        } finally {
+            disconnected.close()
+        }
+        // Connected lookup is a delegating guard; the disconnected fast path above pins entry cancellation.
+        assertCancellationBoundaries(
+            "createPendingCredential" to { f -> f.kit.credentialManager.createPendingCredential("credential", f.publicKey, f.contract) },
+            "saveCredential" to { f -> f.kit.credentialManager.saveCredential("credential", f.publicKey) },
+            "sync" to { f -> f.kit.credentialManager.sync("credential") },
+            "syncAll" to { f -> f.kit.credentialManager.syncAll() },
+            "deleteCredential" to { f -> f.kit.credentialManager.deleteCredential("credential") },
+            "getCredential" to { f -> f.kit.credentialManager.getCredential("credential") },
+            "getCredentialsByContract" to { f -> f.kit.credentialManager.getCredentialsByContract(f.contract) },
+            "getAllCredentials" to { f -> f.kit.credentialManager.getAllCredentials() },
+            "getForConnectedWallet" to { f -> f.kit.credentialManager.getForConnectedWallet() },
+            "getPendingCredentials" to { f -> f.kit.credentialManager.getPendingCredentials() },
+            "updateNickname" to { f -> f.kit.credentialManager.updateNickname("credential", "new") },
+            "clearAll" to { f -> f.kit.credentialManager.clearAll() }
+        )
+    }
 
     // MARK: - Test Fixtures
 
