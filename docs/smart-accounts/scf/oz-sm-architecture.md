@@ -107,7 +107,7 @@ Both WebAuthnProvider and StorageAdapter are defined as interfaces, so developer
 
 ### 5. Feature scope
 
-**Wallet lifecycle**: Create wallets with WebAuthn registration, deploy the smart account contract, fund via Friendbot (testnet). Connect to existing wallets via session restore or fresh WebAuthn authentication. When connecting, the SDK resolves the credential to a contract address. With the default deployer this is derived locally; with a custom deployer, an Indexer is needed for the lookup. Disconnect clears in-memory state but keeps stored credentials.
+**Wallet lifecycle**: Create wallets with WebAuthn registration, deploy the smart account contract, fund via Friendbot (testnet). Connect to existing wallets via session restore or fresh WebAuthn authentication. When connecting, the SDK resolves the credential to a contract address. It derives the address from the credential ID and the configured deployer, default or custom; an Indexer is needed only when no contract exists there, for example when the passkey was added as a signer to another wallet. Disconnect clears in-memory state but keeps stored credentials.
 
 **Token transfers and contract calls**: Transfer tokens through the smart account contract. Submit arbitrary Soroban contract invocations. Route transactions through a relayer for fee sponsoring or directly via Soroban RPC.
 
