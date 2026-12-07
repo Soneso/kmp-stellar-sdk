@@ -4,11 +4,10 @@ package com.soneso.smartdemo.flows
  * Business logic for creating a new smart account wallet.
  *
  * Demonstrates the full wallet creation flow using the Smart Account SDK:
- * 1. Ensure the deployer account is funded (needed after testnet resets).
- * 2. Register a passkey via the platform's WebAuthn provider.
- * 3. Deploy the smart account contract to the Stellar network.
- * 4. Fund the wallet with XLM via Friendbot.
- * 5. Deploy the DEMO token (if not already deployed) and mint 10,000 DEMO.
+ * 1. Register a passkey via the platform's WebAuthn provider.
+ * 2. Deploy the smart account contract through the relayer, which submits and pays.
+ * 3. Fund the wallet with XLM via Friendbot.
+ * 4. Deploy the DEMO token (if not already deployed) and mint 10,000 DEMO.
  *
  * Uses [OZSmartAccountKit.walletOperations.createWallet] as the main SDK entry point.
  * The DEMO token step is non-fatal -- wallet creation succeeds even if token minting fails.
@@ -21,10 +20,7 @@ import com.soneso.smartdemo.token.DemoTokenService
 import com.soneso.smartdemo.util.fetchXlmBalance
 import com.soneso.smartdemo.util.formatStroopsAsXlm
 import com.soneso.smartdemo.util.isUserCancellation
-import com.soneso.stellar.sdk.FriendBot
-import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.smartaccount.oz.CreateWalletResult
-import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.withLock
 
@@ -66,21 +62,20 @@ fun walletCreationCardState(
  * Creates a new smart account wallet with passkey authentication.
  *
  * SDK workflow:
- * 1. Ensure the deployer account is funded (needed after testnet reset). The deployer
- *    signs the deployment transaction on behalf of the user via the relayer.
- * 2. Call [OZSmartAccountKit.walletOperations.createWallet] with the specified autoSubmit
+ * 1. Call [OZSmartAccountKit.walletOperations.createWallet] with the specified autoSubmit
  *    and autoFund settings. This triggers the WebAuthn passkey registration on the device,
- *    then optionally deploys the smart account contract to the Stellar network.
- * 3. Mirror the kit connection in [DemoState], including when creation throws after confirmation.
- * 4. Fetch the initial XLM balance via the Stellar Asset Contract (SAC).
- * 5. Deploy the DEMO token contract (idempotent) and mint 10,000 DEMO to the wallet.
+ *    then optionally deploys the smart account contract through the relayer, which pays.
+ * 2. Mirror the kit connection in [DemoState], including when creation throws after confirmation.
+ * 3. Fetch the initial XLM balance via the Stellar Asset Contract (SAC).
+ * 4. Deploy the DEMO token contract (idempotent) and mint 10,000 DEMO to the wallet.
  *    Failure here is non-fatal -- the wallet was already created successfully.
  *
  * When autoSubmit=false, the passkey is registered and the deployment is signed, but the new
  * wallet is not connected. Any existing connection is preserved; a disconnected demo stays
- * disconnected. Steps 4 and 5 are skipped. The pending wallet can be deployed from its
+ * disconnected. Steps 3 and 4 are skipped. The pending wallet can be deployed from its
  * creation result or Connect Wallet, Pending Deployments, via [deployPendingAndProvision].
  * The kit connects only after creation is confirmed and the wallet runs an accepted build.
+ * A returned funding failure keeps that connection and skips balance refresh and DEMO provisioning.
  *
  * The passkey is created using the platform's WebAuthn provider:
  * - Android: Credential Manager
@@ -105,26 +100,10 @@ suspend fun createWallet(
 
     onProgress("Creating wallet...")
 
-    // Step 1: The deployer account signs deployment transactions on testnet. After a testnet
-    // reset the account no longer exists, so we check and fund it via Friendbot if needed.
-    // OZSmartAccountConfig.createDefaultDeployer() returns the well-known testnet deployer keypair.
-    val deployer = OZSmartAccountConfig.createDefaultDeployer()
-    try {
-        SorobanServer(DemoConfig.RPC_URL).use { server ->
-            server.getAccount(deployer.getAccountId())
-        }
-    } catch (e: Exception) {
-        if (e is CancellationException) throw e
-        // Deployer account does not exist -- fund it via Friendbot and wait for network confirmation.
-        ActivityLogState.info("Funding deployer account...")
-        FriendBot.fundTestnetAccount(deployer.getAccountId())
-        kotlinx.coroutines.delay(5000)
-    }
-
     ActivityLogState.info("Creating wallet with username: $username")
 
-    // Step 2: createWallet triggers the WebAuthn ceremony on the device (passkey registration),
-    // then deploys the smart account contract using the deployer and native token contract.
+    // Step 1: createWallet triggers the WebAuthn ceremony on the device (passkey registration),
+    // then authorizes deployment with the shared deployer; the relayer submits and pays.
     // - autoSubmit: controls whether the SDK submits the transaction automatically.
     // - autoFund: if true, the new wallet is funded with XLM via Friendbot after deployment.
     // - nativeTokenContract: the XLM SAC address, used to top up the wallet via Friendbot.
@@ -171,6 +150,20 @@ internal suspend fun createWalletWithConnection(
         )
     }
 
+    // A funding failure follows confirmed deployment, so keep the connection and stop provisioning.
+    val funding = result.fundResult
+    if (funding?.success == false) {
+        return@withLock WalletCreationResult(
+            credentialId = result.credentialId,
+            contractId = result.contractId,
+            transactionHash = result.transactionHash,
+            nickname = result.nickname,
+            xlmBalance = "0.0",
+            demoTokenBalance = null,
+            laterStepError = deploymentConfirmedError(funding.error ?: Exception("Funding failed"))
+        )
+    }
+
     if (autoSubmit) {
         ActivityLogState.success("Wallet created successfully")
     } else {
@@ -183,13 +176,13 @@ internal suspend fun createWalletWithConnection(
         ActivityLogState.info("Transaction Hash: ${result.transactionHash}")
     }
 
-    // Steps 4-5 only apply when the contract is deployed on-chain.
+    // Steps 3-4 only apply when the contract is deployed on-chain.
     var xlmBalance = "0.0"
     var demoTokenBalance: String? = null
 
     if (autoSubmit) {
-        // Step 4: Fetch the initial XLM balance via the Stellar Asset Contract (SAC).
-        // The wallet was funded with XLM via Friendbot; fetching it confirms the funding succeeded.
+        // Step 3: Fetch the initial XLM balance via the Stellar Asset Contract (SAC).
+        // The wallet was funded with XLM via Friendbot.
         try {
             xlmBalance = fetchXlmBalance(result.contractId)
             DemoState.updateBalance(xlmBalance)
@@ -199,7 +192,7 @@ internal suspend fun createWalletWithConnection(
             ActivityLogState.error("Failed to fetch balance: ${e.message}")
         }
 
-        // Step 5: Deploy the DEMO token (idempotent) and mint 10,000 DEMO to the new wallet.
+        // Step 4: Deploy the DEMO token (idempotent) and mint 10,000 DEMO to the new wallet.
         // The DEMO token is a demo-only Soroban token used to showcase token transfers.
         // This step is non-fatal: if it fails, the wallet was already created and the user
         // can still use XLM transfers. The error is logged but not re-thrown.

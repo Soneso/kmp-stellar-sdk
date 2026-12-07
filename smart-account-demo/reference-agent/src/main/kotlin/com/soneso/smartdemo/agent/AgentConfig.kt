@@ -57,7 +57,7 @@ object AgentDefaults {
      * Relayer proxy for fee-sponsored (gasless) submission. The empty string
      * disables the relayer and submits directly via the RPC endpoint.
      */
-    const val RELAYER_URL = "https://smart-account-relayer-proxy.soneso.workers.dev"
+    const val RELAYER_URL = "https://smart-account-relayer-proxy-next.soneso.workers.dev"
 
     /**
      * XLM native token Stellar Asset Contract (SAC) on testnet. Used as the

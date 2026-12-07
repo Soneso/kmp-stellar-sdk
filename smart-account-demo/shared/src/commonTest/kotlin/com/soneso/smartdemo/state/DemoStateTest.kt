@@ -5,10 +5,18 @@ import com.soneso.smartdemo.flows.connectWalletWithConnection
 import com.soneso.smartdemo.flows.createWalletWithConnection
 import com.soneso.smartdemo.flows.deployPendingAndProvision
 import com.soneso.smartdemo.flows.disconnectWithConnection
+import com.soneso.smartdemo.flows.loadPendingCredentials
+import com.soneso.stellar.sdk.smartaccount.core.TransactionException
 import com.soneso.stellar.sdk.smartaccount.core.WalletException
 import com.soneso.stellar.sdk.smartaccount.core.AuthDigestScheme
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectWalletResult
 import com.soneso.stellar.sdk.smartaccount.oz.CreateWalletResult
+import com.soneso.stellar.sdk.smartaccount.oz.CredentialDeploymentStatus
+import com.soneso.stellar.sdk.smartaccount.oz.DeployPendingResult
+import com.soneso.stellar.sdk.smartaccount.oz.FundWalletResult
+import com.soneso.stellar.sdk.smartaccount.oz.InMemoryStorageAdapter
+import com.soneso.stellar.sdk.smartaccount.oz.RelayerDeploymentPayload
+import com.soneso.stellar.sdk.smartaccount.oz.StoredCredential
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -82,8 +90,8 @@ class DemoStateTest {
         assertEquals(credential, DemoState.credentialId)
     }
 
-    private fun assertOneConfirmedError(message: String?) {
-        assertEquals("Deployment confirmed. A later step failed: funding failed", message)
+    private fun assertOneConfirmedError(message: String?, detail: String = "funding failed") {
+        assertEquals("Deployment confirmed. A later step failed: $detail", message)
         assertEquals(1, ActivityLogState.entries.count { it.level == LogLevel.ERROR && it.message == message })
     }
 
@@ -150,7 +158,10 @@ class DemoStateTest {
         connectedWithBalances()
         val connection = Connection()
         val result = createWalletWithConnection("new user", false, {}, {
-            CreateWalletResult("credY", "CY", byteArrayOf(), "signed", nickname = "new user")
+            CreateWalletResult(
+                "credY", "CY", byteArrayOf(), nickname = "new user",
+                relayerPayload = RelayerDeploymentPayload("func", listOf("auth"))
+            )
         }, connection::read)
         assertConnected("CX", "credX")
         assertEquals("12.0", DemoState.balance)
@@ -165,7 +176,10 @@ class DemoStateTest {
     fun pendingCreationLeavesDisconnectedDemoDisconnected() = runTest {
         val connection = Connection(null, null)
         val result = createWalletWithConnection("new user", false, {}, {
-            CreateWalletResult("credY", "CY", byteArrayOf(), "signed")
+            CreateWalletResult(
+                "credY", "CY", byteArrayOf(),
+                relayerPayload = RelayerDeploymentPayload("func", listOf("auth"))
+            )
         }, connection::read)
         assertDisconnected()
         assertNull(result.transactionHash)
@@ -190,19 +204,26 @@ class DemoStateTest {
         val connection = Connection()
         val result = createWalletWithConnection("new user", true, {}, {
             connection.set("CY", "credY")
-            throw Exception("funding failed")
+            CreateWalletResult(
+                credentialId = "credY",
+                contractId = "CY",
+                publicKey = byteArrayOf(),
+                transactionHash = "deployment-hash",
+                nickname = "new user",
+                relayerPayload = RelayerDeploymentPayload("func", listOf("auth")),
+                fundResult = FundWalletResult(false, error = TransactionException.SubmissionFailed("funding failed"))
+            )
         }, connection::read)
         assertConnected("CY", "credY")
         assertClearedBalances()
         assertEquals("CY", result.contractId)
         assertEquals("credY", result.credentialId)
         assertEquals("new user", result.nickname)
-        assertNull(result.transactionHash)
+        assertEquals("deployment-hash", result.transactionHash)
         assertEquals("0.0", result.xlmBalance)
         assertNull(result.demoTokenBalance)
         assertOneConfirmedError(result.laterStepError)
-        // Classification must use the reconciled IDs, with no second read after failure.
-        assertEquals(2, connection.readCount)
+        assertTrue(ActivityLogState.entries.none { it.level == LogLevel.SUCCESS })
     }
 
     @Test
@@ -224,14 +245,95 @@ class DemoStateTest {
         val connection = Connection()
         val result = deployPendingAndProvision("credY", sdkCall = {
             connection.set("CY", "credY")
-            throw Exception("funding failed")
+            DeployPendingResult(
+                contractId = "CY",
+                transactionHash = "deployment-hash",
+                relayerPayload = RelayerDeploymentPayload("func", listOf("auth")),
+                fundResult = FundWalletResult(false, error = TransactionException.SubmissionFailed("funding failed"))
+            )
         }, readConnection = connection::read)
         assertFalse(result.success)
         assertTrue(result.deploymentConfirmed)
         assertOneConfirmedError(result.error)
         assertConnected("CY", "credY")
         assertClearedBalances()
+        assertTrue(ActivityLogState.entries.none { it.level == LogLevel.SUCCESS })
+        assertEquals("0.0", result.xlmBalance)
+        assertNull(result.demoTokenBalance)
+    }
+
+    @Test
+    fun creationReportsErrorThatStillThrowsAfterConnect() = runTest {
+        val connection = Connection()
+        val result = createWalletWithConnection("new user", true, {}, {
+            connection.set("CY", "credY")
+            throw IllegalStateException("session storage failed")
+        }, connection::read)
+        assertConnected("CY", "credY")
+        assertOneConfirmedError(result.laterStepError, "session storage failed")
+        // Classification must use the reconciled IDs, with no second read after failure.
         assertEquals(2, connection.readCount)
+    }
+
+    @Test
+    fun retryReportsErrorThatStillThrowsAfterConnect() = runTest {
+        val connection = Connection()
+        val result = deployPendingAndProvision("credY", sdkCall = {
+            connection.set("CY", "credY")
+            throw IllegalStateException("session storage failed")
+        }, readConnection = connection::read)
+        assertConnected("CY", "credY")
+        assertFalse(result.success)
+        assertTrue(result.deploymentConfirmed)
+        assertOneConfirmedError(result.error, "session storage failed")
+        assertEquals(2, connection.readCount)
+    }
+
+    @Test
+    fun retryReturnedFundingFailureConfirmsAnAlreadyConnectedWallet() = runTest {
+        connectedWithBalances()
+        val connection = Connection()
+        val result = deployPendingAndProvision("credX", sdkCall = {
+            DeployPendingResult(
+                "CX", fundResult = FundWalletResult(
+                    false, error = TransactionException.SubmissionFailed("funding failed")
+                )
+            )
+        }, readConnection = connection::read)
+        assertFalse(result.success)
+        assertTrue(result.deploymentConfirmed)
+        assertOneConfirmedError(result.error)
+        assertConnected("CX", "credX")
+        assertEquals("12.0", DemoState.balance)
+        assertEquals("34.0", DemoState.demoTokenBalance)
+        assertTrue(ActivityLogState.entries.none { it.level == LogLevel.SUCCESS })
+    }
+
+    @Test
+    fun pendingCredentialWithOpenConfirmationIsListedAndRetryReachesSdk() = runTest {
+        val storage = InMemoryStorageAdapter()
+        // Missing key makes the real SDK reject locally, before any network or passkey I/O.
+        val credential = StoredCredential(
+            credentialId = "pending",
+            publicKey = byteArrayOf(),
+            contractId = "CY",
+            deploymentStatus = CredentialDeploymentStatus.PENDING,
+            deploymentTransactionHash = "open-confirmation-hash"
+        )
+        storage.save(credential)
+        val kit = OZSmartAccountKit.create(buildDemoKitConfig(storage = storage))
+        try {
+            DemoState.setKitInstance(kit)
+            val pending = loadPendingCredentials()
+            assertEquals(listOf(credential), pending)
+            val result = deployPendingAndProvision(pending.single().credentialId)
+            assertFalse(result.success)
+            assertFalse(result.deploymentConfirmed)
+            assertTrue(result.error.orEmpty().contains("missing publicKey"))
+            assertEquals(listOf(credential), loadPendingCredentials())
+        } finally {
+            kit.close()
+        }
     }
 
     @Test
@@ -336,7 +438,11 @@ class DemoStateTest {
                 connection.set("CA", "credA")
                 connected.complete(Unit)
                 release.await()
-                throw Exception("funding failed")
+                DeployPendingResult(
+                    "CA", fundResult = FundWalletResult(
+                        false, error = TransactionException.SubmissionFailed("funding failed")
+                    )
+                )
             }, readConnection = connection::read)
         }
         connected.await()

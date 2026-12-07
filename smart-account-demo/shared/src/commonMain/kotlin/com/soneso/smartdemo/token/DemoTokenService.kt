@@ -23,8 +23,7 @@ import kotlinx.coroutines.CancellationException
  * calls skip deployment and mint additional DEMO to the given recipient.
  *
  * NOTE: The token admin keypair (derived from [DemoConfig.DEMO_TOKEN_ADMIN_SEED]) is
- * completely separate from the smart account deployer. The smart account deployer pays
- * for smart account contract deployment; this token admin has nothing to do with that.
+ * completely separate from the smart account deployer.
  * It only deploys and administers the DEMO token contract.
  *
  * @param rpcUrl Soroban RPC endpoint URL

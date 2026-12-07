@@ -256,31 +256,30 @@ suspend fun finalizeConnect(
  * A "pending" credential exists when a wallet creation registered the passkey on the
  * device but the deployment did not complete. Runs [sdkCall], reconciles [DemoState]
  * with the SDK through [readConnection] whether the call succeeds or throws, and
- * refreshes the balances on success.
+ * refreshes the balances only when funding has not failed.
  *
  * The caller holds `connectionFlowMutex`; the Mutex is not reentrant.
  *
  * @param credentialId The Base64URL-encoded credential ID of the pending deployment.
  * @param sdkCall The SDK deployment call for this credential.
  * @param readConnection Reads the SDK's connected credential ID and contract ID.
- * @return The connected wallet.
+ * @return The deployment result, including its funding outcome for the provisioning flow.
  */
 internal suspend fun retryPendingDeploy(
     credentialId: String,
     sdkCall: suspend () -> DeployPendingResult,
     readConnection: () -> Pair<String?, String?>
-): ConnectWalletResult.Connected {
+): DeployPendingResult {
     ActivityLogState.info("Retrying deployment for ${credentialId.take(16)}...")
     val result = reconcileConnection(readConnection, sdkCall)
+
+    // Funding failure still confirms deployment; return it before success logs or balance I/O.
+    if (result.fundResult?.success == false) return result
 
     ActivityLogState.success("Successfully deployed contract: ${result.contractId}")
     refreshAllBalances(result.contractId)
 
-    return ConnectWalletResult.Connected(
-        credentialId = credentialId,
-        contractId = result.contractId,
-        restoredFromSession = false
-    )
+    return result
 }
 
 private suspend fun deployPendingCredential(
@@ -333,7 +332,7 @@ internal suspend fun deployPendingAndProvision(
 ): DeployAndProvisionResult = connectionFlowMutex.withLock {
     // Reconcile the kit's confirmed connection before balance refresh and provisioning.
     val (previousContract, _) = readConnection()
-    val connectionResult: ConnectWalletResult.Connected
+    val connectionResult: DeployPendingResult
     try {
         onProgress("Deploying contract...")
         connectionResult = retryPendingDeploy(credentialId, sdkCall, readConnection)
@@ -348,6 +347,18 @@ internal suspend fun deployPendingAndProvision(
             xlmBalance = "0.0",
             demoTokenBalance = null,
             error = if (confirmed) deploymentConfirmedError(e) else e.message ?: "Deployment failed"
+        )
+    }
+
+    // The returned funding outcome proves confirmation even if this wallet was already connected.
+    val funding = connectionResult.fundResult
+    if (funding?.success == false) {
+        return@withLock DeployAndProvisionResult(
+            success = false,
+            deploymentConfirmed = true,
+            xlmBalance = "0.0",
+            demoTokenBalance = null,
+            error = deploymentConfirmedError(funding.error ?: Exception("Funding failed"))
         )
     }
 

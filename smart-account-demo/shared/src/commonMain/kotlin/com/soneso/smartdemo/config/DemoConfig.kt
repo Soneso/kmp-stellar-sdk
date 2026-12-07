@@ -84,9 +84,8 @@ object DemoConfig {
 
     // -- Relayer --
 
-    /** Relayer proxy for fee-sponsored transaction submission. The relayer wraps
-     *  transactions in a fee-bump so users don't need XLM to pay fees. */
-    const val DEFAULT_RELAYER_URL = "https://smart-account-relayer-proxy.soneso.workers.dev"
+    /** Relayer proxy for fee-sponsored submission, including shared-deployer authorization payloads. */
+    const val DEFAULT_RELAYER_URL = "https://smart-account-relayer-proxy-next.soneso.workers.dev"
 
     // -- Indexer --
 
