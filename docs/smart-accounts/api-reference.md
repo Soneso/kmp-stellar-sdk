@@ -2539,7 +2539,7 @@ Derives the deterministic smart-account contract address from the credential ID,
 
 Manages multi-signature operations including token transfers and arbitrary contract calls. The caller is responsible for discovering signers from context rules and passing complete signer data via `SelectedSigner`.
 
-All three signer kinds — `SelectedSigner.Passkey`, `SelectedSigner.Wallet`, and `SelectedSigner.Ed25519` — may appear in the same `selectedSigners` list. The pipeline collects signatures for each signer in order: passkey entries trigger WebAuthn prompts, while wallet and Ed25519 entries are signed through the kit-owned `kit.externalSigners` manager.
+All three signer kinds — `SelectedSigner.Passkey`, `SelectedSigner.Wallet`, and `SelectedSigner.Ed25519` — may appear in the same `selectedSigners` list. For each auth entry, the passkey and Ed25519 signers sign first in list order, then the wallet signers in list order. Passkey entries trigger WebAuthn prompts, while wallet and Ed25519 entries are signed through the kit-owned `kit.externalSigners` manager.
 
 Note: The `selectedSigners` parameter is also available on individual manager methods (`signerManager`, `policyManager`, `contextRuleManager`). Use those methods for signer, policy, or rule changes with multi-signer authorization. The SDK handles argument encoding and routing internally.
 
@@ -2565,14 +2565,14 @@ suspend fun multiSignerTransfer(
 
 Executes a multi-signature token transfer. The amount is a decimal string (e.g., "100" or "10.5") converted to the token's base units: `decimals` is used when supplied, otherwise the token's on-chain `decimals()` is fetched via `OZTransactionOperations.fetchTokenDecimals`.
 
-The caller explicitly lists every signer. There is no implicit connected passkey — include `SelectedSigner.Passkey()` if the connected passkey should sign. Signatures are collected in list order: each `Passkey` entry triggers one OS WebAuthn prompt; each `Wallet` and `Ed25519` entry signs through the kit-owned `kit.externalSigners` manager.
+The caller explicitly lists every signer. There is no implicit connected passkey — include `SelectedSigner.Passkey()` if the connected passkey should sign. For each auth entry, the `Passkey` and `Ed25519` entries sign first in list order, then the `Wallet` entries in list order. Each `Passkey` entry triggers one OS WebAuthn prompt; each `Wallet` and `Ed25519` entry signs through the kit-owned `kit.externalSigners` manager.
 
 **Parameters**:
 - `tokenContract`: Token contract address (C-address)
 - `recipient`: Recipient address (G-address or C-address)
 - `amount`: Decimal amount to transfer (e.g., "100" or "10.5")
 - `decimals`: Token decimal scale used to convert `amount`. When null (default), the token's on-chain `decimals()` is fetched automatically. Supply it to skip the extra simulation round-trip (XLM and SAC-wrapped classic assets use 7).
-- `selectedSigners`: All signers that must sign, in collection order
+- `selectedSigners`: All signers that must sign
 - `forceMethod`: Optional override for the submission method. When null (default), the SDK auto-detects whether to use the relayer or direct submission.
 - `resolveContextRuleIds`: Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids).
 
@@ -2627,7 +2627,7 @@ The method refuses wallet changes, including changes nested in the simulated aut
 - `target`: Contract address to call (C-address)
 - `targetFn`: Function name to invoke on the target contract (must not be blank)
 - `targetArgs`: Arguments for the target function as XDR values (use `Scv` helpers)
-- `selectedSigners`: All signers that must sign, in collection order (must not be empty)
+- `selectedSigners`: All signers that must sign (must not be empty)
 - `forceMethod`: Optional submission method override
 - `resolveContextRuleIds`: Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids).
 
@@ -2705,7 +2705,7 @@ The method signs on the admin path with `execute` as the one wallet change of th
 - `target`: Target contract address (C-address)
 - `targetFn`: Function name to invoke on the target contract
 - `targetArgs`: Pre-encoded arguments as `SCValXdr` list. Use `Scv` helpers (e.g., `Scv.toUint32`, `Scv.toBoolean`, `Scv.toAddress`) to encode each argument. Defaults to empty.
-- `selectedSigners`: All signers that must sign, in collection order
+- `selectedSigners`: All signers that must sign
 - `forceMethod`: Optional override for the submission method. When null (default), the SDK auto-detects whether to use the relayer or direct submission.
 - `resolveContextRuleIds`: Optional callback that returns context rule IDs for each authorization entry. See [ResolveContextRuleIds](#resolvecontextruleids).
 
@@ -2751,7 +2751,7 @@ Low-level multi-signer submission pipeline. Accepts a pre-built `HostFunctionXdr
 
 **Parameters**:
 - `hostFunction`: Pre-built host function to invoke
-- `selectedSigners`: All signers that must sign, in collection order
+- `selectedSigners`: All signers that must sign
 - `forceMethod`: Optional submission method override
 - `resolveContextRuleIds`: Optional callback that returns context rule IDs for each authorization entry
 

@@ -1050,7 +1050,7 @@ The adapter receives the Base64-encoded `HashIDPreimage::SorobanAuthorization` X
 
 ### Signing order and prompts
 
-Signatures are collected in the order `selectedSigners` is supplied. For each auth entry whose credentials match the smart account contract:
+For each auth entry whose credentials match the smart account contract, the passkey and Ed25519 signers sign first in list order, then the wallet signers in list order:
 
 1. Every `SelectedSigner.Passkey` triggers one WebAuthn prompt (the SDK passes its `credentialIdBytes` + `transports` as `allowCredentials` so the browser/OS routes to the correct passkey).
 2. Every `SelectedSigner.Wallet` produces a separate delegated auth entry (signed through `kit.externalSigners`) and a placeholder entry in the smart account's internal signature map.
