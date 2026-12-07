@@ -1055,7 +1055,7 @@ Signatures are collected in the order `selectedSigners` is supplied. For each au
 1. Every `SelectedSigner.Passkey` triggers one WebAuthn prompt (the SDK passes its `credentialIdBytes` + `transports` as `allowCredentials` so the browser/OS routes to the correct passkey).
 2. Every `SelectedSigner.Wallet` produces a separate delegated auth entry (signed through `kit.externalSigners`) and a placeholder entry in the smart account's internal signature map.
 
-If a passkey signer cancels the biometric prompt, the call fails fast with `WebAuthnException.AuthenticationFailed` — remaining signers are not prompted.
+If a passkey signer dismisses the prompt, the call throws `WebAuthnException.Cancelled` (4004), and the remaining signers are not prompted.
 
 ---
 

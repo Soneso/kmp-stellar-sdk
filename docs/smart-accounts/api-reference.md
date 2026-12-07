@@ -230,7 +230,7 @@ suspend fun disconnect()
 
 Disconnects the currently connected wallet, clearing the in-memory connection state and removing the stored session. Stored credentials remain and can be reconnected later.
 
-**Throws**: Propagates any exception thrown by the storage adapter's `clearSession()`. Safe to call when not connected; the default `InMemoryStorageAdapter` does not throw.
+**Throws**: Propagates exceptions from the storage adapter's `clearSession()`. Safe to call when not connected.
 
 ---
 
@@ -453,7 +453,7 @@ With `autoSubmit = false`, the call returns the signed transaction and leaves th
 - Submit the returned `signedTransactionXdr` yourself. Once the network confirms it, connect with `connectWallet(ConnectWalletOptions(credentialId = credentialId))`, using the `credentialId` of the result.
 - Call [deployPendingCredential](#deploypendingcredential). It builds and signs a new transaction from the stored credential. Pass the `policies` of this call to it again; without them it installs `OZSmartAccountConfig.defaultPolicies`.
 
-When the app cancels the coroutine that runs the call, the call throws `CancellationException`. A call canceled before it starts shows no passkey prompt and stores no credential. A call canceled later does not mark the credential `FAILED`, connect the kit, or remove the credential. A connection the call has already made stays, unless the code check refuses the wallet. A credential update that has already started may complete, and a submitted transaction stays submitted.
+When the app cancels the coroutine that runs the call, the call throws `CancellationException`. A call canceled before it starts shows no passkey prompt and stores no credential. If the passkey prompt returns after the app cancels the call, `createWallet` saves the credential as `PENDING` before it throws. A call canceled later does not mark the credential `FAILED`, connect the kit, or remove the credential. A connection the call has already made stays, unless the code check refuses the wallet. A credential update that has already started may complete, and a submitted transaction stays submitted.
 
 **Parameters**:
 - `userName`: Display name for the user
@@ -544,12 +544,13 @@ The non-null result is one of two arms (see [ConnectWalletResult](#connectwallet
 **Code check**: every connect checks the code of the contract it connects to, with the instance entry the on-chain verification reads, so the check adds no RPC request. A refusal throws `WalletException.CodeNotAccepted` before the kit connects and before a stored credential is deleted. A session restore does not throw for a refused wallet. It clears that session and continues as without one: it returns `null`, or with `prompt = true` it goes on to the WebAuthn prompt. A connection the kit holds to another wallet stays. See [Code Identity](README.md#code-identity).
 
 **Throws**:
-- `WebAuthnException`: Authentication failed (only when WebAuthn is triggered)
+- `WebAuthnException`: Authentication failed or the user dismissed the prompt (only when WebAuthn is triggered)
 - `WalletException.CodeNotAccepted`: The contract runs code that is not in `acceptedWasmHashes`, or no WASM code. A session restore does not throw it
 - `WalletException.NotFound`: Contract not found at any cascade stage (no on-chain contract at the derived address and either no indexer or zero/missing indexer results), or a `FAILED` storage entry without a contract ID or whose contract is not on-chain
 - `ValidationException`: Invalid options, or malformed deployer config (from `deriveContractAddress`)
 - `TransactionException`: Internal XDR encoding failure (from `deriveContractAddress`)
-- `SorobanRpcException`: An RPC call (e.g. the on-chain contract-existence check) failed for transport or server reasons — propagated as-is so callers can distinguish "contract is not on-chain" from "lookup was inconclusive"
+- `IllegalArgumentException`: The wallet lookup response cannot be parsed. The stored session stays, so the app can retry
+- `SorobanRpcException`: An RPC call failed with a server-side error. Transport failures propagate as their original types. The stored session stays
 - `IndexerException`: The indexer call failed for transport or server reasons
 
 **Example**:
@@ -624,8 +625,9 @@ Before it clears the session, the call checks the code of the contract with the 
 **Throws**:
 - `ValidationException.InvalidAddress`: `contractId` is not a valid C-address
 - `WalletException.NotFound`: no contract instance exists at `contractId`
+- `IllegalArgumentException`: The wallet lookup response cannot be parsed
 - `WalletException.CodeNotAccepted`: the contract runs code that is not in `acceptedWasmHashes`, or no WASM code. The kit does not connect, and the saved session of another wallet stays
-- `SorobanRpcException`: the on-chain existence check returned a server-side RPC error -- propagated as-is so callers can distinguish "contract is not on-chain" from "lookup was inconclusive". A genuine transport/network failure (connection refused, timeout) surfaces as its own exception type, not `SorobanRpcException`
+- `SorobanRpcException`: The existence check failed with a server-side RPC error. Transport failures propagate as their original types
 
 **Example**:
 
@@ -668,7 +670,7 @@ Use this for credential discovery via indexer or pre-authentication before contr
 **Returns**: `AuthenticatePasskeyResult` with credential ID, signature, and public key
 
 **Throws**:
-- `WebAuthnException`: Authentication failed or no provider configured
+- `WebAuthnException`: Authentication failed, no provider is configured, or the user dismissed the prompt
 - `ValidationException`: Signature normalization failed
 
 ---
@@ -1448,7 +1450,7 @@ suspend fun addNewPasskeySigner(
 
 Registers a new passkey and adds it as a signer to a context rule in one step. Handles the full lifecycle: WebAuthn registration, credential storage, event emission, and on-chain signer addition.
 
-Internally calls the WebAuthn provider's `register()` method, stores the credential, emits a `CredentialCreated` event, and delegates to `addPasskey()` for the on-chain transaction.
+Internally calls the WebAuthn provider's `register()` method, stores the credential, emits a `CredentialCreated` event, and delegates to `addPasskey()` for the on-chain transaction. If the passkey prompt returns after the app cancels the call, the method saves the credential as `PENDING` before it throws.
 
 **Parameters**:
 - `contextRuleId`: Context rule ID (e.g., 0 for Default)
@@ -1463,6 +1465,7 @@ Internally calls the WebAuthn provider's `register()` method, stores the credent
 - `WalletException.NotConnected`: Wallet is not connected
 - `WebAuthnException.NotSupported`: No WebAuthn provider configured
 - `WebAuthnException.RegistrationFailed`: Passkey registration failed
+- `WebAuthnException.Cancelled` (4004): The user dismissed the passkey prompt
 - `ValidationException`: Invalid public key or credential ID
 - `StorageException`: Credential storage failed
 - `TransactionException`: On-chain signer addition failed
@@ -3227,7 +3230,7 @@ Returns indexer service statistics (total contracts indexed, credentials, ledger
 suspend fun isHealthy(): Boolean
 ```
 
-Returns true if the indexer service is reachable and healthy. Does not throw — returns false for any error condition.
+Returns true if the indexer service is reachable and healthy, false on errors.
 
 ---
 
@@ -3414,7 +3417,7 @@ suspend fun send(
 
 Submits a host function with signed authorization entries for fee sponsoring. The relayer wraps the operation in a fee-bump transaction using its own channel account. XDR encoding to base64 is handled internally.
 
-This method does not throw. All error conditions are returned in the `RelayerResponse`.
+Returns errors in `RelayerResponse`.
 
 **Parameters**:
 - `hostFunction`: Host function XDR to execute
@@ -3436,7 +3439,7 @@ suspend fun sendXdr(
 
 Submits a complete signed transaction envelope for fee-bumping. Used when the transaction contains source_account auth entries that require the deployer signature. XDR encoding to base64 is handled internally.
 
-This method does not throw. All error conditions are returned in the `RelayerResponse`.
+Returns errors in `RelayerResponse`.
 
 **Parameters**:
 - `transactionEnvelope`: Signed transaction envelope XDR
@@ -3798,7 +3801,11 @@ Functional interface for event listeners. Used by `addListener` for cross-langua
 
 ## Errors
 
-All Smart Account exceptions extend `SmartAccountException` and include an error code and message. A call whose coroutine the app cancels can also end with `CancellationException`, which is outside this hierarchy.
+Smart Account exceptions extend `SmartAccountException` and include an error code and message. `CancellationException` is outside this hierarchy.
+
+Public suspend calls on the kit, its managers, indexer and relayer throw `CancellationException` when the app cancels their coroutine. Work already started may complete, and submitted transactions stay submitted.
+
+Methods that show a passkey prompt propagate provider `WebAuthnException` types unchanged, including `WebAuthnException.Cancelled` (4004) when the user dismisses the prompt.
 
 ### SmartAccountException
 

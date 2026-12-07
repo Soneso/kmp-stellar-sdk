@@ -460,7 +460,7 @@ They throw `TransactionException.Timeout` (5004) when the network does not confi
 
 Once the SDK has confirmed and checked the creation, the kit holds the new connection. A later error, such as a failed session write or a funding error with `autoFund`, leaves that connection and the credential status as they are. Funding errors include 5003 and 5004. With `autoSubmit = true` and `autoFund = true` both methods read the instance entry of the new wallet and check its code. A refusal throws `WalletException.CodeNotAccepted`, disconnects the kit from the new wallet, and removes its session. See [Code identity](#code-identity).
 
-A call canceled before it starts shows no passkey prompt and reads or stores no credential. A call canceled later does not mark the credential `FAILED`, connect the kit, or delete the credential. A connection the call has already made stays, unless the code check refuses the wallet. A credential update that has already started may complete, and a submitted transaction stays submitted.
+A call canceled before it starts shows no passkey prompt and reads or stores no credential. If the passkey prompt returns after the app cancels the call, `createWallet` saves the credential as `PENDING` before it throws. A call canceled later does not mark the credential `FAILED`, connect the kit, or delete the credential. A connection the call has already made stays, unless the code check refuses the wallet. A credential update that has already started may complete, and a submitted transaction stays submitted.
 
 ### WebAuthn provider required
 
@@ -553,6 +553,8 @@ when (val restored = kit.walletOperations.connectWallet()) {
 ```
 
 A session restore does not throw for a wallet whose code is not accepted. It clears that session and continues as without one: `connectWallet()` returns `null`, and with `prompt = true` it goes on to the WebAuthn prompt. A connection the kit holds to another wallet stays.
+
+An unreadable wallet lookup response throws `IllegalArgumentException`. RPC and transport errors propagate as their original types. The stored session stays on these lookup failures.
 
 ### Phase 2: user taps Connect
 
@@ -668,7 +670,7 @@ A headless connection sets `isHeadless` (`contractId != null && credentialId == 
 //   (see smart_accounts_policies.md → Multi-Signer Operations)
 ```
 
-Throws `ValidationException.InvalidAddress` if `contractId` is not a valid C-address, `WalletException.NotFound` if no contract instance exists at that address; an RPC / transport error during the on-chain check propagates as its original type. Existing passkey connect/create flows are unchanged — this path is additive.
+Throws `ValidationException.InvalidAddress` if `contractId` is not a valid C-address, `WalletException.NotFound` if no contract instance exists at that address; an unreadable lookup response throws `IllegalArgumentException`. RPC and transport errors propagate as their original types.
 
 `connectToContract` checks the code of the contract with the instance entry of the on-chain check. A refusal throws `WalletException.CodeNotAccepted` before the kit connects, and the saved session of another wallet stays.
 
@@ -1557,7 +1559,7 @@ println("Indexed ${stats?.uniqueContracts} contracts, ${stats?.uniqueCredentials
 
 ### isHealthy
 
-Lightweight reachability check. Never throws — returns `false` on any error (network failure, timeout, non-"ok" status).
+Returns `false` on network failure, timeout or non-"ok" status.
 
 ```kotlin
 suspend fun isHealthy(): Boolean
@@ -1768,7 +1770,11 @@ Testnet examples throughout this file assume `Network.TESTNET.networkPassphrase`
 
 ## Error Handling
 
-All SDK errors are subclasses of `SmartAccountException` and carry a `code: SmartAccountErrorCode` plus a `message: String`. A call whose coroutine the app cancels can also end with `CancellationException`, which is outside this hierarchy; for wallet creation see [Failures](#failures).
+Smart-account exceptions extend `SmartAccountException` and carry a `code: SmartAccountErrorCode` plus a `message: String`. `CancellationException` is outside this hierarchy.
+
+Public suspend calls on the kit, its managers, indexer and relayer throw `CancellationException` when the app cancels their coroutine. Work already started may complete, and submitted transactions stay submitted. For wallet creation see [Failures](#failures).
+
+Methods that show a passkey prompt propagate provider `WebAuthnException` types unchanged, including `WebAuthnException.Cancelled` (4004) when the user dismisses the prompt.
 
 ```kotlin
 sealed class SmartAccountException(
