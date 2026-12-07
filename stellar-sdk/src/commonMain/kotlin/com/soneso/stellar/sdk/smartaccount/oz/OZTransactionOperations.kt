@@ -937,9 +937,29 @@ class OZTransactionOperations internal constructor(
         fundWalletInternal(nativeTokenContract, forceMethod)
     }
 
-    private suspend fun fundWalletInternal(
+    internal suspend fun fundWalletWithResult(
         nativeTokenContract: String,
         forceMethod: SubmissionMethod?
+    ): FundWalletResult = preserveCallerCancellation {
+        var hash: String? = null
+        try {
+            val amount = fundWalletInternal(nativeTokenContract, forceMethod) { submittedHash ->
+                hash = submittedHash?.takeIf { it.isNotEmpty() }
+            }
+            FundWalletResult(true, amount = amount, transactionHash = hash)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            FundWalletResult(false, transactionHash = hash, error = (e as? SmartAccountException)
+                ?: TransactionException.submissionFailed("Wallet funding failed: ${e.message}", e))
+        }
+    }
+
+    private suspend fun fundWalletInternal(
+        nativeTokenContract: String,
+        forceMethod: SubmissionMethod?,
+        onSubmittedHash: (String?) -> Unit = {}
     ): String {
         val (_, contractId) = kit.requireConnected()
 
@@ -1099,7 +1119,8 @@ class OZTransactionOperations internal constructor(
             signedAuthEntries = signedAuthEntries,
             signer = tempKeypair,
             useRelayer = useRelayer,
-            emitEvents = false
+            emitEvents = false,
+            onSubmittedHash = onSubmittedHash
         )
 
         if (!result.success) {
@@ -1460,7 +1481,8 @@ class OZTransactionOperations internal constructor(
         signedAuthEntries: List<SorobanAuthorizationEntryXdr>,
         signer: KeyPair,
         useRelayer: Boolean,
-        emitEvents: Boolean = true
+        emitEvents: Boolean = true,
+        onSubmittedHash: (String?) -> Unit = {}
     ): TransactionResult {
         val transaction = assembleWithSignedAuth(signedTransaction, simulation, signedAuthEntries)
         val hasSourceAuth = shouldUseRelayerMode2(signedAuthEntries)
@@ -1484,6 +1506,7 @@ class OZTransactionOperations internal constructor(
                 relayer.sendInternal(hostFunction, signedAuthEntries, null)
             }
 
+            onSubmittedHash(relayerResponse.hash)
             if (emitEvents && relayerResponse.hash != null) {
                 kit.events.emit(
                     SmartAccountEvent.TransactionSubmitted(
@@ -1504,6 +1527,7 @@ class OZTransactionOperations internal constructor(
         } else {
             // Submit via RPC
             val sendResult = kit.sorobanServer.sendTransaction(transaction)
+            onSubmittedHash(sendResult.hash)
 
             when (sendResult.status) {
                 SendTransactionStatus.ERROR -> {
@@ -1583,7 +1607,7 @@ class OZTransactionOperations internal constructor(
      * Generates a cryptographically random nonce for authorization credentials.
      * Uses 8 bytes from the platform CSPRNG, interpreted as a signed 64-bit integer.
      */
-    private suspend fun generateNonce(): Long {
+    internal suspend fun generateNonce(): Long {
         val randomBytes = getEd25519Crypto().generatePrivateKey()
         var nonce = 0L
         for (i in 0..7) {

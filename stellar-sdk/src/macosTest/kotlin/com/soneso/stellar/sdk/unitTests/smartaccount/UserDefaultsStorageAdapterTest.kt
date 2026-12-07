@@ -85,7 +85,8 @@ class UserDefaultsStorageAdapterTest {
         isPrimary = true,
         transports = listOf("internal", "usb"),
         deviceType = "multiDevice",
-        backedUp = true
+        backedUp = true,
+        deploymentTransactionHash = "a".repeat(64)
     )
 
     /**
@@ -155,6 +156,7 @@ class UserDefaultsStorageAdapterTest {
         assertEquals(listOf("internal", "usb"), retrieved.transports)
         assertEquals("multiDevice", retrieved.deviceType)
         assertEquals(true, retrieved.backedUp)
+        assertEquals("a".repeat(64), retrieved.deploymentTransactionHash)
     }
 
     @Test
@@ -177,6 +179,7 @@ class UserDefaultsStorageAdapterTest {
         assertNull(retrieved.transports)
         assertNull(retrieved.deviceType)
         assertNull(retrieved.backedUp)
+        assertNull(retrieved.deploymentTransactionHash)
     }
 
     @Test

@@ -342,9 +342,12 @@ class CredentialManagerTest {
             publicKey = testPublicKey(),
             contractId = "CXYZ5678" + "B".repeat(48)
         )
-        kit.credentialManager.markDeploymentFailed(
-            credentialId = "cred-failed",
-            error = "Insufficient balance"
+        kit.getStorage().update(
+            "cred-failed",
+            StoredCredentialUpdate(
+                deploymentStatus = CredentialDeploymentStatus.FAILED,
+                deploymentError = "Insufficient balance"
+            )
         )
 
         val pending = kit.credentialManager.getPendingCredentials()
@@ -1035,20 +1038,6 @@ class CredentialManagerTest {
         }
         assertTrue(ex.message.contains("cred-save-fail"), "The error must name the key; got: ${ex.message}")
         assertEquals("keychain locked", ex.cause?.message)
-    }
-
-    @Test
-    fun testMarkDeploymentFailed_storageUpdateFails_throwsStorageWriteFailed() = runTest {
-        val storage = FaultyStorageAdapter()
-        storage.putDirectly(storedCredential("cred-mark-fail"))
-        storage.updateFailures["cred-mark-fail"] = IllegalStateException("write barrier")
-        val kit = createKitWith(storage)
-
-        val ex = assertFailsWith<StorageException.WriteFailed> {
-            kit.credentialManager.markDeploymentFailed("cred-mark-fail", "Insufficient balance")
-        }
-        assertTrue(ex.message.contains("cred-mark-fail"), "The error must name the key; got: ${ex.message}")
-        assertEquals("write barrier", ex.cause?.message)
     }
 
     @Test

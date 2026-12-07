@@ -224,7 +224,7 @@ class OZRelayerClient(
     /**
      * Submits a complete signed transaction envelope.
      *
-     * Use this for transactions that require source_account auth (e.g., deployment).
+     * Use this for transactions that require source_account auth, such as custom-deployer deployments.
      * The relayer will fee-bump the signed transaction, preserving the inner signature.
      *
      * This method does not throw exceptions for request failures; all errors are

@@ -20,7 +20,7 @@ import kotlinx.coroutines.sync.withLock
  */
 enum class CredentialDeploymentStatus {
     /**
-     * The credential has been created but the smart account contract has not been deployed yet.
+     * The credential is awaiting deployment or its deployment outcome is not yet confirmed.
      */
     PENDING,
 
@@ -79,9 +79,7 @@ data class StoredCredential(
     val deploymentStatus: CredentialDeploymentStatus = CredentialDeploymentStatus.PENDING,
 
     /**
-     * Error message if deployment failed.
-     *
-     * Contains details about why the deployment transaction failed.
+     * The reason a deployment failed or could not be confirmed.
      */
     val deploymentError: String? = null,
 
@@ -137,7 +135,10 @@ data class StoredCredential(
      * iCloud Keychain, Google Password Manager, or similar sync services.
      * Corresponds to the credentialBackedUp flag in WebAuthn authenticator data.
      */
-    val backedUp: Boolean? = null
+    val backedUp: Boolean? = null,
+
+    /** The last known deployment transaction hash, recorded at its outcome. */
+    val deploymentTransactionHash: String? = null
 ) {
     /**
      * Custom equals implementation that properly compares ByteArray.
@@ -160,6 +161,7 @@ data class StoredCredential(
         if (contractId != other.contractId) return false
         if (deploymentStatus != other.deploymentStatus) return false
         if (deploymentError != other.deploymentError) return false
+        if (deploymentTransactionHash != other.deploymentTransactionHash) return false
         if (createdAt != other.createdAt) return false
         if (lastUsedAt != other.lastUsedAt) return false
         if (nickname != other.nickname) return false
@@ -186,6 +188,7 @@ data class StoredCredential(
         result = 31 * result + (contractId?.hashCode() ?: 0)
         result = 31 * result + deploymentStatus.hashCode()
         result = 31 * result + (deploymentError?.hashCode() ?: 0)
+        result = 31 * result + (deploymentTransactionHash?.hashCode() ?: 0)
         result = 31 * result + createdAt.hashCode()
         result = 31 * result + (lastUsedAt?.hashCode() ?: 0)
         result = 31 * result + (nickname?.hashCode() ?: 0)
@@ -311,7 +314,10 @@ data class StoredCredentialUpdate(
     /**
      * New backed up flag.
      */
-    val backedUp: Boolean? = null
+    val backedUp: Boolean? = null,
+
+    /** The last known deployment transaction hash, recorded at its outcome. */
+    val deploymentTransactionHash: String? = null
 )
 
 // MARK: - StoredCredential Update Helper
@@ -326,6 +332,7 @@ data class StoredCredentialUpdate(
 fun StoredCredential.applyUpdate(updates: StoredCredentialUpdate): StoredCredential = copy(
     deploymentStatus = updates.deploymentStatus ?: deploymentStatus,
     deploymentError = updates.deploymentError ?: deploymentError,
+    deploymentTransactionHash = updates.deploymentTransactionHash ?: deploymentTransactionHash,
     contractId = updates.contractId ?: contractId,
     lastUsedAt = updates.lastUsedAt ?: lastUsedAt,
     nickname = updates.nickname ?: nickname,

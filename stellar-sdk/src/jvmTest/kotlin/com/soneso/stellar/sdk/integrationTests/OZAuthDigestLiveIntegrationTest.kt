@@ -21,7 +21,6 @@ import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.addressCredentials
 import com.soneso.stellar.sdk.contract.ContractClient
 import com.soneso.stellar.sdk.rpc.SorobanServer
-import com.soneso.stellar.sdk.rpc.assembleTransaction
 import com.soneso.stellar.sdk.rpc.responses.GetTransactionStatus
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.secureRandomBytes
@@ -43,7 +42,6 @@ import com.soneso.stellar.sdk.smartaccount.oz.OZBuilders
 import com.soneso.stellar.sdk.smartaccount.oz.OZConstants
 import com.soneso.stellar.sdk.smartaccount.oz.OZIndexerClient
 import com.soneso.stellar.sdk.smartaccount.oz.OZPolicyManager
-import com.soneso.stellar.sdk.smartaccount.oz.OZRelayerClient
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
 import com.soneso.stellar.sdk.smartaccount.oz.PolicyInstallParams
@@ -78,6 +76,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
@@ -120,7 +119,7 @@ class OZAuthDigestLiveIntegrationTest {
     private val network = Network.TESTNET
     private val webauthnVerifier = "CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY"
     private val ed25519Verifier = "CAW2Z46INPO5VIJEILMYSSEOLBVJIIII5GOE3TN5EUURSRM2FJCF7AJ6"
-    private val relayerUrl = "https://smart-account-relayer-proxy.soneso.workers.dev"
+    private val relayerUrl = "https://smart-account-relayer-proxy-next.soneso.workers.dev"
 
     private val v080 = AccountBuild(
         label = "0.8.0",
@@ -267,6 +266,31 @@ class OZAuthDigestLiveIntegrationTest {
     // ========================================================================
 
     @Test
+    fun testSharedDefaultDeployer_relayerDeployment() = live {
+        val kit = kit(v080, OZSmartAccountConfig.createDefaultDeployer(),
+            webauthnProvider = SoftwareP256WebAuthnProvider(), relayerUrl = relayerUrl)
+        try {
+            val created = kit.walletOperations.createWallet(userName = "Shared deployer", autoSubmit = true)
+            assertTrue(assertNotNull(created.transactionHash).isNotEmpty())
+            assertNull(created.signedTransactionXdr)
+            assertNotNull(created.relayerPayload)
+            SorobanServer(rpcUrl).use { server ->
+                var instance = server.getContractData(created.contractId, Scv.toLedgerKeyContractInstance(), SorobanServer.Durability.PERSISTENT)
+                for (attempt in 1..10) {
+                    if (instance != null) break
+                    realDelay(2000)
+                    instance = server.getContractData(created.contractId, Scv.toLedgerKeyContractInstance(), SorobanServer.Durability.PERSISTENT)
+                }
+                assertNotNull(instance, "The deployed contract must be readable from RPC")
+            }
+            assertEquals(created.contractId, kit.contractId)
+            result("shared-relayer-deploy", v080, created.contractId, created.transactionHash)
+        } finally {
+            kit.close()
+        }
+    }
+
+    @Test
     fun testSmoke_relayerDeployAndTransfer_indexerLookups() = live {
         val deployer = fundedAccount()
 
@@ -282,12 +306,13 @@ class OZAuthDigestLiveIntegrationTest {
             passkeyKit.close()
         }
 
-        // An Ed25519 wallet deployed through the relayer and one transfer through it.
+        // The proxy sponsors only passkey wallet deployments, so this Ed25519 wallet
+        // deploys through the RPC and its transfer runs through the relayer.
         val ed25519Kit = kit(v080, deployer, relayerUrl = relayerUrl)
         val ed25519Wallet = try {
             val publicKey = ed25519Kit.externalSigners.addEd25519FromRawKey(secureRandomBytes(32), ed25519Verifier)
             val walletId = deployWallet(
-                deployer, v080, listOf(ExternalSigner(ed25519Verifier, publicKey)), relayer = OZRelayerClient(relayerUrl)
+                deployer, v080, listOf(ExternalSigner(ed25519Verifier, publicKey))
             )
             ed25519Kit.walletOperations.connectToContract(walletId)
             ed25519Kit.transactionOperations.fundWallet(nativeAssetContract())
@@ -624,13 +649,12 @@ class OZAuthDigestLiveIntegrationTest {
 
     /**
      * Deploys a wallet of [build] whose Default rule holds [signers], from [deployer] with a
-     * random salt, directly or through [relayer], and returns its address once it is confirmed.
+     * random salt, through the RPC, and returns its address once it is confirmed.
      */
     private suspend fun deployWallet(
         deployer: KeyPair,
         build: AccountBuild,
-        signers: List<SmartAccountSigner>,
-        relayer: OZRelayerClient? = null
+        signers: List<SmartAccountSigner>
     ): String {
         val salt = secureRandomBytes(32)
         val operation = InvokeHostFunctionOperation.createContract(
@@ -644,40 +668,18 @@ class OZAuthDigestLiveIntegrationTest {
             val transaction = TransactionBuilder(server.getAccount(deployer.getAccountId()), network)
                 .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
                 .addOperation(operation)
-                // The relayer refuses transactions valid for more than 60 seconds.
                 .setTimeout(OZConstants.DEFAULT_TIMEOUT_SECONDS.toLong())
                 .build()
-            val hash = if (relayer == null) {
-                val prepared = server.prepareTransaction(transaction)
-                prepared.sign(deployer)
-                val sent = server.sendTransaction(prepared)
-                assertNotNull(sent.hash, "the deployment of $walletId must be accepted, got: $sent")
-            } else {
-                // The relayer wraps the transaction in a fee bump, so its own fee is the resource fee.
-                val simulation = server.simulateTransaction(transaction)
-                assertEquals(null, simulation.error, "the deployment of $walletId must simulate")
-                val assembled = assembleTransaction(transaction, simulation)
-                val relayed = Transaction(
-                    sourceAccount = assembled.sourceAccount,
-                    fee = assertNotNull(simulation.minResourceFee, "the simulation must name the resource fee"),
-                    sequenceNumber = assembled.sequenceNumber,
-                    operations = assembled.operations,
-                    memo = assembled.memo,
-                    preconditions = assembled.preconditions,
-                    sorobanData = assembled.sorobanData,
-                    network = assembled.network
-                )
-                relayed.sign(deployer)
-                val response = relayer.sendXdr(relayed.toEnvelopeXdr())
-                assertTrue(response.success, "the relayer must accept the deployment of $walletId, got: $response")
-                assertNotNull(response.hash, "the relayer must report the deployment hash, got: $response")
-            }
+            val prepared = server.prepareTransaction(transaction)
+            prepared.sign(deployer)
+            val sent = server.sendTransaction(prepared)
+            val hash = assertNotNull(sent.hash, "the deployment of $walletId must be accepted, got: $sent")
             val confirmed = server.pollTransaction(hash, maxAttempts = 60)
             assertEquals(
                 GetTransactionStatus.SUCCESS, confirmed.status,
                 "the deployment $hash of $walletId must succeed, got: ${confirmed.status}"
             )
-            println("RESULT case=deploy build=${build.label} wallet=$walletId tx=$hash${if (relayer != null) " via=relayer" else ""}")
+            println("RESULT case=deploy build=${build.label} wallet=$walletId tx=$hash")
         }
         return walletId
     }

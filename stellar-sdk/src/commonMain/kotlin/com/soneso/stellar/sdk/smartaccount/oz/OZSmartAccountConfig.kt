@@ -115,9 +115,9 @@ data class OZSmartAccountConfig(
      * The keypair used for deploying smart account contracts.
      *
      * If null, a deterministic deployer is derived from SHA256("openzeppelin-smart-account-kit").
-     * Production apps typically use a custom deployer for attribution and traceability.
-     *
-     * Note: The deployer only pays for deployment transactions. It does not control user wallets.
+     * The shared default signs only the deployment authorization and needs a relayer for autoSubmit.
+     * A custom deployer provides the transaction sequence and can pay deployment fees.
+     * Neither deployer controls user wallets.
      */
     val deployerKeypair: KeyPair? = null,
 
@@ -373,9 +373,8 @@ data class OZSmartAccountConfig(
          *
          * Derives a keypair from SHA256("openzeppelin-smart-account-kit"). The derivation is
          * deterministic and reproducible across all Smart Account Kit implementations.
-         * This keypair only pays deployment fees and does not
-         * control user wallets. Suitable for testing and simple deployments; production apps
-         * typically use a custom deployer for attribution and traceability.
+         * This publicly derivable keypair signs only the deployment authorization entry and
+         * needs a relayer for autoSubmit. It does not control user wallets.
          *
          * @return A deterministic KeyPair for contract deployment
          * @throws ConfigurationException if seed generation fails
@@ -392,6 +391,9 @@ data class OZSmartAccountConfig(
                 )
             }
         }
+
+        internal suspend fun isSharedDeployer(deployer: KeyPair): Boolean =
+            deployer.getAccountId() == createDefaultDeployer().getAccountId()
 
         /**
          * Creates a builder for constructing OZSmartAccountConfig with a fluent API.

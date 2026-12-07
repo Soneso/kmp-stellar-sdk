@@ -27,7 +27,8 @@ import kotlinx.coroutines.ensureActive
  * Credential State Machine:
  * ```
  * pending --[deploy success]--> credential DELETED from storage
- * pending --[deploy failure]--> failed (deploymentError set)
+ * pending --[build failure, rejection or on-chain failure]--> failed (deploymentError set)
+ * pending --[unconfirmed submitted deployment]--> pending (hash and error set)
  * pending --[sync discovers contract on-chain]--> credential DELETED from storage
  * failed  --[deleteCredential]--> credential DELETED from storage
  * ```
@@ -262,52 +263,6 @@ class OZCredentialManager internal constructor(
         }
 
         return credential
-    }
-
-    /**
-     * Marks a credential as failed deployment.
-     *
-     * Updates the credential's deployment status to FAILED and sets the deployment
-     * error message. The credential can be retried by deleting it and creating a new one.
-     *
-     * @param credentialId The ID of the credential that failed deployment
-     * @param error The error message describing why deployment failed
-     * @throws CredentialException.NotFound if the credential does not exist
-     * @throws StorageException.WriteFailed if the update fails
-     *
-     * Example:
-     * ```kotlin
-     * manager.markDeploymentFailed(
-     *     credentialId = "abc123",
-     *     error = "Transaction failed: insufficient balance"
-     * )
-     * ```
-     */
-    internal suspend fun markDeploymentFailed(
-        credentialId: String,
-        error: String
-    ) {
-        // Verify credential exists
-        storage.get(credentialId) ?: throw CredentialException.notFound(credentialId)
-
-        // Update deployment status
-        val update = StoredCredentialUpdate(
-            deploymentStatus = CredentialDeploymentStatus.FAILED,
-            deploymentError = error
-        )
-
-        try {
-            storage.update(credentialId, update)
-        } catch (e: CredentialException) {
-            throw e
-        } catch (e: StorageException) {
-            throw e
-        } catch (e: Exception) {
-            throw StorageException.writeFailed(
-                key = credentialId,
-                cause = e
-            )
-        }
     }
 
     /**

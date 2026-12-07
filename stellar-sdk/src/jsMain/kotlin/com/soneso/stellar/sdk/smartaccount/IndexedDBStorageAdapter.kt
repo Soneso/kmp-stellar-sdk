@@ -478,6 +478,7 @@ class IndexedDBStorageAdapter(
         obj.publicKey = credential.publicKey.toTypedArray()
         obj.contractId = credential.contractId
         obj.deploymentStatus = credential.deploymentStatus.name
+        obj.deploymentTransactionHash = credential.deploymentTransactionHash
         obj.deploymentError = credential.deploymentError
         obj.createdAt = credential.createdAt.toDouble()
         obj.lastUsedAt = credential.lastUsedAt?.toDouble()
@@ -525,6 +526,7 @@ class IndexedDBStorageAdapter(
             publicKey = publicKey,
             contractId = obj.contractId as? String,
             deploymentStatus = deploymentStatus,
+            deploymentTransactionHash = obj.deploymentTransactionHash as? String,
             deploymentError = obj.deploymentError as? String,
             createdAt = (obj.createdAt as Double).toLong(),
             lastUsedAt = lastUsedAt,

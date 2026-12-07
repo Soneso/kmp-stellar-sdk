@@ -34,6 +34,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -595,44 +596,6 @@ class SmartAccountKitTest {
                 credentialId = "",
                 publicKey = publicKey,
                 contractId = "CBCD1234" + "A".repeat(48)
-            )
-        }
-    }
-
-    @Test
-    fun testCredentialManager_markDeploymentFailed() = runTest {
-        val config = createTestConfig()
-        val kit = OZSmartAccountKit.create(config)
-
-        val publicKey = ByteArray(65)
-        publicKey[0] = SmartAccountConstants.UNCOMPRESSED_PUBKEY_PREFIX
-
-        kit.credentialManager.createPendingCredential(
-            credentialId = "test-credential-1",
-            publicKey = publicKey,
-            contractId = "CBCD1234" + "A".repeat(48)
-        )
-
-        kit.credentialManager.markDeploymentFailed(
-            credentialId = "test-credential-1",
-            error = "Test deployment error"
-        )
-
-        val credential = kit.credentialManager.getCredential("test-credential-1")
-        assertNotNull(credential)
-        assertEquals(CredentialDeploymentStatus.FAILED, credential.deploymentStatus)
-        assertEquals("Test deployment error", credential.deploymentError)
-    }
-
-    @Test
-    fun testCredentialManager_markDeploymentFailed_nonExistent() = runTest {
-        val config = createTestConfig()
-        val kit = OZSmartAccountKit.create(config)
-
-        assertFailsWith<CredentialException.NotFound> {
-            kit.credentialManager.markDeploymentFailed(
-                credentialId = "non-existent",
-                error = "Test error"
             )
         }
     }
@@ -2061,6 +2024,32 @@ class SmartAccountKitTest {
     }
 
     // MARK: - FP3: CreateWalletResult.signedTransactionXdr field
+
+    @Test
+    fun testDeploymentResults_comparePayloadFundingAndErrorValues() {
+        val payload = RelayerDeploymentPayload("func", listOf("auth"))
+        val firstError = TransactionException.submissionFailed("funding failed")
+        val secondError = TransactionException.submissionFailed("funding failed")
+        val funding = FundWalletResult(false, transactionHash = "a".repeat(64), error = firstError)
+        val equivalent = funding.copy(error = secondError)
+        assertEquals(funding, equivalent)
+        assertEquals(funding.hashCode(), equivalent.hashCode())
+        assertNotEquals(funding, funding.copy(error = TransactionException.timeout("funding failed")))
+        assertNotEquals(funding.hashCode(), funding.copy(error = TransactionException.timeout("funding failed")).hashCode())
+        assertNotEquals(funding, funding.copy(error = TransactionException.submissionFailed("other")))
+        val created = CreateWalletResult("credential", "contract", byteArrayOf(4), null, relayerPayload = payload, fundResult = funding)
+        assertEquals(created, created.copy(fundResult = equivalent))
+        assertEquals(created.hashCode(), created.copy(fundResult = equivalent).hashCode())
+        assertNotEquals(created, created.copy(relayerPayload = payload.copy(func = "other")))
+        assertNotEquals(created.hashCode(), created.copy(relayerPayload = payload.copy(func = "other")).hashCode())
+        assertNotEquals(created, created.copy(fundResult = null))
+        assertNotEquals(created.hashCode(), created.copy(fundResult = null).hashCode())
+        val pending = DeployPendingResult("contract", null, relayerPayload = payload, fundResult = funding)
+        assertEquals(pending, pending.copy(fundResult = equivalent))
+        assertEquals(pending.hashCode(), pending.copy(fundResult = equivalent).hashCode())
+        assertNotEquals(pending, pending.copy(relayerPayload = payload.copy(auth = listOf("other"))))
+        assertNotEquals(pending, pending.copy(fundResult = null))
+    }
 
     @Test
     fun testCreateWalletResult_signedTransactionXdrField_exists() = runTest {

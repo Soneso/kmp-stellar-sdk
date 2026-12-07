@@ -151,7 +151,8 @@ class KeychainStorageAdapterTest {
         isPrimary = true,
         transports = listOf("internal", "usb"),
         deviceType = "multiDevice",
-        backedUp = true
+        backedUp = true,
+        deploymentTransactionHash = "a".repeat(64)
     )
 
     /**
@@ -223,6 +224,7 @@ class KeychainStorageAdapterTest {
         assertEquals(listOf("internal", "usb"), retrieved.transports)
         assertEquals("multiDevice", retrieved.deviceType)
         assertEquals(true, retrieved.backedUp)
+        assertEquals("a".repeat(64), retrieved.deploymentTransactionHash)
     }
 
     @Test
@@ -245,6 +247,7 @@ class KeychainStorageAdapterTest {
         assertNull(retrieved.transports)
         assertNull(retrieved.deviceType)
         assertNull(retrieved.backedUp)
+        assertNull(retrieved.deploymentTransactionHash)
     }
 
     @Test

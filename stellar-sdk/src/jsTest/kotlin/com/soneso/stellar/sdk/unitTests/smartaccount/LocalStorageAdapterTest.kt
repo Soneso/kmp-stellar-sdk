@@ -38,6 +38,66 @@ import kotlin.test.assertTrue
  */
 class LocalStorageAdapterTest {
     @Test
+    fun deploymentHash_roundTripsThroughBothBrowserAdapters() = runTest {
+        val localDescriptor = js("Object.getOwnPropertyDescriptor(globalThis, 'localStorage')")
+        val indexedDescriptor = js("Object.getOwnPropertyDescriptor(globalThis, 'indexedDB')")
+        val localValues = js("({})")
+        val local = js("({})")
+        local.getItem = { key: String -> localValues[key] ?: null }
+        local.setItem = { key: String, value: String -> localValues[key] = value }
+        local.removeItem = { key: String -> js("delete localValues[key]") }
+        val records = js("({})")
+        fun request(value: dynamic): dynamic {
+            val result = js("({})")
+            result.result = value
+            kotlin.js.Promise.resolve(Unit).then { result.onsuccess(null); Unit }
+            return result
+        }
+        val store = js("({})")
+        store.put = { value: dynamic -> records[value.credentialId] = value; request(value.credentialId) }
+        store.get = { key: String -> request(records[key] ?: null) }
+        val transaction = js("({})")
+        transaction.objectStore = { _: String -> store }
+        val database = js("({})")
+        database.transaction = { _: dynamic, _: dynamic -> transaction }
+        database.close = { Unit }
+        val indexed = js("({})")
+        indexed.open = { _: dynamic, _: dynamic -> request(database) }
+        js("Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: local })")
+        js("Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: indexed })")
+        try {
+            for (adapter in listOf<StorageAdapter>(LocalStorageAdapter(keyPrefix = testPrefix), IndexedDBStorageAdapter())) {
+                val credential = fullCredential().copy(deploymentTransactionHash = "a".repeat(64))
+                adapter.save(credential)
+                assertEquals(credential, adapter.get(credential.credentialId))
+                adapter.update(credential.credentialId, StoredCredentialUpdate(deploymentError = "no hash"))
+                assertEquals(credential.deploymentTransactionHash, adapter.get(credential.credentialId)?.deploymentTransactionHash)
+                adapter.update(credential.credentialId, StoredCredentialUpdate(deploymentTransactionHash = "b".repeat(64)))
+                assertEquals("b".repeat(64), adapter.get(credential.credentialId)?.deploymentTransactionHash)
+                if (adapter is IndexedDBStorageAdapter) {
+                    val record = records[credential.credentialId]
+                    js("delete record.deploymentTransactionHash")
+                    assertNull(adapter.get(credential.credentialId)?.deploymentTransactionHash)
+                    adapter.close()
+                } else {
+                    val keys: Array<String> = js("Object.keys(localValues)")
+                    for (key in keys) {
+                        val record = JSON.parse<dynamic>(localValues[key] as String)
+                        js("delete record.deploymentTransactionHash")
+                        localValues[key] = JSON.stringify(record)
+                    }
+                    assertNull(adapter.get(credential.credentialId)?.deploymentTransactionHash)
+                }
+            }
+        } finally {
+            if (localDescriptor == null) js("delete globalThis.localStorage")
+            else js("Object.defineProperty(globalThis, 'localStorage', localDescriptor)")
+            if (indexedDescriptor == null) js("delete globalThis.indexedDB")
+            else js("Object.defineProperty(globalThis, 'indexedDB', indexedDescriptor)")
+        }
+    }
+
+    @Test
     fun indexedDbKeyPositionMessagesHideSeeds() = runTest {
         val descriptor = js("Object.getOwnPropertyDescriptor(globalThis, 'indexedDB')")
         val database = js("({})")

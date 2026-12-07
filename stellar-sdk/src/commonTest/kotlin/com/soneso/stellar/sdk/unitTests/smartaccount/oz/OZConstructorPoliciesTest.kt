@@ -155,8 +155,8 @@ class OZConstructorPoliciesTest {
     @Test
     fun testCreateWallet_validPolicies_encodedIntoDeployBuildThenRpcFails() = runTest {
         // A valid per-call policies map passes validation, the passkey ceremony runs, and the
-        // deploy transaction is built (encoding the constructor policies) up to the deployer
-        // account fetch. The RPC-less mock server fails that fetch, which surfaces as a
+        // deploy transaction is built (encoding the constructor policies) up to simulation.
+        // The RPC-less mock server fails that simulation, which surfaces as a
         // TransactionException — proving the build reaches the network step rather than
         // short-circuiting earlier.
         val provider = MockWebAuthnProvider().apply {
@@ -179,8 +179,8 @@ class OZConstructorPoliciesTest {
     @Test
     fun testDeployPendingCredential_validPolicies_encodedIntoRetryDeployBuild() = runTest {
         // A createWallet whose deploy build fails at the RPC leaves the credential stored as
-        // pending. deployPendingCredential re-encodes the constructor policies and rebuilds the
-        // deploy up to the same deployer-account fetch, which the RPC-less mock again fails.
+        // failed. deployPendingCredential re-encodes the constructor policies and rebuilds the
+        // deploy up to simulation, which the RPC-less mock again fails.
         val credentialIdBytes = ByteArray(16) { it.toByte() }
         val provider = MockWebAuthnProvider().apply {
             registrationResult = WebAuthnRegistrationResult(
@@ -199,7 +199,7 @@ class OZConstructorPoliciesTest {
 
         val credentialId = Util.base64urlEncode(credentialIdBytes)
         assertFailsWith<TransactionException> {
-            kit.walletOperations.deployPendingCredential(credentialId = credentialId, policies = policies(2))
+            kit.walletOperations.deployPendingCredential(credentialId = credentialId, policies = policies(2), autoSubmit = false)
         }
     }
 

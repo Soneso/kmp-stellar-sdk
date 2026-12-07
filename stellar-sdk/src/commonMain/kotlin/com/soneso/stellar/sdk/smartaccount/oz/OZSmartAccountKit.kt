@@ -563,8 +563,9 @@ class OZSmartAccountKit private constructor(
      * was provided in the configuration, a deterministic deployer is derived from
      * SHA256("openzeppelin-smart-account-kit") for deterministic address derivation.
      *
-     * Note: The deployer only pays for deployment transactions. It does not control user wallets.
-     * The deployer's G-address is needed to fund it externally on networks without Friendbot.
+     * A custom deployer provides the transaction sequence and can pay deployment fees.
+     * The shared default signs only the deployment authorization and needs a relayer for autoSubmit.
+     * Neither deployer controls user wallets.
      *
      * @return The configured or default deployer keypair
      * @throws ConfigurationException if default deployer creation fails

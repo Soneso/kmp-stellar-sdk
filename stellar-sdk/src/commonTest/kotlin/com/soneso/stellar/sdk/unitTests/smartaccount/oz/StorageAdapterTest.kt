@@ -48,6 +48,17 @@ import kotlin.test.assertTrue
  */
 class StorageAdapterTest {
 
+    @Test
+    fun testDeploymentHash_updatePreservesAndReplacesStoredHash() = runTest {
+        val storage = newAdapter()
+        val original = fullCredential()
+        storage.save(original)
+        storage.update(original.credentialId, StoredCredentialUpdate(deploymentError = "no hash returned"))
+        assertEquals(original.deploymentTransactionHash, storage.get(original.credentialId)?.deploymentTransactionHash)
+        storage.update(original.credentialId, StoredCredentialUpdate(deploymentTransactionHash = "b".repeat(64)))
+        assertEquals("b".repeat(64), storage.get(original.credentialId)?.deploymentTransactionHash)
+    }
+
     // MARK: - Test Data Helpers
 
     /**
@@ -78,7 +89,8 @@ class StorageAdapterTest {
         isPrimary = true,
         transports = listOf("internal", "usb"),
         deviceType = "multiDevice",
-        backedUp = true
+        backedUp = true,
+        deploymentTransactionHash = "a".repeat(64)
     )
 
     /**
@@ -1083,6 +1095,7 @@ class StorageAdapterTest {
         assertNotEquals(base, base.copy(transports = listOf("usb")))
         assertNotEquals(base, base.copy(deviceType = "singleDevice"))
         assertNotEquals(base, base.copy(backedUp = false))
+        assertNotEquals(base, base.copy(deploymentTransactionHash = "b".repeat(64)))
     }
 
     @Test
@@ -1116,6 +1129,7 @@ class StorageAdapterTest {
         assertNotEquals(allOptionalsNull.hashCode(), allOptionalsNull.copy(transports = listOf("internal")).hashCode())
         assertNotEquals(allOptionalsNull.hashCode(), allOptionalsNull.copy(deviceType = "multiDevice").hashCode())
         assertNotEquals(allOptionalsNull.hashCode(), allOptionalsNull.copy(backedUp = true).hashCode())
+        assertNotEquals(allOptionalsNull.hashCode(), allOptionalsNull.copy(deploymentTransactionHash = "a".repeat(64)).hashCode())
 
         val allOptionalsPopulated = allOptionalsNull.copy(
             contractId = "CONTRACT_H",
@@ -1295,6 +1309,7 @@ class StorageAdapterTest {
         assertNotEquals(base, base.copy(transports = listOf("usb")))
         assertNotEquals(base, base.copy(deviceType = "singleDevice"))
         assertNotEquals(base, base.copy(backedUp = false))
+        assertNotEquals(base, base.copy(deploymentTransactionHash = "b".repeat(64)))
     }
 
     // MARK: - Serialization: StoredSession Conversion
@@ -1352,6 +1367,7 @@ class StorageAdapterTest {
 
         val decoded = Json.decodeFromString(SerializableCredential.serializer(), encoded)
         assertEquals(dto, decoded)
+        assertNull(decoded.toStoredCredential().deploymentTransactionHash)
         assertEquals(CredentialDeploymentStatus.PENDING, decoded.toStoredCredential().deploymentStatus)
     }
 
