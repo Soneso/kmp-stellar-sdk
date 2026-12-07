@@ -316,6 +316,8 @@ data class ExternalSigner(
  * Determines how a transaction is submitted to the network.
  *
  * By default, the SDK uses the relayer if configured, otherwise submits directly via RPC.
+ * Wallet funding (`fundWallet` and `autoFund`) goes through the RPC by default, also when a
+ * relayer is configured, because the relayer sponsors only calls from smart account wallets.
  * Use [SubmissionMethod] with the `forceMethod` parameter on transaction methods to
  * override this default behavior.
  *

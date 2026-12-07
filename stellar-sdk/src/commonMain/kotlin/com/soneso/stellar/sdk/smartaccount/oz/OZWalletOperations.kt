@@ -345,7 +345,7 @@ class OZWalletOperations internal constructor(
      * - `autoSubmit` must be true (wallet must be deployed first)
      * - `nativeTokenContract` must be provided (the native token contract address)
      * - Must be on testnet (Friendbot is testnet-only)
-     * - Relayer may be used for fee sponsoring if configured
+     * - The funding transfer goes through the RPC unless `forceMethod` selects the relayer
      *
      * Latency: with `autoFund = true` the call performs two sequential RPC-visibility polls
      * after deployment, each bounded by [OZConstants.RPC_VISIBILITY_TIMEOUT_SECONDS] (45s): one

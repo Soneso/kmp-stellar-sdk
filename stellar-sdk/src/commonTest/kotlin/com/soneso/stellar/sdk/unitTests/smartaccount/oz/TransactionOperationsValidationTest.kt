@@ -1437,12 +1437,15 @@ class TransactionOperationsValidationTest {
     private fun submittedAuthEntries(sendBody: String): List<SorobanAuthorizationEntryXdr> =
         submittedInvokeOperation(sendBody).auth
 
-    private fun submittedInvokeOperation(sendBody: String): InvokeHostFunctionOperation {
+    private fun submittedInvokeOperation(sendBody: String): InvokeHostFunctionOperation =
+        submittedTransaction(sendBody).operations
+            .first { it is InvokeHostFunctionOperation } as InvokeHostFunctionOperation
+
+    /** The transaction of a submitted `sendTransaction` body. */
+    private fun submittedTransaction(sendBody: String): Transaction {
         val root = Json.parseToJsonElement(sendBody).jsonObject
         val envelope = root["params"]!!.jsonObject["transaction"]!!.jsonPrimitive.content
-        val transaction = Transaction.fromEnvelopeXdr(envelope, Network.TESTNET)
-        return transaction.operations
-            .first { it is InvokeHostFunctionOperation } as InvokeHostFunctionOperation
+        return Transaction.fromEnvelopeXdr(envelope, Network.TESTNET)
     }
 
     /** The JSON-RPC method name of a request body, for asserting which round-trips a flow made. */
@@ -3406,8 +3409,10 @@ class TransactionOperationsValidationTest {
 
     private fun buildFriendbotClient(engine: MockEngine): HttpClient = HttpClient(engine)
 
-    private fun buildFriendbotSuccessClient(): HttpClient =
-        buildFriendbotClient(MockEngine { _ ->
+    /** Answers every Friendbot request with success and adds its funded account to [fundedAccounts]. */
+    private fun buildFriendbotSuccessClient(fundedAccounts: MutableList<String>? = null): HttpClient =
+        buildFriendbotClient(MockEngine { request ->
+            request.url.parameters["addr"]?.let { fundedAccounts?.add(it) }
             respond(
                 content = ByteReadChannel("""{"successful":true}"""),
                 status = HttpStatusCode.OK,
@@ -3501,13 +3506,43 @@ class TransactionOperationsValidationTest {
 
     @Test
     fun fundWallet_notConnected_throwsWithoutAnyHttpCall() = runTest {
-        FriendBot.httpClientOverride = buildFriendbotFailingIfCalledClient()
-        val kit = createDisconnectedKit()
+        // The connection check precedes the network check, so a mainnet kit reports it too.
+        for (network in listOf(Network.TESTNET, Network.PUBLIC)) {
+            FriendBot.httpClientOverride = buildFriendbotFailingIfCalledClient()
+            val kit = OZSmartAccountKit.createWithServer(
+                buildConfig().copy(networkPassphrase = network.networkPassphrase),
+                buildNoRpcMockServer()
+            )
 
-        val ex = assertFailsWith<WalletException.NotConnected> {
-            kit.transactionOperations.fundWallet(nativeTokenContract = validContractAddress)
+            val ex = assertFailsWith<WalletException.NotConnected> {
+                kit.transactionOperations.fundWallet(nativeTokenContract = validContractAddress)
+            }
+            assertTrue(ex.message.contains("No wallet connected"), network.networkPassphrase)
         }
-        assertTrue(ex.message.contains("No wallet connected"))
+    }
+
+    @Test
+    fun fundWallet_nonTestnetPassphrase_throwsSubmissionFailedWithoutAnyRequest() = runTest {
+        // Friendbot funds testnet accounts only, so mainnet and futurenet are refused before the
+        // temporary account is created.
+        for (network in listOf(Network.PUBLIC, Network.FUTURENET)) {
+            val fundedAccounts = mutableListOf<String>()
+            FriendBot.httpClientOverride = buildFriendbotSuccessClient(fundedAccounts)
+            var rpcRequests = 0
+            val kit = OZSmartAccountKit.createWithServer(
+                buildConfig().copy(networkPassphrase = network.networkPassphrase),
+                buildFundWalletMockServer(emptyList(), onRequest = { _, _ -> rpcRequests++ })
+            )
+            kit.setConnectedState(credentialId, validContractAddress2)
+
+            val ex = assertFailsWith<TransactionException.SubmissionFailed> {
+                kit.transactionOperations.fundWallet(nativeTokenContract = validContractAddress)
+            }
+            assertEquals(SmartAccountErrorCode.TRANSACTION_SUBMISSION_FAILED, ex.code)
+            assertEquals("Transaction submission failed: fundWallet only works on testnet", ex.message)
+            assertTrue(fundedAccounts.isEmpty(), "${network.networkPassphrase}: no Friendbot request")
+            assertEquals(0, rpcRequests, "${network.networkPassphrase}: no RPC request")
+        }
     }
 
     @Test
@@ -4331,7 +4366,61 @@ class TransactionOperationsValidationTest {
     }
 
     @Test
-    fun fundWallet_relayerConfigured_submitsConvertedAuthEntriesThroughRelayer() = runTest {
+    fun fundWallet_relayerConfiguredAndNotForced_sendsThroughRpcSignedByTempAccount() = runTest {
+        // A relayer sponsors only calls of wallet contracts, so the funding transfer goes to the
+        // RPC unless the caller forces the relayer. The Friendbot-funded temporary account is the
+        // source and fee payer and signs the envelope.
+        for (forceMethod in listOf(null, SubmissionMethod.RPC)) {
+            val fundedAccounts = mutableListOf<String>()
+            val relayer = MockRelayer(relayerSuccessJson(submittedTxHash))
+            val bodies = mutableListOf<String>()
+            val kit = createFundingKit(
+                transferAuth = listOf(sourceAccountAuthEntry()),
+                relayer = relayer,
+                relayed = false,
+                fundedAccounts = fundedAccounts,
+                onRequest = { _, body -> bodies.add(body) }
+            )
+
+            assertEquals("1000", kit.transactionOperations.fundWallet(validContractAddress, forceMethod))
+
+            assertTrue(relayer.requestBodies.isEmpty(), "forceMethod=$forceMethod: the relayer gets no request")
+            val submitted = submittedTransaction(sendBody(bodies))
+            val tempAccount = KeyPair.fromAccountId(fundedAccounts.single())
+            assertEquals(tempAccount.getAccountId(), submitted.sourceAccount, "the temporary account is the source")
+            assertEquals(
+                AbstractTransaction.MIN_BASE_FEE + 100L,
+                submitted.fee,
+                "the fee is the base fee plus the re-simulated resource fee of 100"
+            )
+            val signature = submitted.signatures.single()
+            // A Stellar signature hint is the last four bytes of the public key.
+            assertContentEquals(tempAccount.getPublicKey().copyOfRange(28, 32), signature.hint)
+            assertTrue(
+                tempAccount.verify(submitted.hash(), signature.signature),
+                "forceMethod=$forceMethod: the temporary account signs the envelope"
+            )
+        }
+    }
+
+    @Test
+    fun fundWallet_relayerForcedWithoutRelayerConfigured_throwsSubmissionFailed() = runTest {
+        val methods = mutableListOf<String>()
+        val kit = createFundingKit(
+            transferAuth = listOf(sourceAccountAuthEntry()),
+            relayed = true,
+            onRequest = { _, body -> methods.add(rpcMethodOf(body)) }
+        )
+
+        val ex = assertFailsWith<TransactionException.SubmissionFailed> {
+            kit.transactionOperations.fundWallet(validContractAddress, SubmissionMethod.RELAYER)
+        }
+        assertEquals("Transaction submission failed: Relayer is not configured", ex.message)
+        assertFalse(methods.contains("sendTransaction"), "a forced relayer never falls back to the RPC; saw $methods")
+    }
+
+    @Test
+    fun fundWallet_relayerForced_submitsConvertedAuthEntriesThroughRelayer() = runTest {
         // The funding entries start as source_account credentials and are converted to
         // ADDRESS_V2 credentials, so no source_account auth is left and the host-function
         // relayer mode applies rather than the signed-envelope mode.
@@ -4373,12 +4462,12 @@ class TransactionOperationsValidationTest {
         )
         kit.events.addListener { observed.add(it) }
 
-        val fundedAmount = kit.transactionOperations.fundWallet(nativeTokenContract = validContractAddress)
+        val fundedAmount = kit.transactionOperations.fundWallet(validContractAddress, SubmissionMethod.RELAYER)
 
         assertEquals("1000", fundedAmount)
         assertFalse(
             rpcMethods.contains("sendTransaction"),
-            "funding is relayed rather than submitted to the RPC; saw $rpcMethods"
+            "a forced relayer funding is relayed rather than submitted to the RPC; saw $rpcMethods"
         )
 
         val payload = relayer.singleRequestJson()
@@ -4436,7 +4525,7 @@ class TransactionOperationsValidationTest {
         )
 
         val ex = assertFailsWith<TransactionException.SubmissionFailed> {
-            kit.transactionOperations.fundWallet(nativeTokenContract = validContractAddress)
+            kit.transactionOperations.fundWallet(validContractAddress, SubmissionMethod.RELAYER)
         }
         assertTrue(
             ex.message.contains("Funding transaction failed") && ex.message.contains("fee limit exceeded"),
@@ -4491,15 +4580,18 @@ class TransactionOperationsValidationTest {
 
     /**
      * A fundWallet() kit whose transfer simulation returns [transferAuth] and whose
-     * re-simulation returns [reSimAuth]; without [relayer] the RPC also accepts the send.
+     * re-simulation returns [reSimAuth]; unless [relayed] the RPC also accepts the send.
+     * Friendbot adds the funded temporary account to [fundedAccounts].
      */
     private suspend fun createFundingKit(
         transferAuth: List<SorobanAuthorizationEntryXdr>,
         reSimAuth: List<SorobanAuthorizationEntryXdr> = emptyList(),
         relayer: MockRelayer? = null,
+        relayed: Boolean = relayer != null,
+        fundedAccounts: MutableList<String>? = null,
         onRequest: ((index: Int, body: String) -> Unit)? = null
     ): OZSmartAccountKit {
-        FriendBot.httpClientOverride = buildFriendbotSuccessClient()
+        FriendBot.httpClientOverride = buildFriendbotSuccessClient(fundedAccounts)
         val deployer = KeyPair.random()
         val tempAccountJson = ledgerEntriesResponseJson(buildAccountEntryXdr(KeyPair.random()).toXdrBase64())
         val sorobanData = buildMinimalSorobanData().toXdrBase64()
@@ -4518,7 +4610,7 @@ class TransactionOperationsValidationTest {
                 latestLedgerResponseJson(latestLedgerSequence),
                 tempAccountJson,
                 simulateAuthResponseJson(reSimAuth.map { it.toXdrBase64() }, sorobanData)
-            ) + listOfNotNull(sendTransactionResponseJson("PENDING", hash = submittedTxHash).takeIf { relayer == null }),
+            ) + listOfNotNull(sendTransactionResponseJson("PENDING", hash = submittedTxHash).takeIf { !relayed }),
             trailingResponse = getTransactionResponseJson("SUCCESS", ledger = 1001L),
             relayerClient = relayer?.client,
             onRequest = onRequest
@@ -4806,7 +4898,8 @@ class TransactionOperationsValidationTest {
             firstAuths = mapOf("a source-account entry" to listOf(sourceAccountAuthEntry()), "no entry" to emptyList()),
             submit = { firstAuth, reSimAuth, relayer, bodies ->
                 val kit = createFundingKit(firstAuth, reSimAuth, relayer, onRequest = { _, body -> bodies.add(body) })
-                assertEquals("1000", kit.transactionOperations.fundWallet(nativeTokenContract = validContractAddress))
+                val forceMethod = if (relayer != null) SubmissionMethod.RELAYER else null
+                assertEquals("1000", kit.transactionOperations.fundWallet(validContractAddress, forceMethod))
             },
             assertSigned = { firstAuth, signed ->
                 // Funding converts each source-account entry to an ADDRESS_V2 entry of the temporary account.

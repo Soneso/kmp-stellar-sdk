@@ -19,6 +19,7 @@ import com.soneso.stellar.sdk.unitTests.smartaccount.buildMinimalSorobanData
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildNoRpcMockServer
 import com.soneso.stellar.sdk.unitTests.smartaccount.contractInstanceEntriesResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.emptyLedgerEntriesResponseJson
+import com.soneso.stellar.sdk.unitTests.smartaccount.latestLedgerResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.ledgerEntriesResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.relayerSuccessWithoutHashJson
 import com.soneso.stellar.sdk.AbstractTransaction
@@ -621,6 +622,12 @@ class WalletOperationsValidationTest {
         """.trimIndent()
     }
 
+    /** The balance read of the funding: 1005 XLM, which leaves 1000 XLM above the reserve. */
+    private fun fundingBalanceSimulationJson(): String = deploySimulationJson().replace(
+        "\"xdr\": null",
+        "\"xdr\":\"${Scv.toInt128(com.ionspin.kotlin.bignum.integer.BigInteger.fromLong(1005L * Util.STROOPS_PER_XLM)).toXdrBase64()}\""
+    )
+
     private fun simulationErrorJson(error: String): String =
         """{"jsonrpc":"2.0","id":"test-id","result":{"error":"$error","latestLedger":100}}"""
 
@@ -751,11 +758,12 @@ class WalletOperationsValidationTest {
 
     private suspend fun derivedContractId(
         deployer: KeyPair,
-        credentialId: ByteArray = credentialIdBytes
+        credentialId: ByteArray = credentialIdBytes,
+        network: Network = Network.TESTNET
     ): String = SmartAccountUtils.deriveContractAddress(
         credentialId = credentialId,
         deployerPublicKey = deployer.getAccountId(),
-        networkPassphrase = Network.TESTNET.networkPassphrase
+        networkPassphrase = network.networkPassphrase
     )
 
     // ========================================================================
@@ -1772,10 +1780,9 @@ class WalletOperationsValidationTest {
                     3 -> RpcReply(transactionSuccessJson(deploymentEnvelope))
                     4 -> RpcReply(contractInstanceEntriesResponseJson(contract))
                     5, 6, 7, 11 -> RpcReply(deployerAccountJson(deployer))
-                    8 -> RpcReply(deploySimulationJson().replace("\"xdr\": null",
-                        "\"xdr\":\"${Scv.toInt128(com.ionspin.kotlin.bignum.integer.BigInteger.fromLong(1005L * Util.STROOPS_PER_XLM)).toXdrBase64()}\""))
+                    8 -> RpcReply(fundingBalanceSimulationJson())
                     9, 12 -> RpcReply(deploySimulationJson())
-                    10 -> RpcReply("""{"jsonrpc":"2.0","id":"test","result":{"id":"ledger","protocolVersion":27,"sequence":100}}""")
+                    10 -> RpcReply(latestLedgerResponseJson(100))
                     13 -> {
                         if (outcome == "transport") throw fundingFailure
                         RpcReply(sendPendingJson(fundingHash))
@@ -1832,6 +1839,123 @@ class WalletOperationsValidationTest {
                     friendbot.close()
                     kit.close()
                 }
+            }
+        }
+    }
+
+    @Test
+    fun testAutoFund_relayerConfigured_fundsThroughRpcUnlessRelayerForced() = runTest {
+        // The configured relayer takes the deployment. It sponsors only calls of wallet contracts,
+        // so the funding transfer goes to the RPC unless the caller's forceMethod, which both
+        // methods pass on to the funding, forces the relayer.
+        for (retry in listOf(false, true)) {
+            for (forceMethod in listOf(null, SubmissionMethod.RELAYER)) {
+                val deployer = KeyPair.random()
+                val contract = derivedContractId(deployer)
+                val fundingHash = "a".repeat(64)
+                var deploymentEnvelope = ""
+                val relayer = MockRelayer { body ->
+                    val envelope = Json.parseToJsonElement(body).jsonObject["xdr"]?.jsonPrimitive?.content
+                    if (envelope != null) deploymentEnvelope = envelope
+                    relayerSuccessJson(if (envelope != null) envelopeHash(envelope) else fundingHash)
+                }
+                val rpc = MockRpc(unconfinedDispatch = true) { index, method -> when (index) {
+                    0 -> RpcReply(deployerAccountJson(deployer))
+                    1 -> RpcReply(deploySimulationJson())
+                    2 -> RpcReply(transactionSuccessJson(deploymentEnvelope))
+                    3 -> RpcReply(contractInstanceEntriesResponseJson(contract))
+                    4, 5, 6, 10 -> RpcReply(deployerAccountJson(deployer))
+                    7 -> RpcReply(fundingBalanceSimulationJson())
+                    8, 11 -> RpcReply(deploySimulationJson())
+                    9 -> RpcReply(latestLedgerResponseJson(100))
+                    else -> when (method) {
+                        "sendTransaction" -> RpcReply(sendPendingJson(fundingHash))
+                        "getTransaction" -> RpcReply(transactionSuccessJson())
+                        "getLedgerEntries" -> RpcReply(contractInstanceEntriesResponseJson(contract))
+                        else -> unexpected(index, "unexpected funding call $method")
+                    }
+                } }
+                val friendbot = HttpClient(MockEngine {
+                    respond("""{"successful":true}""", headers = headersOf(HttpHeaders.ContentType, "application/json"))
+                })
+                com.soneso.stellar.sdk.FriendBot.httpClientOverride = friendbot
+                val kit = mockKit(rpc.server, registeringProvider(), deployer, relayerClient = relayer.client)
+                try {
+                    if (retry) seedPendingCredential(kit, deployer)
+                    val funding = assertNotNull(
+                        if (retry) {
+                            kit.walletOperations.deployPendingCredential(credentialIdB64, autoFund = true,
+                                nativeTokenContract = validContractAddress, forceMethod = forceMethod).fundResult
+                        } else {
+                            kit.walletOperations.createWallet(autoSubmit = true, autoFund = true,
+                                nativeTokenContract = validContractAddress, forceMethod = forceMethod).fundResult
+                        }
+                    )
+                    val case = "retry=$retry, forceMethod=$forceMethod"
+                    assertTrue(funding.success, "$case: ${funding.error}")
+                    assertEquals(fundingHash, funding.transactionHash, case)
+                    val relayed = forceMethod == SubmissionMethod.RELAYER
+                    assertEquals(if (relayed) 0 else 1, rpc.callCount("sendTransaction"), "$case: RPC funding sends")
+                    assertEquals(
+                        if (relayed) listOf(true, false) else listOf(true),
+                        relayer.requestBodies.map { "xdr" in Json.parseToJsonElement(it).jsonObject },
+                        "$case: the relayer gets the deployment envelope, and the funding only when forced"
+                    )
+                    rpc.assertNoUnexpectedRequests()
+                } finally {
+                    com.soneso.stellar.sdk.FriendBot.httpClientOverride = null
+                    friendbot.close()
+                    kit.close()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun testAutoFund_mainnet_returnsWalletWithTestnetOnlyFundingError() = runTest {
+        // The wallet is deployed and becomes visible on mainnet; the funding then refuses the
+        // network before Friendbot or the RPC is asked.
+        for (retry in listOf(false, true)) {
+            val deployer = KeyPair.random()
+            val contract = derivedContractId(deployer, network = Network.PUBLIC)
+            val rpc = MockRpc(unconfinedDispatch = true) { index, _ -> when (index) {
+                0 -> RpcReply(deployerAccountJson(deployer))
+                1 -> RpcReply(deploySimulationJson())
+                2 -> RpcReply(sendPendingJson(envelopeHash(submittedEnvelope(), Network.PUBLIC)))
+                3 -> RpcReply(transactionSuccessJson(submittedEnvelope()))
+                else -> RpcReply(contractInstanceEntriesResponseJson(contract))
+            } }
+            val friendbotRequests = mutableListOf<String>()
+            val friendbot = HttpClient(MockEngine { request ->
+                friendbotRequests.add(request.url.toString())
+                respond("""{"successful":true}""", headers = headersOf(HttpHeaders.ContentType, "application/json"))
+            })
+            com.soneso.stellar.sdk.FriendBot.httpClientOverride = friendbot
+            val kit = OZSmartAccountKit.createWithServer(
+                config = mockConfig(registeringProvider(), deployer).copy(networkPassphrase = Network.PUBLIC.networkPassphrase),
+                sorobanServer = rpc.server
+            )
+            try {
+                if (retry) seedPendingCredential(kit, deployer, Network.PUBLIC)
+                val (contractId, funding) = if (retry) {
+                    kit.walletOperations.deployPendingCredential(credentialIdB64, autoFund = true,
+                        nativeTokenContract = validContractAddress).let { it.contractId to it.fundResult }
+                } else {
+                    kit.walletOperations.createWallet(autoSubmit = true, autoFund = true,
+                        nativeTokenContract = validContractAddress).let { it.contractId to it.fundResult }
+                }
+                assertEquals(contract, contractId, "retry=$retry")
+                val error = assertIs<TransactionException.SubmissionFailed>(assertNotNull(funding).error)
+                assertEquals("Transaction submission failed: fundWallet only works on testnet", error.message)
+                assertFalse(funding.success)
+                assertNull(funding.transactionHash)
+                assertTrue(kit.isConnected)
+                assertEquals(1, rpc.callCount("sendTransaction"), "retry=$retry: only the deployment is sent")
+                assertTrue(friendbotRequests.isEmpty(), "retry=$retry: no Friendbot request")
+            } finally {
+                com.soneso.stellar.sdk.FriendBot.httpClientOverride = null
+                friendbot.close()
+                kit.close()
             }
         }
     }
@@ -3949,8 +4073,12 @@ class WalletOperationsValidationTest {
     // ========================================================================
 
     /** Seeds storage with a deployable pending credential and returns the derived contract address. */
-    private suspend fun seedPendingCredential(kit: OZSmartAccountKit, deployer: KeyPair): String {
-        val contractId = derivedContractId(deployer)
+    private suspend fun seedPendingCredential(
+        kit: OZSmartAccountKit,
+        deployer: KeyPair,
+        network: Network = Network.TESTNET
+    ): String {
+        val contractId = derivedContractId(deployer, network = network)
         kit.getStorage().save(
             StoredCredential(
                 credentialId = credentialIdB64,
@@ -4233,8 +4361,8 @@ class WalletOperationsValidationTest {
         assertEquals("Transaction submission failed: $reason", exception.message)
     }
 
-    private suspend fun envelopeHash(envelope: String): String =
-        AbstractTransaction.fromEnvelopeXdr(envelope, Network.TESTNET).hashHex()
+    private suspend fun envelopeHash(envelope: String, network: Network = Network.TESTNET): String =
+        AbstractTransaction.fromEnvelopeXdr(envelope, network).hashHex()
 
     private fun creationArguments(envelope: String): CreateContractArgsV2Xdr {
         val transaction = TransactionEnvelopeXdr.fromXdrBase64(envelope) as TransactionEnvelopeXdr.V1

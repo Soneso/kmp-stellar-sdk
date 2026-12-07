@@ -870,19 +870,14 @@ class OZTransactionOperations internal constructor(
      * 8. Convert source_account auth entries to address-bearing credentials (for relayer)
      * 9. Sign auth entries with temp keypair
      * 10. Re-simulate with signed auth entries
-     * 11. Decide fee sponsoring mode and submit
+     * 11. Submit through the RPC, or through the relayer when forced
      * 12. Return funded amount in XLM
      *
-     * ## Fee Sponsoring
+     * ## Submission
      *
-     * When a relayer URL is configured via `config.relayerUrl`:
-     * - **Mode 1**: Used when no source_account auth exists after conversion.
-     *   Sends host function + signed auth entries without signing the transaction envelope.
-     *
-     * - **Mode 2**: Used when source_account auth still exists (not converted).
-     *   Sends fully signed transaction XDR with temp keypair signature.
-     *
-     * When no relayer is configured, submits directly via RPC with temp keypair signature.
+     * The transfer goes through the RPC, with the temporary account as source and fee payer,
+     * also when a relayer is configured, unless [forceMethod] is [SubmissionMethod.RELAYER]:
+     * a relayer sponsors only calls of wallet contracts and refuses this transfer.
      *
      * ## Latency
      *
@@ -903,10 +898,11 @@ class OZTransactionOperations internal constructor(
      * [OZSmartAccountConfig.useUpgradedAuth]: ADDRESS_V2 by default, or the legacy ADDRESS
      * arm for relayer services that cannot parse Protocol-27 auth XDR.
      *
-     * IMPORTANT: Only works on testnet. Do not use on mainnet.
+     * Works only on testnet: on any other network passphrase, futurenet included, the call fails
+     * with [TransactionException.SubmissionFailed] before it makes a request.
      *
      * @param nativeTokenContract The native token (XLM) contract address (C-address)
-     * @param forceMethod Optional override to force relayer or RPC submission (default: auto-detect)
+     * @param forceMethod Optional override to force relayer or RPC submission (default: RPC)
      * @return The amount funded in XLM
      * @throws WalletException.NotConnected if no wallet is connected
      * @throws ValidationException if the contract address is invalid
@@ -914,18 +910,10 @@ class OZTransactionOperations internal constructor(
      *
      * Example:
      * ```kotlin
-     * // Fund wallet (uses relayer if configured)
      * val fundedAmount = txOps.fundWallet(
      *     nativeTokenContract = "CBCD1234..."
      * )
      * println("Funded $fundedAmount XLM")
-     *
-     * // Fund wallet with direct RPC submission (no relayer)
-     * val kit = OZSmartAccountKit.create(
-     *     config = config.copy(relayerUrl = null)
-     * )
-     * val amount = kit.transactionOperations.fundWallet(nativeTokenContract)
-     * println("Funded directly: $amount XLM")
      * ```
      *
      * @see convertAndSignAuthEntries for the source_account credential conversion
@@ -962,6 +950,11 @@ class OZTransactionOperations internal constructor(
         onSubmittedHash: (String?) -> Unit = {}
     ): String {
         val (_, contractId) = kit.requireConnected()
+
+        // Friendbot creates the temporary account on testnet, where the RPC of another network never sees it.
+        if (kit.config.networkPassphrase != Network.TESTNET.networkPassphrase) {
+            throw TransactionException.submissionFailed("fundWallet only works on testnet")
+        }
 
         // Validate native token contract address
         requireContractAddress(nativeTokenContract, "nativeTokenContract")
@@ -1107,9 +1100,9 @@ class OZTransactionOperations internal constructor(
             )
         }
 
-        // STEP 10: Determine submission method
-        val submissionMethod = getSubmissionMethod(forceMethod)
-        val useRelayer = submissionMethod == SubmissionMethod.RELAYER
+        // STEP 10: The temporary account pays its own fee. A relayer sponsors only calls of
+        // wallet contracts and refuses this transfer, so only a forced relayer gets it.
+        val useRelayer = forceMethod == SubmissionMethod.RELAYER
 
         // STEP 11: Assemble from the re-simulation with exactly the signed auth entries and submit
         val result = submitOrRelay(
