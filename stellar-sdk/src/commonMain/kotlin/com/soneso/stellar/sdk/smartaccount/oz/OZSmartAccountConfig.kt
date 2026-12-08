@@ -147,7 +147,7 @@ data class OZSmartAccountConfig(
     /**
      * Optional relayer endpoint URL for fee sponsoring.
      *
-     * When set, enables gasless transactions by submitting through a fee-bump relayer.
+     * When set, enables gasless transactions by submitting through a relayer that pays the fees.
      * This allows users with empty wallets to transact.
      *
      * Example: "https://relayer.example.com"

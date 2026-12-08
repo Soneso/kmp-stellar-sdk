@@ -51,7 +51,7 @@ object RelayerErrorCodes {
 /**
  * Response from the relayer service.
  *
- * The relayer wraps transactions with fee bumps and submits them to Stellar,
+ * The relayer submits transactions to Stellar and pays their fees,
  * enabling gasless onboarding for users with empty wallets.
  *
  * @property success Indicates whether the transaction was successfully submitted
@@ -78,13 +78,13 @@ data class RelayerResponse(
  * A public suspend call whose coroutine is cancelled ends with
  * [kotlin.coroutines.cancellation.CancellationException].
  *
- * The relayer provides fee sponsoring by wrapping user transactions with fee bumps,
+ * The relayer sponsors the fees of user transactions,
  * enabling gasless onboarding and transactions for users with empty wallets.
  *
  * Two submission modes are supported:
  *
  * 1. **Host Function + Auth Entries**: Submit transaction components separately
- *    for the relayer to construct and wrap the full transaction.
+ *    for the relayer to build the full transaction with its own channel account.
  *
  * 2. **Signed Transaction XDR**: Submit a complete, signed transaction envelope
  *    for the relayer to wrap and submit.
@@ -164,8 +164,8 @@ class OZRelayerClient(
     /**
      * Submits a transaction using host function and authorization entries.
      *
-     * The relayer will construct a full transaction from these components,
-     * wrap it with a fee bump, and submit it to the Stellar network.
+     * The relayer builds a transaction from these components with its own channel
+     * account, pays the fee, and submits it to the Stellar network.
      *
      * This method does not throw exceptions for request failures; all errors are
      * captured in the returned [RelayerResponse]. Coroutine cancellation and fatal

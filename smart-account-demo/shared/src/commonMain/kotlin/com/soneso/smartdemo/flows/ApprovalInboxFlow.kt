@@ -14,7 +14,7 @@ package com.soneso.smartdemo.flows
  *   the server-supplied display-only `amount`.
  * - [approveRequest] — rebuild the agent's EXACT call from the stored arguments and
  *   sign with the owner's passkey and let the SDK select the authorizing context rule
- *   (gasless via the relayer when configured), then report the transaction hash back.
+ *   (gasless via the relayer), then report the transaction hash back.
  *   If selection fails (7003), this transaction is not submitted and the request stays pending.
  * - [retryReport] — re-report a previously confirmed on-chain approval whose report-back
  *   failed, WITHOUT re-submitting on-chain.
@@ -752,7 +752,7 @@ class ApprovalInboxFlow(
  * path with the owner's passkey and SDK rule selection, or null when no wallet is connected.
  *
  * The empty-signer single-signer path signs with the connected passkey and submits
- * through the relayer (gasless) when one is configured on the kit.
+ * through the kit's relayer (gasless).
  */
 fun kitContractCallSubmitter(): ContractCallSubmitter? {
     val kit = DemoState.kit ?: return null

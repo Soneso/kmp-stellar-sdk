@@ -523,7 +523,7 @@ class OZTransactionOperations internal constructor(
      * - When using relayer Mode 2 (has source_account auth entries)
      *
      * The transaction is NOT signed when using relayer Mode 1 (no source_account auth).
-     * This allows the relayer to wrap the host function with its own channel account
+     * This allows the relayer to build the transaction with its own channel account
      * for fee sponsoring.
      *
      * The simulation of step 2 runs from a placeholder source and needs no deployer account;

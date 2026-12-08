@@ -54,8 +54,9 @@ object AgentDefaults {
     const val ED25519_VERIFIER_ADDRESS = "CAW2Z46INPO5VIJEILMYSSEOLBVJIIII5GOE3TN5EUURSRM2FJCF7AJ6"
 
     /**
-     * Relayer proxy for fee-sponsored (gasless) submission. The empty string
-     * disables the relayer and submits directly via the RPC endpoint.
+     * Relayer proxy for fee-sponsored (gasless) submission. The agent's kit uses the
+     * shared default deployer, which never sources a transaction, so the agent submits
+     * only through this relayer.
      */
     const val RELAYER_URL = "https://smart-account-relayer-proxy-next.soneso.workers.dev"
 

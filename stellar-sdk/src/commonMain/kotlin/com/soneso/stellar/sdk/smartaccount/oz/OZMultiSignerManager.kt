@@ -40,8 +40,8 @@ import kotlinx.coroutines.ensureActive
  * Specifies a signer to participate in a multi-signature operation.
  *
  * The caller explicitly lists every signer that should sign. There is no implicit
- * connected passkey — if the connected passkey should sign, include
- * [SelectedSigner.Passkey] in the list.
+ * connected passkey: if the connected passkey should sign, include a
+ * [SelectedSigner.Passkey] with its [SelectedSigner.Passkey.keyData] in the list.
  */
 sealed class SelectedSigner {
     /**
@@ -54,8 +54,9 @@ sealed class SelectedSigner {
      *   allowCredentials constraint. Passed directly to avoid base64url
      *   encode/decode round-trip issues on JS.
      * @property keyData Full key data (secp256r1 public key + credentialId bytes) for this
-     *   passkey signer. When provided, the SDK uses it directly without an on-chain lookup.
-     *   Must be supplied by the caller from the signer data already available client-side.
+     *   passkey signer, required for the rule resolution. Supply it from the signer data already
+     *   available client-side; a passkey signer without it throws [ValidationException.InvalidInput]
+     *   before any request.
      * @property transports Optional transport hints for this credential (e.g., "internal",
      *   "hybrid"). Enables cross-device authentication flows such as QR code scanning.
      */
@@ -242,8 +243,7 @@ class OZMultiSignerManager internal constructor(
      *     recipient = "GBXYZ...",
      *     amount = "50",
      *     selectedSigners = listOf(
-     *         SelectedSigner.Passkey(),             // connected passkey
-     *         SelectedSigner.Passkey("credBase64"), // a second specific passkey
+     *         SelectedSigner.Passkey(credentialId = cred1, credentialIdBytes = cred1Bytes, keyData = key1),
      *         SelectedSigner.Wallet("GA7Q...")      // delegated wallet signer
      *     )
      * )

@@ -2209,7 +2209,7 @@ class OZWalletOperations internal constructor(
 
         val expectedCreation = deployment.hostFunction.value
 
-        // Submit transaction via relayer (fee-bump) or directly to Soroban RPC
+        // Submit transaction via relayer or directly to Soroban RPC
         val transactionHash: String
 
         if (useRelayer) {
