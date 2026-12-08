@@ -115,8 +115,9 @@ data class OZSmartAccountConfig(
      * The keypair used for deploying smart account contracts.
      *
      * If null, a deterministic deployer is derived from SHA256("openzeppelin-smart-account-kit").
-     * The shared default signs only the deployment authorization and needs a relayer for autoSubmit.
-     * A custom deployer provides the transaction sequence and can pay deployment fees.
+     * The shared default signs only the deployment authorization and never sources or pays a
+     * transaction, so deployment with autoSubmit and every other transaction need a relayer.
+     * A custom deployer provides the transaction sequence and pays the fees of RPC submissions.
      * Neither deployer controls user wallets.
      */
     val deployerKeypair: KeyPair? = null,
@@ -374,7 +375,8 @@ data class OZSmartAccountConfig(
          * Derives a keypair from SHA256("openzeppelin-smart-account-kit"). The derivation is
          * deterministic and reproducible across all Smart Account Kit implementations.
          * This publicly derivable keypair signs only the deployment authorization entry and
-         * needs a relayer for autoSubmit. It does not control user wallets.
+         * never sources or pays a transaction, so deployment with autoSubmit and every other
+         * transaction need a relayer. It does not control user wallets.
          *
          * @return A deterministic KeyPair for contract deployment
          * @throws ConfigurationException if seed generation fails
@@ -394,6 +396,16 @@ data class OZSmartAccountConfig(
 
         internal suspend fun isSharedDeployer(deployer: KeyPair): Boolean =
             deployer.getAccountId() == createDefaultDeployer().getAccountId()
+
+        /**
+         * True when [deployer] is the shared default deployer and a submission with [forceMethod]
+         * would make it the envelope source: RPC forced, or no relayer configured.
+         */
+        internal suspend fun sharedDeployerOnEnvelopeRoute(
+            deployer: KeyPair,
+            forceMethod: SubmissionMethod?,
+            relayerConfigured: Boolean
+        ): Boolean = isSharedDeployer(deployer) && (forceMethod == SubmissionMethod.RPC || !relayerConfigured)
 
         /**
          * Creates a builder for constructing OZSmartAccountConfig with a fluent API.

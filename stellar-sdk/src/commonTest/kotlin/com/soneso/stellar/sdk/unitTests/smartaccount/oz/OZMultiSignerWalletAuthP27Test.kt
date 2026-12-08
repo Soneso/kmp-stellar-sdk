@@ -48,6 +48,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -216,30 +217,20 @@ class OZMultiSignerWalletAuthP27Test {
     }
 
     @Test
-    fun test_submit_nonContractAuthEntry_extractsAddressCredentialsAndPassesThrough() = runTest {
-        // OZTransactionOperations.submit extracts the inner address credentials for every
-        // simulated auth entry across all arms. An entry whose address is not the smart
-        // account contract is passed through unchanged; this exercises the arm-aware
-        // addressCredentials() extraction at the head of the signing loop.
+    fun test_submit_nonContractAuthEntry_isRefusedBeforeSigning() = runTest {
+        // The single-signer path signs only for the connected contract VERIFIER_B; the simulated
+        // entry of the wallet G-address belongs to the multi-signer path.
         walletKeyPair = KeyPair.fromSecretSeed("SDJHRQF4GCMIIKAAAQ6IHY42X73FQFLHUULAPSKKD4DFDM7UXWWCRHBE")
         val deployer = KeyPair.random()
         val adapter = SigningWalletAdapter()
 
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
-        // The simulated auth entry's address is the wallet G-address, which differs from the
-        // connected contract VERIFIER_B, so the submit signing loop passes it through.
-        val authEntryXdr = walletAuthEntry().toXdrBase64()
-        val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val countZeroXdr = SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64()
-        val txHash = "d4721e2a61e9a6b3c6c2e5c0d4c0a5f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7"
-
         var capturedSendBody: String? = null
         val mockServer = buildSequentialMockServerWithSubmission(
-            accountXdrBase64 = accountXdr,
-            authEntryBase64 = authEntryXdr,
-            sorobanDataBase64 = sorobanDataXdr,
-            countXdrBase64 = countZeroXdr,
-            txHash = txHash,
+            accountXdrBase64 = buildAccountEntryXdr(deployer).toXdrBase64(),
+            authEntryBase64 = walletAuthEntry().toXdrBase64(),
+            sorobanDataBase64 = buildMinimalSorobanData().toXdrBase64(),
+            countXdrBase64 = SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64(),
+            txHash = "d4721e2a61e9a6b3c6c2e5c0d4c0a5f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7",
             onSendTransaction = { capturedSendBody = it }
         )
 
@@ -249,38 +240,11 @@ class OZMultiSignerWalletAuthP27Test {
         )
         kit.setConnectedState("test-credential-id", VERIFIER_B)
 
-        val result = kit.transactionOperations.submit(
-            hostFunction = stubHostFunction(VERIFIER_B),
-            auth = emptyList()
-        )
-
-        assertTrue(result.success, "TransactionResult must be successful; error=${result.error}")
-        assertEquals(txHash, result.hash)
-
-        // The submitted entry whose address is not the connected contract is passed through
-        // unchanged: its credential arm, address and nonce survive the signing loop intact.
-        assertNotNull(capturedSendBody, "sendTransaction request must have been captured")
-        val submitted = submittedAuthEntries(capturedSendBody!!)
-        val original = walletAuthEntry()
-        val originalCreds = (original.credentials as SorobanCredentialsXdr.Address).value
-        val passedThrough = submitted.first {
-            it.credentials is SorobanCredentialsXdr.Address &&
-                Address.fromSCAddress(
-                    (it.credentials as SorobanCredentialsXdr.Address).value.address
-                ).toString() == walletAddress
+        val ex = assertFailsWith<ValidationException.InvalidInput> {
+            kit.transactionOperations.submit(hostFunction = stubHostFunction(VERIFIER_B), auth = emptyList())
         }
-        val passedCreds = (passedThrough.credentials as SorobanCredentialsXdr.Address).value
-        // Credential arm preserved (still legacy ADDRESS).
-        assertTrue(passedThrough.credentials is SorobanCredentialsXdr.Address)
-        // Address and nonce unchanged from the simulated entry.
-        assertEquals(originalCreds.nonce.value, passedCreds.nonce.value)
-        assertEquals(walletAddress, Address.fromSCAddress(passedCreds.address).toString())
-        // No signature was added: this signer was not the connected contract, so the entry
-        // is forwarded with its original void signature.
-        assertTrue(
-            passedCreds.signature is SCValXdr.Void,
-            "pass-through entry must keep its original void signature"
-        )
+        assertEquals("The authorization entry is not for the connected smart account", ex.message)
+        assertNull(capturedSendBody, "Nothing is submitted")
     }
 
     @Test

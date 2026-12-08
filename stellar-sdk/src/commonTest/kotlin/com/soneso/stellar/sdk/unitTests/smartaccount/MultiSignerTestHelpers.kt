@@ -400,18 +400,14 @@ internal fun buildNoRpcMockServer(): SorobanServer {
 internal const val SIMULATION_REACHED_SENTINEL = "SENTINEL_REACHED_SIMULATION"
 
 /**
- * Creates a [SorobanServer] that answers the deployer account lookup with [accountXdrBase64]
- * and then fails simulation with [error], failing loudly on any further request. Lets a test
- * prove a call got past validation without depending on a live network.
+ * Creates a [SorobanServer] that fails the first simulation with [error] and fails loudly on
+ * any further request. Lets a test prove a call got past validation without depending on a
+ * live network.
  */
-internal fun buildAccountThenSimulationErrorMockServer(
-    accountXdrBase64: String,
+internal fun buildSimulationErrorMockServer(
     error: String = SIMULATION_REACHED_SENTINEL
 ): SorobanServer {
-    val responses = listOf(
-        ledgerEntriesResponseJson(accountXdrBase64),
-        simulateErrorResponseJson(error)
-    )
+    val responses = listOf(simulateErrorResponseJson(error))
     var requestIndex = 0
     val mockEngine = MockEngine { _ ->
         val index = requestIndex++
@@ -459,7 +455,7 @@ internal fun buildContractInstanceThenNoRpcMockServer(contractInstanceJson: Stri
 
 /**
  * Creates a [SorobanServer] that first answers the headless connect existence check with
- * [contractInstanceJson], then drives the full 9-response
+ * [contractInstanceJson], then drives the full 7-response RPC
  * [OZMultiSignerManager.submitWithMultipleSigners] submission round-trip. Used by the headline
  * acceptance test that operates a headless kit via the multi-signer pipeline.
  */
@@ -475,14 +471,12 @@ internal fun buildHeadlessConnectThenSubmissionMockServer(
     val mockEngine = MockEngine { request ->
         val responseBody = when (requestIndex++) {
             0 -> contractInstanceJson
-            1 -> ledgerEntriesResponseJson(accountXdrBase64)
-            2 -> simulateWithAuthResponseJson(authEntryBase64, sorobanDataBase64)
-            3 -> signingLedgerReadResponseJson(request.body.toByteArray().decodeToString())
+            1 -> simulateWithAuthResponseJson(authEntryBase64, sorobanDataBase64)
+            2 -> signingLedgerReadResponseJson(request.body.toByteArray().decodeToString())
+            3 -> simulateCountResponseJson(countXdrBase64, sorobanDataBase64)
             4 -> ledgerEntriesResponseJson(accountXdrBase64)
-            5 -> simulateCountResponseJson(countXdrBase64, sorobanDataBase64)
-            6 -> ledgerEntriesResponseJson(accountXdrBase64)
-            7 -> simulateWithAuthResponseJson(authEntryBase64, sorobanDataBase64)
-            8 -> sendTransactionPendingResponseJson(txHash)
+            5 -> simulateWithAuthResponseJson(authEntryBase64, sorobanDataBase64)
+            6 -> sendTransactionPendingResponseJson(txHash)
             else -> getTransactionSuccessResponseJson(txHash)
         }
         respond(
@@ -495,19 +489,16 @@ internal fun buildHeadlessConnectThenSubmissionMockServer(
 }
 
 /**
- * Creates a [SorobanServer] backed by a [MockEngine] that handles the 5-response
+ * Creates a [SorobanServer] backed by a [MockEngine] that handles the 3-response
  * sequence used when [OZMultiSignerManager.submitWithMultipleSigners] simulates
  * but does NOT reach the submission step (e.g., signing throws before re-simulation).
  *
  * Response sequence:
- * 1. getLedgerEntries — deployer account lookup (first simulation)
- * 2. simulateTransaction — main invocation simulation
- * 3. signing ledger read: getLedgerEntries of the wallet instance, or getLatestLedger
- * 4. getLedgerEntries — deployer account lookup (context-rule-count simulation)
- * 5. simulateTransaction — get_context_rules_count query (returns U32(0))
+ * 1. simulateTransaction: main invocation simulation
+ * 2. signing ledger read: getLedgerEntries of the wallet instance, or getLatestLedger
+ * 3. simulateTransaction: get_context_rules_count query (returns U32(0))
  */
 internal fun buildSequentialMockServer(
-    accountXdrBase64: String,
     authEntryBase64: String,
     sorobanDataBase64: String,
     countXdrBase64: String
@@ -515,11 +506,9 @@ internal fun buildSequentialMockServer(
     var requestIndex = 0
     val mockEngine = MockEngine { request ->
         val responseBody = when (requestIndex++) {
-            0 -> ledgerEntriesResponseJson(accountXdrBase64)
-            1 -> simulateWithAuthResponseJson(authEntryBase64, sorobanDataBase64)
-            2 -> signingLedgerReadResponseJson(request.body.toByteArray().decodeToString())
-            3 -> ledgerEntriesResponseJson(accountXdrBase64)
-            4 -> simulateCountResponseJson(countXdrBase64, sorobanDataBase64)
+            0 -> simulateWithAuthResponseJson(authEntryBase64, sorobanDataBase64)
+            1 -> signingLedgerReadResponseJson(request.body.toByteArray().decodeToString())
+            2 -> simulateCountResponseJson(countXdrBase64, sorobanDataBase64)
             else -> error("Unexpected RPC request at index ${requestIndex - 1}")
         }
         respond(
@@ -532,18 +521,16 @@ internal fun buildSequentialMockServer(
 }
 
 /**
- * Creates a [SorobanServer] backed by a [MockEngine] that handles the full 9-response
- * sequence for a successful [OZMultiSignerManager.submitWithMultipleSigners] round-trip:
+ * Creates a [SorobanServer] backed by a [MockEngine] that handles the full 7-response
+ * sequence for a successful RPC [OZMultiSignerManager.submitWithMultipleSigners] round-trip:
  *
- * 1. getLedgerEntries — deployer account lookup (first simulation)
- * 2. simulateTransaction — main invocation simulation
- * 3. signing ledger read: getLedgerEntries of the wallet instance, or getLatestLedger
- * 4. getLedgerEntries — deployer account lookup (context-rule-count simulation)
- * 5. simulateTransaction — get_context_rules_count query (returns U32(0))
- * 6. getLedgerEntries — deployer account lookup (re-fetch before re-simulation)
- * 7. simulateTransaction — re-simulation with signed auth entries
- * 8. sendTransaction — submission, returns PENDING with [txHash]
- * 9+ getTransaction — polling calls, all return SUCCESS
+ * 1. simulateTransaction: main invocation simulation
+ * 2. signing ledger read: getLedgerEntries of the wallet instance, or getLatestLedger
+ * 3. simulateTransaction: get_context_rules_count query (returns U32(0))
+ * 4. getLedgerEntries: deployer account lookup before the re-simulation
+ * 5. simulateTransaction: re-simulation with signed auth entries
+ * 6. sendTransaction: submission, returns PENDING with [txHash]
+ * 7+ getTransaction: polling calls, all return SUCCESS
  */
 internal fun buildSequentialMockServerWithSubmission(
     accountXdrBase64: String,
@@ -557,18 +544,16 @@ internal fun buildSequentialMockServerWithSubmission(
     var requestIndex = 0
     val mockEngine = MockEngine { request ->
         val index = requestIndex++
-        if (index == 7) {
+        if (index == 5) {
             onSendTransaction?.invoke(request.body.toByteArray().decodeToString())
         }
         val responseBody = when (index) {
-            0 -> ledgerEntriesResponseJson(accountXdrBase64)
-            1 -> simulateWithAuthResponseJson(authEntryBase64, sorobanDataBase64)
-            2 -> signingLedgerReadResponseJson(request.body.toByteArray().decodeToString())
+            0 -> simulateWithAuthResponseJson(authEntryBase64, sorobanDataBase64)
+            1 -> signingLedgerReadResponseJson(request.body.toByteArray().decodeToString())
+            2 -> simulateCountResponseJson(countXdrBase64, sorobanDataBase64)
             3 -> ledgerEntriesResponseJson(accountXdrBase64)
-            4 -> simulateCountResponseJson(countXdrBase64, sorobanDataBase64)
-            5 -> ledgerEntriesResponseJson(accountXdrBase64)
-            6 -> simulateWithAuthResponseJson(authEntryBase64, sorobanDataBase64)
-            7 -> sendTransactionPendingResponseJson(txHash)
+            4 -> simulateWithAuthResponseJson(authEntryBase64, sorobanDataBase64)
+            5 -> sendTransactionPendingResponseJson(txHash)
             else -> getTransactionSuccessResponseJson(txHash)
         }
         respond(
@@ -676,6 +661,13 @@ internal fun envelopeAuthXdr(envelopeXdr: String): List<String> =
 /** The auth entries (base64 XDR) of the transaction in a `simulateTransaction` or `sendTransaction` request body. */
 internal fun requestAuthXdr(requestBody: String): List<String> =
     envelopeAuthXdr(Json.parseToJsonElement(requestBody).jsonObject["params"]!!.jsonObject["transaction"]!!.jsonPrimitive.content)
+
+/** The source account and sequence number of the transaction in a `simulateTransaction` or `sendTransaction` request body. */
+internal fun requestTransactionSource(requestBody: String): Pair<String, Long> {
+    val envelope = Json.parseToJsonElement(requestBody).jsonObject["params"]!!.jsonObject["transaction"]!!.jsonPrimitive.content
+    val transaction = Transaction.fromEnvelopeXdr(envelope, Network.TESTNET)
+    return transaction.sourceAccount to transaction.sequenceNumber
+}
 
 /**
  * Asserts that [signedXdr] holds [original] signed, entry by entry: a source-account entry

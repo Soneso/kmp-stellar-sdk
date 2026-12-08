@@ -228,9 +228,10 @@ class MultiSignerAuthDigestTest {
     }
 
     /**
-     * The full submission script of one multi-signer operation, with [signingRead] at index 2:
+     * The full submission script of one multi-signer operation, with [signingRead] at index 1:
      * the simulation returns [entries], the re-simulation [reSimEntries], and the RPC accepts the
-     * send unless [send] is false.
+     * send unless [send] is false. Without [send] the relayer submits, and the re-simulation
+     * fetches the deployer account only for an envelope with source-account entries.
      */
     private fun submissionScript(
         deployer: KeyPair,
@@ -241,13 +242,12 @@ class MultiSignerAuthDigestTest {
     ): List<String> {
         val account = ledgerEntriesResponseJson(buildAccountEntryXdr(deployer).toXdrBase64())
         val sorobanData = buildMinimalSorobanData().toXdrBase64()
-        return listOf(
-            account,
+        val envelope = send || entries.any { it.credentials is SorobanCredentialsXdr.Void }
+        return listOfNotNull(
             simulateJson(entries),
             signingRead,
-            account,
             simulateCountResponseJson(SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64(), sorobanData),
-            account,
+            account.takeIf { envelope },
             simulateJson(reSimEntries)
         ) + listOfNotNull(sendTransactionPendingResponseJson(txHash).takeIf { send })
     }
@@ -360,7 +360,7 @@ class MultiSignerAuthDigestTest {
         val thrown = runCatching { call(run.kit) }.exceptionOrNull()
 
         assertEquals(0, run.askedCount(), "No signer must be asked")
-        assertEquals(listOf("getLedgerEntries", "simulateTransaction"), run.rpc.methods, "No instance read, re-simulation or send after the refusal")
+        assertEquals(listOf("simulateTransaction"), run.rpc.methods, "No instance read, re-simulation or send after the refusal")
         val ex = assertIs<ValidationException.InvalidInput>(thrown)
         assertEquals(SmartAccountErrorCode.INVALID_INPUT, ex.code)
         assertEquals(message, ex.message)
@@ -458,14 +458,10 @@ class MultiSignerAuthDigestTest {
         val expiredRule = defaultContextRuleScVal(id = 0u, validUntil = (signingLedger - 1).toUInt())
         val validRule = defaultContextRuleScVal(id = 1u, validUntil = signingLedger.toUInt())
         val script = listOf(
-            account,
             simulation,
             instanceRead(v08Executable),
-            account,
             simulateCountResponseJson(SCValXdr.U32(Uint32Xdr(2u)).toXdrBase64(), sorobanData),
-            account,
             simulateCountResponseJson(expiredRule.toXdrBase64(), sorobanData),
-            account,
             simulateCountResponseJson(validRule.toXdrBase64(), sorobanData),
             account,
             simulation,
@@ -641,7 +637,7 @@ class MultiSignerAuthDigestTest {
             ex.message
         )
         assertEquals(0, adapter.digests.size, "No signer is asked")
-        assertEquals(listOf("getLedgerEntries", "simulateTransaction"), rpc.methods, "No instance read after the refusal")
+        assertEquals(listOf("simulateTransaction"), rpc.methods, "No instance read after the refusal")
     }
 
     @Test
@@ -732,7 +728,7 @@ class MultiSignerAuthDigestTest {
         }
         assertEquals(0, walletAdapter.preimages.size, "The foreign entry's wallet signer must not be asked")
         assertEquals(0, ed25519Adapter.digests.size)
-        assertEquals(listOf("getLedgerEntries", "simulateTransaction", "getLedgerEntries"), rpc.methods)
+        assertEquals(listOf("simulateTransaction", "getLedgerEntries"), rpc.methods)
     }
 
     @Test
@@ -762,7 +758,7 @@ class MultiSignerAuthDigestTest {
         }
         assertTrue(ex.message.contains(defaultDeployer), "The refusal names the default deployer: ${ex.message}")
         assertEquals(0, walletAdapter.preimages.size, "The foreign entry's wallet signer must not be asked")
-        assertEquals(listOf("getLedgerEntries", "simulateTransaction"), rpc.methods)
+        assertEquals(listOf("simulateTransaction"), rpc.methods)
     }
 
     @Test
@@ -786,7 +782,7 @@ class MultiSignerAuthDigestTest {
 
         assertTrue(result.success, "error=${result.error}")
         assertEquals(0, rpc.instanceReads(), "Zero instance reads without a smart account entry")
-        assertEquals("getLatestLedger", rpc.methods[2])
+        assertEquals("getLatestLedger", rpc.methods[1])
         val signed = assertNotNull(walletAdapter.preimages.singleOrNull(), "The foreign entry is signed once")
         assertTrue(signed is HashIDPreimageXdr.SorobanAuthorization || signed is HashIDPreimageXdr.SorobanAuthorizationWithAddress)
     }
@@ -1055,7 +1051,7 @@ class MultiSignerAuthDigestTest {
         assertEquals(genericPathRefusal, ex.message)
         assertEquals(0, walletAdapter.preimages.size, "Foreign wallet signer must not be asked")
         assertEquals(0, ed25519Adapter.digests.size)
-        assertEquals(listOf("getLedgerEntries", "simulateTransaction"), rpc.methods)
+        assertEquals(listOf("simulateTransaction"), rpc.methods)
     }
 
     @Test

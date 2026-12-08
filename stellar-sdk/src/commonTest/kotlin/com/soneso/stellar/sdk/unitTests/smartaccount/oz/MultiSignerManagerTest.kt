@@ -120,11 +120,11 @@ class MultiSignerManagerTest {
         return kit
     }
 
-    /** Minimal passkey signer with no credential data (sufficient for list-length validation). */
+    /** Minimal passkey signer whose key data passes the signer validation. */
     private fun passkeySignerStub() = SelectedSigner.Passkey(
         credentialId = null,
         credentialIdBytes = null,
-        keyData = null
+        keyData = ByteArray(65)
     )
 
     // ========================================================================

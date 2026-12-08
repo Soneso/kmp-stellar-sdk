@@ -24,10 +24,9 @@ import com.soneso.stellar.sdk.smartaccount.oz.requireAccountOrContractAddress
 import com.soneso.stellar.sdk.smartaccount.oz.requireValidAddedSigners
 import com.soneso.stellar.sdk.smartaccount.oz.requireWalletMutationIntent
 import com.soneso.stellar.sdk.unitTests.smartaccount.SIMULATION_REACHED_SENTINEL
-import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountEntryXdr
-import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountThenSimulationErrorMockServer
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildConfig
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildNoRpcMockServer
+import com.soneso.stellar.sdk.unitTests.smartaccount.buildSimulationErrorMockServer
 import com.soneso.stellar.sdk.xdr.ClaimableBalanceIDXdr
 import com.soneso.stellar.sdk.xdr.ContractExecutableXdr
 import com.soneso.stellar.sdk.xdr.ContractIDPreimageFromAddressXdr
@@ -54,7 +53,6 @@ import com.soneso.stellar.sdk.xdr.SorobanCredentialsXdr
 import com.soneso.stellar.sdk.xdr.Uint256Xdr
 import com.soneso.stellar.sdk.xdr.Uint32Xdr
 import com.soneso.stellar.sdk.xdr.Uint64Xdr
-import com.soneso.stellar.sdk.xdr.toXdrBase64
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -346,7 +344,7 @@ class DelegatedSignerGuardTest {
         val deployer = KeyPair.random()
         val kit = OZSmartAccountKit.createWithServer(
             buildConfig().copy(deployerKeypair = deployer),
-            buildAccountThenSimulationErrorMockServer(buildAccountEntryXdr(deployer).toXdrBase64())
+            buildSimulationErrorMockServer()
         )
         kit.setConnectedState("test-credential-id", wallet)
         return kit

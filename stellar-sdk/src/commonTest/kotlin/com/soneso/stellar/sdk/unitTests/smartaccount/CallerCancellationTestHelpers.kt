@@ -102,7 +102,9 @@ internal class CancellationBoundaryFixture {
         OZSmartAccountConfig(
             rpcUrl = "https://rpc.example.com", networkPassphrase = Network.TESTNET.networkPassphrase,
             accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
-            webauthnVerifierAddress = contract, storage = storage, webauthnProvider = provider
+            webauthnVerifierAddress = contract, storage = storage, webauthnProvider = provider,
+            // The shared default deployer is refused on the RPC route before the first dependency call.
+            deployerKeypair = KeyPair.fromAccountId(account)
         ),
         SorobanServer("https://rpc.example.com", http)
     )
@@ -143,7 +145,7 @@ internal suspend fun assertCancellationBoundaries(
 internal val cancellationCredentialId = Util.base64urlEncode(MockWebAuthnProvider.testCredentialId())
 private const val cancellationWallet = "CA2LVQXQLGPWHV2QO5ENVAGWM2TYICRMWXW4UXBPVKV26WLKU2V3UTH5"
 
-/** Five requests prepare signing; four more submit the transaction and poll its result. */
+/** Three requests prepare signing; four more submit the transaction and poll its result. */
 internal suspend fun cancellationSigningKit(
     storage: StorageAdapter,
     provider: WebAuthnProvider,
@@ -186,7 +188,7 @@ internal suspend fun assertNoSigningPromptAfterCancellation(multiple: Boolean) {
     val kit = cancellationSigningKit(storage, provider) { requests++ }
     assertCallerCancellation { cancelCall -> cancel = cancelCall; submitCancellationSigning(kit, multiple) { if (multiple) cancel() } }
     assertEquals(0, provider.authenticateCallCount)
-    assertEquals(5, requests)
+    assertEquals(3, requests)
     kit.close()
 }
 
@@ -253,10 +255,10 @@ internal suspend fun assertLastUsedCancellation(multiple: Boolean) {
             if (answer == "dependency") {
                 // Guard: storage's own cancellation stays best-effort while the caller is active.
                 submitCancellationSigning(kit, multiple)
-                assertEquals(9, requests)
+                assertEquals(7, requests)
             } else {
                 assertCallerCancellation { cancelCall -> cancel = cancelCall; submitCancellationSigning(kit, multiple) }
-                assertEquals(5, requests, answer)
+                assertEquals(3, requests, answer)
                 if (!multiple) assertTrue(events.isEmpty(), answer)
             }
             assertEquals(if (answer == "signing") 0 else 1, reads, answer)

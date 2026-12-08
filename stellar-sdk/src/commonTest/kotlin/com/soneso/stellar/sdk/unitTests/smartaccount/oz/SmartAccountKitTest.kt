@@ -922,7 +922,7 @@ class SmartAccountKitTest {
         // before it ever reaches the contract, so all three are observable even though the
         // RPC boundary here is closed.
         val mockProvider = CancellableWebAuthnProvider()
-        val config = createTestConfig(webauthnProvider = mockProvider)
+        val config = createTestConfig(deployer = KeyPair.random(), webauthnProvider = mockProvider)
         val storage = InMemoryStorageAdapter()
         val contractId = StrKey.encodeContract(ByteArray(32) { (it + 61).toByte() })
         val kit = OZSmartAccountKit.createWithServer(
@@ -981,7 +981,7 @@ class SmartAccountKitTest {
         // When the WebAuthn provider throws during registration, addNewPasskeySigner
         // should wrap it in a WebAuthnException.RegistrationFailed
         val mockProvider = CancellableWebAuthnProvider(shouldCancel = true)
-        val config = createTestConfig(webauthnProvider = mockProvider)
+        val config = createTestConfig(deployer = KeyPair.random(), webauthnProvider = mockProvider)
         val kit = OZSmartAccountKit.create(config)
 
         kit.setConnectedState("existing-credential", "CBCD1234" + "A".repeat(48))

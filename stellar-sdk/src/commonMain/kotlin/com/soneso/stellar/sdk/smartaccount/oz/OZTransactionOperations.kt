@@ -10,6 +10,7 @@ import com.soneso.stellar.sdk.smartaccount.core.*
 
 import com.soneso.stellar.sdk.crypto.getEd25519Crypto
 import com.soneso.stellar.sdk.AbstractTransaction
+import com.soneso.stellar.sdk.Account
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.addressCredentials
@@ -21,6 +22,8 @@ import com.soneso.stellar.sdk.FriendBot
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.Transaction
 import com.soneso.stellar.sdk.TransactionBuilder
+import com.soneso.stellar.sdk.TransactionBuilderAccount
+import com.soneso.stellar.sdk.contract.SACClient
 import com.soneso.stellar.sdk.rpc.exception.AccountNotFoundException
 import com.soneso.stellar.sdk.rpc.responses.GetTransactionStatus
 import com.soneso.stellar.sdk.rpc.responses.SendTransactionStatus
@@ -198,9 +201,13 @@ class OZTransactionOperations internal constructor(
      * @param forceMethod Optional override to force relayer or RPC submission (default: auto-detect)
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws WalletException.NotConnected if no wallet is connected
      * @throws ValidationException.InvalidAddress if recipient address is invalid
-     * @throws ValidationException.InvalidInput if the recipient is the smart account itself
+     * @throws ValidationException.InvalidInput if the recipient is the smart account itself, or
+     *   if an authorization entry is for another address than the connected smart account
      * @throws ValidationException.InvalidAmount if the amount is not a valid positive decimal,
      *   has more fractional digits than the token's decimals allow, or is outside the i128 range
      * @throws TransactionException if simulation, signing, or submission fails
@@ -241,6 +248,13 @@ class OZTransactionOperations internal constructor(
             )
         }
 
+        // The decimals lookup is a request; a refused submission must not reach it.
+        if (decimals == null) {
+            requireContractAddress(tokenContract, "tokenContract")
+            requirePositiveAmount(amount)
+            requirePasskeyConnection()
+            requireNoSharedDeployerEnvelope(forceMethod)
+        }
         val resolvedDecimals = decimals ?: fetchTokenDecimals(tokenContract)
         val baseUnits = amountToBaseUnits(amount, resolvedDecimals)
 
@@ -313,6 +327,9 @@ class OZTransactionOperations internal constructor(
      * @param forceMethod Optional override to force relayer or RPC submission.
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure.
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws SmartAccountException if validation fails, simulation fails, or submission fails.
      */
     suspend fun contractCall(
@@ -347,9 +364,12 @@ class OZTransactionOperations internal constructor(
      * @param forceMethod Optional override to force relayer or RPC submission.
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure.
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException.InvalidInput if an authorization entry of the smart account nests
      *   or repeats a call that changes the wallet, its root differs from this call, or an `upgrade`
-     *   call has a refused hash or operator.
+     *   call has a refused hash or operator, or if an authorization entry is for another address.
      * @throws SmartAccountException if validation fails, simulation fails, or submission fails.
      */
     suspend fun adminContractCall(
@@ -422,6 +442,9 @@ class OZTransactionOperations internal constructor(
      *   context rules. Provide a callback when automatic resolution cannot choose one rule or to
      *   bypass auto-resolution.
      * @return TransactionResult indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws SmartAccountException if submission fails
      */
     suspend fun executeAndSubmit(
@@ -503,6 +526,10 @@ class OZTransactionOperations internal constructor(
      * This allows the relayer to wrap the host function with its own channel account
      * for fee sponsoring.
      *
+     * The simulation of step 2 runs from a placeholder source and needs no deployer account;
+     * Mode 1 needs none either. The shared default deployer never signs an envelope: its
+     * key is public, so the call is refused before any prompt on the RPC route and in Mode 2.
+     *
      * ## Relayer Mode Selection
      *
      * - **Mode 1**: Used when auth entries contain only address-bearing credentials.
@@ -526,13 +553,16 @@ class OZTransactionOperations internal constructor(
      *   available context rules. Provide a callback when automatic resolution cannot choose one
      *   rule or to bypass auto-resolution entirely.
      * @return TransactionResult indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws WalletException.NotConnected if no wallet is connected
      * @throws WalletException.HeadlessConnection if the kit is connected headlessly (no passkey
      *   credential); use the multi-signer / external-signer pipeline instead
      * @throws ValidationException if configuration is invalid, if a credential address or an
      *   invocation target of a smart account entry is neither an account nor a contract address,
-     *   or if a smart account entry calls a function that changes the wallet; submit such a call
-     *   with [adminContractCall]
+     *   if a smart account entry calls a function that changes the wallet (submit such a call
+     *   with [adminContractCall]), or if an authorization entry is for another address
      * @throws TransactionException if simulation, signing, or submission fails
      * @throws WebAuthnException if biometric authentication fails
      * @throws CredentialException if credential lookup fails during signing
@@ -573,27 +603,16 @@ class OZTransactionOperations internal constructor(
         // alter the call between guard validation and submission.
         val frozenHostFunction = cloneHostFunction(hostFunction)
 
-        // STEP 1: Require connected wallet
-        val (credentialId, contractId) = kit.requireConnected()
+        // STEP 1: Require a connected wallet with a passkey credential
+        val (credentialId, contractId) = requirePasskeyConnection()
 
-        // Reject the single-passkey path on a headless connection: a headless kit holds no
-        // passkey credential, so it cannot produce a WebAuthn signature and must operate via
-        // the multi-signer / external-signer pipeline with explicit non-empty selectedSigners.
-        // The null check fires early and smart-casts credentialId to non-null for the rest of
-        // the path.
-        if (credentialId == null) {
-            throw WalletException.headlessConnection()
-        }
+        // STEP 2: Refuse the shared default deployer as envelope source before any request or prompt
+        requireNoSharedDeployerEnvelope(forceMethod)
 
-        // STEP 2: Get deployer account
-        val deployer = kit.getDeployer()
-
-        val deployerAccount = kit.sorobanServer.getAccount(deployer.getAccountId())
-
-        // STEP 3: Build transaction with host function and provided auth
+        // STEP 3: Build the transaction from the placeholder source, which needs no account request
         val operation = InvokeHostFunctionOperation(frozenHostFunction, auth)
 
-        val transaction = TransactionBuilder(deployerAccount, Network(kit.config.networkPassphrase))
+        val transaction = TransactionBuilder(placeholderSourceAccount(), Network(kit.config.networkPassphrase))
             .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
             .addOperation(operation)
             .addMemo(MemoNone)
@@ -617,10 +636,10 @@ class OZTransactionOperations internal constructor(
 
         // STEP 6: Extract auth entries from simulation
         val simulatedAuthEntries = simulation.results?.firstOrNull()?.parseAuth() ?: emptyList()
+        requireNoSharedDeployerEnvelope(forceMethod, simulatedAuthEntries)
 
-        // Tracks whether this kit produced a signature. Entries that are passed through
-        // unchanged (source-account credentials, or entries belonging to another contract)
-        // still land in the list below, so its size does not report signing activity.
+        // Tracks whether this kit produced a signature. Source-account entries are passed through
+        // unchanged and still land in the list below, so its size does not report signing activity.
         var signedAny = false
 
         // STEP 7-8: Sign auth entries matching our contract
@@ -631,29 +650,28 @@ class OZTransactionOperations internal constructor(
             val signingState = kit.prepareSigningOperation(contractId, simulatedAuthEntries, adminHostFunction)
             val expiration = signingState.expirationLedger
 
+            // This path signs only with the connected passkey; another address needs the
+            // multi-signer pipeline, so its entry fails before any prompt.
+            val foreignEntry = simulatedAuthEntries.any { entry ->
+                val credentials = entry.credentials.addressCredentials()
+                credentials != null && Address.fromSCAddress(credentials.address).toString() != contractId
+            }
+            if (foreignEntry) {
+                throw ValidationException.InvalidInput("The authorization entry is not for the connected smart account")
+            }
+
             // Pre-fetch context rules ONCE for all auth entries (avoids N+1 RPC calls per entry)
             val contextRules = kit.contextRuleManager.listContextRules()
 
             val signed = mutableListOf<SorobanAuthorizationEntryXdr>()
 
             for ((entryIndex, entry) in simulatedAuthEntries.withIndex()) {
-                // Extract the inner address credentials across all address arms
-                // (Address, AddressV2, AddressWithDelegates); null for source-account (Void).
-                val addressCreds = entry.credentials.addressCredentials()
-                if (addressCreds == null) {
-                    // Source-account (Void) credentials, pass through unchanged
+                // Source-account (Void) credentials pass through unchanged. Every address entry,
+                // in any address arm, is the connected smart account's: sign it.
+                if (entry.credentials.addressCredentials() == null) {
                     signed.add(entry)
                     continue
                 }
-
-                // Check if the address matches our contract
-                if (Address.fromSCAddress(addressCreds.address).toString() != contractId) {
-                    // Not our contract's entry, pass through unchanged
-                    signed.add(entry)
-                    continue
-                }
-
-                // This entry matches our smart account contract -- sign it
 
                 // (a) Require WebAuthn provider
                 val webauthnProvider = kit.config.webauthnProvider
@@ -768,12 +786,12 @@ class OZTransactionOperations internal constructor(
             )
         )
 
-        // STEP 9: Rebuild transaction with signed auth entries.
-        // Re-fetch deployer account to get the correct on-chain sequence number.
-        // The initial fetch (step 2) was consumed by TransactionBuilder.build() in step 3.
-        val refreshedDeployerAccount = kit.sorobanServer.getAccount(deployer.getAccountId())
+        // STEP 9: Rebuild transaction with signed auth entries
         val signedOperation = InvokeHostFunctionOperation(frozenHostFunction, signedAuthEntries)
-        val signedTransaction = TransactionBuilder(refreshedDeployerAccount, Network(kit.config.networkPassphrase))
+        val signedTransaction = TransactionBuilder(
+            resimulationSourceAccount(forceMethod, signedAuthEntries),
+            Network(kit.config.networkPassphrase)
+        )
             .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
             .addOperation(signedOperation)
             .addMemo(MemoNone)
@@ -804,7 +822,7 @@ class OZTransactionOperations internal constructor(
             simulation = reSimulation,
             hostFunction = frozenHostFunction,
             signedAuthEntries = signedAuthEntries,
-            signer = deployer,
+            signer = kit.getDeployer(),
             useRelayer = useRelayer
         )
     }
@@ -1184,12 +1202,9 @@ class OZTransactionOperations internal constructor(
     private suspend fun simulateAndExtractResultInternal(
         hostFunction: HostFunctionXdr
     ): SCValXdr {
-        val deployer = kit.getDeployer()
-        val deployerAccount = kit.sorobanServer.getAccount(deployer.getAccountId())
-
         val operation = InvokeHostFunctionOperation(hostFunction, emptyList())
 
-        val transaction = TransactionBuilder(deployerAccount, Network(kit.config.networkPassphrase))
+        val transaction = TransactionBuilder(placeholderSourceAccount(), Network(kit.config.networkPassphrase))
             .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
             .addOperation(operation)
             .addMemo(MemoNone)
@@ -1362,6 +1377,72 @@ class OZTransactionOperations internal constructor(
     }
 
     /**
+     * Returns the credential id and the contract id of a connection that can take the
+     * single-passkey path. A headless kit holds no passkey credential, so it cannot produce a
+     * WebAuthn signature and must use the multi-signer pipeline with non-empty selectedSigners.
+     *
+     * @throws WalletException.NotConnected if no wallet is connected
+     * @throws WalletException.HeadlessConnection if the connection is headless
+     */
+    internal suspend fun requirePasskeyConnection(): Pair<String, String> {
+        val (credentialId, contractId) = kit.requireConnected()
+        if (credentialId == null) {
+            throw WalletException.headlessConnection()
+        }
+        return credentialId to contractId
+    }
+
+    /**
+     * Refuses the shared default deployer as the source of a submitted envelope: on the RPC
+     * route, and on the relayer route when [authEntries] carry source-account credentials
+     * (Mode 2). Its signing key is public, so anyone could drain it or race its sequence.
+     *
+     * @throws TransactionException.SubmissionFailed if the shared deployer would source the envelope
+     */
+    internal suspend fun requireNoSharedDeployerEnvelope(
+        forceMethod: SubmissionMethod?,
+        authEntries: List<SorobanAuthorizationEntryXdr> = emptyList()
+    ) {
+        val deployer = kit.getDeployer()
+        val envelopeRoute = OZSmartAccountConfig.sharedDeployerOnEnvelopeRoute(
+            deployer, forceMethod, kit.relayerClient != null
+        )
+        if (envelopeRoute || (shouldUseRelayerMode2(authEntries) && OZSmartAccountConfig.isSharedDeployer(deployer))) {
+            throw sharedDeployerSourceRefused(deployer.getAccountId())
+        }
+    }
+
+    /**
+     * Returns the source of the re-simulation. On the relayer route without source-account
+     * entries the relayer builds the envelope, so the deployer at sequence 0 stands in without an
+     * account request; so it does on a forced relayer route without a configured relayer. The
+     * envelope route fetches the deployer account for its sequence.
+     *
+     * @throws TransactionException.SubmissionFailed if the envelope route finds no deployer account
+     */
+    internal suspend fun resimulationSourceAccount(
+        forceMethod: SubmissionMethod?,
+        signedAuthEntries: List<SorobanAuthorizationEntryXdr>
+    ): TransactionBuilderAccount {
+        val deployer = kit.getDeployer()
+        val relayerRoute = getSubmissionMethod(forceMethod) == SubmissionMethod.RELAYER
+        // Without a configured relayer the submission fails with the routing error, so no source is fetched.
+        if (relayerRoute && (kit.relayerClient == null || !shouldUseRelayerMode2(signedAuthEntries))) {
+            return Account(deployer.getAccountId(), 0L)
+        }
+        return try {
+            kit.sorobanServer.getAccount(deployer.getAccountId())
+        } catch (e: AccountNotFoundException) {
+            throw TransactionException.submissionFailed(
+                "The fee-paying source account ${deployer.getAccountId()} must exist on-chain to submit " +
+                    "this transaction. Use a relayer (fee sponsoring) so a sponsor account sources fees, " +
+                    "or configure a dedicated `deployerKeypair` you control and fund that account.",
+                e
+            )
+        }
+    }
+
+    /**
      * Determines if relayer Mode 2 should be used based on auth entries.
      *
      * Mode 2 (signed transaction XDR) is required when any auth entry has
@@ -1483,6 +1564,8 @@ class OZTransactionOperations internal constructor(
         // Sign when not using the relayer (RPC always requires a signature), or when
         // using Mode 2 (source_account auth present — relayer needs a signed envelope).
         if (!useRelayer || hasSourceAuth) {
+            // The signer becomes the source and fee payer; anyone holds the shared deployer's key.
+            if (OZSmartAccountConfig.isSharedDeployer(signer)) throw sharedDeployerSourceRefused(signer.getAccountId())
             transaction.sign(signer)
         }
 
@@ -1648,22 +1731,7 @@ class OZTransactionOperations internal constructor(
                 )
             }
 
-            val trimmed = amount.trim()
-            if (trimmed.isEmpty()) {
-                throw ValidationException.invalidAmount(
-                    amount,
-                    "Amount must not be empty"
-                )
-            }
-
-            if (!AMOUNT_REGEX.matches(trimmed)) {
-                throw ValidationException.invalidAmount(
-                    amount,
-                    "Amount must be a positive decimal number"
-                )
-            }
-
-            val parts = trimmed.split('.')
+            val parts = requireAmountFormat(amount).split('.')
             val wholePart = parts[0]
             val fractionPart = if (parts.size > 1) parts[1] else ""
 
@@ -1680,11 +1748,44 @@ class OZTransactionOperations internal constructor(
             if (baseUnits <= BigInteger.ZERO) {
                 throw ValidationException.invalidAmount(
                     amount,
-                    "Amount must be greater than zero"
+                    AMOUNT_NOT_POSITIVE
                 )
             }
             return baseUnits
         }
+
+        /**
+         * Checks the format and the sign of [amount] as [amountToBaseUnits] does, for a call that
+         * resolves the token decimals later.
+         *
+         * @throws ValidationException.InvalidAmount if [amount] is no decimal number greater than zero
+         */
+        internal fun requirePositiveAmount(amount: String) {
+            if (requireAmountFormat(amount).all { it == '0' || it == '.' }) {
+                throw ValidationException.invalidAmount(amount, AMOUNT_NOT_POSITIVE)
+            }
+        }
+
+        /** Returns the trimmed [amount] if it is a non-empty decimal number without sign or exponent. */
+        private fun requireAmountFormat(amount: String): String {
+            val trimmed = amount.trim()
+            if (trimmed.isEmpty()) {
+                throw ValidationException.invalidAmount(
+                    amount,
+                    "Amount must not be empty"
+                )
+            }
+
+            if (!AMOUNT_REGEX.matches(trimmed)) {
+                throw ValidationException.invalidAmount(
+                    amount,
+                    "Amount must be a positive decimal number"
+                )
+            }
+            return trimmed
+        }
+
+        private const val AMOUNT_NOT_POSITIVE = "Amount must be greater than zero"
 
         /**
          * Encodes a [baseUnits] value as an i128 [SCValXdr], surfacing an out-of-range
@@ -1718,6 +1819,19 @@ class OZTransactionOperations internal constructor(
         private val AMOUNT_REGEX = Regex("^[0-9]+(\\.[0-9]+)?$")
     }
 }
+
+/**
+ * The source of reads and first simulations: [SACClient.READ_ONLY_SOURCE_ACCOUNT_ID] at sequence 0.
+ * A simulation needs no account entry for it, so these calls make no account request.
+ */
+internal fun placeholderSourceAccount(): Account = Account(SACClient.READ_ONLY_SOURCE_ACCOUNT_ID, 0L)
+
+private fun sharedDeployerSourceRefused(accountId: String): TransactionException =
+    TransactionException.submissionFailed(
+        "The shared default deployer $accountId must never be a transaction source or fee payer " +
+            "because its signing key is public. Use a relayer (the relayer or channel account sources " +
+            "and pays) or configure a dedicated `deployerKeypair` you control for this path."
+    )
 
 /**
  * Builds the timeout detail message for the Friendbot funding-account visibility poll.

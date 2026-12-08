@@ -230,6 +230,9 @@ class OZMultiSignerManager internal constructor(
      *   and available context rules. Provide a callback when automatic resolution cannot choose
      *   one rule or to bypass auto-resolution.
      * @return TransactionResult indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws SmartAccountException if validation fails, signing fails, or submission fails
      *
      * Example:
@@ -280,6 +283,13 @@ class OZMultiSignerManager internal constructor(
             )
         }
 
+        // The decimals lookup is a request; a refused submission must not reach it, and
+        // local input errors come before the refusal.
+        if (decimals == null) {
+            OZTransactionOperations.requirePositiveAmount(amount)
+            validateSelectedSigners(selectedSigners)
+            kit.transactionOperations.requireNoSharedDeployerEnvelope(forceMethod)
+        }
         val resolvedDecimals = decimals
             ?: kit.transactionOperations.fetchTokenDecimals(tokenContract)
         val baseUnits = OZTransactionOperations.amountToBaseUnits(amount, resolvedDecimals)
@@ -321,6 +331,9 @@ class OZMultiSignerManager internal constructor(
      * @param forceMethod Optional override to force relayer or RPC submission.
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure.
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws SmartAccountException if validation fails, signing fails, or submission fails.
      */
     suspend fun multiSignerContractCall(
@@ -358,6 +371,9 @@ class OZMultiSignerManager internal constructor(
      * @param forceMethod Optional override to force relayer or RPC submission.
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure.
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException.InvalidInput if an authorization entry of the smart account nests
      *   or repeats a call that changes the wallet, its root differs from this call, or an `upgrade`
      *   call has a refused hash or operator.
@@ -442,6 +458,9 @@ class OZMultiSignerManager internal constructor(
      *   When null (default), the SDK resolves the rule IDs automatically from the selected signers
      *   and available context rules.
      * @return [TransactionResult] indicating success or failure with the transaction hash.
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws SmartAccountException if validation fails, signing fails, or submission fails.
      *
      * Example — multi-signer governance vote:
@@ -525,6 +544,9 @@ class OZMultiSignerManager internal constructor(
      * @param forceMethod Optional override for the submission method.
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure.
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws SmartAccountException if validation fails, signing fails, or submission fails.
      */
     suspend fun submitWithMultipleSigners(
@@ -564,13 +586,11 @@ class OZMultiSignerManager internal constructor(
         val (_, contractId) = kit.requireConnected()
 
         val walletSigners = selectedSigners.filterIsInstance<SelectedSigner.Wallet>()
-        validateSelectedSigners(selectedSigners, walletSigners)
-
-        val deployer = kit.getDeployer()
-        val deployerAccount = kit.sorobanServer.getAccount(deployer.getAccountId())
+        validateSelectedSigners(selectedSigners)
+        kit.transactionOperations.requireNoSharedDeployerEnvelope(forceMethod)
 
         val operation = InvokeHostFunctionOperation(frozenHostFunction, emptyList())
-        val transaction = TransactionBuilder(deployerAccount, Network(kit.config.networkPassphrase))
+        val transaction = TransactionBuilder(placeholderSourceAccount(), Network(kit.config.networkPassphrase))
             .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
             .addOperation(operation)
             .addMemo(MemoNone)
@@ -590,6 +610,7 @@ class OZMultiSignerManager internal constructor(
         }
         val authEntries = simulation.results?.firstOrNull()?.parseAuth()
             ?: throw TransactionException.simulationFailed("No auth entries returned from simulation")
+        kit.transactionOperations.requireNoSharedDeployerEnvelope(forceMethod, authEntries)
 
         // Validate credential addresses, wallet mutations and added signers, select the digest
         // scheme and set the expiration once, before any signer is asked, wallet signers of
@@ -673,10 +694,9 @@ class OZMultiSignerManager internal constructor(
 
         updatePasskeyLastUsed(selectedSigners)
 
-        val refetchedDeployerAccount = kit.sorobanServer.getAccount(deployer.getAccountId())
         val signedOperation = InvokeHostFunctionOperation(frozenHostFunction, signedAuthEntries)
         val signedTransaction = TransactionBuilder(
-            refetchedDeployerAccount,
+            kit.transactionOperations.resimulationSourceAccount(forceMethod, signedAuthEntries),
             Network(kit.config.networkPassphrase)
         )
             .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
@@ -731,15 +751,22 @@ class OZMultiSignerManager internal constructor(
     }
 
     /**
-     * Validates all selected signers: per-wallet signing-source reachability via
+     * Validates all selected signers: passkey key data, per-wallet signing-source reachability via
      * [OZExternalSignerManager.canSignFor], and Ed25519 key size, verifier address format, and
-     * signing-source availability via [OZExternalSignerManager.canSignEd25519For].
+     * signing-source availability via [OZExternalSignerManager.canSignEd25519For]. A caller
+     * cancellation during a signing-source check stays a cancellation.
      */
-    private suspend fun validateSelectedSigners(
-        selectedSigners: List<SelectedSigner>,
-        walletSigners: List<SelectedSigner.Wallet>
-    ) {
-        for (walletSigner in walletSigners) {
+    internal suspend fun validateSelectedSigners(selectedSigners: List<SelectedSigner>) = preserveCallerCancellation {
+        for (passkeySigner in selectedSigners.filterIsInstance<SelectedSigner.Passkey>()) {
+            if (passkeySigner.keyData == null) {
+                throw ValidationException.invalidInput(
+                    "selectedSigners",
+                    "keyData is required for passkey signers for rule resolution"
+                )
+            }
+        }
+
+        for (walletSigner in selectedSigners.filterIsInstance<SelectedSigner.Wallet>()) {
             val canSign = try {
                 kit.externalSigners.canSignFor(walletSigner.address)
             } catch (e: Exception) {
@@ -790,17 +817,11 @@ class OZMultiSignerManager internal constructor(
     private fun mapToSmartAccountSigners(selectedSigners: List<SelectedSigner>): List<SmartAccountSigner> {
         return selectedSigners.map { selectedSigner ->
             when (selectedSigner) {
-                is SelectedSigner.Passkey -> {
-                    val keyData = selectedSigner.keyData
-                        ?: throw ValidationException.invalidInput(
-                            "selectedSigners",
-                            "keyData is required for passkey signers for rule resolution"
-                        )
-                    ExternalSigner(
-                        verifierAddress = kit.config.webauthnVerifierAddress,
-                        keyData = keyData
-                    )
-                }
+                // validateSelectedSigners guarantees the keyData of a passkey signer.
+                is SelectedSigner.Passkey -> ExternalSigner(
+                    verifierAddress = kit.config.webauthnVerifierAddress,
+                    keyData = selectedSigner.keyData!!
+                )
                 is SelectedSigner.Wallet -> DelegatedSigner(address = selectedSigner.address)
                 is SelectedSigner.Ed25519 -> ExternalSigner.ed25519(
                     verifierAddress = selectedSigner.verifierAddress,

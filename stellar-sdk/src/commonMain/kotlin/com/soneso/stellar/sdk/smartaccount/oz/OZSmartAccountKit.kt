@@ -563,8 +563,9 @@ class OZSmartAccountKit private constructor(
      * was provided in the configuration, a deterministic deployer is derived from
      * SHA256("openzeppelin-smart-account-kit") for deterministic address derivation.
      *
-     * A custom deployer provides the transaction sequence and can pay deployment fees.
-     * The shared default signs only the deployment authorization and needs a relayer for autoSubmit.
+     * A custom deployer provides the transaction sequence and pays the fees of RPC submissions.
+     * The shared default signs only the deployment authorization and never sources or pays a
+     * transaction, so deployment with autoSubmit and every other transaction need a relayer.
      * Neither deployer controls user wallets.
      *
      * @return The configured or default deployer keypair

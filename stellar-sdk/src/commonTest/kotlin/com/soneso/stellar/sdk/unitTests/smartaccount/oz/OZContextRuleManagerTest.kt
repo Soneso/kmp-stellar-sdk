@@ -14,6 +14,7 @@ import com.soneso.stellar.sdk.unitTests.smartaccount.buildNoRpcMockServer
 import com.soneso.stellar.sdk.unitTests.smartaccount.getTransactionSuccessResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.latestLedgerResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.ledgerEntriesResponseJson
+import com.soneso.stellar.sdk.unitTests.smartaccount.requestTransactionSource
 import com.soneso.stellar.sdk.unitTests.smartaccount.sendTransactionPendingResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.simulateCountResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.simulateErrorResponseJson
@@ -24,6 +25,7 @@ import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.StrKey
 import com.soneso.stellar.sdk.Transaction
+import com.soneso.stellar.sdk.contract.SACClient
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
@@ -213,9 +215,7 @@ class OZContextRuleManagerTest {
 
     /**
      * Builds an auth entry whose credentials name [address] and whose root invocation targets
-     * [targetContract]. When [address] differs from the connected smart account, the
-     * single-signer submit pipeline passes the entry through untouched, so the round-trip needs
-     * no passkey.
+     * [targetContract].
      */
     private fun authEntryFor(
         address: String,
@@ -242,20 +242,22 @@ class OZContextRuleManagerTest {
         )
     )
 
+    /** A source-account (Void) entry: it allows a round trip without authorization signing. */
+    private fun sourceAccountEntry(): SorobanAuthorizationEntryXdr =
+        authEntryFor(VERIFIER_A).copy(credentials = SorobanCredentialsXdr.Void)
+
     /**
-     * The nine scripted responses of a single-signer submit round-trip: deployer lookup,
-     * simulation, latest ledger, the two-call `get_context_rules_count` query (zero rules),
-     * deployer re-fetch, re-simulation, submission, and one confirmation poll.
+     * The seven scripted responses of a single-signer RPC submit round-trip: simulation, latest
+     * ledger, the `get_context_rules_count` query (zero rules), deployer lookup, re-simulation,
+     * submission, and one confirmation poll.
      */
     private fun passThroughSubmitResponses(
         accountXdr: String,
         authEntryXdr: String,
         sorobanDataXdr: String
     ): List<String> = listOf(
-        ledgerEntriesResponseJson(accountXdr),
         simulateWithAuthResponseJson(authEntryXdr, sorobanDataXdr),
         latestLedgerResponseJson(),
-        ledgerEntriesResponseJson(accountXdr),
         simulateCountResponseJson(SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64(), sorobanDataXdr),
         ledgerEntriesResponseJson(accountXdr),
         simulateWithAuthResponseJson(authEntryXdr, sorobanDataXdr),
@@ -373,7 +375,7 @@ class OZContextRuleManagerTest {
         val deployer = KeyPair.random()
         val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = authEntryFor(VERIFIER_A).toXdrBase64()
+        val authEntryXdr = sourceAccountEntry().toXdrBase64()
 
         var simulateBody: String? = null
         var requestCount = 0
@@ -381,7 +383,7 @@ class OZContextRuleManagerTest {
             passThroughSubmitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
         ) { index, body ->
             requestCount = index + 1
-            if (index == 1) simulateBody = body
+            if (index == 0) simulateBody = body
         }
 
         val kit = OZSmartAccountKit.createWithServer(buildConfig(deployer), server)
@@ -402,7 +404,7 @@ class OZContextRuleManagerTest {
         assertTrue(result.success, "Round-trip must succeed; error=${result.error}")
         assertEquals(txHash, result.hash)
         assertEquals(1001u, result.ledger, "Ledger must come from the confirmation poll")
-        assertEquals(9, requestCount, "The round-trip must issue exactly nine RPC calls")
+        assertEquals(7, requestCount, "The round-trip must issue exactly seven RPC calls")
 
         val invocation = invokedContract(assertNotNull(simulateBody))
         assertEquals("add_context_rule", invocation.functionName.value)
@@ -428,7 +430,7 @@ class OZContextRuleManagerTest {
         assertEquals(smartAccount, signedEvents[0].contractId)
         assertNull(
             signedEvents[0].credentialId,
-            "The simulated auth entry belongs to another address and is passed through unchanged, " +
+            "The simulated auth entry is a source-account entry and is passed through unchanged, " +
                 "so no credential signed this transaction"
         )
         assertEquals(listOf(txHash), submittedEvents.map { it.hash })
@@ -440,12 +442,12 @@ class OZContextRuleManagerTest {
         val deployer = KeyPair.random()
         val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = authEntryFor(VERIFIER_A).toXdrBase64()
+        val authEntryXdr = sourceAccountEntry().toXdrBase64()
 
         var simulateBody: String? = null
         val server = scriptedMockServer(
             passThroughSubmitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
-        ) { index, body -> if (index == 1) simulateBody = body }
+        ) { index, body -> if (index == 0) simulateBody = body }
 
         val kit = OZSmartAccountKit.createWithServer(buildConfig(deployer), server)
         kit.setConnectedState("test-credential-id", smartAccount)
@@ -492,12 +494,12 @@ class OZContextRuleManagerTest {
         val deployer = KeyPair.random()
         val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = authEntryFor(VERIFIER_A).toXdrBase64()
+        val authEntryXdr = sourceAccountEntry().toXdrBase64()
 
         var simulateBody: String? = null
         val server = scriptedMockServer(
             passThroughSubmitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
-        ) { index, body -> if (index == 1) simulateBody = body }
+        ) { index, body -> if (index == 0) simulateBody = body }
 
         val kit = OZSmartAccountKit.createWithServer(buildConfig(deployer), server)
         kit.setConnectedState("test-credential-id", smartAccount)
@@ -532,8 +534,8 @@ class OZContextRuleManagerTest {
         val server = scriptedMockServer(
             passThroughSubmitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
         ) { index, body ->
-            if (index == 1) simulateBody = body
-            if (index == 7) sendBody = body
+            if (index == 0) simulateBody = body
+            if (index == 5) sendBody = body
         }
 
         val kit = OZSmartAccountKit.createWithServer(buildConfig(deployer), server)
@@ -551,7 +553,7 @@ class OZContextRuleManagerTest {
         assertEquals("add_context_rule", invokedContract(assertNotNull(simulateBody)).functionName.value)
 
         // The multi-signer pipeline stamps an expiration and writes the wallet signature onto the
-        // entry; the single-signer pipeline would have passed the entry through untouched.
+        // entry; the single-signer pipeline refuses this entry for another address.
         val submitted = submittedAuthEntries(assertNotNull(sendBody))
         assertEquals(1, submitted.size)
         val credentials = (submitted[0].credentials as SorobanCredentialsXdr.Address).value
@@ -593,7 +595,6 @@ class OZContextRuleManagerTest {
     @Test
     fun testGetContextRule_returnsRawRuleScValFromSimulation() = runTest {
         val deployer = KeyPair.random()
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         val rule = ruleScVal(id = 5u, name = "Fetched")
 
@@ -601,12 +602,11 @@ class OZContextRuleManagerTest {
         var requestCount = 0
         val server = scriptedMockServer(
             listOf(
-                ledgerEntriesResponseJson(accountXdr),
                 simulateCountResponseJson(rule.toXdrBase64(), sorobanDataXdr)
             )
         ) { index, body ->
             requestCount = index + 1
-            if (index == 1) simulateBody = body
+            if (index == 0) simulateBody = body
         }
 
         val kit = OZSmartAccountKit.createWithServer(buildConfig(deployer), server)
@@ -619,7 +619,7 @@ class OZContextRuleManagerTest {
             fetched.toXdrBase64(),
             "The raw rule ScVal must be returned unchanged"
         )
-        assertEquals(2, requestCount, "A query must issue only the account lookup and one simulation")
+        assertEquals(1, requestCount, "A query must issue only one simulation")
 
         val invocation = invokedContract(assertNotNull(simulateBody))
         assertEquals("get_context_rule", invocation.functionName.value)
@@ -634,16 +634,14 @@ class OZContextRuleManagerTest {
     @Test
     fun testGetContextRulesCount_u32Result_returnsCount() = runTest {
         val deployer = KeyPair.random()
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
 
         var simulateBody: String? = null
         val server = scriptedMockServer(
             listOf(
-                ledgerEntriesResponseJson(accountXdr),
                 simulateCountResponseJson(SCValXdr.U32(Uint32Xdr(7u)).toXdrBase64(), sorobanDataXdr)
             )
-        ) { index, body -> if (index == 1) simulateBody = body }
+        ) { index, body -> if (index == 0) simulateBody = body }
 
         val kit = OZSmartAccountKit.createWithServer(buildConfig(deployer), server)
         kit.setConnectedState("test-credential-id", smartAccount)
@@ -658,12 +656,10 @@ class OZContextRuleManagerTest {
     @Test
     fun testGetContextRulesCount_nonU32Result_throwsValidationException() = runTest {
         val deployer = KeyPair.random()
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
 
         val server = scriptedMockServer(
             listOf(
-                ledgerEntriesResponseJson(accountXdr),
                 simulateCountResponseJson(Scv.toString("not-a-number").toXdrBase64(), sorobanDataXdr)
             )
         )
@@ -680,6 +676,34 @@ class OZContextRuleManagerTest {
         )
     }
 
+    @Test
+    fun testReads_simulateFromThePlaceholderSourceForAnyDeployer() = runTest {
+        // A read never asks for the deployer account, also when no deployer account exists.
+        val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
+        val count = simulateCountResponseJson(Scv.toUint32(1u).toXdrBase64(), sorobanDataXdr)
+        val rule = simulateCountResponseJson(ruleScVal(id = 0u, name = "Default").toXdrBase64(), sorobanDataXdr)
+        val reads = listOf<Triple<String, List<String>, suspend (OZSmartAccountKit) -> Unit>>(
+            Triple("getContextRule", listOf(rule), { it.contextRuleManager.getContextRule(0u) }),
+            Triple("getContextRulesCount", listOf(count), { it.contextRuleManager.getContextRulesCount() }),
+            Triple("listContextRules", listOf(count, rule), { it.contextRuleManager.listContextRules() })
+        )
+        for (deployer in listOf(OZSmartAccountConfig.createDefaultDeployer(), KeyPair.random())) {
+            for ((name, script, read) in reads) {
+                val bodies = mutableListOf<String>()
+                val server = scriptedMockServer(script) { _, body -> bodies.add(body) }
+                val kit = OZSmartAccountKit.createWithServer(buildConfig(deployer), server)
+                kit.setConnectedState("test-credential-id", smartAccount)
+
+                read(kit)
+                assertEquals(
+                    List(script.size) { SACClient.READ_ONLY_SOURCE_ACCOUNT_ID to 1L },
+                    bodies.map { requestTransactionSource(it) },
+                    "$name with deployer ${deployer.getAccountId()}"
+                )
+            }
+        }
+    }
+
     // ========================================================================
     // getAllContextRules / listContextRules
     // ========================================================================
@@ -687,13 +711,11 @@ class OZContextRuleManagerTest {
     @Test
     fun testGetAllContextRules_zeroActiveRules_skipsPerRuleQueries() = runTest {
         val deployer = KeyPair.random()
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
 
         var requestCount = 0
         val server = scriptedMockServer(
             listOf(
-                ledgerEntriesResponseJson(accountXdr),
                 simulateCountResponseJson(SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64(), sorobanDataXdr)
             )
         ) { index, _ -> requestCount = index + 1 }
@@ -702,13 +724,12 @@ class OZContextRuleManagerTest {
         kit.setConnectedState("test-credential-id", smartAccount)
 
         assertTrue(kit.contextRuleManager.getAllContextRules().isEmpty())
-        assertEquals(2, requestCount, "A zero count must short-circuit before any get_context_rule call")
+        assertEquals(1, requestCount, "A zero count must short-circuit before any get_context_rule call")
     }
 
     @Test
     fun testListContextRules_twoActiveRules_parsesBothAndStopsScanning() = runTest {
         val deployer = KeyPair.random()
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
 
         val rule0 = ruleScVal(
@@ -730,16 +751,13 @@ class OZContextRuleManagerTest {
         val ruleQueryIds = mutableListOf<UInt>()
         val server = scriptedMockServer(
             listOf(
-                ledgerEntriesResponseJson(accountXdr),
                 simulateCountResponseJson(SCValXdr.U32(Uint32Xdr(2u)).toXdrBase64(), sorobanDataXdr),
-                ledgerEntriesResponseJson(accountXdr),
                 simulateCountResponseJson(rule0.toXdrBase64(), sorobanDataXdr),
-                ledgerEntriesResponseJson(accountXdr),
                 simulateCountResponseJson(rule1.toXdrBase64(), sorobanDataXdr)
             )
         ) { index, body ->
             requestCount = index + 1
-            if (index == 3 || index == 5) {
+            if (index == 1 || index == 2) {
                 ruleQueryIds.add(Scv.fromUint32(invokedContract(body).args[0]))
             }
         }
@@ -760,23 +778,19 @@ class OZContextRuleManagerTest {
         assertEquals(listOf(policyAddress), rules[1].policies)
         assertEquals(555u, rules[1].validUntil)
         assertEquals(listOf(0u, 1u), ruleQueryIds, "The scan must query rule IDs in ascending order")
-        assertEquals(6, requestCount, "The scan must stop once the active count is reached")
+        assertEquals(3, requestCount, "The scan must stop once the active count is reached")
     }
 
     @Test
     fun testGetAllContextRules_removedRuleLeavesGap_skipsFailedIdAndContinues() = runTest {
         val deployer = KeyPair.random()
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         val rule1 = ruleScVal(id = 1u, name = "Survivor")
 
         val server = scriptedMockServer(
             listOf(
-                ledgerEntriesResponseJson(accountXdr),
                 simulateCountResponseJson(SCValXdr.U32(Uint32Xdr(1u)).toXdrBase64(), sorobanDataXdr),
-                ledgerEntriesResponseJson(accountXdr),
                 simulateErrorResponseJson("HostError: context rule 0 not found"),
-                ledgerEntriesResponseJson(accountXdr),
                 simulateCountResponseJson(rule1.toXdrBase64(), sorobanDataXdr)
             )
         )
@@ -794,16 +808,13 @@ class OZContextRuleManagerTest {
     @Test
     fun testGetAllContextRules_maxScanIdBelowActiveCount_stopsAtScanBound() = runTest {
         val deployer = KeyPair.random()
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         val rule0 = ruleScVal(id = 0u, name = "OnlyScanned")
 
         var requestCount = 0
         val server = scriptedMockServer(
             listOf(
-                ledgerEntriesResponseJson(accountXdr),
                 simulateCountResponseJson(SCValXdr.U32(Uint32Xdr(2u)).toXdrBase64(), sorobanDataXdr),
-                ledgerEntriesResponseJson(accountXdr),
                 simulateCountResponseJson(rule0.toXdrBase64(), sorobanDataXdr)
             )
         ) { index, _ -> requestCount = index + 1 }
@@ -815,7 +826,7 @@ class OZContextRuleManagerTest {
         val rules = kit.contextRuleManager.getAllContextRules(maxScanId = 1u)
 
         assertEquals(1, rules.size)
-        assertEquals(4, requestCount, "The scan must not probe IDs at or beyond maxScanId")
+        assertEquals(2, requestCount, "The scan must not probe IDs at or beyond maxScanId")
     }
 
     // ========================================================================
@@ -827,12 +838,12 @@ class OZContextRuleManagerTest {
         val deployer = KeyPair.random()
         val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = authEntryFor(VERIFIER_A).toXdrBase64()
+        val authEntryXdr = sourceAccountEntry().toXdrBase64()
 
         var simulateBody: String? = null
         val server = scriptedMockServer(
             passThroughSubmitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
-        ) { index, body -> if (index == 1) simulateBody = body }
+        ) { index, body -> if (index == 0) simulateBody = body }
 
         val kit = OZSmartAccountKit.createWithServer(buildConfig(deployer), server)
         kit.setConnectedState("test-credential-id", smartAccount)
@@ -878,12 +889,12 @@ class OZContextRuleManagerTest {
         val deployer = KeyPair.random()
         val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = authEntryFor(VERIFIER_A).toXdrBase64()
+        val authEntryXdr = sourceAccountEntry().toXdrBase64()
 
         var simulateBody: String? = null
         val server = scriptedMockServer(
             passThroughSubmitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
-        ) { index, body -> if (index == 1) simulateBody = body }
+        ) { index, body -> if (index == 0) simulateBody = body }
 
         val kit = OZSmartAccountKit.createWithServer(buildConfig(deployer), server)
         kit.setConnectedState("test-credential-id", smartAccount)
@@ -904,12 +915,12 @@ class OZContextRuleManagerTest {
         val deployer = KeyPair.random()
         val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = authEntryFor(VERIFIER_A).toXdrBase64()
+        val authEntryXdr = sourceAccountEntry().toXdrBase64()
 
         var simulateBody: String? = null
         val server = scriptedMockServer(
             passThroughSubmitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
-        ) { index, body -> if (index == 1) simulateBody = body }
+        ) { index, body -> if (index == 0) simulateBody = body }
 
         val kit = OZSmartAccountKit.createWithServer(buildConfig(deployer), server)
         kit.setConnectedState("test-credential-id", smartAccount)
@@ -956,12 +967,12 @@ class OZContextRuleManagerTest {
         val deployer = KeyPair.random()
         val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = authEntryFor(VERIFIER_A).toXdrBase64()
+        val authEntryXdr = sourceAccountEntry().toXdrBase64()
 
         var simulateBody: String? = null
         val server = scriptedMockServer(
             passThroughSubmitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
-        ) { index, body -> if (index == 1) simulateBody = body }
+        ) { index, body -> if (index == 0) simulateBody = body }
 
         val kit = OZSmartAccountKit.createWithServer(buildConfig(deployer), server)
         kit.setConnectedState("test-credential-id", smartAccount)

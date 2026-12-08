@@ -273,9 +273,7 @@ class OZSignerManagerTest {
 
     /**
      * Builds an auth entry whose credentials name [address] and whose root invocation targets
-     * [targetContract]. When [address] differs from the connected smart account, the
-     * single-signer submit pipeline passes the entry through untouched, so the round-trip
-     * needs no passkey.
+     * [targetContract].
      */
     private fun authEntryFor(
         address: String,
@@ -301,20 +299,22 @@ class OZSignerManagerTest {
         )
     )
 
+    /** A source-account (Void) entry: it allows a round trip without authorization signing. */
+    private fun sourceAccountEntry(): SorobanAuthorizationEntryXdr =
+        authEntryFor(VERIFIER_A).copy(credentials = SorobanCredentialsXdr.Void)
+
     /**
-     * The nine scripted responses of a single-signer submit round-trip: deployer lookup,
-     * simulation, latest ledger, the two-call `get_context_rules_count` query (zero rules),
-     * deployer re-fetch, re-simulation, submission, and one confirmation poll.
+     * The seven scripted responses of a single-signer RPC submit round-trip: simulation, latest
+     * ledger, the `get_context_rules_count` query (zero rules), deployer lookup, re-simulation,
+     * submission, and one confirmation poll.
      */
     private fun submitResponses(
         accountXdr: String,
         authEntryXdr: String,
         sorobanDataXdr: String
     ): List<String> = listOf(
-        ledgerEntriesResponseJson(accountXdr),
         simulateWithAuthResponseJson(authEntryXdr, sorobanDataXdr),
         latestLedgerResponseJson(),
-        ledgerEntriesResponseJson(accountXdr),
         simulateCountResponseJson(SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64(), sorobanDataXdr),
         ledgerEntriesResponseJson(accountXdr),
         simulateWithAuthResponseJson(authEntryXdr, sorobanDataXdr),
@@ -374,7 +374,7 @@ class OZSignerManagerTest {
         val deployer = KeyPair.random()
         val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = authEntryFor(VERIFIER_A).toXdrBase64()
+        val authEntryXdr = sourceAccountEntry().toXdrBase64()
 
         var simulateBody: String? = null
         var requestCount = 0
@@ -382,7 +382,7 @@ class OZSignerManagerTest {
             submitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
         ) { index, body ->
             requestCount = index + 1
-            if (index == 1) simulateBody = body
+            if (index == 0) simulateBody = body
         }
 
         val kit = connectedKit(deployer, server)
@@ -399,7 +399,7 @@ class OZSignerManagerTest {
         assertTrue(result.success, "Round-trip must succeed; error=${result.error}")
         assertEquals(txHash, result.hash)
         assertEquals(1001u, result.ledger, "Ledger must come from the confirmation poll")
-        assertEquals(9, requestCount, "The round-trip must issue exactly nine RPC calls")
+        assertEquals(7, requestCount, "The round-trip must issue exactly seven RPC calls")
 
         val invocation = signerInvocation(assertNotNull(simulateBody))
         assertEquals("add_signer", invocation.functionName.value)
@@ -467,12 +467,12 @@ class OZSignerManagerTest {
         val deployer = KeyPair.random()
         val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = authEntryFor(VERIFIER_A).toXdrBase64()
+        val authEntryXdr = sourceAccountEntry().toXdrBase64()
 
         var simulateBody: String? = null
         val server = signerMockServer(
             submitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
-        ) { index, body -> if (index == 1) simulateBody = body }
+        ) { index, body -> if (index == 0) simulateBody = body }
 
         val kit = connectedKit(deployer, server)
 
@@ -510,8 +510,8 @@ class OZSignerManagerTest {
         val server = signerMockServer(
             submitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
         ) { index, body ->
-            if (index == 1) simulateBody = body
-            if (index == 7) sendBody = body
+            if (index == 0) simulateBody = body
+            if (index == 5) sendBody = body
         }
 
         val kit = OZSmartAccountKit.createWithServer(buildConfig(deployer), server)
@@ -528,7 +528,7 @@ class OZSignerManagerTest {
         assertEquals("add_signer", signerInvocation(assertNotNull(simulateBody)).functionName.value)
 
         // The multi-signer pipeline stamps an expiration and writes the wallet signature onto
-        // the entry; the single-signer pipeline would have passed the entry through untouched.
+        // the entry; the single-signer pipeline refuses this entry for another address.
         val submitted = signerSubmittedAuth(assertNotNull(sendBody))
         assertEquals(1, submitted.size)
         val credentials = (submitted[0].credentials as SorobanCredentialsXdr.Address).value
@@ -551,12 +551,12 @@ class OZSignerManagerTest {
         val deployer = KeyPair.random()
         val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = authEntryFor(VERIFIER_A).toXdrBase64()
+        val authEntryXdr = sourceAccountEntry().toXdrBase64()
 
         var simulateBody: String? = null
         val server = signerMockServer(
             submitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
-        ) { index, body -> if (index == 1) simulateBody = body }
+        ) { index, body -> if (index == 0) simulateBody = body }
 
         val kit = connectedKit(deployer, server)
 
@@ -596,7 +596,7 @@ class OZSignerManagerTest {
         val deployer = KeyPair.random()
         val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = authEntryFor(VERIFIER_A).toXdrBase64()
+        val authEntryXdr = sourceAccountEntry().toXdrBase64()
 
         var simulateBody: String? = null
         var requestCount = 0
@@ -604,7 +604,7 @@ class OZSignerManagerTest {
             submitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
         ) { index, body ->
             requestCount = index + 1
-            if (index == 1) simulateBody = body
+            if (index == 0) simulateBody = body
         }
 
         val kit = connectedKit(deployer, server)
@@ -613,7 +613,7 @@ class OZSignerManagerTest {
 
         assertTrue(result.success, "Round-trip must succeed; error=${result.error}")
         assertEquals(txHash, result.hash)
-        assertEquals(9, requestCount, "The round-trip must issue exactly nine RPC calls")
+        assertEquals(7, requestCount, "The round-trip must issue exactly seven RPC calls")
 
         val invocation = signerInvocation(assertNotNull(simulateBody))
         assertEquals("remove_signer", invocation.functionName.value)
@@ -646,8 +646,8 @@ class OZSignerManagerTest {
         val server = signerMockServer(
             submitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
         ) { index, body ->
-            if (index == 1) simulateBody = body
-            if (index == 7) sendBody = body
+            if (index == 0) simulateBody = body
+            if (index == 5) sendBody = body
         }
 
         val kit = OZSmartAccountKit.createWithServer(buildConfig(deployer), server)
@@ -685,7 +685,7 @@ class OZSignerManagerTest {
         val deployer = KeyPair.random()
         val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = authEntryFor(VERIFIER_A).toXdrBase64()
+        val authEntryXdr = sourceAccountEntry().toXdrBase64()
         val rule = contextRuleScVal(
             id = 4u,
             name = "Recovery",
@@ -697,12 +697,11 @@ class OZSignerManagerTest {
         var simulateBody: String? = null
         val server = signerMockServer(
             listOf(
-                ledgerEntriesResponseJson(accountXdr),
                 simulateCountResponseJson(rule.toXdrBase64(), sorobanDataXdr)
             ) + submitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
         ) { index, body ->
-            if (index == 1) ruleQueryBody = body
-            if (index == 3) simulateBody = body
+            if (index == 0) ruleQueryBody = body
+            if (index == 1) simulateBody = body
         }
 
         val kit = connectedKit(deployer, server)
@@ -730,7 +729,7 @@ class OZSignerManagerTest {
         val deployer = KeyPair.random()
         val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = authEntryFor(VERIFIER_A).toXdrBase64()
+        val authEntryXdr = sourceAccountEntry().toXdrBase64()
 
         val passkeySigner = ExternalSigner.webAuthn(
             verifierAddress = VERIFIER_A,
@@ -747,10 +746,9 @@ class OZSignerManagerTest {
         var simulateBody: String? = null
         val server = signerMockServer(
             listOf(
-                ledgerEntriesResponseJson(accountXdr),
                 simulateCountResponseJson(rule.toXdrBase64(), sorobanDataXdr)
             ) + submitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
-        ) { index, body -> if (index == 3) simulateBody = body }
+        ) { index, body -> if (index == 1) simulateBody = body }
 
         val kit = connectedKit(deployer, server)
 
@@ -771,7 +769,6 @@ class OZSignerManagerTest {
     @Test
     fun testRemoveSignerBySigner_signerNotOnContextRule_throwsValidationException() = runTest {
         val deployer = KeyPair.random()
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         val rule = contextRuleScVal(
             id = 6u,
@@ -782,7 +779,6 @@ class OZSignerManagerTest {
 
         val server = signerMockServer(
             listOf(
-                ledgerEntriesResponseJson(accountXdr),
                 simulateCountResponseJson(rule.toXdrBase64(), sorobanDataXdr)
             )
         )
@@ -801,7 +797,6 @@ class OZSignerManagerTest {
     @Test
     fun testRemoveSignerBySigner_signerIdsShorterThanSigners_throwsValidationException() = runTest {
         val deployer = KeyPair.random()
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         // A rule whose signer_ids vector does not cover every signer: the match resolves to
         // index 1, for which no ID exists.
@@ -814,7 +809,6 @@ class OZSignerManagerTest {
 
         val server = signerMockServer(
             listOf(
-                ledgerEntriesResponseJson(accountXdr),
                 simulateCountResponseJson(rule.toXdrBase64(), sorobanDataXdr)
             )
         )
@@ -839,12 +833,12 @@ class OZSignerManagerTest {
         val deployer = KeyPair.random()
         val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = authEntryFor(VERIFIER_A).toXdrBase64()
+        val authEntryXdr = sourceAccountEntry().toXdrBase64()
 
         var simulateBody: String? = null
         val server = signerMockServer(
             submitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
-        ) { index, body -> if (index == 1) simulateBody = body }
+        ) { index, body -> if (index == 0) simulateBody = body }
 
         val provider = MockWebAuthnProvider()
         val registration = WebAuthnRegistrationResult(

@@ -1779,11 +1779,11 @@ class WalletOperationsValidationTest {
                     }
                     3 -> RpcReply(transactionSuccessJson(deploymentEnvelope))
                     4 -> RpcReply(contractInstanceEntriesResponseJson(contract))
-                    5, 6, 7, 11 -> RpcReply(deployerAccountJson(deployer))
-                    8 -> RpcReply(fundingBalanceSimulationJson())
-                    9, 12 -> RpcReply(deploySimulationJson())
-                    10 -> RpcReply(latestLedgerResponseJson(100))
-                    13 -> {
+                    5, 6, 10 -> RpcReply(deployerAccountJson(deployer))
+                    7 -> RpcReply(fundingBalanceSimulationJson())
+                    8, 11 -> RpcReply(deploySimulationJson())
+                    9 -> RpcReply(latestLedgerResponseJson(100))
+                    12 -> {
                         if (outcome == "transport") throw fundingFailure
                         RpcReply(sendPendingJson(fundingHash))
                     }
@@ -1864,10 +1864,10 @@ class WalletOperationsValidationTest {
                     1 -> RpcReply(deploySimulationJson())
                     2 -> RpcReply(transactionSuccessJson(deploymentEnvelope))
                     3 -> RpcReply(contractInstanceEntriesResponseJson(contract))
-                    4, 5, 6, 10 -> RpcReply(deployerAccountJson(deployer))
-                    7 -> RpcReply(fundingBalanceSimulationJson())
-                    8, 11 -> RpcReply(deploySimulationJson())
-                    9 -> RpcReply(latestLedgerResponseJson(100))
+                    4, 5, 9 -> RpcReply(deployerAccountJson(deployer))
+                    6 -> RpcReply(fundingBalanceSimulationJson())
+                    7, 10 -> RpcReply(deploySimulationJson())
+                    8 -> RpcReply(latestLedgerResponseJson(100))
                     else -> when (method) {
                         "sendTransaction" -> RpcReply(sendPendingJson(fundingHash))
                         "getTransaction" -> RpcReply(transactionSuccessJson())

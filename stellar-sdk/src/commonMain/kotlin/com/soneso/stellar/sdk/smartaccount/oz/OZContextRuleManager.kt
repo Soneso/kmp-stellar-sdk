@@ -286,6 +286,9 @@ class OZContextRuleManager internal constructor(
      *   configured submission method (relayer if available, RPC otherwise).
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException if validation fails
      * @throws TransactionException if transaction submission fails
      *
@@ -989,6 +992,9 @@ class OZContextRuleManager internal constructor(
      *   configured submission method (relayer if available, RPC otherwise).
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException if validation fails
      * @throws TransactionException if transaction submission fails
      *
@@ -1065,6 +1071,9 @@ class OZContextRuleManager internal constructor(
      *   configured submission method (relayer if available, RPC otherwise).
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException if the wallet is not connected
      * @throws TransactionException if transaction submission fails
      *
@@ -1149,6 +1158,9 @@ class OZContextRuleManager internal constructor(
      *   configured submission method (relayer if available, RPC otherwise).
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws TransactionException if the rule doesn't exist or transaction submission fails
      *
      * Example:

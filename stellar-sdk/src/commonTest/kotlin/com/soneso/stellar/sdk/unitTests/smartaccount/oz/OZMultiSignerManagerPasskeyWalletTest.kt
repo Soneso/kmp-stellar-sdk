@@ -10,12 +10,12 @@ package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 import com.soneso.stellar.sdk.unitTests.smartaccount.MockWebAuthnProvider
 import com.soneso.stellar.sdk.unitTests.smartaccount.SIMULATION_REACHED_SENTINEL
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountEntryXdr
-import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountThenSimulationErrorMockServer
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAuthEntry
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildMinimalSorobanData
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildNoRpcMockServer
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildSequentialMockServer
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildSequentialMockServerWithSubmission
+import com.soneso.stellar.sdk.unitTests.smartaccount.buildSimulationErrorMockServer
 import com.soneso.stellar.sdk.unitTests.smartaccount.stubHostFunction
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.InvokeHostFunctionOperation
@@ -316,14 +316,12 @@ class OZMultiSignerManagerPasskeyWalletTest {
             signature = INVALID_DER_SIGNATURE
         )
 
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val authEntry = buildAuthEntry(VERIFIER_B)
         val authEntryXdr = authEntry.toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         val countZeroXdr = SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64()
 
         val mockServer = buildSequentialMockServer(
-            accountXdrBase64 = accountXdr,
             authEntryBase64 = authEntryXdr,
             sorobanDataBase64 = sorobanDataXdr,
             countXdrBase64 = countZeroXdr
@@ -360,14 +358,12 @@ class OZMultiSignerManagerPasskeyWalletTest {
                 "Simulated authentication failure"
             )
 
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val authEntry = buildAuthEntry(VERIFIER_B)
         val authEntryXdr = authEntry.toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         val countZeroXdr = SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64()
 
         val mockServer = buildSequentialMockServer(
-            accountXdrBase64 = accountXdr,
             authEntryBase64 = authEntryXdr,
             sorobanDataBase64 = sorobanDataXdr,
             countXdrBase64 = countZeroXdr
@@ -406,14 +402,12 @@ class OZMultiSignerManagerPasskeyWalletTest {
             deployerKeypair = deployer
         )
 
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val authEntry = buildAuthEntry(VERIFIER_B)
         val authEntryXdr = authEntry.toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         val countZeroXdr = SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64()
 
         val mockServer = buildSequentialMockServer(
-            accountXdrBase64 = accountXdr,
             authEntryBase64 = authEntryXdr,
             sorobanDataBase64 = sorobanDataXdr,
             countXdrBase64 = countZeroXdr
@@ -597,14 +591,11 @@ class OZMultiSignerManagerPasskeyWalletTest {
             deployerKeypair = deployer
         )
 
-        // The scripted server answers the deployer account lookup and then fails simulation
-        // with a sentinel. Reaching the sentinel proves the wallet signer passed validation,
+        // The scripted server fails the first simulation with a sentinel. Reaching the sentinel proves the wallet signer passed validation,
         // because simulation runs only after validateSelectedSigners.
         val kit = OZSmartAccountKit.createWithServer(
             config = config,
-            sorobanServer = buildAccountThenSimulationErrorMockServer(
-                buildAccountEntryXdr(deployer).toXdrBase64()
-            )
+            sorobanServer = buildSimulationErrorMockServer()
         )
         val walletAddress = kit.externalSigners.addFromSecret(walletKeypair.getSecretSeed()!!.concatToString())
         kit.setConnectedState("test-credential-id", VERIFIER_B)
@@ -871,14 +862,12 @@ class OZMultiSignerManagerPasskeyWalletTest {
             signature = VALID_DER_SIGNATURE
         )
 
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val authEntry = buildAuthEntry(VERIFIER_B)
         val authEntryXdr = authEntry.toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         val countZeroXdr = SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64()
 
         val mockServer = buildSequentialMockServer(
-            accountXdrBase64 = accountXdr,
             authEntryBase64 = authEntryXdr,
             sorobanDataBase64 = sorobanDataXdr,
             countXdrBase64 = countZeroXdr

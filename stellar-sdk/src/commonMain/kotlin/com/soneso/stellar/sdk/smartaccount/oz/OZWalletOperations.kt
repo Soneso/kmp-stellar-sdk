@@ -10,11 +10,9 @@ import com.soneso.stellar.sdk.SecretSeedRedaction
 import com.soneso.stellar.sdk.smartaccount.core.*
 
 import com.soneso.stellar.sdk.AbstractTransaction
-import com.soneso.stellar.sdk.Account
 import com.soneso.stellar.sdk.Auth
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.Util
-import com.soneso.stellar.sdk.contract.SACClient
 import com.soneso.stellar.sdk.currentTimeMillis
 import com.soneso.stellar.sdk.InvokeHostFunctionOperation
 import com.soneso.stellar.sdk.MemoNone
@@ -2046,7 +2044,7 @@ class OZWalletOperations internal constructor(
 
         // The shared deployment simulates from the null account without fetching a funded account.
         val deployerAccount = if (sharedDeployer) {
-            Account(SACClient.READ_ONLY_SOURCE_ACCOUNT_ID, 0L)
+            placeholderSourceAccount()
         } else try {
             kit.sorobanServer.getAccount(address = deployer.getAccountId())
         } catch (e: CancellationException) {
@@ -2360,9 +2358,7 @@ class OZWalletOperations internal constructor(
 
     private suspend fun requireDeploySubmissionRoute(forceMethod: SubmissionMethod?) {
         val deployer = kit.getDeployer()
-        if (OZSmartAccountConfig.isSharedDeployer(deployer) &&
-            (resolveDeploySubmissionMethod(forceMethod) != SubmissionMethod.RELAYER || kit.relayerClient == null)
-        ) {
+        if (OZSmartAccountConfig.sharedDeployerOnEnvelopeRoute(deployer, forceMethod, kit.relayerClient != null)) {
             throw TransactionException.submissionFailed(
                 "Refusing to source a smart-account deployment from the shared default deployer " +
                     "${deployer.getAccountId()}. It is sign-only: it may sign the deploy authorization entry, " +
