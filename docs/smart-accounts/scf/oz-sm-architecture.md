@@ -16,7 +16,7 @@ A traditional Stellar account is controlled by Ed25519 secret keys. A smart acco
 
 Smart accounts support three signer types. Passkey signers use WebAuthn (secp256r1) -- the user authenticates with a biometric (Face ID, fingerprint) and the private key never leaves secure hardware (Secure Enclave on Apple, TEE on Android, TPM on desktop). Delegated signers are Stellar addresses verified via Soroban's built-in `require_auth`. Ed25519 signers use a 32-byte public key. Because smart accounts are contracts, not native Stellar accounts, passkey and Ed25519 signature verification goes through a verifier contract deployed on-chain rather than through the network's native Ed25519 verification.
 
-Each smart account contract also stores context rules (per-operation authorization requirements) and policies (spending limits, multi-signature thresholds, weighted voting). The smart account WASM, verifier contracts, and policy contracts must be deployed on-chain before the SDK can use them. OpenZeppelin (https://github.com/OpenZeppelin/stellar-contracts) provides the smart account trait, implementation library, and reference contracts (verifiers, policies). A client SDK with OpenZeppelin smart account support receives these addresses as configuration, deploys individual smart account instances per user from the pre-deployed WASM, assembles transactions, signs authorization entries, and submits them either directly via Soroban RPC or through an optional relayer. The relayer is a simple HTTP proxy that wraps the caller's transaction in a fee-bump, so end users never pay transaction fees.
+Each smart account contract also stores context rules (per-operation authorization requirements) and policies (spending limits, multi-signature thresholds, weighted voting). The smart account WASM, verifier contracts, and policy contracts must be deployed on-chain before the SDK can use them. OpenZeppelin (https://github.com/OpenZeppelin/stellar-contracts) provides the smart account trait, implementation library, and reference contracts (verifiers, policies). A client SDK with OpenZeppelin smart account support receives these addresses as configuration, deploys individual smart account instances per user from the pre-deployed WASM. It assembles transactions, signs authorization entries, and submits them directly via Soroban RPC or through a relayer. The relayer is an HTTP proxy that submits the transaction and pays its fees, so end users pay none.
 
 The TypeScript Smart Account Kit (https://github.com/kalepail/smart-account-kit) is the existing JavaScript SDK for deploying and managing OpenZeppelin smart account contracts on Stellar. This project adds the same capability to the KMP Stellar SDK, targeting Android, iOS, macOS, and web with native platform integration.
 
@@ -86,7 +86,7 @@ Infrastructure clients:
 
 `ExternalWalletAdapter` is an interface for connecting external Stellar wallets as delegated signers in multi-signer workflows if needed. The interface is platform-agnostic; the existing reference implementation in the TypeScript kit wraps the Stellar Wallets Kit for browser extension wallets. The KMP SDK defines the interface but leaves concrete implementations to the application developer.
 
-The KMP SDK provides three infrastructure clients: `SorobanServer` for Soroban RPC calls, `OZRelayerClient` for fee-sponsored transaction submission, and `OZIndexerClient` for credential-to-contract address lookup. The relayer and indexer are optional.
+The KMP SDK provides three infrastructure clients: `SorobanServer` for Soroban RPC calls, `OZRelayerClient` for fee-sponsored transaction submission, and `OZIndexerClient` for credential-to-contract address lookup. The indexer is optional. The relayer is optional only with a funded custom deployer keypair.
 
 ### 4. Platform integration
 
@@ -109,7 +109,7 @@ Both WebAuthnProvider and StorageAdapter are defined as interfaces, so developer
 
 **Wallet lifecycle**: Create wallets with WebAuthn registration, deploy the smart account contract, fund via Friendbot (testnet). Connect to existing wallets via session restore or fresh WebAuthn authentication. When connecting, the SDK resolves the credential to a contract address. It derives the address from the credential ID and the configured deployer, default or custom; an Indexer is needed only when no contract exists there, for example when the passkey was added as a signer to another wallet. Disconnect clears in-memory state but keeps stored credentials.
 
-**Token transfers and contract calls**: Transfer tokens through the smart account contract. Submit arbitrary Soroban contract invocations. Route transactions through a relayer for fee sponsoring or directly via Soroban RPC.
+**Token transfers and contract calls**: Transfer tokens through the smart account contract. Submit arbitrary Soroban contract invocations. Route transactions through a relayer for fee sponsoring, or with a custom deployer directly via Soroban RPC.
 
 **Signer management**: The on-chain contract has two signer types: `Delegated` (a Stellar account address, verified via `require_auth`) and `External` (a verifier contract address plus key data). The KMP SDK exposes these as passkey signers (External with WebAuthn verifier, secp256r1), Ed25519 signers (External with Ed25519 verifier), and delegated signers (Delegated with a G-address).
 
@@ -145,7 +145,7 @@ Signer encoding follows the standard Soroban enum serialization for the on-chain
 
 **Storage security**: Android uses AES-256-GCM encryption backed by the Android Keystore. Apple platforms use the system Keychain. Web uses IndexedDB. Stored data contains only public keys and session metadata, never secret keys.
 
-**Deployer key transparency**: The default deployer key is publicly derivable. After deployment the deployer has no privileges over the contract; it only participates in address derivation and signing the deployment transaction. For direct RPC submission the deployer account needs XLM; when using a relayer, the relayer covers this.
+**Deployer key transparency**: The default deployer key is publicly derivable. After deployment the deployer has no privileges over the contract; it only participates in address derivation and signing the wallet creation. The KMP SDK never lets the default deployer source or pay a transaction, so it needs a relayer; direct RPC submission needs a custom deployer whose account holds XLM.
 
 ### 8. Demo application
 

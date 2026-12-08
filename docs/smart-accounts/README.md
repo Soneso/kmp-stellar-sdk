@@ -111,7 +111,7 @@ suspend fun runQuickStart(webauthnProvider: WebAuthnProvider, storage: StorageAd
         networkPassphrase = Network.TESTNET.networkPassphrase,
         accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1", // 64-char hex
         webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5",
-        relayerUrl = "https://relayer.example.com",    // optional: enables fee sponsoring
+        relayerUrl = "https://relayer.example.com",    // required with the shared default deployer
         indexerUrl = "https://indexer.example.com",     // optional: enables credential lookup
         webauthnProvider = webauthnProvider,             // optional: platform-specific passkey implementation
         storage = storage,                               // optional: defaults to InMemoryStorageAdapter
@@ -138,13 +138,13 @@ suspend fun runQuickStart(webauthnProvider: WebAuthnProvider, storage: StorageAd
     // wallet.credentialId         -- Base64URL-encoded credential ID
     // wallet.contractId           -- Stellar C-address of the deployed contract
     // wallet.publicKey            -- 65-byte uncompressed secp256r1 public key
-    // wallet.signedTransactionXdr -- signed deploy envelope (always populated)
     // wallet.transactionHash      -- deployment tx hash (set when autoSubmit = true)
+    // wallet.fundResult           -- funding outcome; a failed funding does not throw
 
     // Step 4: Transfer tokens
     //
     // Triggers a WebAuthn authentication ceremony (biometric prompt) to sign the
-    // authorization entry. If a relayer is configured, the transaction is fee-sponsored.
+    // authorization entry. The relayer pays the fee.
 
     val result = kit.transactionOperations.transfer(
         tokenContract = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
@@ -254,7 +254,7 @@ A headless connection is operable only through the multi-signer / external-signe
 
 ### Retrying Failed Deployments
 
-When `createWallet(autoSubmit = false)` is used, or if a deployment fails after the credential is created, use `deployPendingCredential()` to build and submit a new deploy transaction from the stored credential. Pass it the `policies` you passed to `createWallet`. The credential must exist in local storage. The `signedTransactionXdr` field on `CreateWalletResult` is always populated regardless of `autoSubmit`, so it can also be submitted externally. A transaction you submit yourself leaves the kit on its previous connection: once the network confirms it, connect to the new wallet with `connectWallet(OZWalletOperations.ConnectWalletOptions(credentialId = wallet.credentialId))`. See [createWallet](api-reference.md#createwallet).
+When `createWallet(autoSubmit = false)` is used, or if a deployment fails after the credential is created, use `deployPendingCredential()` to build and submit a new deploy transaction from the stored credential. Pass it the `policies` you passed to `createWallet`. The credential must exist in local storage. To submit a deployment yourself, see [createWallet](api-reference.md#createwallet).
 
 ```kotlin
 val result = kit.walletOperations.deployPendingCredential(
@@ -384,11 +384,11 @@ When the app cancels the coroutine that runs `createWallet`, the call throws `Ca
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `deployerKeypair` | `KeyPair?` | `null` (uses default) | Keypair used for contract deployment. If `null`, derived from `SHA-256("openzeppelin-smart-account-kit")`. See [How Wallet Deployment Works](#how-wallet-deployment-works). |
+| `deployerKeypair` | `KeyPair?` | `null` (uses default) | Keypair that deploys the contract and sources the wallet's RPC transactions. If `null`, the shared default deployer, which needs `relayerUrl`. See [How Wallet Deployment Works](#how-wallet-deployment-works). |
 | `sessionExpiryMs` | `Long` | `604800000` (7 days) | Session duration in milliseconds. Sessions enable reconnection without re-authentication. |
 | `signatureExpirationLedgers` | `Int` | `720` (~1 hour) | Auth entry expiration in ledgers (~5 seconds per ledger). Prevents replay attacks. |
 | `timeoutInSeconds` | `Int` | `30` | Sets each transaction's TimeBounds (`max_time = now + timeoutInSeconds`; `0` = no expiry), bounding how long a signed transaction stays valid for submission. Must be `>= 0`. |
-| `relayerUrl` | `String?` | `null` | Relayer endpoint for fee-sponsored transactions. When set, users do not pay gas fees. |
+| `relayerUrl` | `String?` | `null` | Relayer endpoint for fee-sponsored transactions. When set, users do not pay gas fees. Required with the shared default deployer, see [Submission route](api-reference.md#submission-route). |
 | `indexerUrl` | `String?` | `null` | Indexer endpoint for credential-to-contract discovery. When `null`, falls back to the built-in per-network default (testnet/mainnet). |
 | `webauthnProvider` | `WebAuthnProvider?` | `null` | Platform-specific WebAuthn implementation. Required for `createWallet`, `connectWallet(prompt = true)`, `authenticatePasskey`, and any passkey-signing flow. |
 | `storage` | `StorageAdapter` | `InMemoryStorageAdapter()` | Credential and session persistence. Use a platform-specific adapter (Keychain, SharedPreferences, localStorage) in production. |
@@ -489,16 +489,7 @@ The command prints a hex string. Use it as `accountWasmHash` in your `OZSmartAcc
 
 ## How Wallet Deployment Works
 
-When `createWallet()` is called, the SDK creates a signed transaction that deploys a Soroban smart account contract. With `autoSubmit = true`, the SDK submits it; with the default `autoSubmit = false`, your app submits it. The deployment involves two roles:
-
-**Deployer keypair**: The deployer is the source account of the deployment transaction. It serves two purposes:
-
-1. **Address derivation**: The credential ID is hashed (SHA-256) to a salt, and the contract address derives from the deployer's public key, that salt, and the network passphrase. This makes the address deterministic — the same credential, deployer, and network always produce the same contract address.
-2. **Transaction signing**: The deployer signs the deployment transaction as the source account.
-
-After deployment, the deployer has no privileges over the contract. Only the configured signers (passkeys, delegated accounts, Ed25519 keys) can authorize operations on the smart account.
-
-**Fee payment**: The deployer account pays the deployment transaction fee. When a relayer is configured, the relayer can sponsor the fee instead. If you use the default deployer (derived from a well-known seed — see below), you need either a relayer for fee sponsoring or to fund the deployer account before deployment. You can also provide your own funded keypair via `deployerKeypair` in the config.
+When `createWallet()` is called, the SDK builds and signs the deployment of a Soroban smart account contract. With `autoSubmit = true`, the SDK submits it; with the default `autoSubmit = false`, your app submits it. See [Deployer](onboarding.md#deployer) for the deployer's roles, and [createWallet](api-reference.md#createwallet) for the submission and its fees.
 
 ## Deterministic Address Derivation
 
@@ -512,7 +503,7 @@ The SDK provides a default deployer derived from `SHA-256("openzeppelin-smart-ac
 val deployer = OZSmartAccountConfig.createDefaultDeployer()
 ```
 
-The default deployer's secret seed is publicly derivable. It is intended to be used with a relayer that sponsors transaction fees, or funded externally.
+The default deployer's secret seed is publicly derivable, so the kit never lets it source or pay a transaction: it needs a relayer (see [Submission route](api-reference.md#submission-route)).
 
 ### Custom Deployers
 

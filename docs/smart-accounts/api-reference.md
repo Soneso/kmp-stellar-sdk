@@ -253,7 +253,7 @@ Closes the kit and releases all held resources: the Soroban RPC, indexer, and re
 suspend fun getDeployer(): KeyPair
 ```
 
-Returns the deployer keypair, resolving to the default if not explicitly configured (see [effectiveDeployer](#effectivedeployer) for the derivation). The deployer's G-address is needed to fund it externally on networks without Friendbot.
+Returns the deployer keypair, resolving to the default if not explicitly configured (see [effectiveDeployer](#effectivedeployer) for the derivation). Its G-address is the account to fund when your own `deployerKeypair` sources transactions (see [Submission route](#submission-route)).
 
 **Returns**: The configured or default deployer keypair
 
@@ -300,7 +300,7 @@ data class OZSmartAccountConfig(
 - `webauthnVerifierAddress`: Contract address (C-address) for WebAuthn signature verification
 
 **Optional Fields**:
-- `deployerKeypair`: Keypair for contract deployment (uses deterministic default if null)
+- `deployerKeypair`: Keypair that signs deployments and sources the wallet's RPC transactions. When null, the shared default deployer, which needs a relayer (see [Submission route](#submission-route))
 - `sessionExpiryMs`: Session validity duration in milliseconds
 - `signatureExpirationLedgers`: Auth entry signature expiration in ledgers
 - `timeoutInSeconds`: Sets each transaction's TimeBounds (`max_time = now + timeoutInSeconds`; `0` = no expiry)
@@ -400,7 +400,7 @@ fun createConfig(
 suspend fun effectiveDeployer(): KeyPair
 ```
 
-Returns the deployer keypair that will be used for contract deployment and transaction submission. If `deployerKeypair` is explicitly set in the config, that value is returned. Otherwise, a deterministic keypair is derived from `SHA-256("openzeppelin-smart-account-kit")`, always producing the same deployer address. The deployer only pays fees; it does not control user wallets.
+Returns the deployer keypair that will be used for contract deployment and transaction submission. If `deployerKeypair` is explicitly set in the config, that value is returned. Otherwise, a deterministic keypair is derived from `SHA-256("openzeppelin-smart-account-kit")`, always producing the same deployer address. This shared default never sources or pays a transaction (see [Submission route](#submission-route)). The deployer does not control user wallets.
 
 **Returns**: The configured deployer or the default deterministic deployer
 
@@ -446,38 +446,40 @@ suspend fun createWallet(
 
 Creates a new smart account wallet with WebAuthn passkey authentication.
 
-With `autoSubmit = true`, the call submits the transaction and waits for the network to confirm it. It then checks the transaction that the network confirmed under the hash the relayer or the RPC returned: that transaction must contain this wallet creation exactly once. Only then does the call connect the kit to the new wallet, emit `WalletConnected`, and save the session. Funding with `autoFund` follows, and the call tries to remove the stored credential last. When the submission or the confirmation fails, the kit keeps its previous connection and session, and the call tries to mark the credential `FAILED`. An error from the funding leaves the kit connected to the new wallet and the credential status as it was.
+With `autoSubmit = true`, the call submits the transaction and waits for the network to confirm it. It then checks the transaction that the network confirmed under the hash the relayer or the RPC returned: that transaction must contain this wallet creation exactly once. Only then does the call connect the kit to the new wallet, emit `WalletConnected`, and save the session. Funding with `autoFund` follows, and the call tries to remove the stored credential last. When the submission or the confirmation fails, the kit keeps its previous connection and session. A confirmation that times out, or a confirmed transaction that fails the check, marks the credential `PENDING`, because the network may still create the wallet. Other failures mark it `FAILED`, unless the kit refuses the route before it sends. The `PENDING` record and an on-chain failure store the transaction hash in `deploymentTransactionHash`.
 
-With `autoSubmit = false`, the call returns the signed transaction and leaves the kit's connection and session as they are, so `fundWallet` and the signing operations act on the previous wallet. The credential stays in storage with status `PENDING`. To deploy the wallet, take one of two ways:
+With `autoSubmit = false`, the call returns the signed transaction, or the relayer payload of the shared default deployer. It leaves the kit's connection and session as they are, so `fundWallet` and the signing operations act on the previous wallet. The credential stays in storage with status `PENDING`. To deploy the wallet, take one of two ways:
 
-- Submit the returned `signedTransactionXdr` yourself. Once the network confirms it, connect with `connectWallet(ConnectWalletOptions(credentialId = credentialId))`, using the `credentialId` of the result.
-- Call [deployPendingCredential](#deploypendingcredential). It builds and signs a new transaction from the stored credential. Pass the `policies` of this call to it again; without them it installs `OZSmartAccountConfig.defaultPolicies`.
+- Submit the returned `signedTransactionXdr` yourself, or send the `relayerPayload` to a relayer. Once the network confirms it, connect with `connectWallet(ConnectWalletOptions(credentialId = credentialId))`, using the `credentialId` of the result.
+- Call [deployPendingCredential](#deploypendingcredential). It builds and signs a new deployment from the stored credential. Pass the `policies` of this call to it again; without them it installs `OZSmartAccountConfig.defaultPolicies`.
 
 When the app cancels the coroutine that runs the call, the call throws `CancellationException`. A call canceled before it starts shows no passkey prompt and stores no credential. If the passkey prompt returns after the app cancels the call, `createWallet` saves the credential as `PENDING` before it throws. A call canceled later does not mark the credential `FAILED`, connect the kit, or remove the credential. A connection the call has already made stays, unless the code check refuses the wallet. A credential update that has already started may complete, and a submitted transaction stays submitted.
 
 **Parameters**:
 - `userName`: Display name for the user
-- `autoSubmit`: Whether to automatically submit the deploy transaction. When a relayer is configured, the transaction is submitted via the relayer which sponsors fees on behalf of the deployer. Without a relayer, the deployer account must be funded to pay fees directly.
-- `autoFund`: Whether to automatically fund the wallet after deployment (testnet only)
+- `autoSubmit`: Whether to automatically submit the deploy transaction. With the shared default deployer, the relayer submits it and pays. Your own deployer sources the transaction, so its account must exist; it pays the fees unless a relayer sponsors them through a fee bump.
+- `autoFund`: Whether to fund the wallet with [fundWallet](#fundwallet) after deployment (testnet only). A funding error does not throw; it is in `fundResult`
 - `nativeTokenContract`: Required if `autoFund` is true; the native token contract address
 - `forceMethod`: Optional override to force relayer or RPC submission (default: auto-detect based on config)
 - `policies`: Policies to install on the new wallet's Default context rule at deploy time (via the contract constructor), keyed by policy contract address (C...) with the policy's install parameters as the value (see `PolicyInstallParams.toScVal()`). When null (default), `OZSmartAccountConfig.defaultPolicies` is used; pass a map (including an empty one) to override that default. Validated before the passkey ceremony, so an invalid policy config fails without creating an orphaned credential. Maximum 5 policies. Note the built-in policies' own install rules apply against this Default rule and its single initial signer: a spending-limit policy installs only on CallContract rules and cannot be installed here, and a threshold must not exceed the signer count. A threshold of 1 installs and keeps the rule at 1-of-N as more signers are added; beyond that, constructor policies are primarily useful for custom policies.
 
-**Returns**: `CreateWalletResult` containing credential ID, contract address, signed transaction XDR, optional transaction hash, and nickname
+**Returns**: `CreateWalletResult` containing credential ID, contract address, the signed transaction XDR or the relayer payload, optional transaction hash, funding outcome, and nickname
 
 **Throws**:
 - `WebAuthnException.NotSupported`: No WebAuthn provider configured
 - `WebAuthnException.Cancelled` (4004): The user dismissed the passkey prompt
 - `WebAuthnException.RegistrationFailed` (4001): The passkey registration failed. Other `WebAuthnException` types from the provider reach the caller unchanged
 - `ValidationException`: Invalid inputs or missing required parameters
-- `TransactionException`: Deployment or funding failed
-- `TransactionException.SubmissionFailed` (5003): The funding with `autoFund` failed, or the deployment failed in one of these cases:
+- `TransactionException`: Deployment failed
+- `TransactionException.SubmissionFailed` (5003): The deployment failed in one of these cases:
+  - With `autoSubmit`, the shared default deployer has no relayer to submit through, or `forceMethod` is `SubmissionMethod.RPC`. The call throws before the passkey prompt.
+  - With `autoSubmit`, `forceMethod` is `SubmissionMethod.RELAYER` and no relayer is configured.
   - The request to the relayer or the RPC failed, or the relayer reported an error.
   - The relayer or the RPC returned no transaction hash or an empty one. For the hash a relayer returns, see [RelayerResponse](#relayerresponse).
   - The RPC answered the send with `TRY_AGAIN_LATER` or `ERROR`. The message names the status and, when the RPC returns it, the result XDR.
   - The transaction failed on-chain.
   - The confirmed transaction is unavailable, has another hash, or does not contain this wallet creation exactly once.
-- `TransactionException.Timeout` (5004): The funding with `autoFund` timed out, or the network did not confirm the deployment within 10 status polls, 2 seconds apart. A poll that fails on the network counts as one of them
+- `TransactionException.Timeout` (5004): The network did not confirm the deployment within 10 status polls, 2 seconds apart. A poll that fails on the network counts as one of them
 - `WalletException.CodeNotAccepted`: The deployed wallet runs code that is not in `acceptedWasmHashes`, checked only with `autoSubmit` and `autoFund`. The kit disconnects from the new wallet and removes its session. See [WalletException](#walletexception)
 - `CredentialException`: Credential storage failed
 - `StorageException`: Storage write failed
@@ -497,7 +499,7 @@ val wallet2 = walletOps.createWallet(
     autoFund = true,
     nativeTokenContract = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
 )
-println("Funded: ${wallet2.contractId}")
+println("Funded: ${wallet2.fundResult?.success}")
 ```
 
 ---
@@ -688,27 +690,26 @@ suspend fun deployPendingCredential(
 ): DeployPendingResult
 ```
 
-Deploys a wallet from a previously created pending credential. Use this to retry a failed deployment or to deploy a wallet that was created with `createWallet(autoSubmit = false)`. It builds and signs a new deploy transaction from the stored credential. The credential must exist in local storage with a valid public key and contract ID. The stored contract ID must equal the address the kit derives from the credential ID, the configured deployer, and the network passphrase.
+Deploys a wallet from a previously created pending credential. Use this to retry a failed deployment or to deploy a wallet that was created with `createWallet(autoSubmit = false)`. It builds and signs a new deployment from the stored credential. The credential must exist in local storage with a valid public key and contract ID. The stored contract ID must equal the address the kit derives from the credential ID, the configured deployer, and the network passphrase.
 
-With `autoSubmit = true`, the call submits the transaction and connects the kit to the wallet once the network confirms the wallet creation. The checks and their order are those of [createWallet](#createwallet). With `autoSubmit = false`, it returns the signed transaction and leaves the kit's connection, its session, and the stored credential as they are, so a `FAILED` credential keeps its status. Once the network confirms a transaction you submitted yourself, connect with `connectWallet(ConnectWalletOptions(credentialId = credentialId))`: [connectWallet](#connectwallet) connects a `PENDING` or `FAILED` credential whose wallet is on-chain with accepted code.
+With `autoSubmit = true`, the call submits the transaction and connects the kit to the wallet once the network confirms the wallet creation. The checks and their order are those of [createWallet](#createwallet). With `autoSubmit = false`, it returns the signed transaction or the relayer payload and leaves the kit's connection, its session, and the stored credential as they are, so a `FAILED` credential keeps its status. Once the network confirms a transaction you submitted yourself, connect with `connectWallet(ConnectWalletOptions(credentialId = credentialId))`: [connectWallet](#connectwallet) connects a `PENDING` or `FAILED` credential whose wallet is on-chain with accepted code.
 
 **Parameters**:
 - `credentialId`: Base64URL-encoded credential ID of the pending credential
 - `autoSubmit`: Whether to submit the deploy transaction (default: true)
-- `autoFund`: Whether to fund the wallet after deployment via Friendbot (default: false, testnet only)
+- `autoFund`: Whether to fund the wallet with [fundWallet](#fundwallet) after deployment (default: false, testnet only). A funding error does not throw; it is in `fundResult`
 - `nativeTokenContract`: Required if `autoFund` is true; the native token contract address
 - `forceMethod`: Optional override to force relayer or RPC submission (default: auto-detect based on config)
 - `policies`: Policies to install on the Default context rule at deploy time, keyed by policy contract address (C...). When null (default), `OZSmartAccountConfig.defaultPolicies` is used; pass a map (including an empty one) to override it. Constructor args are not part of the contract-address preimage, so the derived address is unchanged. Maximum 5 policies.
 
-**Returns**: `DeployPendingResult` containing contract address, signed transaction XDR, and optional transaction hash
+**Returns**: `DeployPendingResult` containing contract address, the signed transaction XDR or the relayer payload, optional transaction hash, and funding outcome
 
 **Throws**:
 - `CredentialException`: Credential not found in storage or missing required fields
 - `CredentialException.Invalid` (3003): The stored contract ID differs from the derived address, so the configured deployer or network is not the one that derives the stored address. The call throws before it builds the transaction. Configure the deployer and the network that `createWallet` used for this credential, or delete the credential and create a new wallet
 - `ValidationException`: `autoFund` is true but `nativeTokenContract` is null
-- `ValidationException.InvalidInput` (7003): with `autoSubmit` and `autoFund`, the simulated funding transfer through `nativeTokenContract` holds a wallet change. See [adminContractCall](#admincontractcall)
 - `TransactionException`: Building, simulating, or submitting the deploy transaction failed
-- `TransactionException.SubmissionFailed` (5003) and `TransactionException.Timeout` (5004): The cases and their effect on the connection are those of [createWallet](#createwallet)
+- `TransactionException.SubmissionFailed` (5003) and `TransactionException.Timeout` (5004): The cases and their effect on the connection are those of [createWallet](#createwallet). The refusal of the shared default deployer comes before the call builds the transaction and leaves the credential as it is
 - `WalletException.CodeNotAccepted`: The deployed wallet runs code that is not in `acceptedWasmHashes`, checked only with `autoSubmit` and `autoFund`. The kit disconnects from the new wallet and removes its session. See [WalletException](#walletexception)
 - `CancellationException`: The app canceled the coroutine that runs the call. The effect on the credential and the connection is that of [createWallet](#createwallet)
 
@@ -722,12 +723,12 @@ val result = walletOps.deployPendingCredential(
 )
 println("Deployed: ${result.contractId}, tx: ${result.transactionHash}")
 
-// Build signed XDR without submitting (for external submission)
+// Build the deployment without submitting (for external submission)
 val deferred = walletOps.deployPendingCredential(
     credentialId = "abc123...",
     autoSubmit = false
 )
-println("Signed XDR: ${deferred.signedTransactionXdr}")
+println(deferred.signedTransactionXdr ?: deferred.relayerPayload)
 ```
 
 ---
@@ -740,9 +741,11 @@ data class CreateWalletResult(
     val credentialId: String,
     val contractId: String,
     val publicKey: ByteArray,
-    val signedTransactionXdr: String,
+    val signedTransactionXdr: String? = null,
     val transactionHash: String? = null,
-    val nickname: String? = null
+    val nickname: String? = null,
+    val relayerPayload: RelayerDeploymentPayload? = null,
+    val fundResult: FundWalletResult? = null
 )
 ```
 
@@ -750,9 +753,34 @@ data class CreateWalletResult(
 - `credentialId`: Base64URL-encoded credential ID
 - `contractId`: Smart account contract address (C-address)
 - `publicKey`: Uncompressed secp256r1 public key (65 bytes)
-- `signedTransactionXdr`: Base64-encoded signed deploy transaction envelope (always present, regardless of `autoSubmit`)
+- `signedTransactionXdr`: Base64-encoded deploy transaction envelope signed by your own `deployerKeypair`; null with the shared default deployer
 - `transactionHash`: Transaction hash if auto-submitted, null otherwise
 - `nickname`: Display name from the `userName` parameter, stored with the credential
+- `relayerPayload`: With the shared default deployer, the deployment for a relayer; null with your own `deployerKeypair`
+- `fundResult`: Funding outcome with `autoSubmit` and `autoFund`, null otherwise
+
+#### RelayerDeploymentPayload
+```kotlin
+data class RelayerDeploymentPayload(val func: String, val auth: List<String>)
+```
+
+The host function (`func`) and the signed authorization entries (`auth`) as base64 XDR, the values of a relayer request. [send](#send) takes them decoded.
+
+#### FundWalletResult
+```kotlin
+data class FundWalletResult(
+    val success: Boolean,
+    val amount: String? = null,
+    val transactionHash: String? = null,
+    val error: SmartAccountException? = null
+)
+```
+
+**Fields**:
+- `success`: Whether the funding succeeded
+- `amount`: Funded amount in XLM, set on success
+- `transactionHash`: Hash of the funding transaction when its submission returned one
+- `error`: The funding error, set on failure; retry with [fundWallet](#fundwallet)
 
 #### ConnectWalletResult
 ```kotlin
@@ -785,14 +813,16 @@ sealed class ConnectWalletResult {
 ```kotlin
 data class DeployPendingResult(
     val contractId: String,
-    val signedTransactionXdr: String,
-    val transactionHash: String? = null
+    val signedTransactionXdr: String? = null,
+    val transactionHash: String? = null,
+    val relayerPayload: RelayerDeploymentPayload? = null,
+    val fundResult: FundWalletResult? = null
 )
 ```
 
 **Fields**:
 - `contractId`: Smart account contract address (C-address)
-- `signedTransactionXdr`: Base64-encoded signed deploy transaction envelope
+- `signedTransactionXdr`, `relayerPayload`, `fundResult`: As in [CreateWalletResult](#createwalletresult)
 - `transactionHash`: Transaction hash if auto-submitted, null when `autoSubmit` is false
 
 #### AuthenticatePasskeyResult
@@ -822,6 +852,22 @@ Every signing operation with an authorization entry of the smart account reads i
 ```kotlin
 val txOps = kit.transactionOperations
 ```
+
+#### Submission route
+
+A wallet call goes through the relayer when `relayerUrl` is set, otherwise through the RPC; `forceMethod` overrides the choice. For deployment and funding, see [createWallet](#createwallet) and [fundWallet](#fundwallet).
+
+- Relayer, simulation without a source-account authorization entry: the kit sends the host function and the signed entries (`func` and `auth`). The relayer's account sources and pays the transaction, so the deployer needs no account.
+- Relayer, simulation with a source-account entry: the deployer sources and signs the envelope, and the relayer pays through a fee bump.
+- RPC: the deployer sources and pays the transaction.
+
+The shared default deployer (no `deployerKeypair`, or the same keypair set) never sources a transaction, because anyone can derive its key. Without a relayer or with `forceMethod = SubmissionMethod.RPC`, a call throws `TransactionException.SubmissionFailed` (5003) after its input checks and before any prompt or request. A source-account entry throws the same error after the simulation and before signing.
+
+Your own `deployerKeypair` needs an account with XLM on the last two routes. A missing account throws 5003 after signing, with the account in the message and `AccountNotFoundException` as the cause. Without a relayer, `forceMethod = SubmissionMethod.RELAYER` throws 5003 with "Relayer is not configured".
+
+The single-signer methods sign only the authorization entries of the connected wallet. A simulated address entry for another address throws `ValidationException.InvalidInput` (7003) with "The authorization entry is not for the connected smart account" before any signing prompt. `addNewPasskeySigner` has run its passkey registration by then.
+
+These rules hold for the submitting methods of `OZMultiSignerManager`, `OZSignerManager`, `OZPolicyManager` and `OZContextRuleManager` too; the rule on other addresses holds there when `selectedSigners` is empty.
 
 ---
 
@@ -853,8 +899,8 @@ Transfers tokens from the smart account to a recipient. The amount is a decimal 
 **Throws**:
 - `WalletException.NotConnected`: Wallet is not connected
 - `ValidationException`: Invalid addresses, invalid amount, or more fractional digits than the token's decimals allow
-- `ValidationException.InvalidInput` (7003): the simulated token call holds a wallet change. See [adminContractCall](#admincontractcall)
-- `TransactionException`: Simulation, signing, or submission failed
+- `ValidationException.InvalidInput` (7003): the simulated token call holds a wallet change (see [adminContractCall](#admincontractcall)), or an authorization entry is for another address (see [Submission route](#submission-route))
+- `TransactionException`: Simulation, signing, or submission failed. `SubmissionFailed` (5003) also when the deployer cannot take the route; see [Submission route](#submission-route)
 - `WebAuthnException`: Biometric authentication failed
 - `CredentialException`: Credential lookup failed during signing
 
@@ -938,8 +984,8 @@ The method refuses wallet changes, including changes nested in the simulated aut
 **Throws**:
 - `WalletException.NotConnected`: Wallet is not connected
 - `ValidationException`: Invalid addresses or arguments
-- `ValidationException.InvalidInput` (7003): the call or its simulation holds a wallet change. See [adminContractCall](#admincontractcall)
-- `TransactionException`: Simulation, signing, or submission failed
+- `ValidationException.InvalidInput` (7003): the call or its simulation holds a wallet change (see [adminContractCall](#admincontractcall)), or an authorization entry is for another address (see [Submission route](#submission-route))
+- `TransactionException`: Simulation, signing, or submission failed. `SubmissionFailed` (5003) also when the deployer cannot take the route; see [Submission route](#submission-route)
 - `WebAuthnException`: Biometric authentication failed
 - `CredentialException`: Credential lookup failed during signing
 
@@ -1016,8 +1062,8 @@ newWasmHash <hex> is not in `acceptedWasmHashes`, so the SDK would refuse to con
 **Throws**:
 - `WalletException.NotConnected`: Wallet is not connected
 - `ValidationException`: Invalid addresses or arguments
-- `ValidationException.InvalidInput` (7003): a nested or repeated wallet change, a root that differs from the submitted call, or an `upgrade` whose first argument is not a 32-byte hash in `acceptedWasmHashes` or whose operator is not the smart account
-- `TransactionException`: Simulation, signing, or submission failed
+- `ValidationException.InvalidInput` (7003): a nested or repeated wallet change, a root that differs from the submitted call, or an `upgrade` whose first argument is not a 32-byte hash in `acceptedWasmHashes` or whose operator is not the smart account, or an authorization entry for another address
+- `TransactionException`: Simulation, signing, or submission failed. `SubmissionFailed` (5003) also when the deployer cannot take the route; see [Submission route](#submission-route)
 - `WebAuthnException`: Biometric authentication failed
 - `CredentialException`: Credential lookup failed during signing
 
@@ -1076,7 +1122,8 @@ For the multi-signer equivalent, see [multiSignerExecuteAndSubmit](#multisignere
 **Throws**:
 - `WalletException.NotConnected`: Wallet is not connected
 - `ValidationException`: Invalid addresses or arguments
-- `TransactionException`: Simulation, signing, or submission failed
+- `ValidationException.InvalidInput` (7003): an authorization entry is for another address (see [Submission route](#submission-route))
+- `TransactionException`: Simulation, signing, or submission failed. `SubmissionFailed` (5003) also when the deployer cannot take the route; see [Submission route](#submission-route)
 - `WebAuthnException`: Biometric authentication failed
 - `CredentialException`: Credential lookup failed during signing
 
@@ -1132,8 +1179,8 @@ Low-level submission method. Accepts a pre-built host function and handles the f
 **Throws**:
 - `WalletException.NotConnected`: Wallet is not connected
 - `ValidationException`: Invalid configuration
-- `ValidationException.InvalidInput` (7003): the simulation of `hostFunction` holds a wallet change. See [adminContractCall](#admincontractcall)
-- `TransactionException`: Simulation, signing, or submission failed
+- `ValidationException.InvalidInput` (7003): the simulation of `hostFunction` holds a wallet change (see [adminContractCall](#admincontractcall)), or an authorization entry is for another address (see [Submission route](#submission-route))
+- `TransactionException`: Simulation, signing, or submission failed. `SubmissionFailed` (5003) also when the deployer cannot take the route; see [Submission route](#submission-route)
 - `WebAuthnException`: Biometric authentication failed
 - `CredentialException`: Credential lookup failed during signing
 
@@ -1150,7 +1197,7 @@ suspend fun fundWallet(
 
 Funds the smart account wallet using Friendbot (testnet only).
 
-Creates a temporary keypair, funds it via Friendbot, then transfers to the smart account.
+Creates a temporary keypair, funds it via Friendbot, then transfers to the smart account. On other networks the call throws `TransactionException.SubmissionFailed` (5003) before any request. The transfer goes through the RPC even with a relayer configured, and the temporary account pays the fee. `forceMethod = SubmissionMethod.RELAYER` sends it through the relayer, which refuses it when it sponsors only smart account wallet calls.
 
 **Parameters**:
 - `nativeTokenContract`: Native token contract address (C-address)
@@ -1428,7 +1475,7 @@ Deletes a pending credential from storage (syncs before deleting to ensure not d
 
 ### OZSignerManager
 
-Manages signers for context rules. All methods accept an optional `selectedSigners` parameter for multi-signer authorization (see [SelectedSigner](#selectedsigner)). When empty (default), uses single-signer auth with the connected passkey. When non-empty, routes through the multi-signer pipeline.
+Manages signers for context rules. All methods accept an optional `selectedSigners` parameter for multi-signer authorization (see [SelectedSigner](#selectedsigner)). When empty (default), uses single-signer auth with the connected passkey. When non-empty, routes through the multi-signer pipeline. Submission follows the [submission route](#submission-route).
 
 ```kotlin
 val signerMgr = kit.signerManager
@@ -1731,7 +1778,7 @@ data class AddPasskeySignerResult(
 
 ### OZPolicyManager
 
-Manages policies for context rules. Provides both a generic `addPolicy` method for arbitrary policy contracts and convenience methods (`addSimpleThreshold`, `addWeightedThreshold`, `addSpendingLimit`) for common policy types. All methods accept an optional `selectedSigners` parameter for multi-signer authorization.
+Manages policies for context rules. Provides both a generic `addPolicy` method for arbitrary policy contracts and convenience methods (`addSimpleThreshold`, `addWeightedThreshold`, `addSpendingLimit`) for common policy types. All methods accept an optional `selectedSigners` parameter for multi-signer authorization. Submission follows the [submission route](#submission-route).
 
 ```kotlin
 val policyMgr = kit.policyManager
@@ -2037,7 +2084,7 @@ val result = kit.policyManager.removePolicy(
 
 ### OZContextRuleManager
 
-Manages authorization rules that determine which signers and policies apply. Methods that modify rules accept an optional `selectedSigners` parameter for multi-signer authorization.
+Manages authorization rules that determine which signers and policies apply. Methods that modify rules accept an optional `selectedSigners` parameter for multi-signer authorization. Submission follows the [submission route](#submission-route).
 
 ```kotlin
 val ruleMgr = kit.contextRuleManager
@@ -2537,7 +2584,7 @@ Derives the deterministic smart-account contract address from the credential ID,
 
 ### OZMultiSignerManager
 
-Manages multi-signature operations including token transfers and arbitrary contract calls. The caller is responsible for discovering signers from context rules and passing complete signer data via `SelectedSigner`.
+Manages multi-signature operations including token transfers and arbitrary contract calls. The caller is responsible for discovering signers from context rules and passing complete signer data via `SelectedSigner`. Submission follows the [submission route](#submission-route).
 
 All three signer kinds — `SelectedSigner.Passkey`, `SelectedSigner.Wallet`, and `SelectedSigner.Ed25519` — may appear in the same `selectedSigners` list. For each auth entry, the passkey and Ed25519 signers sign first in list order, then the wallet signers in list order. Passkey entries trigger WebAuthn prompts, while wallet and Ed25519 entries are signed through the kit-owned `kit.externalSigners` manager.
 
@@ -2565,7 +2612,7 @@ suspend fun multiSignerTransfer(
 
 Executes a multi-signature token transfer. The amount is a decimal string (e.g., "100" or "10.5") converted to the token's base units: `decimals` is used when supplied, otherwise the token's on-chain `decimals()` is fetched via `OZTransactionOperations.fetchTokenDecimals`.
 
-The caller explicitly lists every signer. There is no implicit connected passkey — include `SelectedSigner.Passkey()` if the connected passkey should sign. For each auth entry, the `Passkey` and `Ed25519` entries sign first in list order, then the `Wallet` entries in list order. Each `Passkey` entry triggers one OS WebAuthn prompt; each `Wallet` and `Ed25519` entry signs through the kit-owned `kit.externalSigners` manager.
+The caller explicitly lists every signer. There is no implicit connected passkey: include a `SelectedSigner.Passkey` with its `keyData` if the connected passkey should sign. For each auth entry, the `Passkey` and `Ed25519` entries sign first in list order, then the `Wallet` entries in list order. Each `Passkey` entry triggers one OS WebAuthn prompt; each `Wallet` and `Ed25519` entry signs through the kit-owned `kit.externalSigners` manager.
 
 **Parameters**:
 - `tokenContract`: Token contract address (C-address)
@@ -3358,11 +3405,11 @@ data class HealthCheckResponse(
 
 ## Relayer Client
 
-The SDK includes a relayer client for fee-sponsored transaction submission. When configured, the SDK automatically routes transactions through the relayer so users don't need XLM to pay fees.
+The SDK includes a relayer client for fee-sponsored transaction submission. When configured, the SDK routes the wallet's transactions through the relayer, so users don't need XLM to pay fees.
 
 ### Using via OZSmartAccountKit (Recommended)
 
-When the relayer is configured, all transaction submissions use it automatically. The example takes a kit that is connected to a wallet and whose config sets `relayerUrl`:
+The kit picks the route as [Submission route](#submission-route) describes. The example takes a kit that is connected to a wallet and whose config sets `relayerUrl` and your own funded `deployerKeypair`, which the RPC call needs:
 
 ```kotlin
 suspend fun submitThroughRelayer(
@@ -3374,7 +3421,7 @@ suspend fun submitThroughRelayer(
     // Transactions automatically use the relayer
     kit.transactionOperations.transfer(tokenContract, recipient, "10")
 
-    // Bypass the relayer for a specific operation
+    // Bypass the relayer: the own deployerKeypair sources and pays
     kit.transactionOperations.transfer(
         tokenContract, recipient, "10",
         forceMethod = SubmissionMethod.RPC
@@ -3415,7 +3462,7 @@ suspend fun send(
 ): RelayerResponse
 ```
 
-Submits a host function with signed authorization entries for fee sponsoring. The relayer wraps the operation in a fee-bump transaction using its own channel account. XDR encoding to base64 is handled internally.
+Submits a host function with signed authorization entries for fee sponsoring. The relayer builds the transaction with its own channel account and pays the fee. XDR encoding to base64 is handled internally.
 
 Returns errors in `RelayerResponse`.
 
@@ -4097,7 +4144,10 @@ Sealed class that specifies which signers should participate in a multi-signatur
 
 ```kotlin
 sealed class SelectedSigner {
-    /** Passkey (WebAuthn) signer. Each instance triggers one OS authentication prompt. */
+    /**
+     * Passkey (WebAuthn) signer. Each instance triggers one OS authentication prompt.
+     * keyData is required: without it the call throws ValidationException.InvalidInput before any request.
+     */
     data class Passkey(
         val credentialId: String? = null,
         val credentialIdBytes: ByteArray? = null,
@@ -4404,7 +4454,8 @@ data class StoredCredential(
     val isPrimary: Boolean = false,
     val transports: List<String>? = null,
     val deviceType: String? = null,
-    val backedUp: Boolean? = null
+    val backedUp: Boolean? = null,
+    val deploymentTransactionHash: String? = null
 )
 ```
 
@@ -4414,7 +4465,7 @@ data class StoredCredential(
 | `publicKey` | `ByteArray` | Uncompressed secp256r1 public key (65 bytes, 0x04 prefix) |
 | `contractId` | `String?` | Smart account contract address (C-address) |
 | `deploymentStatus` | `CredentialDeploymentStatus` | Current deployment status |
-| `deploymentError` | `String?` | Error message if deployment failed |
+| `deploymentError` | `String?` | Error message of the last deployment that failed or was not confirmed |
 | `createdAt` | `Long` | Creation timestamp (milliseconds) |
 | `lastUsedAt` | `Long?` | Last signing timestamp (milliseconds) |
 | `nickname` | `String?` | User-friendly name (e.g., "MacBook Pro Touch ID") |
@@ -4422,6 +4473,7 @@ data class StoredCredential(
 | `transports` | `List<String>?` | Authenticator transport hints ("usb", "nfc", "ble", "internal") |
 | `deviceType` | `String?` | "singleDevice" (hardware key) or "multiDevice" (synced passkey) |
 | `backedUp` | `Boolean?` | Whether the credential is synced to a cloud provider |
+| `deploymentTransactionHash` | `String?` | Last deployment transaction hash, recorded with the deployment outcome |
 
 ---
 
@@ -4436,10 +4488,10 @@ enum class CredentialDeploymentStatus {
 
 | Value | Description |
 |-------|-------------|
-| `PENDING` | Stored with a new credential |
-| `FAILED` | Stored when a deployment by `createWallet` or `deployPendingCredential` failed or was not confirmed |
+| `PENDING` | Stored with a new credential, and after a deployment that the network may still complete (see [createWallet](#createwallet)) |
+| `FAILED` | Stored when a deployment by `createWallet` or `deployPendingCredential` failed |
 
-Note: There is no `SUCCESS` status. `createWallet` must store the new credential: when that write fails, the call throws before it builds the transaction. Marking a credential `FAILED`, and removing it within a deployment, `connectWallet`, or `sync`, are best effort. A `FAILED` credential can therefore belong to a deployed wallet, and a deployed wallet can keep its credential. After your own submission, the credential stays until `connectWallet` with its credential ID, or `sync`, finds the wallet on-chain.
+Note: There is no `SUCCESS` status. `createWallet` must store the new credential: when that write fails, the call throws before it builds the transaction. Recording a deployment outcome, and removing the credential within a deployment, `connectWallet`, or `sync`, are best effort. A `FAILED` credential can therefore belong to a deployed wallet, and a deployed wallet can keep its credential. After your own submission, the credential stays until `connectWallet` with its credential ID, or `sync`, finds the wallet on-chain.
 
 ---
 
@@ -4482,7 +4534,8 @@ data class StoredCredentialUpdate(
     val isPrimary: Boolean? = null,
     val transports: List<String>? = null,
     val deviceType: String? = null,
-    val backedUp: Boolean? = null
+    val backedUp: Boolean? = null,
+    val deploymentTransactionHash: String? = null
 )
 ```
 

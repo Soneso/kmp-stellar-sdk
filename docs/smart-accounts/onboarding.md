@@ -195,15 +195,13 @@ A typical setup involves 3-5 deployed contracts: the smart account (one per user
 The deployer is the Stellar account that creates the smart account contract on-chain. It has two roles during deployment:
 
 1. **Address derivation**: The credential ID is hashed (SHA-256) to produce a salt, and the contract address is derived from the deployer's public key, the salt, and the network passphrase. The same passkey and deployer always produce the same contract address.
-2. **Transaction signing**: The deployer signs the deployment transaction as its source account.
+2. **Deployment signing**: A custom deployer signs the deployment transaction as its source account. The shared default deployer signs only the wallet creation's authorization.
 
 After deployment, the deployer has no privileges over the contract. It cannot move funds, change signers, or modify policies. Only the configured signers can authorize operations.
 
-The SDK provides a default deployer derived from `SHA-256("openzeppelin-smart-account-kit")`, where the hash is used as the Ed25519 seed to generate a deterministic keypair. Because the deployer has no privileges after deployment, its publicly derivable key is not a security concern -- it only matters for address derivation and signing the deployment transaction. This default is suitable for testing and simple deployments. Other OpenZeppelin Smart Account SDK implementations use the same derivation, so all compatible SDKs produce identical results from the same inputs. Production wallet applications will typically use a custom deployer (via `deployerKeypair` in the config) for attribution and traceability, since the deployer's public key is visible on-chain.
+The SDK provides a default deployer derived from `SHA-256("openzeppelin-smart-account-kit")`, where the hash is used as the Ed25519 seed to generate a deterministic keypair. Because the deployer has no privileges after deployment, its publicly derivable key is not a security concern -- it only matters for address derivation and signing the wallet creation. This default is suitable for testing and simple deployments. Other OpenZeppelin Smart Account SDK implementations use the same derivation, so all compatible SDKs produce identical results from the same inputs. Production wallet applications will typically use a custom deployer (via `deployerKeypair` in the config) for attribution and traceability, since the deployer's public key is visible on-chain.
 
-When a relayer is configured, the SDK still uses the deployer to derive the contract address and build the deployment transaction, but submits it to the relayer, which wraps it in a fee bump transaction and pays the fees. The deployer account does not need to pay fees in this case, but it must still exist on the network with the minimum XLM reserve.
-
-Without a relayer, the deployer pays the deployment fees directly, so it must be funded before deployment — either fund the default deployer's address externally or provide your own funded deployer via `deployerKeypair` in `OZSmartAccountConfig`.
+With the shared default deployer, the relayer submits the deployment and pays, so the deployer account does not need to exist; without a relayer, the SDK refuses to submit. A custom `deployerKeypair` sources the deployment transaction: its account must exist, and it pays the fees unless a relayer wraps the transaction in a fee bump.
 
 If you use a custom deployer, an indexer is recommended for wallet discovery, since clients that do not know the deployer keypair cannot derive the contract address independently.
 
@@ -213,15 +211,11 @@ On testnet, accounts are funded via Friendbot at no cost. On mainnet, deployment
 
 ### Relayer
 
-A relayer is an optional server that submits transactions on behalf of users and pays the network fees. It wraps the user's transaction in a fee bump transaction, sponsoring the fees.
-
-Without a relayer:
-- Someone must fund the deployer account to pay deployment fees
-- The smart account must hold XLM to cover transaction fees for every operation
+A relayer is a server that submits transactions on behalf of users and pays the network fees. Without one, the kit needs a funded custom `deployerKeypair`, which sources and pays the wallet's transactions; the shared default deployer is refused (see [Submission route](api-reference.md#submission-route)).
 
 With a relayer:
 - Users never pay gas fees
-- The relayer pays for deployment and all subsequent transactions
+- The relayer pays for deployment and the wallet's transactions
 - Users only need tokens in their smart account for actual transfers
 
 Relayer authentication and rate limiting are implementation-specific. The SDK submits transactions to the relayer URL; the relayer operator is responsible for access control.
@@ -306,7 +300,7 @@ Recall that authorization entries (defined in section 4) are how Soroban authori
 4. The public key and credential ID are passed from the platform's WebAuthn API to the SDK.
 5. The SDK computes the deterministic contract address: it hashes the credential ID (SHA-256) to produce a salt, then derives the address from the deployer's public key, the salt, and the network passphrase.
 6. A deployment transaction is built that creates the smart account contract on-chain. The contract is initialized with a Default context rule (ID 0) containing the passkey as its sole signer.
-7. The deployer signs the deployment transaction. The SDK submits it either directly to Soroban RPC or through a relayer for fee sponsoring, or returns it for the app to submit.
+7. The deployer signs the deployment. The SDK submits it either directly to Soroban RPC or through a relayer for fee sponsoring, or returns it for the app to submit.
 8. Once the network confirms the transaction, the smart account contract is live on Stellar at the derived address. It can receive tokens and authorize transactions.
 9. After its own submission, the SDK checks the confirmed transaction, then connects to the new wallet and saves a session. After a submission by the app, the app connects with the credential ID once the network confirms the transaction (see [createWallet](api-reference.md#createwallet)).
 
@@ -343,11 +337,11 @@ App builds tx --> SDK simulates --> Passkey signs auth entry --> SDK assembles t
 
 ## 6. What You Need Before Starting
 
-**Deployed contracts**: For testnet development, pre-deployed contracts are available and you just need their addresses and hashes. The smart account WASM binary is uploaded to the network once and referenced by its SHA-256 hash (a hex string). Individual smart account contracts are then deployed from this WASM. The WebAuthn verifier is a single contract instance shared by all accounts, so it is referenced by its deployed contract address (a `C...` string, 56 characters). The relayer and indexer are optional and can be added later. You do not need to deploy any contracts yourself if you use pre-deployed testnet contracts.
+**Deployed contracts**: For testnet development, pre-deployed contracts are available and you just need their addresses and hashes. The smart account WASM binary is uploaded to the network once and referenced by its SHA-256 hash (a hex string). Individual smart account contracts are then deployed from this WASM. The WebAuthn verifier is a single contract instance shared by all accounts, so it is referenced by its deployed contract address (a `C...` string, 56 characters). The indexer is optional; for the relayer, see [Relayer](#relayer). You do not need to deploy any contracts yourself if you use pre-deployed testnet contracts.
 
 Testnet contract hashes can change when contracts are upgraded or testnet is reset. WASM entries may also expire if their TTL is not extended, though they can be restored. Current values are in [DemoConfig.kt](../../smart-account-demo/shared/src/commonMain/kotlin/com/soneso/smartdemo/config/DemoConfig.kt). See [Testnet contract addresses](README.md#testnet-contract-addresses) for upload instructions.
 
-**Optional infrastructure**: A relayer server if you want to sponsor transaction fees for users. An indexer server if you want credential-to-contract lookup beyond the default deployer derivation.
+**Infrastructure**: A relayer server, which sponsors transaction fees and which the shared default deployer requires. Optionally, an indexer server if you want credential-to-contract lookup beyond the default deployer derivation.
 
 **Platform-specific WebAuthn setup**: Each platform requires configuration for passkey support. See the platform guides:
 - [Android](webauthn-android.md) -- Credential Manager, Digital Asset Links
