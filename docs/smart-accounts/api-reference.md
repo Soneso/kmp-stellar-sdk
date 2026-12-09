@@ -253,7 +253,7 @@ Closes the kit and releases all held resources: the Soroban RPC, indexer, and re
 suspend fun getDeployer(): KeyPair
 ```
 
-Returns the deployer keypair, resolving to the default if not explicitly configured (see [effectiveDeployer](#effectivedeployer) for the derivation). Its G-address is the account to fund when your own `deployerKeypair` sources transactions (see [Submission route](#submission-route)).
+Returns the deployer keypair, resolving to the default if not explicitly configured (see [effectiveDeployer](#effectivedeployer) for the derivation). Its G-address is the account to fund when your own `deployerKeypair` sources transactions (see [Submission route](#submission-route)). With `deployerSigner`, it returns the keypair of the signer's address, which holds no secret key.
 
 **Returns**: The configured or default deployer keypair
 
@@ -289,7 +289,8 @@ data class OZSmartAccountConfig(
     val useUpgradedAuthForWalletSigners: Boolean = true,
     val useUpgradedAuth: Boolean = true,
     val authDigestSchemes: Map<String, AuthDigestScheme> = emptyMap(),
-    val acceptedWasmHashes: List<String>? = null
+    val acceptedWasmHashes: List<String>? = null,
+    val deployerSigner: OZDeployerSigner? = null
 )
 ```
 
@@ -300,7 +301,8 @@ data class OZSmartAccountConfig(
 - `webauthnVerifierAddress`: Contract address (C-address) for WebAuthn signature verification
 
 **Optional Fields**:
-- `deployerKeypair`: Keypair that signs deployments and sources the wallet's RPC transactions. When null, the shared default deployer, which needs a relayer (see [Submission route](#submission-route))
+- `deployerKeypair`: Keypair that signs deployments and sources the wallet's RPC transactions. When null and `deployerSigner` is not set, the shared default deployer, which needs a relayer (see [Submission route](#submission-route))
+- `deployerSigner`: Signs the deployer's authorization of each wallet creation for an account whose secret key the app does not hold. Transactions go through a relayer, as with the shared default deployer. The constructor throws `ConfigurationException.InvalidConfig` when `deployerKeypair` is also set, or when `address` is not an account address (`G...`). See [OZDeployerSigner](#ozdeployersigner) and [Deployer key on your backend](onboarding.md#deployer-key-on-your-backend)
 - `sessionExpiryMs`: Session validity duration in milliseconds
 - `signatureExpirationLedgers`: Auth entry signature expiration in ledgers
 - `timeoutInSeconds`: Sets each transaction's TimeBounds (`max_time = now + timeoutInSeconds`; `0` = no expiry)
@@ -400,7 +402,7 @@ fun createConfig(
 suspend fun effectiveDeployer(): KeyPair
 ```
 
-Returns the deployer keypair that will be used for contract deployment and transaction submission. If `deployerKeypair` is explicitly set in the config, that value is returned. Otherwise, a deterministic keypair is derived from `SHA-256("openzeppelin-smart-account-kit")`, always producing the same deployer address. This shared default never sources or pays a transaction (see [Submission route](#submission-route)). The deployer does not control user wallets.
+Returns the deployer keypair that will be used for contract deployment and transaction submission. If `deployerKeypair` is explicitly set in the config, that value is returned. With `deployerSigner`, the keypair of the signer's address is returned, which holds no secret key. Otherwise, a deterministic keypair is derived from `SHA-256("openzeppelin-smart-account-kit")`, always producing the same deployer address. This shared default never sources or pays a transaction (see [Submission route](#submission-route)). The deployer does not control user wallets.
 
 **Returns**: The configured deployer or the default deterministic deployer
 
@@ -448,7 +450,7 @@ Creates a new smart account wallet with WebAuthn passkey authentication.
 
 With `autoSubmit = true`, the call submits the transaction and waits for the network to confirm it. It then checks the transaction that the network confirmed under the hash the relayer or the RPC returned: that transaction must contain this wallet creation exactly once. Only then does the call connect the kit to the new wallet, emit `WalletConnected`, and save the session. Funding with `autoFund` follows, and the call tries to remove the stored credential last. When the submission or the confirmation fails, the kit keeps its previous connection and session. A confirmation that times out, or a confirmed transaction that fails the check, marks the credential `PENDING`, because the network may still create the wallet. Other failures mark it `FAILED`, unless the kit refuses the route before it sends. The `PENDING` record and an on-chain failure store the transaction hash in `deploymentTransactionHash`.
 
-With `autoSubmit = false`, the call returns the signed transaction, or the relayer payload of the shared default deployer. It leaves the kit's connection and session as they are, so `fundWallet` and the signing operations act on the previous wallet. The credential stays in storage with status `PENDING`. To deploy the wallet, take one of two ways:
+With `autoSubmit = false`, the call returns the signed transaction, or the relayer payload for the shared default deployer or a `deployerSigner`. It leaves the kit's connection and session as they are, so `fundWallet` and the signing operations act on the previous wallet. The credential stays in storage with status `PENDING`. To deploy the wallet, take one of two ways:
 
 - Submit the returned `signedTransactionXdr` yourself, or send the `relayerPayload` to a relayer. Once the network confirms it, connect with `connectWallet(ConnectWalletOptions(credentialId = credentialId))`, using the `credentialId` of the result.
 - Call [deployPendingCredential](#deploypendingcredential). It builds and signs a new deployment from the stored credential. Pass the `policies` of this call to it again; without them it installs `OZSmartAccountConfig.defaultPolicies`.
@@ -457,7 +459,7 @@ When the app cancels the coroutine that runs the call, the call throws `Cancella
 
 **Parameters**:
 - `userName`: Display name for the user
-- `autoSubmit`: Whether to automatically submit the deploy transaction. With the shared default deployer, the relayer submits it and pays. Your own deployer sources the transaction, so its account must exist; it pays the fees unless a relayer sponsors them through a fee bump.
+- `autoSubmit`: Whether to automatically submit the deploy transaction. With the shared default deployer or a `deployerSigner`, the relayer submits it and pays. A `deployerKeypair` with its secret key sources the transaction and pays the fees unless a relayer sponsors them through a fee bump. Your own deployer's account must exist; see [Deployer](onboarding.md#deployer).
 - `autoFund`: Whether to fund the wallet with [fundWallet](#fundwallet) after deployment (testnet only). A funding error does not throw; it is in `fundResult`
 - `nativeTokenContract`: Required if `autoFund` is true; the native token contract address
 - `forceMethod`: Optional override to force relayer or RPC submission (default: auto-detect based on config)
@@ -472,7 +474,8 @@ When the app cancels the coroutine that runs the call, the call throws `Cancella
 - `ValidationException`: Invalid inputs or missing required parameters
 - `TransactionException`: Deployment failed
 - `TransactionException.SubmissionFailed` (5003): The deployment failed in one of these cases:
-  - With `autoSubmit`, the shared default deployer has no relayer to submit through, or `forceMethod` is `SubmissionMethod.RPC`. The call throws before the passkey prompt.
+  - With `autoSubmit`, the shared default deployer or a `deployerSigner` has no relayer to submit through, or `forceMethod` is `SubmissionMethod.RPC`. The call throws before the passkey prompt.
+  - The deployer holds no secret key and `deployerSigner` is not set. The call throws before the passkey prompt, also without `autoSubmit`.
   - With `autoSubmit`, `forceMethod` is `SubmissionMethod.RELAYER` and no relayer is configured.
   - The request to the relayer or the RPC failed, or the relayer reported an error.
   - The relayer or the RPC returned no transaction hash or an empty one. For the hash a relayer returns, see [RelayerResponse](#relayerresponse).
@@ -480,6 +483,7 @@ When the app cancels the coroutine that runs the call, the call throws `Cancella
   - The transaction failed on-chain.
   - The confirmed transaction is unavailable, has another hash, or does not contain this wallet creation exactly once.
 - `TransactionException.Timeout` (5004): The network did not confirm the deployment within 10 status polls, 2 seconds apart. A poll that fails on the network counts as one of them
+- `TransactionException.SigningFailed` (5002): The `deployerSigner` threw, or its result failed a check of [OZDeployerSigner](#ozdeployersigner). The stored credential is `FAILED`; [deployPendingCredential](#deploypendingcredential) can retry the deployment
 - `WalletException.CodeNotAccepted`: The deployed wallet runs code that is not in `acceptedWasmHashes`, checked only with `autoSubmit` and `autoFund`. The kit disconnects from the new wallet and removes its session. See [WalletException](#walletexception)
 - `CredentialException`: Credential storage failed
 - `StorageException`: Storage write failed
@@ -709,7 +713,8 @@ With `autoSubmit = true`, the call submits the transaction and connects the kit 
 - `CredentialException.Invalid` (3003): The stored contract ID differs from the derived address, so the configured deployer or network is not the one that derives the stored address. The call throws before it builds the transaction. Configure the deployer and the network that `createWallet` used for this credential, or delete the credential and create a new wallet
 - `ValidationException`: `autoFund` is true but `nativeTokenContract` is null
 - `TransactionException`: Building, simulating, or submitting the deploy transaction failed
-- `TransactionException.SubmissionFailed` (5003) and `TransactionException.Timeout` (5004): The cases and their effect on the connection are those of [createWallet](#createwallet). The refusal of the shared default deployer comes before the call builds the transaction and leaves the credential as it is
+- `TransactionException.SubmissionFailed` (5003) and `TransactionException.Timeout` (5004): The cases and their effect on the connection are those of [createWallet](#createwallet). The deployer refusals listed there come before the call builds the transaction and leave the credential as it is
+- `TransactionException.SigningFailed` (5002): The `deployerSigner` threw, or its result failed a check of [OZDeployerSigner](#ozdeployersigner). The credential is marked `FAILED`; call `deployPendingCredential` again to retry
 - `WalletException.CodeNotAccepted`: The deployed wallet runs code that is not in `acceptedWasmHashes`, checked only with `autoSubmit` and `autoFund`. The kit disconnects from the new wallet and removes its session. See [WalletException](#walletexception)
 - `CancellationException`: The app canceled the coroutine that runs the call. The effect on the credential and the connection is that of [createWallet](#createwallet)
 
@@ -753,10 +758,10 @@ data class CreateWalletResult(
 - `credentialId`: Base64URL-encoded credential ID
 - `contractId`: Smart account contract address (C-address)
 - `publicKey`: Uncompressed secp256r1 public key (65 bytes)
-- `signedTransactionXdr`: Base64-encoded deploy transaction envelope signed by your own `deployerKeypair`; null with the shared default deployer
+- `signedTransactionXdr`: Base64-encoded deploy transaction envelope signed by your own `deployerKeypair`; null with the shared default deployer or a `deployerSigner`
 - `transactionHash`: Transaction hash if auto-submitted, null otherwise
 - `nickname`: Display name from the `userName` parameter, stored with the credential
-- `relayerPayload`: With the shared default deployer, the deployment for a relayer; null with your own `deployerKeypair`
+- `relayerPayload`: With the shared default deployer or a `deployerSigner`, the deployment for a relayer; null with your own `deployerKeypair`
 - `fundResult`: Funding outcome with `autoSubmit` and `autoFund`, null otherwise
 
 #### RelayerDeploymentPayload
@@ -861,7 +866,7 @@ A wallet call goes through the relayer when `relayerUrl` is set, otherwise throu
 - Relayer, simulation with a source-account entry: the deployer sources and signs the envelope, and the relayer pays through a fee bump.
 - RPC: the deployer sources and pays the transaction.
 
-The shared default deployer (no `deployerKeypair`, or the same keypair set) never sources a transaction, because anyone can derive its key. Without a relayer or with `forceMethod = SubmissionMethod.RPC`, a call throws `TransactionException.SubmissionFailed` (5003) after its input checks and before any prompt or request. A source-account entry throws the same error after the simulation and before signing.
+The shared default deployer (no `deployerKeypair`, or the same keypair set) never sources a transaction, because anyone can derive its key. A `deployerSigner` deployer and a `deployerKeypair` without a secret key never source one either, because the kit holds no secret key for them. Without a relayer or with `forceMethod = SubmissionMethod.RPC`, a call throws `TransactionException.SubmissionFailed` (5003) after its input checks and before any prompt or request. A source-account entry throws the same error after the simulation and before signing.
 
 Your own `deployerKeypair` needs an account with XLM on the last two routes. A missing account throws 5003 after signing, with the account in the message and `AccountNotFoundException` as the cause. Without a relayer, `forceMethod = SubmissionMethod.RELAYER` throws 5003 with "Relayer is not configured".
 
@@ -4342,6 +4347,24 @@ data class SignAuthEntryOptions(
 
 ---
 
+### OZDeployerSigner
+
+Signs the deployer's authorization entry of a wallet creation for a deployer account whose secret key the app does not hold. Set it as `OZSmartAccountConfig.deployerSigner`. See [Deployer key on your backend](onboarding.md#deployer-key-on-your-backend) for an implementation and the check your backend runs before it signs.
+
+```kotlin
+interface OZDeployerSigner {
+    val address: String
+    suspend fun signAuthEntry(preimageXdr: String, options: SignAuthEntryOptions): SignAuthEntryResult
+}
+```
+
+- `address`: The deployer account (`G...`)
+- `signAuthEntry`: Receives the base64 `HashIDPreimage` XDR of the deployer's authorization entry and options with the network passphrase and `address`. Returns `signedAuthEntry`, the base64 64-byte Ed25519 signature over the SHA-256 hash of the preimage bytes, and `signerAddress`, null or `address`
+
+The kit throws `TransactionException.SigningFailed` when the call throws, when `signedAuthEntry` is not base64 or not 64 bytes, when `signerAddress` names another account, or when the signature does not verify against `address`.
+
+---
+
 ### SmartAccountSignature
 
 Sealed base class for all signature variants attached to a smart-account auth payload. Concrete subtypes: [WebAuthnSignature](#webauthnsignature), [Ed25519Signature](#ed25519signature), [PolicySignature](#policysignature).
@@ -4563,7 +4586,7 @@ data class ConnectedWallet(
 
 ### SignAuthEntryResult
 
-Returned by `ExternalWalletAdapter.signAuthEntry()`.
+Returned by `ExternalWalletAdapter.signAuthEntry()` and `OZDeployerSigner.signAuthEntry()`.
 
 ```kotlin
 data class SignAuthEntryResult(

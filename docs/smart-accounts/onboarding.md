@@ -195,17 +195,111 @@ A typical setup involves 3-5 deployed contracts: the smart account (one per user
 The deployer is the Stellar account that creates the smart account contract on-chain. It has two roles during deployment:
 
 1. **Address derivation**: The credential ID is hashed (SHA-256) to produce a salt, and the contract address is derived from the deployer's public key, the salt, and the network passphrase. The same passkey and deployer always produce the same contract address.
-2. **Deployment signing**: A custom deployer signs the deployment transaction as its source account. The shared default deployer signs only the wallet creation's authorization.
+2. **Deployment signing**: A `deployerKeypair` with its secret key signs the deployment transaction as its source account. The shared default deployer and a `deployerSigner` sign only the deployer's authorization of the wallet creation.
 
 After deployment, the deployer has no privileges over the contract. It cannot move funds, change signers, or modify policies. Only the configured signers can authorize operations.
 
 The SDK provides a default deployer derived from `SHA-256("openzeppelin-smart-account-kit")`, where the hash is used as the Ed25519 seed to generate a deterministic keypair. Because the deployer has no privileges after deployment, its publicly derivable key is not a security concern -- it only matters for address derivation and signing the wallet creation. This default is suitable for testing and simple deployments. Other OpenZeppelin Smart Account SDK implementations use the same derivation, so all compatible SDKs produce identical results from the same inputs. Production wallet applications will typically use a custom deployer (via `deployerKeypair` in the config) for attribution and traceability, since the deployer's public key is visible on-chain.
 
-With the shared default deployer, the relayer submits the deployment and pays, so the deployer account does not need to exist; without a relayer, the SDK refuses to submit. A custom `deployerKeypair` sources the deployment transaction: its account must exist, and it pays the fees unless a relayer wraps the transaction in a fee bump.
+Your own deployer account must exist on the network, and the deployer key's weight must meet the account's medium threshold. The network checks both when it verifies the deployer's authorization. The shared default deployer's account exists on testnet and mainnet. With the shared default deployer, the relayer submits and pays; without a relayer, the SDK refuses to submit. A custom `deployerKeypair` sources the deployment transaction and pays the fees unless a relayer wraps it in a fee bump.
 
 If you use a custom deployer, an indexer is recommended for wallet discovery, since clients that do not know the deployer keypair cannot derive the contract address independently.
 
 On testnet, accounts are funded via Friendbot at no cost. On mainnet, deployment and contract operations require XLM for transaction fees and contract storage rent.
+
+#### Deployer key on your backend
+
+To create wallets with your own deployer account while its secret key stays on your backend, set `deployerSigner` instead of `deployerKeypair`. Its `address` is the deployer's account address (`G...`). A config with both fields, or with another address type, throws `ConfigurationException.InvalidConfig`.
+
+For each deployment, the kit calls the signer's `signAuthEntry` with the base64 `HashIDPreimage` XDR of the deployer's authorization entry; the options hold the network passphrase and the deployer address. Your backend returns the base64 64-byte Ed25519 signature over the SHA-256 hash of the preimage bytes, and the signer wraps it in a `SignAuthEntryResult`. A thrown error or a failed check makes the call throw `TransactionException.SigningFailed` and marks the credential `FAILED`; `deployPendingCredential` can then retry. The checks are listed under [OZDeployerSigner](api-reference.md#ozdeployersigner).
+
+The signer forwards the preimage through `requestSignature`, your app's authenticated request to the backend:
+
+```kotlin
+class BackendDeployerSigner(
+    override val address: String,
+    private val requestSignature: suspend (preimageXdr: String) -> String
+) : OZDeployerSigner {
+    override suspend fun signAuthEntry(preimageXdr: String, options: SignAuthEntryOptions) =
+        SignAuthEntryResult(signedAuthEntry = requestSignature(preimageXdr), signerAddress = address)
+}
+
+fun createConfig(
+    webauthnProvider: WebAuthnProvider,
+    storage: StorageAdapter,
+    requestSignature: suspend (preimageXdr: String) -> String
+) = OZSmartAccountConfig(
+    rpcUrl = "https://soroban-testnet.stellar.org",
+    networkPassphrase = Network.TESTNET.networkPassphrase,
+    accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1",
+    webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5",
+    relayerUrl = "https://relayer.example.com",
+    webauthnProvider = webauthnProvider,
+    storage = storage,
+    deployerSigner = BackendDeployerSigner(
+        address = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ",
+        requestSignature = requestSignature
+    )
+)
+```
+
+With `autoSubmit = true`, `createWallet` and `deployPendingCredential` send the host function and the signed entry through the relayer, which sources the transaction and pays. Without `relayerUrl`, or with `forceMethod = SubmissionMethod.RPC`, they throw `TransactionException.SubmissionFailed` (5003): `createWallet` before the passkey prompt, `deployPendingCredential` before it builds the transaction. With `autoSubmit = false`, they return the `relayerPayload` and need no relayer. A relayer that filters deployments must allow your deployer address and account WASM hash.
+
+The wallet address derives from the deployer address, the credential ID, and the network, so replacing a `deployerKeypair` with a `deployerSigner` for the same account keeps every wallet address.
+
+Wallet transactions go only through the relayer's host-function route. The other routes and their 5003 errors are under [Submission route](api-reference.md#submission-route).
+
+Sign only creations you have checked. A signature over any other preimage lets its holder deploy other code, or wallets with other signers, under your deployer address. This function accepts a creation only on your network, from your deployer address, with your account WASM, one passkey signer on your verifier, your policies, and a salt equal to SHA-256 of the credential ID:
+
+```kotlin
+import com.soneso.stellar.sdk.crypto.getSha256Crypto
+import com.soneso.stellar.sdk.xdr.*
+import kotlin.io.encoding.Base64
+
+/** Signs the deployer's authorization of one wallet creation for an authenticated user. */
+suspend fun signWalletCreation(
+    preimageXdr: String,
+    deployer: KeyPair,                   // with its secret key, held only by the backend
+    networkPassphrase: String,           // the values of the app's OZSmartAccountConfig
+    accountWasmHash: String,
+    webauthnVerifierAddress: String,
+    defaultPolicies: Map<String, SCValXdr>
+): String {
+    val sha256 = getSha256Crypto()
+    val preimageBytes = Base64.decode(preimageXdr)
+    val preimage = HashIDPreimageXdr.decode(XdrReader(preimageBytes))
+    val auth = (preimage as? HashIDPreimageXdr.SorobanAuthorization)?.value
+        ?: throw IllegalArgumentException("Not a Soroban authorization")
+    require(auth.networkId.value.contentEquals(Network(networkPassphrase).networkId())) { "Other network" }
+    require(auth.invocation.subInvocations.isEmpty()) { "Sub-invocations" }
+
+    val args = (auth.invocation.function as? SorobanAuthorizedFunctionXdr.CreateContractV2HostFn)?.value
+        ?: throw IllegalArgumentException("Not a contract creation")
+    val fromAddress = (args.contractIdPreimage as? ContractIDPreimageXdr.FromAddress)?.value
+        ?: throw IllegalArgumentException("Not an address-based contract ID")
+    require(Address.fromSCAddress(fromAddress.address).toString() == deployer.getAccountId()) { "Other deployer" }
+    val wasmHash = (args.executable as? ContractExecutableXdr.WasmHash)?.value?.value
+    require(wasmHash != null && wasmHash.contentEquals(accountWasmHash.hexToByteArray())) { "Other account code" }
+
+    // Constructor arguments: the signers, then the policies of the Default context rule
+    require(args.constructorArgs.size == 2) { "Other constructor arguments" }
+    val signers = Scv.fromVec(args.constructorArgs[0])
+    require(signers.size == 1) { "Not exactly one signer" }
+    val signer = Scv.fromVec(signers[0])
+    require(signer.size == 3 && Scv.fromSymbol(signer[0]) == "External") { "Not an External signer" }
+    require(Address.fromSCAddress(Scv.fromAddress(signer[1])).toString() == webauthnVerifierAddress) { "Other verifier" }
+    val keyData = Scv.fromBytes(signer[2])
+    require(keyData.size > 65) { "No credential ID after the 65-byte public key" }
+    val expectedPolicies = Scv.toMap(LinkedHashMap(defaultPolicies.mapKeys { Scv.toAddress(Address(it.key).toSCAddress()) }))
+    require(args.constructorArgs[1].toXdrJson() == expectedPolicies.toXdrJson()) { "Other policies" }
+
+    // The salt binds the wallet address to the credential ID
+    val credentialId = keyData.copyOfRange(65, keyData.size)
+    require(fromAddress.salt.value.contentEquals(sha256.hash(credentialId))) { "Salt is not SHA-256 of the credential ID" }
+
+    return Base64.encode(deployer.sign(sha256.hash(preimageBytes)))
+}
+```
 
 ---
 

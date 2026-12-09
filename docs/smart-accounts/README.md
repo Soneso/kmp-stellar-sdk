@@ -384,7 +384,7 @@ When the app cancels the coroutine that runs `createWallet`, the call throws `Ca
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `deployerKeypair` | `KeyPair?` | `null` (uses default) | Keypair that deploys the contract and sources the wallet's RPC transactions. If `null`, the shared default deployer, which needs `relayerUrl`. See [How Wallet Deployment Works](#how-wallet-deployment-works). |
+| `deployerKeypair` | `KeyPair?` | `null` (uses default) | Keypair that deploys the contract and sources the wallet's RPC transactions. If `null` and `deployerSigner` is not set, the shared default deployer, which needs `relayerUrl`. See [How Wallet Deployment Works](#how-wallet-deployment-works). |
 | `sessionExpiryMs` | `Long` | `604800000` (7 days) | Session duration in milliseconds. Sessions enable reconnection without re-authentication. |
 | `signatureExpirationLedgers` | `Int` | `720` (~1 hour) | Auth entry expiration in ledgers (~5 seconds per ledger). Prevents replay attacks. |
 | `timeoutInSeconds` | `Int` | `30` | Sets each transaction's TimeBounds (`max_time = now + timeoutInSeconds`; `0` = no expiry), bounding how long a signed transaction stays valid for submission. Must be `>= 0`. |
@@ -397,6 +397,7 @@ When the app cancels the coroutine that runs `createWallet`, the call throws `Ca
 | `maxContextRuleScanId` | `UInt` | `50` | Upper bound on the context-rule IDs scanned when listing rules without an explicit scan limit. |
 | `authDigestSchemes` | `Map<String, AuthDigestScheme>` | `emptyMap()` | Account WASM hashes (64 hex characters) mapped to the digest their `__check_auth` checks. Entries override the built-in table. Every accepted hash needs a scheme from one of the two. See [Code Identity](#code-identity). |
 | `acceptedWasmHashes` | `List<String>?` | `null` (`accountWasmHash` alone) | WASM hashes (64 hex characters, any case) of the account builds the kit connects to. The list contains `accountWasmHash`. See [Code Identity](#code-identity). |
+| `deployerSigner` | `OZDeployerSigner?` | `null` | Your deployer account (`G...`) signs on your backend, so the app never holds its secret key. Needs `relayerUrl` with `autoSubmit = true`. Not with `deployerKeypair`. See [Deployer key on your backend](onboarding.md#deployer-key-on-your-backend). |
 
 ### Builder Pattern
 
@@ -520,6 +521,8 @@ fun createConfig(deployerKeypair: KeyPair) = OZSmartAccountConfig(
     deployerKeypair = deployerKeypair // your funded deployer account
 )
 ```
+
+To keep the deployer's secret key on your backend, set `deployerSigner` instead; see [Deployer key on your backend](onboarding.md#deployer-key-on-your-backend).
 
 When using a custom deployer, an indexer is recommended for wallet discovery, since clients that do not know the deployer keypair cannot derive the address independently.
 
