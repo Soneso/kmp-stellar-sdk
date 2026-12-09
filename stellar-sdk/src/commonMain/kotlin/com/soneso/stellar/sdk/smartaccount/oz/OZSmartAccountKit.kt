@@ -566,7 +566,8 @@ class OZSmartAccountKit private constructor(
      * A custom deployer provides the transaction sequence and pays the fees of RPC submissions.
      * The shared default signs only the deployment authorization and never sources or pays a
      * transaction, so deployment with autoSubmit and every other transaction need a relayer.
-     * Neither deployer controls user wallets.
+     * Neither deployer controls user wallets. With [OZSmartAccountConfig.deployerSigner] the
+     * result is the keypair of its address and holds no secret key.
      *
      * @return The configured or default deployer keypair
      * @throws ConfigurationException if default deployer creation fails

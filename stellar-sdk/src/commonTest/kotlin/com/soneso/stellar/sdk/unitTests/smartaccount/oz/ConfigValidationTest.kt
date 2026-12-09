@@ -8,6 +8,10 @@
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
 import com.soneso.stellar.sdk.KeyPair
+import com.soneso.stellar.sdk.StrKey
+import com.soneso.stellar.sdk.scval.Scv
+import com.soneso.stellar.sdk.unitTests.smartaccount.KeyPairDeployerSigner
+import com.soneso.stellar.sdk.unitTests.smartaccount.MockWebAuthnProvider
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.Util
@@ -18,6 +22,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -873,6 +878,109 @@ class ConfigValidationTest {
             "Invalid configuration: acceptedWasmHashes must contain accountWasmHash ($v08Hash)",
             ex.message
         )
+    }
+
+    // MARK: - deployerSigner
+
+    /** Equal to every signer of its class, so only an identity comparison tells two apart. */
+    private class ValueEqualDeployerSigner(override val address: String) : OZDeployerSigner {
+        override suspend fun signAuthEntry(preimageXdr: String, options: SignAuthEntryOptions): SignAuthEntryResult =
+            throw UnsupportedOperationException("not signed in configuration tests")
+        override fun equals(other: Any?): Boolean = other is ValueEqualDeployerSigner
+        override fun hashCode(): Int = 0
+    }
+
+    private fun builder() = OZSmartAccountConfig.builder(validRpcUrl, validPassphrase, validWasmHash, validVerifier)
+
+    /** Every entry that constructs a config: constructor, builder and copy. */
+    private val signerEntries = listOf<Pair<String, (OZDeployerSigner, KeyPair?) -> OZSmartAccountConfig>>(
+        "constructor" to { signer, keypair ->
+            OZSmartAccountConfig(validRpcUrl, validPassphrase, validWasmHash, validVerifier, deployerKeypair = keypair, deployerSigner = signer)
+        },
+        "builder" to { signer, keypair -> builder().deployerKeypair(keypair).deployerSigner(signer).build() },
+        "copy" to { signer, keypair -> validConfig().copy(deployerKeypair = keypair, deployerSigner = signer) }
+    )
+
+    @Test
+    fun testDeployerSigner_withDeployerKeypair_refusedByEveryEntry() = runTest {
+        val keypair = KeyPair.random()
+        val signer = KeyPairDeployerSigner(keypair)
+        val calls = signerEntries.map { (name, entry) -> name to { entry(signer, keypair) } } + listOf(
+            "copy adding the keypair" to { validConfig().copy(deployerSigner = signer).copy(deployerKeypair = keypair) },
+            "copy adding the signer" to { validConfig().copy(deployerKeypair = keypair).copy(deployerSigner = signer) }
+        )
+        for ((name, call) in calls) {
+            val ex = assertFailsWith<ConfigurationException.InvalidConfig>(name) { call() }
+            assertEquals("Invalid configuration: Set either deployerKeypair or deployerSigner, not both", ex.message, name)
+        }
+    }
+
+    @Test
+    fun testDeployerSigner_addressThatIsNoAccount_refusedNamingItsKindWithoutSeed() = runTest {
+        val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val muxedAccount = StrKey.encodeMed25519PublicKey(ByteArray(40) { 1 })
+        val contract = StrKey.encodeContract(ByteArray(32) { 2 })
+        val muxedContract = StrKey.encodeMuxedContract(ByteArray(40) { 3 })
+        val cases = listOf(
+            muxedAccount to "a muxed account (M...) address: $muxedAccount",
+            contract to "a contract (C...) address: $contract",
+            muxedContract to "a muxed contract (W...) address: $muxedContract",
+            seed to "a secret seed (S...)",
+            "S${seed.drop(1).reversed()}" to "a value starting with S (not shown, it may be a secret seed)"
+        )
+        for ((address, kind) in cases) for ((name, entry) in signerEntries) {
+            val ex = assertFailsWith<ConfigurationException.InvalidConfig>("$name, $kind") {
+                entry(ValueEqualDeployerSigner(address), null)
+            }
+            assertEquals("Invalid configuration: deployerSigner.address must be an account (G...) address, got $kind", ex.message)
+            assertFalse(ex.message!!.contains(seed.drop(1)), "$name, $kind: the seed must not be echoed")
+        }
+    }
+
+    @Test
+    fun testDeployerSigner_carriedByBuilderAndCopy_comparedByIdentity() = runTest {
+        val address = KeyPair.random().getAccountId()
+        val signer = ValueEqualDeployerSigner(address)
+        val twin = ValueEqualDeployerSigner(address)
+        assertEquals<OZDeployerSigner>(signer, twin, "the twin signers report value equality")
+
+        val configs = signerEntries.map { (name, entry) -> name to entry(signer, null) }
+        for ((name, config) in configs) {
+            assertSame(signer, config.deployerSigner, name)
+            assertEquals(configs.first().second, config, name)
+            assertEquals(configs.first().second.hashCode(), config.hashCode(), name)
+            assertEquals(config, config.copy(timeoutInSeconds = config.timeoutInSeconds), "$name: a copy keeping the signer")
+            assertNotEquals(config, config.copy(deployerSigner = twin), "$name: another signer instance")
+            val deployer = config.effectiveDeployer()
+            assertEquals(address, deployer.getAccountId(), name)
+            assertFalse(deployer.canSign(), "$name: the deployer of a signer holds no secret key")
+        }
+
+        // Every other field keeps its value comparison.
+        val base = configs.first().second
+        val v08Hash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
+        val variants = listOf(
+            base.copy(rpcUrl = "https://rpc.example.com"), base.copy(networkPassphrase = Network.PUBLIC.networkPassphrase),
+            base.copy(accountWasmHash = v08Hash), base.copy(webauthnVerifierAddress = StrKey.encodeContract(ByteArray(32) { 9 })),
+            base.copy(sessionExpiryMs = 1L), base.copy(signatureExpirationLedgers = 1), base.copy(timeoutInSeconds = 1),
+            base.copy(relayerUrl = "https://relayer.example.com"), base.copy(indexerUrl = "https://indexer.example.com"),
+            base.copy(webauthnProvider = MockWebAuthnProvider()), base.copy(storage = object : StorageAdapter by InMemoryStorageAdapter() {}),
+            base.copy(externalWallet = object : ExternalWalletAdapter {
+                override suspend fun connect(): ConnectedWallet? = null
+                override suspend fun disconnect() {}
+                override suspend fun signAuthEntry(preimageXdr: String, options: SignAuthEntryOptions?): SignAuthEntryResult =
+                    throw UnsupportedOperationException("not signed in configuration tests")
+                override fun getConnectedWallets(): List<ConnectedWallet> = emptyList()
+                override fun canSignFor(address: String): Boolean = false
+            }),
+            base.copy(externalEd25519Adapter = StubEd25519Adapter()), base.copy(maxContextRuleScanId = 1u),
+            base.copy(defaultPolicies = mapOf(validVerifier to Scv.toVoid())), base.copy(useUpgradedAuthForWalletSigners = false),
+            base.copy(useUpgradedAuth = false), base.copy(authDigestSchemes = mapOf(v08Hash to AuthDigestScheme.PREIMAGE_V1)),
+            base.copy(acceptedWasmHashes = listOf(validWasmHash))
+        )
+        variants.forEachIndexed { index, variant -> assertNotEquals(base, variant, "field variant $index") }
+        val keypairBase = base.copy(deployerSigner = null)
+        assertNotEquals(keypairBase, keypairBase.copy(deployerKeypair = KeyPair.fromAccountId(address)), "deployerKeypair")
     }
 }
 

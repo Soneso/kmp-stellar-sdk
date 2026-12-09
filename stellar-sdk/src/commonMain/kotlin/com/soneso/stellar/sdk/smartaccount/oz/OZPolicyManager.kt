@@ -328,7 +328,7 @@ class OZPolicyManager internal constructor(
      *   configured submission method (relayer if available, RPC otherwise).
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException if validation fails
@@ -394,7 +394,7 @@ class OZPolicyManager internal constructor(
      *   configured submission method (relayer if available, RPC otherwise).
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException if validation fails
@@ -474,7 +474,7 @@ class OZPolicyManager internal constructor(
      *   configured submission method (relayer if available, RPC otherwise).
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException if validation fails
@@ -551,7 +551,7 @@ class OZPolicyManager internal constructor(
      *   configured submission method (relayer if available, RPC otherwise).
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws WalletException.NotConnected if no wallet is connected
@@ -619,7 +619,7 @@ class OZPolicyManager internal constructor(
      *   configured submission method (relayer if available, RPC otherwise).
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws WalletException.NotConnected if no wallet is connected
@@ -651,7 +651,7 @@ class OZPolicyManager internal constructor(
         // A refused submission must not reach the rule lookup; local input errors come first.
         kit.multiSignerManager.validateSelectedSigners(selectedSigners)
         if (selectedSigners.isEmpty()) kit.transactionOperations.requirePasskeyConnection()
-        kit.transactionOperations.requireNoSharedDeployerEnvelope(forceMethod)
+        kit.transactionOperations.requireDeployerCanSourceEnvelope(forceMethod)
 
         // Fetch only the target context rule (single RPC call) and parse it
         val ruleScVal = kit.contextRuleManager.getContextRule(contextRuleId)
@@ -718,7 +718,7 @@ class OZPolicyManager internal constructor(
      *   configured submission method (relayer if available, RPC otherwise).
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException if validation fails
@@ -796,7 +796,7 @@ class OZPolicyManager internal constructor(
      *   configured submission method (relayer if available, RPC otherwise).
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException if validation fails or the parameters are invalid

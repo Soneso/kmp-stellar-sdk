@@ -69,11 +69,13 @@ import com.soneso.stellar.sdk.xdr.SCValXdr
  * | useUpgradedAuth | No | true |
  * | authDigestSchemes | No | empty |
  * | acceptedWasmHashes | No | accountWasmHash alone |
+ * | deployerSigner | No | null |
  *
  * @throws ConfigurationException if required parameters are blank or invalid
  *   (e.g., accountWasmHash or an authDigestSchemes key is not a 64-character hex string, two
- *   authDigestSchemes keys that differ only in case map to different schemes, or
- *   webauthnVerifierAddress is not a valid C-address).
+ *   authDigestSchemes keys that differ only in case map to different schemes,
+ *   webauthnVerifierAddress is not a valid C-address, deployerSigner is set together with
+ *   deployerKeypair, or the deployerSigner address is not an account address).
  */
 data class OZSmartAccountConfig(
     // Required Configuration
@@ -118,6 +120,7 @@ data class OZSmartAccountConfig(
      * The shared default signs only the deployment authorization and never sources or pays a
      * transaction, so deployment with autoSubmit and every other transaction need a relayer.
      * A custom deployer provides the transaction sequence and pays the fees of RPC submissions.
+     * A keypair without a secret key cannot deploy; use [deployerSigner] for such an account.
      * Neither deployer controls user wallets.
      */
     val deployerKeypair: KeyPair? = null,
@@ -274,7 +277,14 @@ data class OZSmartAccountConfig(
      * from [authDigestSchemes]. List the hash of each build the wallets of the app run, an
      * upgraded build included.
      */
-    val acceptedWasmHashes: List<String>? = null
+    val acceptedWasmHashes: List<String>? = null,
+
+    /**
+     * Signs the deployment authorization of a deployer account whose secret key the app does not
+     * hold. Like the shared default deployer it only signs, so transactions go through a relayer.
+     * Configs compare it by identity.
+     */
+    val deployerSigner: OZDeployerSigner? = null
 ) {
     /**
      * The accepted WASM hashes as the kit applies them: lowercase, duplicates collapsed,
@@ -284,6 +294,9 @@ data class OZSmartAccountConfig(
 
     /** The digest scheme of each accepted WASM hash, keyed by the lowercase hash. */
     internal val acceptedCodeSchemes: Map<String, AuthDigestScheme>
+
+    /** The [deployerSigner] address, read and checked once at construction. */
+    private val deployerSignerAccountId: String?
 
     init {
         // Validate required parameters
@@ -307,10 +320,42 @@ data class OZSmartAccountConfig(
             schemeTable = authDigestSchemeTable
         )
         resolvedAcceptedWasmHashes = acceptedCodeSchemes.keys.toList()
+
+        if (deployerSigner != null && deployerKeypair != null) throw ConfigurationException.invalidConfig(
+            "Set either deployerKeypair or deployerSigner, not both"
+        )
+        deployerSignerAccountId = deployerSigner?.address?.also { requireDeployerSignerAddress(it) }
     }
+
+    // A signer has no value equality; two configs are equal only with the same signer instance.
+    override fun equals(other: Any?): Boolean = this === other || other is OZSmartAccountConfig &&
+        deployerSigner === other.deployerSigner && comparedFields() == other.comparedFields()
+
+    override fun hashCode(): Int = comparedFields().hashCode()
+
+    private fun comparedFields(): List<Any?> = listOf(
+        rpcUrl, networkPassphrase, accountWasmHash, webauthnVerifierAddress, deployerKeypair,
+        sessionExpiryMs, signatureExpirationLedgers, timeoutInSeconds, relayerUrl, indexerUrl,
+        webauthnProvider, storage, externalWallet, externalEd25519Adapter, maxContextRuleScanId,
+        defaultPolicies, useUpgradedAuthForWalletSigners, useUpgradedAuth, authDigestSchemes,
+        acceptedWasmHashes
+    )
 
     companion object {
         private val WASM_HASH_PATTERN = Regex("[0-9a-fA-F]{64}")
+
+        private fun requireDeployerSignerAddress(address: String) {
+            if (StrKey.isValidEd25519PublicKey(address)) return
+            val kind = when {
+                StrKey.isValidMed25519PublicKey(address) -> "a muxed account (M...) address: $address"
+                StrKey.isValidContract(address) -> "a contract (C...) address: $address"
+                StrKey.isValidMuxedContract(address) -> "a muxed contract (W...) address: $address"
+                else -> SecretSeedRedaction.keyPositionText(address)
+            }
+            throw ConfigurationException.invalidConfig(
+                "deployerSigner.address must be an account (G...) address, got $kind"
+            )
+        }
 
         private fun mergeAuthDigestSchemes(
             configured: Map<String, AuthDigestScheme>
@@ -398,16 +443,6 @@ data class OZSmartAccountConfig(
             deployer.getAccountId() == createDefaultDeployer().getAccountId()
 
         /**
-         * True when [deployer] is the shared default deployer and a submission with [forceMethod]
-         * would make it the envelope source: RPC forced, or no relayer configured.
-         */
-        internal suspend fun sharedDeployerOnEnvelopeRoute(
-            deployer: KeyPair,
-            forceMethod: SubmissionMethod?,
-            relayerConfigured: Boolean
-        ): Boolean = isSharedDeployer(deployer) && (forceMethod == SubmissionMethod.RPC || !relayerConfigured)
-
-        /**
          * Creates a builder for constructing OZSmartAccountConfig with a fluent API.
          *
          * Example:
@@ -444,12 +479,20 @@ data class OZSmartAccountConfig(
      *
      * This is a suspend function because creating the default deployer involves
      * cryptographic operations (SHA-256 hashing and Ed25519 seed derivation).
+     * With [deployerSigner] it returns the keypair of its address, which holds no secret key.
      *
      * @return The configured deployer or the default deterministic deployer
      * @throws ConfigurationException if default deployer creation fails
      */
     suspend fun effectiveDeployer(): KeyPair = preserveCallerCancellation {
-        deployerKeypair ?: createDefaultDeployer()
+        deployerKeypair ?: deployerSignerAccountId?.let { KeyPair.fromAccountId(it) } ?: createDefaultDeployer()
+    }
+
+    /** The kind of [deployer] when it is sign-only, or null when it may source transactions. */
+    internal suspend fun signOnlyDeployer(deployer: KeyPair): SignOnlyDeployer? = when {
+        isSharedDeployer(deployer) -> SignOnlyDeployer.SHARED
+        deployerSigner != null -> SignOnlyDeployer.SIGNER
+        else -> null
     }
 
     /**
@@ -505,6 +548,7 @@ data class OZSmartAccountConfig(
         private var useUpgradedAuth: Boolean = true
         private var authDigestSchemes: Map<String, AuthDigestScheme> = emptyMap()
         private var acceptedWasmHashes: List<String>? = null
+        private var deployerSigner: OZDeployerSigner? = null
 
         /**
          * Sets the deployer keypair.
@@ -514,6 +558,17 @@ data class OZSmartAccountConfig(
          */
         fun deployerKeypair(value: KeyPair?): Builder {
             deployerKeypair = value
+            return this
+        }
+
+        /**
+         * Sets the deployer signer.
+         *
+         * @param value The deployer signer (null to deploy with a keypair)
+         * @return This builder for chaining
+         */
+        fun deployerSigner(value: OZDeployerSigner?): Builder {
+            deployerSigner = value
             return this
         }
 
@@ -709,8 +764,15 @@ data class OZSmartAccountConfig(
                 useUpgradedAuthForWalletSigners = useUpgradedAuthForWalletSigners,
                 useUpgradedAuth = useUpgradedAuth,
                 authDigestSchemes = authDigestSchemes,
-                acceptedWasmHashes = acceptedWasmHashes
+                acceptedWasmHashes = acceptedWasmHashes,
+                deployerSigner = deployerSigner
             )
         }
     }
+}
+
+/** A deployer that signs deployment authorizations and never sources or pays a transaction. */
+internal enum class SignOnlyDeployer(val description: String, val reason: String) {
+    SHARED("the shared default deployer", "its signing key is public"),
+    SIGNER("the `deployerSigner` deployer", "it only signs deployment authorizations")
 }

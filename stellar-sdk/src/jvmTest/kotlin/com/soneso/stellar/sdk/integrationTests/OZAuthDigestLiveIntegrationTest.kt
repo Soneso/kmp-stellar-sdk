@@ -21,6 +21,7 @@ import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.addressCredentials
 import com.soneso.stellar.sdk.contract.ContractClient
 import com.soneso.stellar.sdk.rpc.SorobanServer
+import com.soneso.stellar.sdk.rpc.exception.AccountNotFoundException
 import com.soneso.stellar.sdk.rpc.responses.GetTransactionStatus
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.secureRandomBytes
@@ -40,6 +41,7 @@ import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
 import com.soneso.stellar.sdk.smartaccount.oz.ExternalWalletAdapter
 import com.soneso.stellar.sdk.smartaccount.oz.OZBuilders
 import com.soneso.stellar.sdk.smartaccount.oz.OZConstants
+import com.soneso.stellar.sdk.smartaccount.oz.OZDeployerSigner
 import com.soneso.stellar.sdk.smartaccount.oz.OZIndexerClient
 import com.soneso.stellar.sdk.smartaccount.oz.OZPolicyManager
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
@@ -285,6 +287,54 @@ class OZAuthDigestLiveIntegrationTest {
             }
             assertEquals(created.contractId, kit.contractId)
             result("shared-relayer-deploy", v080, created.contractId, created.transactionHash)
+        } finally {
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testDeployerSigner_relayerDeployment() = live {
+        // The relayer proxy allowlists this fixed deployer; its secret stays in the test-only signer.
+        val deployer = KeyPair.fromSecretSeed(Util.hash("soneso-smart-account-deployer-signer-test".encodeToByteArray()))
+        assertEquals("GDQPJLYUUOATPPYMSLTSTVVW4N3XV73CDY3YH4EPFC34I5EISQYWT5PS", deployer.getAccountId())
+        SorobanServer(rpcUrl).use { server ->
+            try {
+                server.getAccount(deployer.getAccountId())
+            } catch (e: AccountNotFoundException) {
+                fundTestAccountAndAwaitVisibility(deployer.getAccountId(), rpcUrl = rpcUrl)
+            }
+        }
+        val signer = object : OZDeployerSigner {
+            override val address = deployer.getAccountId()
+            override suspend fun signAuthEntry(preimageXdr: String, options: SignAuthEntryOptions) =
+                SignAuthEntryResult(Base64.encode(deployer.sign(Util.hash(Base64.decode(preimageXdr)))))
+        }
+        val kit = OZSmartAccountKit.create(
+            OZSmartAccountConfig(
+                rpcUrl = rpcUrl,
+                networkPassphrase = network.networkPassphrase,
+                accountWasmHash = v080.wasmHash,
+                webauthnVerifierAddress = webauthnVerifier,
+                webauthnProvider = SoftwareP256WebAuthnProvider(),
+                relayerUrl = relayerUrl,
+                deployerSigner = signer
+            )
+        )
+        try {
+            val created = kit.walletOperations.createWallet(userName = "Deployer signer", autoSubmit = true)
+            assertNull(created.signedTransactionXdr)
+            SorobanServer(rpcUrl).use { server ->
+                var instance = server.getContractData(created.contractId, Scv.toLedgerKeyContractInstance(), SorobanServer.Durability.PERSISTENT)
+                for (attempt in 1..10) {
+                    if (instance != null) break
+                    realDelay(2000)
+                    instance = server.getContractData(created.contractId, Scv.toLedgerKeyContractInstance(), SorobanServer.Durability.PERSISTENT)
+                }
+                assertNotNull(instance, "The deployed contract must be readable from RPC")
+            }
+            assertTrue(kit.isConnected)
+            assertEquals(created.contractId, kit.contractId)
+            result("signer-relayer-deploy", v080, created.contractId, created.transactionHash)
         } finally {
             kit.close()
         }

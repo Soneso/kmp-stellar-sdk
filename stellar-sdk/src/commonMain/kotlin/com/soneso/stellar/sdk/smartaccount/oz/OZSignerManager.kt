@@ -155,10 +155,10 @@ class OZSignerManager internal constructor(
      *   configured submission method (relayer if available, RPC otherwise).
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [AddPasskeySignerResult] containing the credential ID, public key, and transaction result
-     * @throws TransactionException.SubmissionFailed if the shared default deployer would source
-     *   the envelope: before the registration on the RPC route; for a source-account entry on
-     *   the relayer route after the registration and before the signing pass. Also after signing
-     *   if a custom deployer that signs the envelope has no account
+     * @throws TransactionException.SubmissionFailed if the shared default or a keyless deployer
+     *   would source the envelope: before the registration on the RPC route; for a source-account
+     *   entry on the relayer route after the registration and before the signing pass. Also after
+     *   signing if a custom deployer that signs the envelope has no account
      * @throws WebAuthnException.NotSupported if no WebAuthnProvider is configured
      * @throws WalletException.NotConnected if no wallet is connected
      * @throws WebAuthnException if the WebAuthn registration ceremony fails or the user cancels
@@ -204,7 +204,7 @@ class OZSignerManager internal constructor(
         // A refused RPC submission must not reach the registration prompt; local input errors come first.
         kit.multiSignerManager.validateSelectedSigners(selectedSigners)
         if (selectedSigners.isEmpty()) kit.transactionOperations.requirePasskeyConnection()
-        kit.transactionOperations.requireNoSharedDeployerEnvelope(forceMethod)
+        kit.transactionOperations.requireDeployerCanSourceEnvelope(forceMethod)
 
         // Step 3: Generate cryptographically secure random challenge and user ID (32 bytes each)
         val crypto = getEd25519Crypto()
@@ -288,7 +288,7 @@ class OZSignerManager internal constructor(
      *   configured submission method (relayer if available, RPC otherwise).
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws SmartAccountException if validation fails or transaction fails
@@ -377,7 +377,7 @@ class OZSignerManager internal constructor(
      *   configured submission method (relayer if available, RPC otherwise).
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException.InvalidAddress if the address is not a G-address
@@ -449,7 +449,7 @@ class OZSignerManager internal constructor(
      *   configured submission method (relayer if available, RPC otherwise).
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws SmartAccountException if validation fails or transaction fails
@@ -516,7 +516,7 @@ class OZSignerManager internal constructor(
      *   configured submission method (relayer if available, RPC otherwise).
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws WalletException.NotConnected if no wallet is connected
@@ -583,7 +583,7 @@ class OZSignerManager internal constructor(
      * @param forceMethod Optional submission method override.
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws WalletException.NotConnected if no wallet is connected
@@ -612,7 +612,7 @@ class OZSignerManager internal constructor(
         // A refused submission must not reach the rule lookup; local input errors come first.
         kit.multiSignerManager.validateSelectedSigners(selectedSigners)
         if (selectedSigners.isEmpty()) kit.transactionOperations.requirePasskeyConnection()
-        kit.transactionOperations.requireNoSharedDeployerEnvelope(forceMethod)
+        kit.transactionOperations.requireDeployerCanSourceEnvelope(forceMethod)
 
         // Fetch only the target context rule (single RPC call) and parse it
         val ruleScVal = kit.contextRuleManager.getContextRule(contextRuleId)

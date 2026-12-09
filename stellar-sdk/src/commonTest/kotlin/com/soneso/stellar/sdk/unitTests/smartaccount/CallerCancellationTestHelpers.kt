@@ -56,8 +56,11 @@ internal suspend fun assertCallerCancellation(block: suspend (cancel: () -> Unit
     assertIs<CancellationException>(thrown, "the method must throw the Job's cancellation")
 }
 
-/** Dependencies stop at a recorded call, so no later prompt, write or RPC can go unnoticed. */
-internal class CancellationBoundaryFixture {
+/**
+ * Dependencies stop at a recorded call, so no later prompt, write or RPC can go unnoticed.
+ * [deployer] holds a secret key: the RPC route refuses the shared default and keyless deployers before any call.
+ */
+internal class CancellationBoundaryFixture(deployer: KeyPair) {
     val contract = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
     val account = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ"
     val otherContract = cancellationWallet
@@ -103,8 +106,7 @@ internal class CancellationBoundaryFixture {
             rpcUrl = "https://rpc.example.com", networkPassphrase = Network.TESTNET.networkPassphrase,
             accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = contract, storage = storage, webauthnProvider = provider,
-            // The shared default deployer is refused on the RPC route before the first dependency call.
-            deployerKeypair = KeyPair.fromAccountId(account)
+            deployerKeypair = deployer
         ),
         SorobanServer("https://rpc.example.com", http)
     )
@@ -123,7 +125,7 @@ internal suspend fun assertCancellationBoundaries(
     for ((name, call) in rows) {
         // Guard: Ktor also stops the on-entry RPC cases before a request is sent.
         for (onEntry in if (onEntryOnly) listOf(true) else listOf(true, false)) {
-            val fixture = CancellationBoundaryFixture()
+            val fixture = CancellationBoundaryFixture(KeyPair.random())
             if (!onEntryOnly) fixture.kit.setConnectedState("credential", fixture.otherContract)
             try {
                 assertCallerCancellation { cancel ->

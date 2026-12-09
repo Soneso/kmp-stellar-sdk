@@ -13,6 +13,7 @@ import com.soneso.stellar.sdk.smartaccount.oz.*
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.StrKey
 import com.soneso.stellar.sdk.Util
+import com.soneso.stellar.sdk.unitTests.smartaccount.KeyPairDeployerSigner
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildNoRpcMockServer
 import com.ionspin.kotlin.bignum.integer.BigInteger
 import com.soneso.stellar.sdk.Network
@@ -1567,6 +1568,18 @@ class SmartAccountKitTest {
 
         assertNotNull(deployer)
         assertNotNull(deployer.getAccountId())
+    }
+
+    @Test
+    fun testGetDeployer_withDeployerSigner_returnsCachedPublicOnlyKeypair() = runTest {
+        val signer = KeyPairDeployerSigner(KeyPair.random())
+        val kit = OZSmartAccountKit.createWithServer(createTestConfig().copy(deployerSigner = signer), buildNoRpcMockServer())
+        val deployer = kit.getDeployer()
+        assertEquals(signer.address, deployer.getAccountId())
+        assertFalse(deployer.canSign())
+        assertSame(deployer, kit.getDeployer())
+        assertTrue(signer.calls.isEmpty())
+        kit.close()
     }
 
     @Test

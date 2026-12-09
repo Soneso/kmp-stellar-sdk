@@ -11,6 +11,7 @@ import com.soneso.stellar.sdk.smartaccount.core.*
 
 import com.soneso.stellar.sdk.AbstractTransaction
 import com.soneso.stellar.sdk.Auth
+import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.currentTimeMillis
@@ -55,6 +56,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import kotlin.io.encoding.Base64
 
 // MARK: - Result Types
 
@@ -97,14 +99,14 @@ data class FundWalletResult(
  * Result of a wallet creation operation.
  *
  * Exactly one of [signedTransactionXdr] and [relayerPayload] is populated, including
- * build-only calls. Custom deployers return an envelope; the shared default returns
- * an authorization payload for a relayer to source and submit.
+ * build-only calls. A deployer with a secret returns an envelope; the shared default deployer or a
+ * deployerSigner returns an authorization payload for a relayer to source and submit.
  *
  * @property credentialId The credential ID (Base64URL-encoded, no padding)
  * @property contractId The smart account contract address (C-address)
  * @property publicKey The uncompressed secp256r1 public key (65 bytes)
- * @property signedTransactionXdr The signed envelope for a custom deployer, null for the shared default
- * @property relayerPayload The shared deployer authorization payload, null for a custom deployer
+ * @property signedTransactionXdr The signed envelope for a deployer with a secret, otherwise null
+ * @property relayerPayload The payload for the shared default deployer or a deployerSigner, else null
  * @property fundResult The funding outcome after confirmed deployment, null when funding is not attempted
  * @property transactionHash The transaction hash if auto-submitted, null otherwise
  * @property nickname The user display name provided during wallet creation
@@ -157,8 +159,8 @@ data class CreateWalletResult(
  * deferred wallet deployment.
  *
  * @property contractId The smart account contract address (C-address)
- * @property signedTransactionXdr The signed envelope for a custom deployer, null for the shared default
- * @property relayerPayload The shared deployer authorization payload, null for a custom deployer
+ * @property signedTransactionXdr The signed envelope for a deployer with a secret, otherwise null
+ * @property relayerPayload The payload for the shared default deployer or a deployerSigner, else null
  * @property fundResult The funding outcome after confirmed deployment, null when funding is not attempted
  * @property transactionHash The transaction hash if auto-submitted, null when autoSubmit is false
  */
@@ -379,8 +381,9 @@ class OZWalletOperations internal constructor(
      *   [OZSmartAccountConfig.acceptedWasmHashes]; checked when funding waits for the deployed
      *   instance.
      * @throws TransactionException.SubmissionFailed if the confirmed transaction does not hold
-     *   exactly the wallet creation this call built, or autoSubmit uses the shared default deployer
-     *   without a configured relayer.
+     *   exactly the wallet creation this call built, autoSubmit uses a sign-only deployer without a
+     *   relayer, or a keyless deployer has no deployerSigner.
+     * @throws TransactionException.SigningFailed if the deployerSigner fails or its signature fails a check.
      *
      * Example:
      * ```kotlin
@@ -446,6 +449,7 @@ class OZWalletOperations internal constructor(
         // so an invalid policy config never orphans a freshly created credential.
         val effectivePolicies = policies ?: kit.config.defaultPolicies
         requireValidPolicies(effectivePolicies)
+        requireDeployerCanSign()
         if (autoSubmit) requireDeploySubmissionRoute(forceMethod)
 
         // STEP 2: Generate random challenge (32 bytes) and user ID (32 bytes)
@@ -1713,8 +1717,9 @@ class OZWalletOperations internal constructor(
      *   [OZSmartAccountConfig.acceptedWasmHashes]; checked when funding waits for the deployed
      *   instance.
      * @throws TransactionException.SubmissionFailed if the confirmed transaction does not hold
-     *   exactly the wallet creation this call built, or autoSubmit uses the shared default deployer
-     *   without a configured relayer.
+     *   exactly the wallet creation this call built, autoSubmit uses a sign-only deployer without a
+     *   relayer, or a keyless deployer has no deployerSigner.
+     * @throws TransactionException.SigningFailed if the deployerSigner fails or its signature fails a check.
      *
      * Example (retry a failed deployment with auto-submit):
      * ```kotlin
@@ -1810,6 +1815,7 @@ class OZWalletOperations internal constructor(
             )
         }
 
+        requireDeployerCanSign()
         if (autoSubmit) requireDeploySubmissionRoute(forceMethod)
 
         // Build the deploy transaction (side-effect-free)
@@ -1943,7 +1949,7 @@ class OZWalletOperations internal constructor(
     }
 
     /**
-     * Builds and simulates a deployment. The shared deployer signs only its checked authorization;
+     * Builds and simulates a deployment. A sign-only deployer signs only its checked authorization;
      * a custom deployer assembles and signs an envelope.
      *
      * This method is side-effect-free — it does not write to storage or mark
@@ -2039,11 +2045,11 @@ class OZWalletOperations internal constructor(
             hostFunction = hostFunction,
             auth = emptyList()
         )
-        val sharedDeployer = OZSmartAccountConfig.isSharedDeployer(deployer)
-        if (!sharedDeployer) operation.sourceAccount = deployer.getAccountId()
+        val signOnly = kit.config.signOnlyDeployer(deployer) != null
+        if (!signOnly) operation.sourceAccount = deployer.getAccountId()
 
-        // The shared deployment simulates from the null account without fetching a funded account.
-        val deployerAccount = if (sharedDeployer) {
+        // The sign-only deployment simulates from the null account without fetching a funded account.
+        val deployerAccount = if (signOnly) {
             placeholderSourceAccount()
         } else try {
             kit.sorobanServer.getAccount(address = deployer.getAccountId())
@@ -2097,7 +2103,7 @@ class OZWalletOperations internal constructor(
             )
         }
 
-        if (sharedDeployer) {
+        if (signOnly) {
             val entries = simulation.results?.singleOrNull()?.parseAuth().orEmpty()
             val latestLedger = simulation.latestLedger
             if (transaction.operations.singleOrNull() !is InvokeHostFunctionOperation ||
@@ -2128,8 +2134,7 @@ class OZWalletOperations internal constructor(
                 )),
                 rootInvocation = root
             )
-            val signed = Auth.authorizeEntry(entry, deployer, expiration, Network(kit.config.networkPassphrase))
-            return BuiltDeployment(null, hostFunction, signed)
+            return BuiltDeployment(null, hostFunction, signDeployerEntry(entry, deployer, expiration))
         }
 
         // Assemble transaction from simulation. assembleTransaction handles:
@@ -2357,15 +2362,82 @@ class OZWalletOperations internal constructor(
     }
 
     private suspend fun requireDeploySubmissionRoute(forceMethod: SubmissionMethod?) {
+        if (forceMethod != SubmissionMethod.RPC && kit.relayerClient != null) return
         val deployer = kit.getDeployer()
-        if (OZSmartAccountConfig.sharedDeployerOnEnvelopeRoute(deployer, forceMethod, kit.relayerClient != null)) {
-            throw TransactionException.submissionFailed(
-                "Refusing to source a smart-account deployment from the shared default deployer " +
-                    "${deployer.getAccountId()}. It is sign-only: it may sign the deploy authorization entry, " +
-                    "but must never provide the transaction sequence or fees. Configure a `relayerUrl`, " +
-                    "or set a dedicated `deployerKeypair` you control."
-            )
+        val signOnly = kit.config.signOnlyDeployer(deployer) ?: return
+        throw TransactionException.submissionFailed(
+            "Refusing to source a smart-account deployment from ${signOnly.description} " +
+                "${deployer.getAccountId()}. It is sign-only: it may sign the deploy authorization entry, " +
+                "but must never provide the transaction sequence or fees. Configure a `relayerUrl`, " +
+                "or set a dedicated `deployerKeypair` you control."
+        )
+    }
+
+    /** Refuses a deployer that can sign neither the deployment envelope nor its authorization entry. */
+    private suspend fun requireDeployerCanSign() {
+        val deployer = kit.getDeployer()
+        if (deployer.canSign() || kit.config.deployerSigner != null) return
+        throw TransactionException.submissionFailed(
+            "The deployer ${deployer.getAccountId()} holds no secret key, so it cannot sign the wallet " +
+                "creation. Set `deployerSigner` to sign its authorization entry, or set a `deployerKeypair` " +
+                "with its secret key."
+        )
+    }
+
+    /** Signs the deployer's [entry] through the deployerSigner when set, otherwise with [deployer]. */
+    private suspend fun signDeployerEntry(
+        entry: SorobanAuthorizationEntryXdr,
+        deployer: KeyPair,
+        expiration: Long
+    ): SorobanAuthorizationEntryXdr {
+        val network = Network(kit.config.networkPassphrase)
+        val deployerSigner = kit.config.deployerSigner
+            ?: return Auth.authorizeEntry(entry, deployer, expiration, network)
+        val signer = Auth.Signer { preimage ->
+            val preimageBytes = XdrWriter().also { preimage.encode(it) }.toByteArray()
+            val result = try {
+                deployerSigner.signAuthEntry(
+                    Base64.encode(preimageBytes),
+                    SignAuthEntryOptions(kit.config.networkPassphrase, deployer.getAccountId())
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw TransactionException.signingFailed(
+                    "deployerSigner failed to sign the deployment: ${e.message}", e
+                )
+            }
+            Auth.Signature(deployer.getAccountId(), verifiedDeployerSignature(preimageBytes, result, deployer))
         }
+        return Auth.authorizeEntry(entry, signer, expiration, network)
+    }
+
+    /**
+     * Checks the signature of [result] against [deployer] (64 bytes, no other signer, verifies), because
+     * a build-only payload gets no further simulation; throws [TransactionException.SigningFailed].
+     */
+    private suspend fun verifiedDeployerSignature(
+        preimageBytes: ByteArray,
+        result: SignAuthEntryResult,
+        deployer: KeyPair
+    ): ByteArray {
+        val signature = try {
+            Base64.decode(result.signedAuthEntry)
+        } catch (e: IllegalArgumentException) {
+            throw TransactionException.signingFailed("deployerSigner returned a signature that is not valid base64", e)
+        }
+        if (signature.size != 64) throw TransactionException.signingFailed(
+            "deployerSigner returned a ${signature.size}-byte signature; an Ed25519 signature has 64 bytes"
+        )
+        val signerAddress = result.signerAddress
+        if (signerAddress != null && signerAddress != deployer.getAccountId()) throw TransactionException.signingFailed(
+            "deployerSigner signed for ${SecretSeedRedaction.keyPositionText(signerAddress)}, not for the deployer " +
+                deployer.getAccountId()
+        )
+        if (!deployer.verify(Util.hash(preimageBytes), signature)) throw TransactionException.signingFailed(
+            "The deployerSigner signature does not verify against the deployer ${deployer.getAccountId()}"
+        )
+        return signature
     }
 
     private suspend fun failDeployment(credentialId: String, reason: String, transactionHash: String? = null): Nothing {

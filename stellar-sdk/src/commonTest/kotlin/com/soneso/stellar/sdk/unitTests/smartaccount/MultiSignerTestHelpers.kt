@@ -18,9 +18,12 @@ import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountConstants
 import com.soneso.stellar.sdk.scval.compareScValHostOrder
+import com.soneso.stellar.sdk.smartaccount.oz.OZDeployerSigner
 import com.soneso.stellar.sdk.smartaccount.oz.OZExternalEd25519SignerAdapter
 import com.soneso.stellar.sdk.smartaccount.oz.OZRelayerClient
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
+import com.soneso.stellar.sdk.smartaccount.oz.SignAuthEntryOptions
+import com.soneso.stellar.sdk.smartaccount.oz.SignAuthEntryResult
 import com.soneso.stellar.sdk.xdr.AccountEntryExtXdr
 import com.soneso.stellar.sdk.xdr.AccountEntryXdr
 import com.soneso.stellar.sdk.xdr.AccountIDXdr
@@ -867,4 +870,21 @@ internal fun createTestInvocation(contractAddress: String): SorobanAuthorizedInv
         ),
         subInvocations = emptyList()
     )
+}
+
+/** An [OZDeployerSigner] that records its calls and signs with [keyPair] unless [respond] answers. */
+internal class KeyPairDeployerSigner(
+    private val keyPair: KeyPair,
+    var respond: (suspend (preimageXdr: String) -> SignAuthEntryResult)? = null
+) : OZDeployerSigner {
+    override val address: String = keyPair.getAccountId()
+    val calls = mutableListOf<Pair<String, SignAuthEntryOptions>>()
+
+    override suspend fun signAuthEntry(preimageXdr: String, options: SignAuthEntryOptions): SignAuthEntryResult {
+        calls.add(preimageXdr to options)
+        return respond?.invoke(preimageXdr) ?: sign(preimageXdr)
+    }
+
+    suspend fun sign(preimageXdr: String, by: KeyPair = keyPair) =
+        SignAuthEntryResult(Base64.encode(by.sign(Util.hash(Base64.decode(preimageXdr)))))
 }

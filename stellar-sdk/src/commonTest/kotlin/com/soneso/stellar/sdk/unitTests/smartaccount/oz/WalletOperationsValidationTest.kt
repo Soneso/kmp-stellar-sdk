@@ -12,6 +12,7 @@ import com.soneso.stellar.sdk.unitTests.smartaccount.yieldingStorage
 import com.soneso.stellar.sdk.unitTests.smartaccount.RawSessionStorage
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertCancellationBoundaries
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
+import com.soneso.stellar.sdk.unitTests.smartaccount.KeyPairDeployerSigner
 import com.soneso.stellar.sdk.unitTests.smartaccount.MockWebAuthnProvider
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountEntryXdr
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildConstantResponseMockServer
@@ -71,6 +72,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.test.fail
+import kotlin.io.encoding.Base64
 
 private const val PREVIOUS_DEPLOYMENT_ERROR = "previous attempt failed"
 private const val MALFORMED_LOOKUP_RESPONSE = """{"jsonrpc":"2.0","id":1,"result":{"entries":"x"}}"""
@@ -731,7 +733,8 @@ class WalletOperationsValidationTest {
     private fun mockConfig(
         provider: WebAuthnProvider? = null,
         deployer: KeyPair? = null,
-        storage: StorageAdapter = InMemoryStorageAdapter()
+        storage: StorageAdapter = InMemoryStorageAdapter(),
+        deployerSigner: OZDeployerSigner? = null
     ) = OZSmartAccountConfig(
         rpcUrl = rpcUrl,
         networkPassphrase = Network.TESTNET.networkPassphrase,
@@ -739,7 +742,8 @@ class WalletOperationsValidationTest {
         webauthnVerifierAddress = validContractAddress,
         deployerKeypair = deployer,
         webauthnProvider = provider,
-        storage = storage
+        storage = storage,
+        deployerSigner = deployerSigner
     )
 
     private fun mockKit(
@@ -748,9 +752,10 @@ class WalletOperationsValidationTest {
         deployer: KeyPair? = null,
         storage: StorageAdapter = InMemoryStorageAdapter(),
         relayerClient: OZRelayerClient? = null,
-        indexerClient: OZIndexerClient? = null
+        indexerClient: OZIndexerClient? = null,
+        deployerSigner: OZDeployerSigner? = null
     ): OZSmartAccountKit = OZSmartAccountKit.createWithServer(
-        config = mockConfig(provider, deployer, storage),
+        config = mockConfig(provider, deployer, storage, deployerSigner),
         sorobanServer = server,
         relayerClient = relayerClient,
         indexerClient = indexerClient
@@ -772,26 +777,29 @@ class WalletOperationsValidationTest {
 
     @Test
     fun testCreateWallet_sharedDeployerRefusal_precedesCeremonyAndNetwork() = runTest {
-        for (explicitDefault in listOf(false, true)) {
+        val signer = KeyPairDeployerSigner(KeyPair.random())
+        for (configured in listOf(null, OZSmartAccountConfig.createDefaultDeployer(), signer)) {
             for (method in listOf(null, SubmissionMethod.RPC, SubmissionMethod.RELAYER)) {
                 val provider = registeringProvider()
                 val rpc = MockRpc { index, _ -> unexpected(index, "shared deployment must refuse before network") }
-                val deployer = if (explicitDefault) OZSmartAccountConfig.createDefaultDeployer() else null
                 val relayer = if (method == SubmissionMethod.RPC) MockRelayer(relayerSuccessJson()) else null
-                val kit = mockKit(rpc.server, provider, deployer, relayerClient = relayer?.client)
+                val kit = mockKit(rpc.server, provider, configured as? KeyPair, relayerClient = relayer?.client,
+                    deployerSigner = configured as? OZDeployerSigner)
+                val deployer = if (configured == signer) "the `deployerSigner` deployer ${signer.address}"
+                else "the shared default deployer GAAH4OT36RRCCAGKARGPN2HLHT2NOBVFHO4GUHA6CF7UKQ4MMV24WQ4N"
                 try {
                     val error = assertFailsWith<TransactionException.SubmissionFailed> {
                         kit.walletOperations.createWallet(autoSubmit = true, forceMethod = method)
                     }
                     assertSubmissionFailed(error,
-                        "Refusing to source a smart-account deployment from the shared default deployer " +
-                            "GAAH4OT36RRCCAGKARGPN2HLHT2NOBVFHO4GUHA6CF7UKQ4MMV24WQ4N. " +
+                        "Refusing to source a smart-account deployment from $deployer. " +
                             "It is sign-only: it may sign the deploy authorization entry, " +
                             "but must never provide the transaction sequence or fees. Configure a `relayerUrl`, " +
                             "or set a dedicated `deployerKeypair` you control.")
                     assertEquals(0, provider.registerCallCount)
                     assertTrue(rpc.calls.isEmpty())
                     assertTrue(kit.getStorage().getAll().isEmpty())
+                    assertTrue(signer.calls.isEmpty())
                 } finally {
                     kit.close()
                 }
@@ -891,15 +899,18 @@ class WalletOperationsValidationTest {
     @Test
     fun testSharedDeployment_buildOnly_signsCheckedAddressEntryWithoutAccountFetch() = runTest {
         val nonces = mutableSetOf<Long>()
-        for (retry in listOf(false, true)) {
+        val shared = OZSmartAccountConfig.createDefaultDeployer()
+        // The shared keypair, a deployerSigner of an own account, and a deployerSigner at the shared address.
+        for ((deployer, signer) in listOf(shared to null, KeyPair.random().let { it to KeyPairDeployerSigner(it) },
+            shared to KeyPairDeployerSigner(shared))) for (retry in listOf(false, true)) {
             for (upgraded in listOf(false, true)) {
-                val deployer = OZSmartAccountConfig.createDefaultDeployer()
+                signer?.calls?.clear()
                 val rpc = MockRpc { index, method ->
                     if (method == "simulateTransaction") RpcReply(sharedSimulation(requestBodies.last()))
                     else unexpected(index, "shared build needs only simulation")
                 }
-                val kit = OZSmartAccountKit.createWithServer(
-                    mockConfig(registeringProvider(), deployer).copy(useUpgradedAuth = upgraded), rpc.server)
+                val kit = OZSmartAccountKit.createWithServer(mockConfig(registeringProvider(), deployer.takeIf { signer == null },
+                    deployerSigner = signer).copy(useUpgradedAuth = upgraded), rpc.server)
                 if (retry) seedPendingCredential(kit, deployer)
                 val payload = if (retry) {
                     val result = kit.walletOperations.deployPendingCredential(credentialIdB64, autoSubmit = false)
@@ -936,6 +947,11 @@ class WalletOperationsValidationTest {
                     .associate { Scv.fromSymbol(it.key) to Scv.fromBytes(it.value) }
                 assertContentEquals(deployer.getPublicKey(), fields.getValue("public_key"))
                 assertTrue(deployer.verify(Util.hash(XdrWriter().also { preimage.encode(it) }.toByteArray()), fields.getValue("signature")))
+                if (signer != null) {
+                    val (preimageXdr, options) = signer.calls.single()
+                    assertEquals(Base64.encode(XdrWriter().also { preimage.encode(it) }.toByteArray()), preimageXdr)
+                    assertEquals(SignAuthEntryOptions(Network.TESTNET.networkPassphrase, deployer.getAccountId()), options)
+                }
                 assertEquals(CredentialDeploymentStatus.PENDING, kit.getStorage().get(credentialIdB64)?.deploymentStatus)
                 assertFalse(kit.isConnected)
                 rpc.assertNoUnexpectedRequests()
@@ -946,12 +962,13 @@ class WalletOperationsValidationTest {
 
     @Test
     fun testSharedDeployment_invalidSimulation_refusesSigning() = runTest {
-        for (defect in listOf("zero", "two", "ledger", "function", "deployer", "salt", "wasm", "child")) {
+        val signer = KeyPairDeployerSigner(KeyPair.random())
+        for (defect in listOf("zero", "two", "ledger", "function", "deployer", "salt", "wasm", "child")) for (withSigner in listOf(false, true)) {
             val rpc = MockRpc { index, method ->
                 if (method == "simulateTransaction") RpcReply(sharedSimulation(requestBodies.last(), defect))
                 else unexpected(index, "shared build must not fetch an account")
             }
-            val kit = mockKit(rpc.server, registeringProvider())
+            val kit = mockKit(rpc.server, registeringProvider(), deployerSigner = signer.takeIf { withSigner })
             val exception = assertFailsWith<TransactionException.SubmissionFailed>(defect) {
                 kit.walletOperations.createWallet()
             }
@@ -961,44 +978,52 @@ class WalletOperationsValidationTest {
             assertSubmissionFailed(exception, reason)
             assertEquals(CredentialDeploymentStatus.FAILED, kit.getStorage().get(credentialIdB64)?.deploymentStatus)
             assertEquals(listOf("simulateTransaction"), rpc.calls)
+            assertTrue(signer.calls.isEmpty(), "$defect: no signer call")
             kit.close()
         }
     }
 
+    /** A relayer that wraps the sent creation in its own envelope, and an RPC that simulates and confirms it. */
+    private inner class RelayedSharedDeployment {
+        var envelope = ""
+        val relayer = MockRelayer { body ->
+            val request = Json.parseToJsonElement(body).jsonObject
+            val func = HostFunctionXdr.fromXdrBase64(request.getValue("func").jsonPrimitive.content)
+            val relayerSource = KeyPair.random()
+            val tx = com.soneso.stellar.sdk.TransactionBuilder(
+                com.soneso.stellar.sdk.Account(relayerSource.getAccountId(), 42), Network.TESTNET)
+                .setBaseFee(100).addOperation(InvokeHostFunctionOperation(func, emptyList())).setTimeout(30).build()
+            tx.sign(relayerSource)
+            envelope = tx.toEnvelopeXdrBase64()
+            relayerSuccessJson(envelopeHash(envelope))
+        }
+        val rpc = MockRpc { index, method -> when (method) {
+            "simulateTransaction" -> RpcReply(sharedSimulation(requestBodies.last()))
+            "getTransaction" -> RpcReply(transactionSuccessJson(envelope))
+            "getLedgerEntries" -> RpcReply(emptyLedgerEntriesResponseJson())
+            else -> unexpected(index, "the relayer must submit the deployment")
+        } }
+    }
+
     @Test
     fun testSharedDeployment_submit_usesFuncAuthAndConfirmsRelayerEnvelope() = runTest {
-        for (retry in listOf(false, true)) {
-            var envelope = ""
-            val relayerSource = KeyPair.random()
-            val relayer = MockRelayer { body ->
-                val request = Json.parseToJsonElement(body).jsonObject
-                val func = HostFunctionXdr.fromXdrBase64(request.getValue("func").jsonPrimitive.content)
-                val tx = com.soneso.stellar.sdk.TransactionBuilder(
-                    com.soneso.stellar.sdk.Account(relayerSource.getAccountId(), 42), Network.TESTNET)
-                    .setBaseFee(100).addOperation(InvokeHostFunctionOperation(func, emptyList())).setTimeout(30).build()
-                tx.sign(relayerSource)
-                envelope = tx.toEnvelopeXdrBase64()
-                relayerSuccessJson(envelopeHash(envelope))
-            }
-            val rpc = MockRpc { index, method -> when (method) {
-                "simulateTransaction" -> RpcReply(sharedSimulation(requestBodies.last()))
-                "getTransaction" -> RpcReply(transactionSuccessJson(envelope))
-                "getLedgerEntries" -> RpcReply(emptyLedgerEntriesResponseJson())
-                else -> unexpected(index, "the relayer must submit the deployment")
-            } }
-            val kit = mockKit(rpc.server, registeringProvider(), relayerClient = relayer.client)
+        for (retry in listOf(false, true)) for (signer in listOf(null, KeyPairDeployerSigner(KeyPair.random()))) {
+            val deployment = RelayedSharedDeployment()
+            val (relayer, rpc) = deployment.relayer to deployment.rpc
+            val kit = mockKit(rpc.server, registeringProvider(), relayerClient = relayer.client, deployerSigner = signer)
             if (retry) seedPendingCredential(kit, kit.getDeployer())
             val payload = if (retry) {
                 val result = kit.walletOperations.deployPendingCredential(credentialIdB64)
                 assertNull(result.signedTransactionXdr)
-                assertEquals(envelopeHash(envelope), result.transactionHash)
+                assertEquals(envelopeHash(deployment.envelope), result.transactionHash)
                 assertNotNull(result.relayerPayload)
             } else {
                 val result = kit.walletOperations.createWallet(autoSubmit = true)
                 assertNull(result.signedTransactionXdr)
-                assertEquals(envelopeHash(envelope), result.transactionHash)
+                assertEquals(envelopeHash(deployment.envelope), result.transactionHash)
                 assertNotNull(result.relayerPayload)
             }
+            assertEquals(signer?.let { 1 }, signer?.calls?.size)
             val request = relayer.singleRequestJson()
             assertEquals(setOf("func", "auth"), request.keys)
             assertEquals(payload.func, request.getValue("func").jsonPrimitive.content)
@@ -1007,6 +1032,146 @@ class WalletOperationsValidationTest {
             assertNull(kit.getStorage().get(credentialIdB64))
             assertTrue(kit.isConnected)
             assertEquals(derivedContractId(kit.getDeployer()), kit.contractId)
+            kit.close()
+        }
+    }
+
+    /** Runs a deployment of the seeded or a new credential through deployPendingCredential or createWallet. */
+    private suspend fun deploy(kit: OZSmartAccountKit, retry: Boolean, autoSubmit: Boolean) {
+        if (retry) kit.walletOperations.deployPendingCredential(credentialIdB64, autoSubmit)
+        else kit.walletOperations.createWallet(autoSubmit = autoSubmit)
+    }
+
+    @Test
+    fun testDeployerSigner_refusedAnswer_failsSigningMarksFailedAndRetrySucceeds() = runTest {
+        val key = KeyPair.random()
+        val other = KeyPair.random()
+        val cases = listOf<Triple<String, suspend KeyPairDeployerSigner.(String) -> SignAuthEntryResult, String>>(
+            Triple("signer error", { throw IllegalStateException("backend down") },
+                "deployerSigner failed to sign the deployment: backend down"),
+            Triple("malformed base64", { SignAuthEntryResult("not base64!") },
+                "deployerSigner returned a signature that is not valid base64"),
+            Triple("63 bytes", { SignAuthEntryResult(Base64.encode(ByteArray(63))) },
+                "deployerSigner returned a 63-byte signature; an Ed25519 signature has 64 bytes"),
+            Triple("65 bytes", { SignAuthEntryResult(Base64.encode(ByteArray(65))) },
+                "deployerSigner returned a 65-byte signature; an Ed25519 signature has 64 bytes"),
+            Triple("another key", { sign(it, other) },
+                "The deployerSigner signature does not verify against the deployer ${key.getAccountId()}"),
+            Triple("foreign signerAddress", { sign(it).copy(signerAddress = other.getAccountId()) },
+                "deployerSigner signed for ${other.getAccountId()}, not for the deployer ${key.getAccountId()}")
+        )
+        for ((name, answer, reason) in cases) for (retry in listOf(false, true)) for (autoSubmit in listOf(false, true)) {
+            val case = "$name, retry=$retry, autoSubmit=$autoSubmit"
+            val signer = KeyPairDeployerSigner(key)
+            signer.respond = { signer.answer(it) }
+            val deployment = RelayedSharedDeployment()
+            val provider = registeringProvider()
+            val kit = mockKit(deployment.rpc.server, provider, relayerClient = deployment.relayer.client, deployerSigner = signer)
+            if (retry) seedPendingCredential(kit, kit.getDeployer())
+
+            val ex = assertFailsWith<TransactionException.SigningFailed>(case) { deploy(kit, retry, autoSubmit) }
+            assertEquals("Transaction signing failed: $reason", ex.message, case)
+            assertEquals(CredentialDeploymentStatus.FAILED, kit.getStorage().get(credentialIdB64)?.deploymentStatus, case)
+            assertEquals(1, signer.calls.size, case)
+            assertTrue(deployment.relayer.requestBodies.isEmpty(), case)
+            assertFalse(kit.isConnected, case)
+
+            // The same failed credential deploys once the signer answers with a valid signature.
+            signer.respond = null
+            kit.walletOperations.deployPendingCredential(credentialIdB64)
+            assertEquals(if (retry) 0 else 1, provider.registerCallCount, case)
+            assertEquals(derivedContractId(kit.getDeployer()), kit.contractId, case)
+            assertNull(kit.getStorage().get(credentialIdB64), case)
+            assertEquals(setOf("func", "auth"), deployment.relayer.singleRequestJson().keys, case)
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testDeployerSigner_callerCancelledDuringSigner_recordsNoOutcomeAndSendsNothing() = runTest {
+        val answers = listOf<suspend KeyPairDeployerSigner.(String) -> SignAuthEntryResult>(
+            { sign(it) }, { throw IllegalStateException("backend down") })
+        for ((index, answer) in answers.withIndex()) for (retry in listOf(false, true)) for (autoSubmit in listOf(false, true)) {
+            val case = "answer=$index, retry=$retry, autoSubmit=$autoSubmit"
+            val signer = KeyPairDeployerSigner(KeyPair.random())
+            val deployment = RelayedSharedDeployment()
+            val kit = mockKit(deployment.rpc.server, registeringProvider(), relayerClient = deployment.relayer.client, deployerSigner = signer)
+            if (retry) seedPendingCredential(kit, kit.getDeployer())
+            val connected = recordConnections(kit)
+            assertCallerCancellation { cancel ->
+                signer.respond = { cancel(); signer.answer(it) }
+                deploy(kit, retry, autoSubmit)
+            }
+            val stored = assertNotNull(kit.getStorage().get(credentialIdB64), case)
+            assertEquals(CredentialDeploymentStatus.PENDING, stored.deploymentStatus, case)
+            assertNull(stored.deploymentError, case)
+            assertTrue(deployment.relayer.requestBodies.isEmpty(), case)
+            assertNoConnection(kit, connected)
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testDeployerSigner_ownCancellation_passesUnchangedWithoutOutcome() = runTest {
+        for (retry in listOf(false, true)) for (autoSubmit in listOf(false, true)) {
+            val case = "retry=$retry, autoSubmit=$autoSubmit"
+            val stopped = CancellationException("signer stopped")
+            val signer = KeyPairDeployerSigner(KeyPair.random()) { throw stopped }
+            val deployment = RelayedSharedDeployment()
+            val kit = mockKit(deployment.rpc.server, registeringProvider(), relayerClient = deployment.relayer.client, deployerSigner = signer)
+            if (retry) seedPendingCredential(kit, kit.getDeployer())
+
+            assertSame(stopped, assertFailsWith<CancellationException>(case) { deploy(kit, retry, autoSubmit) }, case)
+            val stored = assertNotNull(kit.getStorage().get(credentialIdB64), case)
+            assertEquals(CredentialDeploymentStatus.PENDING, stored.deploymentStatus, case)
+            assertNull(stored.deploymentError, case)
+            assertTrue(deployment.relayer.requestBodies.isEmpty(), case)
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testDeployerSigner_relayerError_failsWithoutRpcFallback() = runTest {
+        for (retry in listOf(false, true)) {
+            val signer = KeyPairDeployerSigner(KeyPair.random())
+            val relayer = MockRelayer(relayerErrorJson("Deploy preimage address is not allowlisted", "FORBIDDEN"))
+            val rpc = MockRpc { index, method ->
+                if (method == "simulateTransaction") RpcReply(sharedSimulation(requestBodies.last()))
+                else unexpected(index, "a relayer error must not fall back to the RPC")
+            }
+            val kit = mockKit(rpc.server, registeringProvider(), relayerClient = relayer.client, deployerSigner = signer)
+            if (retry) seedPendingCredential(kit, kit.getDeployer())
+
+            val ex = assertFailsWith<TransactionException.SubmissionFailed> { deploy(kit, retry, autoSubmit = true) }
+            assertSubmissionFailed(ex, "Deployment relayer error: Deploy preimage address is not allowlisted")
+            assertEquals(listOf("simulateTransaction"), rpc.calls)
+            assertEquals(setOf("func", "auth"), relayer.singleRequestJson().keys)
+            assertEquals(CredentialDeploymentStatus.FAILED, kit.getStorage().get(credentialIdB64)?.deploymentStatus)
+            assertFalse(kit.isConnected)
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testDeployment_publicOnlyDeployerWithoutSigner_refusedBeforeCeremonyAndBuild() = runTest {
+        val addresses = listOf(KeyPair.random().getAccountId(), OZSmartAccountConfig.createDefaultDeployer().getAccountId())
+        for (address in addresses) for (retry in listOf(false, true)) for (autoSubmit in listOf(false, true)) {
+            val case = "$address, retry=$retry, autoSubmit=$autoSubmit"
+            val deployer = KeyPair.fromAccountId(address)
+            val provider = registeringProvider()
+            val rpc = MockRpc { index, _ -> unexpected(index, "the refusal precedes every request") }
+            val relayer = MockRelayer(relayerSuccessJson())
+            val kit = mockKit(rpc.server, provider, deployer, relayerClient = relayer.client)
+            if (retry) seedPendingCredential(kit, deployer)
+            val before = kit.getStorage().getAll()
+
+            val ex = assertFailsWith<TransactionException.SubmissionFailed>(case) { deploy(kit, retry, autoSubmit) }
+            assertSubmissionFailed(ex, "The deployer $address holds no secret key, so it cannot sign the wallet " +
+                "creation. Set `deployerSigner` to sign its authorization entry, or set a `deployerKeypair` with its secret key.")
+            assertEquals(0, provider.registerCallCount, case)
+            assertTrue(rpc.calls.isEmpty(), case)
+            assertTrue(relayer.requestBodies.isEmpty(), case)
+            assertEquals(before, kit.getStorage().getAll(), case)
             kit.close()
         }
     }
@@ -3934,10 +4099,11 @@ class WalletOperationsValidationTest {
 
     @Test
     fun testDeployPendingCredential_sharedRefusal_keepsStoredOutcomeWithoutRebuild() = runTest {
-        for (status in CredentialDeploymentStatus.entries) {
+        val signer = KeyPairDeployerSigner(KeyPair.random())
+        for (status in CredentialDeploymentStatus.entries) for (deployerSigner in listOf(null, signer)) {
             for (method in listOf(null, SubmissionMethod.RPC, SubmissionMethod.RELAYER)) {
                 val rpc = MockRpc { index, _ -> unexpected(index, "refusal must precede rebuild") }
-                val kit = mockKit(rpc.server)
+                val kit = mockKit(rpc.server, deployerSigner = deployerSigner)
                 seedPendingCredential(kit, kit.getDeployer())
                 kit.getStorage().update(credentialIdB64, StoredCredentialUpdate(
                     deploymentStatus = status, deploymentError = "earlier outcome", deploymentTransactionHash = deployTxHash))
@@ -3946,8 +4112,10 @@ class WalletOperationsValidationTest {
                     kit.walletOperations.deployPendingCredential(credentialIdB64, forceMethod = method)
                 }
                 assertTrue(exception.message.contains("It is sign-only"))
+                assertEquals(deployerSigner != null, exception.message.contains("from the `deployerSigner` deployer"))
                 assertEquals(before, kit.getStorage().get(credentialIdB64))
                 assertTrue(rpc.calls.isEmpty())
+                assertTrue(signer.calls.isEmpty())
                 kit.close()
             }
         }

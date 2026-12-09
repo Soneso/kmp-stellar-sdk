@@ -201,7 +201,7 @@ class OZTransactionOperations internal constructor(
      * @param forceMethod Optional override to force relayer or RPC submission (default: auto-detect)
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws WalletException.NotConnected if no wallet is connected
@@ -253,7 +253,7 @@ class OZTransactionOperations internal constructor(
             requireContractAddress(tokenContract, "tokenContract")
             requirePositiveAmount(amount)
             requirePasskeyConnection()
-            requireNoSharedDeployerEnvelope(forceMethod)
+            requireDeployerCanSourceEnvelope(forceMethod)
         }
         val resolvedDecimals = decimals ?: fetchTokenDecimals(tokenContract)
         val baseUnits = amountToBaseUnits(amount, resolvedDecimals)
@@ -327,7 +327,7 @@ class OZTransactionOperations internal constructor(
      * @param forceMethod Optional override to force relayer or RPC submission.
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure.
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws SmartAccountException if validation fails, simulation fails, or submission fails.
@@ -364,7 +364,7 @@ class OZTransactionOperations internal constructor(
      * @param forceMethod Optional override to force relayer or RPC submission.
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure.
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException.InvalidInput if an authorization entry of the smart account nests
@@ -442,7 +442,7 @@ class OZTransactionOperations internal constructor(
      *   context rules. Provide a callback when automatic resolution cannot choose one rule or to
      *   bypass auto-resolution.
      * @return TransactionResult indicating success or failure
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws SmartAccountException if submission fails
@@ -527,8 +527,8 @@ class OZTransactionOperations internal constructor(
      * for fee sponsoring.
      *
      * The simulation of step 2 runs from a placeholder source and needs no deployer account;
-     * Mode 1 needs none either. The shared default deployer never signs an envelope: its
-     * key is public, so the call is refused before any prompt on the RPC route and in Mode 2.
+     * Mode 1 needs none either. The shared default and a keyless deployer never sign an envelope,
+     * so the call is refused before any prompt on the RPC route and in Mode 2.
      *
      * ## Relayer Mode Selection
      *
@@ -553,7 +553,7 @@ class OZTransactionOperations internal constructor(
      *   available context rules. Provide a callback when automatic resolution cannot choose one
      *   rule or to bypass auto-resolution entirely.
      * @return TransactionResult indicating success or failure
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws WalletException.NotConnected if no wallet is connected
@@ -606,8 +606,8 @@ class OZTransactionOperations internal constructor(
         // STEP 1: Require a connected wallet with a passkey credential
         val (credentialId, contractId) = requirePasskeyConnection()
 
-        // STEP 2: Refuse the shared default deployer as envelope source before any request or prompt
-        requireNoSharedDeployerEnvelope(forceMethod)
+        // STEP 2: Refuse a deployer that cannot source the envelope before any request or prompt
+        requireDeployerCanSourceEnvelope(forceMethod)
 
         // STEP 3: Build the transaction from the placeholder source, which needs no account request
         val operation = InvokeHostFunctionOperation(frozenHostFunction, auth)
@@ -636,7 +636,7 @@ class OZTransactionOperations internal constructor(
 
         // STEP 6: Extract auth entries from simulation
         val simulatedAuthEntries = simulation.results?.firstOrNull()?.parseAuth() ?: emptyList()
-        requireNoSharedDeployerEnvelope(forceMethod, simulatedAuthEntries)
+        requireDeployerCanSourceEnvelope(forceMethod, simulatedAuthEntries)
 
         // Tracks whether this kit produced a signature. Source-account entries are passed through
         // unchanged and still land in the list below, so its size does not report signing activity.
@@ -1393,23 +1393,19 @@ class OZTransactionOperations internal constructor(
     }
 
     /**
-     * Refuses the shared default deployer as the source of a submitted envelope: on the RPC
-     * route, and on the relayer route when [authEntries] carry source-account credentials
-     * (Mode 2). Its signing key is public, so anyone could drain it or race its sequence.
-     *
-     * @throws TransactionException.SubmissionFailed if the shared deployer would source the envelope
+     * Refuses a sign-only or keyless deployer as envelope source: on the RPC route, without a relayer,
+     * or in Mode 2 for [authEntries], with [TransactionException.SubmissionFailed].
      */
-    internal suspend fun requireNoSharedDeployerEnvelope(
+    internal suspend fun requireDeployerCanSourceEnvelope(
         forceMethod: SubmissionMethod?,
         authEntries: List<SorobanAuthorizationEntryXdr> = emptyList()
     ) {
+        val envelopeRoute = forceMethod == SubmissionMethod.RPC || kit.relayerClient == null ||
+            shouldUseRelayerMode2(authEntries)
+        if (!envelopeRoute) return
         val deployer = kit.getDeployer()
-        val envelopeRoute = OZSmartAccountConfig.sharedDeployerOnEnvelopeRoute(
-            deployer, forceMethod, kit.relayerClient != null
-        )
-        if (envelopeRoute || (shouldUseRelayerMode2(authEntries) && OZSmartAccountConfig.isSharedDeployer(deployer))) {
-            throw sharedDeployerSourceRefused(deployer.getAccountId())
-        }
+        kit.config.signOnlyDeployer(deployer)?.let { throw envelopeSourceRefused(it, deployer.getAccountId()) }
+        if (!deployer.canSign()) throw keylessEnvelopeSourceRefused(deployer.getAccountId())
     }
 
     /**
@@ -1565,7 +1561,10 @@ class OZTransactionOperations internal constructor(
         // using Mode 2 (source_account auth present — relayer needs a signed envelope).
         if (!useRelayer || hasSourceAuth) {
             // The signer becomes the source and fee payer; anyone holds the shared deployer's key.
-            if (OZSmartAccountConfig.isSharedDeployer(signer)) throw sharedDeployerSourceRefused(signer.getAccountId())
+            if (OZSmartAccountConfig.isSharedDeployer(signer)) {
+                throw envelopeSourceRefused(SignOnlyDeployer.SHARED, signer.getAccountId())
+            }
+            if (!signer.canSign()) throw keylessEnvelopeSourceRefused(signer.getAccountId())
             transaction.sign(signer)
         }
 
@@ -1826,11 +1825,18 @@ class OZTransactionOperations internal constructor(
  */
 internal fun placeholderSourceAccount(): Account = Account(SACClient.READ_ONLY_SOURCE_ACCOUNT_ID, 0L)
 
-private fun sharedDeployerSourceRefused(accountId: String): TransactionException =
+private fun envelopeSourceRefused(deployer: SignOnlyDeployer, accountId: String): TransactionException =
     TransactionException.submissionFailed(
-        "The shared default deployer $accountId must never be a transaction source or fee payer " +
-            "because its signing key is public. Use a relayer (the relayer or channel account sources " +
-            "and pays) or configure a dedicated `deployerKeypair` you control for this path."
+        "${deployer.description.replaceFirstChar { it.uppercase() }} $accountId must never be a transaction " +
+            "source or fee payer because ${deployer.reason}. Use a relayer (the relayer or channel account " +
+            "sources and pays) or configure a dedicated `deployerKeypair` you control for this path."
+    )
+
+private fun keylessEnvelopeSourceRefused(accountId: String): TransactionException =
+    TransactionException.submissionFailed(
+        "The deployer $accountId holds no secret key, so it cannot sign a transaction envelope. Use a " +
+            "relayer (the relayer or channel account sources and pays) or configure a `deployerKeypair` " +
+            "with its secret key for this path."
     )
 
 /**

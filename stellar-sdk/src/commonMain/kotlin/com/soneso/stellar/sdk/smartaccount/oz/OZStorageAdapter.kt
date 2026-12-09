@@ -725,3 +725,22 @@ interface ExternalWalletAdapter {
         return null
     }
 }
+
+// MARK: - Deployer Signer Interface
+
+/**
+ * Signs the deployment authorization entry of a deployer account whose secret key the app does not
+ * hold, for example through its backend. Set it as [OZSmartAccountConfig.deployerSigner].
+ */
+interface OZDeployerSigner {
+    /** The deployer account (G...). */
+    val address: String
+
+    /**
+     * Receives the base64 `HashIDPreimage` XDR of the deployer's entry and options with the network
+     * passphrase and [address]. Returns the base64 raw 64-byte Ed25519 signature over the SHA-256
+     * hash of the preimage bytes; the SDK checks it against [address], and a `signerAddress` must be
+     * null or [address].
+     */
+    suspend fun signAuthEntry(preimageXdr: String, options: SignAuthEntryOptions): SignAuthEntryResult
+}

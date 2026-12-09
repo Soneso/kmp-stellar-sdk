@@ -231,7 +231,7 @@ class OZMultiSignerManager internal constructor(
      *   and available context rules. Provide a callback when automatic resolution cannot choose
      *   one rule or to bypass auto-resolution.
      * @return TransactionResult indicating success or failure
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws SmartAccountException if validation fails, signing fails, or submission fails
@@ -288,7 +288,7 @@ class OZMultiSignerManager internal constructor(
         if (decimals == null) {
             OZTransactionOperations.requirePositiveAmount(amount)
             validateSelectedSigners(selectedSigners)
-            kit.transactionOperations.requireNoSharedDeployerEnvelope(forceMethod)
+            kit.transactionOperations.requireDeployerCanSourceEnvelope(forceMethod)
         }
         val resolvedDecimals = decimals
             ?: kit.transactionOperations.fetchTokenDecimals(tokenContract)
@@ -331,7 +331,7 @@ class OZMultiSignerManager internal constructor(
      * @param forceMethod Optional override to force relayer or RPC submission.
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure.
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws SmartAccountException if validation fails, signing fails, or submission fails.
@@ -371,7 +371,7 @@ class OZMultiSignerManager internal constructor(
      * @param forceMethod Optional override to force relayer or RPC submission.
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure.
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException.InvalidInput if an authorization entry of the smart account nests
@@ -458,7 +458,7 @@ class OZMultiSignerManager internal constructor(
      *   When null (default), the SDK resolves the rule IDs automatically from the selected signers
      *   and available context rules.
      * @return [TransactionResult] indicating success or failure with the transaction hash.
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws SmartAccountException if validation fails, signing fails, or submission fails.
@@ -544,7 +544,7 @@ class OZMultiSignerManager internal constructor(
      * @param forceMethod Optional override for the submission method.
      * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure.
-     * @throws TransactionException.SubmissionFailed before any prompt if the shared default
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws SmartAccountException if validation fails, signing fails, or submission fails.
@@ -587,7 +587,7 @@ class OZMultiSignerManager internal constructor(
 
         val walletSigners = selectedSigners.filterIsInstance<SelectedSigner.Wallet>()
         validateSelectedSigners(selectedSigners)
-        kit.transactionOperations.requireNoSharedDeployerEnvelope(forceMethod)
+        kit.transactionOperations.requireDeployerCanSourceEnvelope(forceMethod)
 
         val operation = InvokeHostFunctionOperation(frozenHostFunction, emptyList())
         val transaction = TransactionBuilder(placeholderSourceAccount(), Network(kit.config.networkPassphrase))
@@ -610,7 +610,7 @@ class OZMultiSignerManager internal constructor(
         }
         val authEntries = simulation.results?.firstOrNull()?.parseAuth()
             ?: throw TransactionException.simulationFailed("No auth entries returned from simulation")
-        kit.transactionOperations.requireNoSharedDeployerEnvelope(forceMethod, authEntries)
+        kit.transactionOperations.requireDeployerCanSourceEnvelope(forceMethod, authEntries)
 
         // Validate credential addresses, wallet mutations and added signers, select the digest
         // scheme and set the expiration once, before any signer is asked, wallet signers of

@@ -13,6 +13,7 @@ import com.soneso.stellar.sdk.unitTests.smartaccount.assertCancellationBoundarie
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.unitTests.smartaccount.DEFAULT_TEST_ACCOUNT_EXECUTABLE
 import com.soneso.stellar.sdk.unitTests.smartaccount.IndependentAuthDigest
+import com.soneso.stellar.sdk.unitTests.smartaccount.KeyPairDeployerSigner
 import com.soneso.stellar.sdk.unitTests.smartaccount.MockRelayer
 import com.soneso.stellar.sdk.unitTests.smartaccount.MockWebAuthnProvider
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertSignedInOrder
@@ -67,6 +68,7 @@ import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
 import com.soneso.stellar.sdk.smartaccount.oz.ExternalWalletAdapter
 import com.soneso.stellar.sdk.smartaccount.oz.InMemoryStorageAdapter
 import com.soneso.stellar.sdk.smartaccount.oz.OZConstants
+import com.soneso.stellar.sdk.smartaccount.oz.OZDeployerSigner
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
 import com.soneso.stellar.sdk.smartaccount.oz.OZRelayerClient
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
@@ -1188,17 +1190,19 @@ class TransactionOperationsValidationTest {
         webauthnProvider: WebAuthnProvider?,
         storage: StorageAdapter,
         useUpgradedAuth: Boolean = true,
-        acceptedWasmHashes: List<String>? = null
+        acceptedWasmHashes: List<String>? = null,
+        deployerSigner: OZDeployerSigner? = null
     ): OZSmartAccountConfig = OZSmartAccountConfig(
         rpcUrl = "https://soroban-testnet.stellar.org",
         networkPassphrase = Network.TESTNET.networkPassphrase,
         accountWasmHash = defaultTestWasmHash,
         webauthnVerifierAddress = validContractAddress,
-        deployerKeypair = deployer,
+        deployerKeypair = deployer.takeIf { deployerSigner == null },
         webauthnProvider = webauthnProvider,
         storage = storage,
         useUpgradedAuth = useUpgradedAuth,
-        acceptedWasmHashes = acceptedWasmHashes
+        acceptedWasmHashes = acceptedWasmHashes,
+        deployerSigner = deployerSigner
     )
 
     /**
@@ -1222,7 +1226,8 @@ class TransactionOperationsValidationTest {
         relayerClient: OZRelayerClient? = null,
         useUpgradedAuth: Boolean = true,
         acceptedWasmHashes: List<String>? = null,
-        onRequest: ((index: Int, body: String) -> Unit)? = null
+        onRequest: ((index: Int, body: String) -> Unit)? = null,
+        deployerSigner: OZDeployerSigner? = null
     ): OZSmartAccountKit {
         val storage = InMemoryStorageAdapter()
         if (withStoredCredential && connectedCredentialId != null) {
@@ -1236,7 +1241,7 @@ class TransactionOperationsValidationTest {
             )
         }
         val kit = OZSmartAccountKit.createWithServer(
-            config = buildSigningConfig(deployer, webauthnProvider, storage, useUpgradedAuth, acceptedWasmHashes),
+            config = buildSigningConfig(deployer, webauthnProvider, storage, useUpgradedAuth, acceptedWasmHashes, deployerSigner),
             sorobanServer = buildScriptedMockServer(responses, trailingResponse, onRequest),
             relayerClient = relayerClient
         )
@@ -1895,7 +1900,8 @@ class TransactionOperationsValidationTest {
         relayer: MockRelayer? = null,
         deployer: KeyPair? = null,
         deployerAccountJson: String? = null,
-        onRequest: ((index: Int, body: String) -> Unit)? = null
+        onRequest: ((index: Int, body: String) -> Unit)? = null,
+        deployerSigner: OZDeployerSigner? = null
     ): OZSmartAccountKit {
         val source = deployer ?: KeyPair.random()
         val accountJson = deployerAccountJson ?: ledgerEntriesResponseJson(buildAccountEntryXdr(source).toXdrBase64())
@@ -1917,7 +1923,8 @@ class TransactionOperationsValidationTest {
             withStoredCredential = true,
             relayerClient = relayer?.client,
             acceptedWasmHashes = listOf(defaultTestWasmHash, v08WasmHash),
-            onRequest = onRequest
+            onRequest = onRequest,
+            deployerSigner = deployerSigner
         )
     }
 
@@ -3434,14 +3441,16 @@ class TransactionOperationsValidationTest {
         contractId: String = validContractAddress2,
         relayerClient: OZRelayerClient? = null,
         useUpgradedAuth: Boolean = true,
-        onRequest: ((index: Int, body: String) -> Unit)? = null
+        onRequest: ((index: Int, body: String) -> Unit)? = null,
+        deployerSigner: OZDeployerSigner? = null
     ): OZSmartAccountKit {
         val kit = OZSmartAccountKit.createWithServer(
             config = buildSigningConfig(
                 deployer,
                 webauthnProvider = null,
                 storage = InMemoryStorageAdapter(),
-                useUpgradedAuth = useUpgradedAuth
+                useUpgradedAuth = useUpgradedAuth,
+                deployerSigner = deployerSigner
             ),
             sorobanServer = buildFundWalletMockServer(responses, trailingResponse, onRequest),
             relayerClient = relayerClient
@@ -4065,6 +4074,31 @@ class TransactionOperationsValidationTest {
             "transaction source or fee payer because its signing key is public. Use a relayer (the relayer or " +
             "channel account sources and pays) or configure a dedicated `deployerKeypair` you control for this path."
 
+    private fun keylessDeployerRefusal(accountId: String) =
+        "Transaction submission failed: The deployer $accountId holds no secret key, so it cannot sign a " +
+            "transaction envelope. Use a relayer (the relayer or channel account sources and pays) or configure " +
+            "a `deployerKeypair` with its secret key for this path."
+
+    /** A deployer configuration that never sources an envelope: [keypair] alone, or behind [signer]. */
+    private class RefusedDeployer(val name: String, val keypair: KeyPair, val signer: OZDeployerSigner?, val refusal: String)
+
+    private suspend fun refusedDeployers(): List<RefusedDeployer> {
+        val shared = OZSmartAccountConfig.createDefaultDeployer()
+        val signerKey = KeyPair.random()
+        val publicOnly = KeyPair.fromAccountId(KeyPair.random().getAccountId())
+        return listOf(
+            RefusedDeployer("shared", shared, null, sharedDeployerRefusal(shared)),
+            RefusedDeployer(
+                "deployerSigner", signerKey, KeyPairDeployerSigner(signerKey),
+                "Transaction submission failed: The `deployerSigner` deployer ${signerKey.getAccountId()} must never be " +
+                    "a transaction source or fee payer because it only signs deployment authorizations. Use a relayer " +
+                    "(the relayer or channel account sources and pays) or configure a dedicated `deployerKeypair` you " +
+                    "control for this path."
+            ),
+            RefusedDeployer("public-only", publicOnly, null, keylessDeployerRefusal(publicOnly.getAccountId()))
+        )
+    }
+
     private val selectedPasskey
         get() = listOf(SelectedSigner.Passkey(credentialId, credentialIdBytes, storedPublicKey + credentialIdBytes))
 
@@ -4085,7 +4119,6 @@ class TransactionOperationsValidationTest {
 
     @Test
     fun sharedDeployerOnRpcRoute_everyEntryPointRefusedBeforePromptOrRequest() = runTest {
-        val shared = OZSmartAccountConfig.createDefaultDeployer()
         val token = validContractAddress
         val recipient = validAccountAddress
         val entryPoints = listOf<Pair<String, suspend (OZSmartAccountKit, SubmissionMethod?) -> Unit>>(
@@ -4144,20 +4177,20 @@ class TransactionOperationsValidationTest {
             Triple("relayer forced without a relayer", false, SubmissionMethod.RELAYER)
         )
         val failures = mutableListOf<String>()
-        for ((route, withRelayer, forceMethod) in routes) {
+        for (deployer in refusedDeployers()) for ((route, withRelayer, forceMethod) in routes) {
             for ((name, call) in entryPoints) {
                 val relayer = if (withRelayer) MockRelayer(relayerSuccessJson(submittedTxHash)) else null
                 val provider = passkeyProvider()
                 var requests = 0
                 val kit = createSigningKit(
-                    shared, emptyList(), webauthnProvider = provider, withStoredCredential = true,
-                    relayerClient = relayer?.client, onRequest = { _, _ -> requests++ }
+                    deployer.keypair, emptyList(), webauthnProvider = provider, withStoredCredential = true,
+                    relayerClient = relayer?.client, onRequest = { _, _ -> requests++ }, deployerSigner = deployer.signer
                 )
                 val thrown = runCatching { call(kit, forceMethod) }.exceptionOrNull()
-                val refused = thrown is TransactionException.SubmissionFailed && thrown.message == sharedDeployerRefusal(shared)
+                val refused = thrown is TransactionException.SubmissionFailed && thrown.message == deployer.refusal
                 val untouched = requests == 0 && provider.authenticateCallCount == 0 && provider.registerCallCount == 0 &&
                     relayer?.requestBodies.isNullOrEmpty()
-                if (!refused || !untouched) failures.add("$route, $name: $thrown, $requests requests")
+                if (!refused || !untouched) failures.add("${deployer.name}, $route, $name: $thrown, $requests requests")
                 kit.close()
             }
         }
@@ -4344,14 +4377,17 @@ class TransactionOperationsValidationTest {
     fun relayerRoute_withoutSourceAccountEntry_reSimulatesFromTheDeployerWithoutAccountRequest() = runTest {
         // The script answers no account request, so neither deployer account exists.
         val placeholder = SACClient.READ_ONLY_SOURCE_ACCOUNT_ID to 1L
-        for (deployer in listOf(OZSmartAccountConfig.createDefaultDeployer(), KeyPair.random())) {
+        val signerKey = KeyPair.random()
+        val deployers = listOf(OZSmartAccountConfig.createDefaultDeployer() to null, KeyPair.random() to null,
+            signerKey to KeyPairDeployerSigner(signerKey))
+        for ((deployer, signer) in deployers) {
             for (multiple in listOf(false, true)) {
-                val case = "deployer ${deployer.getAccountId()}, multiple=$multiple"
+                val case = "deployer ${deployer.getAccountId()}, signer=${signer != null}, multiple=$multiple"
                 val relayer = MockRelayer(relayerSuccessJson(submittedTxHash))
                 val bodies = mutableListOf<String>()
                 val kit = createSubmittingKit(
                     listOf(buildAuthEntry(validContractAddress2)), relayer = relayer, deployer = deployer,
-                    onRequest = { _, body -> bodies.add(body) }
+                    onRequest = { _, body -> bodies.add(body) }, deployerSigner = signer
                 )
 
                 assertTrue(submitWalletCall(kit, multiple).success, case)
@@ -4366,6 +4402,7 @@ class TransactionOperationsValidationTest {
                     case
                 )
                 assertEquals(setOf("func", "auth"), Json.parseToJsonElement(relayer.requestBodies.single()).jsonObject.keys, case)
+                assertTrue((signer as? KeyPairDeployerSigner)?.calls.isNullOrEmpty(), case)
                 kit.close()
             }
         }
@@ -4373,21 +4410,30 @@ class TransactionOperationsValidationTest {
 
     @Test
     fun relayerRoute_sourceAccountEntryWithSharedDeployer_refusedBeforeSigning() = runTest {
-        val shared = OZSmartAccountConfig.createDefaultDeployer()
-        for (multiple in listOf(false, true)) {
+        // addNewPasskeySigner registers its passkey before the simulation reveals the source-account entry.
+        val calls = listOf<Triple<String, Int, suspend (OZSmartAccountKit) -> Unit>>(
+            Triple("submit", 0) { submitWalletCall(it, false) },
+            Triple("submitWithMultipleSigners", 0) { submitWalletCall(it, true) },
+            Triple("addNewPasskeySigner", 1) { it.signerManager.addNewPasskeySigner(0u, "user", resolveContextRuleIds = { _, _ -> listOf(0u) }) }
+        )
+        for (deployer in refusedDeployers()) for ((name, registrations, call) in calls) {
+            val case = "${deployer.name}, $name"
             val relayer = MockRelayer(relayerSuccessJson(submittedTxHash))
-            val provider = passkeyProvider()
+            val provider = passkeyProvider().apply { registrationResult = WebAuthnRegistrationResult(
+                credentialId = MockWebAuthnProvider.testCredentialId(seed = 9), publicKey = MockWebAuthnProvider.testPublicKey(seed = 9),
+                attestationObject = MockWebAuthnProvider.testAttestationObject(seed = 9)) }
             val methods = mutableListOf<String>()
             val kit = createSubmittingKit(
-                listOf(sourceAccountAuthEntry(), buildAuthEntry(validContractAddress2)), provider,
-                relayer = relayer, deployer = shared, onRequest = { _, body -> methods.add(rpcMethodOf(body)) }
+                listOf(sourceAccountAuthEntry(), buildAuthEntry(validContractAddress2)), provider, relayer = relayer,
+                deployer = deployer.keypair, onRequest = { _, body -> methods.add(rpcMethodOf(body)) }, deployerSigner = deployer.signer
             )
 
-            val ex = assertFailsWith<TransactionException.SubmissionFailed>("multiple=$multiple") { submitWalletCall(kit, multiple) }
-            assertEquals(sharedDeployerRefusal(shared), ex.message)
-            assertEquals(listOf("simulateTransaction"), methods, "multiple=$multiple: nothing after the simulation")
-            assertEquals(0, provider.authenticateCallCount, "multiple=$multiple")
-            assertTrue(relayer.requestBodies.isEmpty(), "multiple=$multiple")
+            val ex = assertFailsWith<TransactionException.SubmissionFailed>(case) { call(kit) }
+            assertEquals(deployer.refusal, ex.message, case)
+            assertEquals(listOf("simulateTransaction"), methods, "$case: nothing after the simulation")
+            assertEquals(registrations, provider.registerCallCount, case)
+            assertEquals(0, provider.authenticateCallCount, "$case: no authorization prompt")
+            assertTrue(relayer.requestBodies.isEmpty(), case)
             kit.close()
         }
     }
@@ -4507,34 +4553,44 @@ class TransactionOperationsValidationTest {
 
     @Test
     fun submitMultiSignerTransaction_sharedDeployer_refusesToSignTheEnvelope() = runTest {
-        val shared = OZSmartAccountConfig.createDefaultDeployer()
-        var requests = 0
-        val kit = createSigningKit(shared, emptyList(), onRequest = { _, _ -> requests++ })
-        val hostFunction = stubHostFunction(validContractAddress)
-        val transaction = TransactionBuilder(Account(shared.getAccountId(), 0L), Network.TESTNET)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .addOperation(InvokeHostFunctionOperation(hostFunction, emptyList()))
-            .setTimeout(30L)
-            .build()
-        val simulation = SimulateTransactionResponse(
-            transactionData = buildMinimalSorobanData().toXdrBase64(),
-            minResourceFee = 100L,
-            results = listOf(SimulateTransactionResponse.SimulateHostFunctionResult(auth = emptyList(), xdr = null)),
-            latestLedger = 100L
-        )
+        // The backstop checks the envelope signer: the deployer of a signer holds no secret key.
+        for (deployer in refusedDeployers()) {
+            val refusal = if (deployer.signer != null) keylessDeployerRefusal(deployer.keypair.getAccountId()) else deployer.refusal
+            var requests = 0
+            val kit = createSigningKit(deployer.keypair, emptyList(), onRequest = { _, _ -> requests++ }, deployerSigner = deployer.signer)
+            val hostFunction = stubHostFunction(validContractAddress)
+            val transaction = TransactionBuilder(Account(deployer.keypair.getAccountId(), 0L), Network.TESTNET)
+                .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
+                .addOperation(InvokeHostFunctionOperation(hostFunction, emptyList()))
+                .setTimeout(30L)
+                .build()
+            val simulation = SimulateTransactionResponse(
+                transactionData = buildMinimalSorobanData().toXdrBase64(),
+                minResourceFee = 100L,
+                results = listOf(SimulateTransactionResponse.SimulateHostFunctionResult(auth = emptyList(), xdr = null)),
+                latestLedger = 100L
+            )
 
-        val ex = assertFailsWith<TransactionException.SubmissionFailed> {
-            kit.transactionOperations.submitMultiSignerTransaction(hostFunction, emptyList(), transaction, simulation)
+            val ex = assertFailsWith<TransactionException.SubmissionFailed>(deployer.name) {
+                kit.transactionOperations.submitMultiSignerTransaction(hostFunction, emptyList(), transaction, simulation)
+            }
+            assertEquals(refusal, ex.message)
+            assertEquals(0, requests, "${deployer.name}: no send request")
+            kit.close()
         }
-        assertEquals(sharedDeployerRefusal(shared), ex.message)
-        assertEquals(0, requests, "no send request")
     }
 
     @Test
     fun fundWallet_balanceRead_runsFromThePlaceholderSourceForAnyDeployer() = runTest {
-        for (deployer in listOf(OZSmartAccountConfig.createDefaultDeployer(), KeyPair.random())) {
+        // Funding signs with its temporary keypair, also where the deployer never sources an envelope.
+        val deployers = listOf(OZSmartAccountConfig.createDefaultDeployer() to null, KeyPair.random() to null) +
+            refusedDeployers().map { it.keypair to it.signer }
+        for ((deployer, signer) in deployers) {
             val bodies = mutableListOf<String>()
-            val kit = createFundingKit(listOf(sourceAccountAuthEntry()), deployer = deployer, onRequest = { _, body -> bodies.add(body) })
+            val kit = createFundingKit(
+                listOf(sourceAccountAuthEntry()), deployer = deployer, onRequest = { _, body -> bodies.add(body) },
+                deployerSigner = signer
+            )
 
             assertEquals("1000", kit.transactionOperations.fundWallet(validContractAddress))
             assertEquals(
@@ -5002,7 +5058,8 @@ class TransactionOperationsValidationTest {
         relayed: Boolean = relayer != null,
         fundedAccounts: MutableList<String>? = null,
         deployer: KeyPair? = null,
-        onRequest: ((index: Int, body: String) -> Unit)? = null
+        onRequest: ((index: Int, body: String) -> Unit)? = null,
+        deployerSigner: OZDeployerSigner? = null
     ): OZSmartAccountKit {
         FriendBot.httpClientOverride = buildFriendbotSuccessClient(fundedAccounts)
         val tempAccountJson = ledgerEntriesResponseJson(buildAccountEntryXdr(KeyPair.random()).toXdrBase64())
@@ -5024,7 +5081,8 @@ class TransactionOperationsValidationTest {
             ) + listOfNotNull(sendTransactionResponseJson("PENDING", hash = submittedTxHash).takeIf { !relayed }),
             trailingResponse = getTransactionResponseJson("SUCCESS", ledger = 1001L),
             relayerClient = relayer?.client,
-            onRequest = onRequest
+            onRequest = onRequest,
+            deployerSigner = deployerSigner
         )
     }
 
