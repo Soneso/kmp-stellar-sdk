@@ -305,7 +305,7 @@ class HeadlessConnectTest {
         kit.walletOperations.connectToContract(contractId)
 
         assertNull(
-            kit.credentialManager.getCredential(""),
+            kit.getStorage().get(""),
             "Headless connect must not write a credential under any id"
         )
         assertTrue(

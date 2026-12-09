@@ -1102,8 +1102,8 @@ class TransactionOperationsValidationTest {
      * so `SmartAccountUtils.normalizeSignature` accepts it and yields 64 compact bytes.
      */
     private val validDerSignature = hexToBytes(
-        "3044022001020304050607080910111213141516171819202122232425262728293031320220" +
-            "0000000000000000000000000000000000000000000000000000000000000005"
+        "302502200102030405060708091011121314151617181920212223242526272829303132" +
+            "020105"
     )
 
     /** Ledger sequence reported by [latestLedgerResponseJson] and [walletInstanceResponse]. */

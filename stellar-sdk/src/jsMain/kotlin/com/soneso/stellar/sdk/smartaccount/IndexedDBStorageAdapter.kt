@@ -218,7 +218,7 @@ class IndexedDBStorageAdapter(
             throw StorageException.readFailed("credential:$credentialId", e)
         }
         if (result == null || result == undefined) return@withLock null
-        jsToCredential(result)
+        decodeCredential(result, credentialId)
     }
 
     override suspend fun getByContract(contractId: String): List<StoredCredential> = mutex.withLock {
@@ -230,7 +230,7 @@ class IndexedDBStorageAdapter(
         } catch (e: Throwable) {
             throw StorageException.readFailed("credentials:contractId=${SecretSeedRedaction.keyPositionText(contractId)}", e)
         }
-        jsArrayToCredentials(results)
+        decodeCredentials(results)
     }
 
     override suspend fun getAll(): List<StoredCredential> = mutex.withLock {
@@ -242,7 +242,7 @@ class IndexedDBStorageAdapter(
         } catch (e: Throwable) {
             throw StorageException.readFailed("credentials:all", e)
         }
-        jsArrayToCredentials(results)
+        decodeCredentials(results)
     }
 
     override suspend fun delete(credentialId: String): Unit = mutex.withLock {
@@ -268,7 +268,7 @@ class IndexedDBStorageAdapter(
         if (result == null || result == undefined) {
             throw CredentialException.notFound(credentialId)
         }
-        val existing = jsToCredential(result)
+        val existing = decodeCredential(result, credentialId)
         val updated = existing.applyUpdate(updates)
         val obj = credentialToJs(updated)
         try {
@@ -316,13 +316,10 @@ class IndexedDBStorageAdapter(
             throw StorageException.readFailed("session", e)
         }
         if (result == null || result == undefined) return@withLock null
-
-        val session = jsToSession(result)
-        if (session.isExpired) {
-            clearSessionUnlocked(database)
-            null
-        } else {
-            session
+        try {
+            jsToSession(result)
+        } catch (e: Throwable) {
+            throw StorageException.readFailed("session", e)
         }
     }
 
@@ -335,7 +332,7 @@ class IndexedDBStorageAdapter(
      * Deletes the current session from IndexedDB without acquiring the mutex.
      *
      * Must only be called from within a [mutex]-locked context to avoid
-     * deadlocks when composed with other locked operations (e.g., [clear], [getSession]).
+     * deadlocks when composed with other locked operations (e.g., [clear], [clearSession]).
      */
     private suspend fun clearSessionUnlocked(database: dynamic) {
         try {
@@ -487,6 +484,8 @@ class IndexedDBStorageAdapter(
         obj.transports = credential.transports?.toTypedArray()
         obj.deviceType = credential.deviceType
         obj.backedUp = credential.backedUp
+        obj.contextRuleId = credential.contextRuleId?.toDouble()
+        obj.birthWasmHash = credential.birthWasmHash
         return obj
     }
 
@@ -534,7 +533,9 @@ class IndexedDBStorageAdapter(
             isPrimary = obj.isPrimary as Boolean,
             transports = transports,
             deviceType = obj.deviceType as? String,
-            backedUp = backedUp
+            backedUp = backedUp,
+            contextRuleId = storedContextRuleId(obj.contextRuleId),
+            birthWasmHash = storedOptionalString(obj.birthWasmHash, "birthWasmHash")
         )
     }
 
@@ -579,13 +580,24 @@ class IndexedDBStorageAdapter(
     }
 
     /**
+     * Converts a stored credential object, throwing [StorageException.ReadFailed] when it cannot
+     * be decoded.
+     */
+    private fun decodeCredential(obj: dynamic, credentialId: String): StoredCredential = try {
+        jsToCredential(obj)
+    } catch (e: Throwable) {
+        throw StorageException.readFailed("credential:$credentialId", e)
+    }
+
+    /**
      * Converts a JS array of credential objects to a list of [StoredCredential].
      */
-    private fun jsArrayToCredentials(jsArray: dynamic): List<StoredCredential> {
+    private fun decodeCredentials(jsArray: dynamic): List<StoredCredential> {
         if (jsArray == null || jsArray == undefined) return emptyList()
         val length = jsArray.length as Int
         return List(length) { i ->
-            jsToCredential(jsArray[i])
+            val obj = jsArray[i]
+            decodeCredential(obj, "${obj.credentialId}")
         }
     }
 }

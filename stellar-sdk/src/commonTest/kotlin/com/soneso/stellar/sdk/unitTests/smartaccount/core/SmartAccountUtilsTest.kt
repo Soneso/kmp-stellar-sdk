@@ -18,8 +18,6 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertNotNull
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -31,7 +29,7 @@ import kotlin.test.assertTrue
  * - Public key extraction (direct, authenticator data, attestation object)
  * - Contract salt computation
  * - Contract address derivation
- * - findSubarray helper
+ * - Credential ID canonicalization
  */
 class SmartAccountUtilsTest {
 
@@ -50,6 +48,9 @@ class SmartAccountUtilsTest {
     // Uncompressed form: 0x04 || X || Y (65 bytes)
     private val validUncompressedKey: ByteArray
         get() = byteArrayOf(0x04) + generatorX + generatorY
+
+    // DER prefix of a P-256 SubjectPublicKeyInfo with an uncompressed point (RFC 5480)
+    private val p256SpkiPrefix = hexToBytes("3059301306072a8648ce3d020106082a8648ce3d030107034200")
 
     // Second known-good P-256 point: public key Q from the ECDSA test vector in
     // RFC 6979 section A.2.5 (private key d = C9AFA9D8...120F6721).
@@ -91,7 +92,7 @@ class SmartAccountUtilsTest {
         // R = 0x00 || 32 bytes with high bit set; S = 0x00 || 1 byte
         val rInner = ByteArray(32) { if (it == 0) 0x80.toByte() else 0x01.toByte() }
         val rPadded = byteArrayOf(0x00) + rInner
-        val s = byteArrayOf(0x00, 0x01)
+        val s = byteArrayOf(0x01)
         val der = buildDer(rPadded, s)
         val (rBig, sBig) = SmartAccountUtils.parseDerSignature(der)
         // R is the component whose padding stripping this test exists to prove.
@@ -194,7 +195,7 @@ class SmartAccountUtilsTest {
         val ex = assertFailsWith<ValidationException.InvalidInput> {
             SmartAccountUtils.parseDerSignature(der)
         }
-        assertTrue(ex.message!!.contains("truncated r component"))
+        assertTrue(ex.message!!.contains("r component length 0 is out of range"))
     }
 
     @Test
@@ -226,7 +227,7 @@ class SmartAccountUtilsTest {
         val ex = assertFailsWith<ValidationException.InvalidInput> {
             SmartAccountUtils.parseDerSignature(der)
         }
-        assertTrue(ex.message!!.contains("truncated s component"))
+        assertTrue(ex.message!!.contains("s component length 0 is out of range"))
     }
 
     @Test
@@ -270,26 +271,55 @@ class SmartAccountUtilsTest {
     }
 
     @Test
-    fun parseDerSignature_rExceeds32BytesAfterStripping() {
-        // 33 non-zero bytes for R (exceeds 32 after stripping leading zeros)
+    fun parseDerSignature_r33BytesWithoutLeadingZero() {
+        // 33 bytes without a leading zero encode a value above 2^256, beyond the curve order
         val r = ByteArray(33) { 0x01 }
         val s = byteArrayOf(0x01)
         val der = buildDer(r, s)
         val ex = assertFailsWith<ValidationException.InvalidInput> {
             SmartAccountUtils.parseDerSignature(der)
         }
-        assertTrue(ex.message!!.contains("r component exceeds 32 bytes"))
+        assertTrue(ex.message!!.contains("r component exceeds curve order"))
     }
 
     @Test
-    fun parseDerSignature_sExceeds32BytesAfterStripping() {
+    fun parseDerSignature_s34BytesRefused() {
         val r = byteArrayOf(0x01)
-        val s = ByteArray(33) { 0x01 }
+        val s = byteArrayOf(0x00) + ByteArray(33) { 0x81.toByte() }
         val der = buildDer(r, s)
         val ex = assertFailsWith<ValidationException.InvalidInput> {
             SmartAccountUtils.parseDerSignature(der)
         }
-        assertTrue(ex.message!!.contains("s component exceeds 32 bytes"))
+        assertTrue(ex.message!!.contains("s component length 34 is out of range"))
+    }
+
+    @Test
+    fun parseDerSignature_superfluousLeadingZeroRefused() {
+        // 0x00 before 0x7f is not needed for a positive value, so DER forbids it
+        val rEx = assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.parseDerSignature(buildDer(byteArrayOf(0x00, 0x7f), byteArrayOf(0x01)))
+        }
+        assertEquals(
+            "Invalid input for derSignature: Invalid DER signature: r component has a superfluous leading zero",
+            rEx.message
+        )
+        val sEx = assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.parseDerSignature(buildDer(byteArrayOf(0x01), byteArrayOf(0x00, 0x00, 0x01)))
+        }
+        assertTrue(sEx.message!!.contains("s component has a superfluous leading zero"))
+    }
+
+    @Test
+    fun parseDerSignature_negativeComponentRefused() {
+        // A first byte with the high bit set is a negative DER INTEGER
+        val rEx = assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.parseDerSignature(buildDer(byteArrayOf(0x80.toByte()), byteArrayOf(0x01)))
+        }
+        assertTrue(rEx.message!!.contains("r component is negative"))
+        val sEx = assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.parseDerSignature(buildDer(byteArrayOf(0x01), ByteArray(32) { 0xFF.toByte() }))
+        }
+        assertTrue(sEx.message!!.contains("s component is negative"))
     }
 
     @Test
@@ -316,9 +346,9 @@ class SmartAccountUtilsTest {
     }
 
     @Test
-    fun parseDerSignature_rExceedsCurveOrder() {
+    fun parseDerSignature_rOfCurveOrderWithoutLeadingZero_isNegative() {
         // secp256r1 curve order n = FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
-        // Use n itself (which is >= n, so invalid)
+        // Without the 0x00 byte DER requires before a high bit, the INTEGER is negative
         val rBytes = hexToBytes(
             "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
         )
@@ -327,11 +357,11 @@ class SmartAccountUtilsTest {
         val ex = assertFailsWith<ValidationException.InvalidInput> {
             SmartAccountUtils.parseDerSignature(der)
         }
-        assertTrue(ex.message!!.contains("r component exceeds curve order"))
+        assertTrue(ex.message!!.contains("r component is negative"))
     }
 
     @Test
-    fun parseDerSignature_sExceedsCurveOrder() {
+    fun parseDerSignature_sOfCurveOrderWithoutLeadingZero_isNegative() {
         val r = byteArrayOf(0x01)
         val sBytes = hexToBytes(
             "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
@@ -340,7 +370,7 @@ class SmartAccountUtilsTest {
         val ex = assertFailsWith<ValidationException.InvalidInput> {
             SmartAccountUtils.parseDerSignature(der)
         }
-        assertTrue(ex.message!!.contains("s component exceeds curve order"))
+        assertTrue(ex.message!!.contains("s component is negative"))
     }
 
     @Test
@@ -486,8 +516,8 @@ class SmartAccountUtilsTest {
     fun normalizeSignature_halfOrderPlusOne() {
         // S = halfOrder + 1 is the smallest high-S value; n - S folds it back to halfOrder
         val der = hexToBytes(
-            "3045022001020304050607080910111213141516171819202122232425262728293031320221" +
-                "007fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a9"
+            "3044022001020304050607080910111213141516171819202122232425262728293031320220" +
+                "7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a9"
         )
         val expected = hexToBytes(
             "0102030405060708091011121314151617181920212223242526272829303132" +
@@ -502,8 +532,8 @@ class SmartAccountUtilsTest {
     fun normalizeSignature_curveOrderConstantVerification() {
         // n - (n - 1) == 1 holds only if the curve order constant is exact to the bit
         val der = hexToBytes(
-            "3045" +
-                "02200000000000000000000000000000000000000000000000000000000000000001" +
+            "3026" +
+                "020101" +
                 "022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550"
         )
         val compact = SmartAccountUtils.normalizeSignature(der)
@@ -548,11 +578,10 @@ class SmartAccountUtilsTest {
     }
 
     @Test
-    fun normalizeSignature_withLeadingZeros() {
-        // 33-byte R and S, each carrying a DER 0x00 padding byte that must be stripped
+    fun normalizeSignature_withRequiredLeadingZero() {
+        // 33-byte R with the 0x00 byte DER requires before a high bit; 1-byte S
         val der = hexToBytes(
-            "3046022100ff02030405060708091011121314151617181920212223242526272829303132022100" +
-                "0000000000000000000000000000000000000000000000000000000000000010"
+            "3026022100ff02030405060708091011121314151617181920212223242526272829303132020110"
         )
         val expected = hexToBytes(
             "ff02030405060708091011121314151617181920212223242526272829303132" +
@@ -597,7 +626,7 @@ class SmartAccountUtilsTest {
     }
 
     // ========================================================================
-    // extractPublicKeyFromRegistration - Strategy 1 (direct public key)
+    // extractPublicKeyFromRegistration - publicKey (raw key or SPKI)
     // ========================================================================
 
     @Test
@@ -605,58 +634,67 @@ class SmartAccountUtilsTest {
         val result = SmartAccountUtils.extractPublicKeyFromRegistration(
             publicKey = validUncompressedKey
         )
-        assertEquals(65, result.size)
-        assertEquals(0x04.toByte(), result[0])
         assertContentEquals(validUncompressedKey, result)
     }
 
     @Test
-    fun extractPublicKey_directKeyWithSpkiWrapper() {
-        // Simulate SPKI wrapping: prepend extra bytes before the 65-byte key
-        val spkiPrefix = ByteArray(26) { 0x30 } // arbitrary SPKI header bytes
-        val wrapped = spkiPrefix + validUncompressedKey
+    fun extractPublicKey_p256Spki() {
         val result = SmartAccountUtils.extractPublicKeyFromRegistration(
-            publicKey = wrapped
+            publicKey = p256SpkiPrefix + validUncompressedKey
         )
-        assertEquals(65, result.size)
         assertContentEquals(validUncompressedKey, result)
+    }
+
+    @Test
+    fun extractPublicKey_spkiWithAnotherHeaderThrows() {
+        // 26 arbitrary bytes before the point: a slice of the last 65 bytes is not accepted
+        val wrapped = ByteArray(26) { 0x30 } + validUncompressedKey
+        val ex = assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.extractPublicKeyFromRegistration(publicKey = wrapped)
+        }
+        assertTrue(ex.message!!.contains("got 91 bytes"))
+    }
+
+    @Test
+    fun extractPublicKey_spkiOfAnotherCurveThrows() {
+        // The same layout with the OID of secp256k1 (1.3.132.0.10) instead of prime256v1
+        val secp256k1Spki = hexToBytes("3056301006072a8648ce3d020106052b8104000a034200") + validUncompressedKey
+        val ex = assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.extractPublicKeyFromRegistration(publicKey = secp256k1Spki)
+        }
+        assertTrue(ex.message!!.contains("SubjectPublicKeyInfo"))
+    }
+
+    @Test
+    fun extractPublicKey_spkiWithOffCurvePointThrows() {
+        val offCurve = byteArrayOf(0x04) + generatorX + generatorX
+        val ex = assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.extractPublicKeyFromRegistration(publicKey = p256SpkiPrefix + offCurve)
+        }
+        assertTrue(ex.message!!.contains("not on the P-256 curve"))
     }
 
     @Test
     fun extractPublicKey_compressedKeyThrows() {
-        // 0x02 prefix = compressed even-Y
         val compressed = byteArrayOf(0x02) + generatorX
         assertEquals(33, compressed.size)
 
         val ex = assertFailsWith<ValidationException.InvalidInput> {
             SmartAccountUtils.extractPublicKeyFromRegistration(publicKey = compressed)
         }
-        assertTrue(ex.message!!.contains("Compressed secp256r1 key format"))
-        assertTrue(ex.message!!.contains("0x02"))
+        assertTrue(ex.message!!.contains("got 33 bytes"))
     }
 
     @Test
-    fun extractPublicKey_compressedKeyOddYThrows() {
-        // 0x03 prefix = compressed odd-Y
-        val compressed = byteArrayOf(0x03) + generatorX
-        val ex = assertFailsWith<ValidationException.InvalidInput> {
-            SmartAccountUtils.extractPublicKeyFromRegistration(publicKey = compressed)
-        }
-        assertTrue(ex.message!!.contains("0x03"))
-    }
-
-    @Test
-    fun extractPublicKey_compressedKeyDoesNotFallThrough() {
-        // A compressed prefix is fatal even when a valid attestation object is also supplied
+    fun extractPublicKey_invalidPublicKeyDoesNotFallThrough() {
+        // The first source given decides, even when a valid attestation object is also supplied
         val compressed = byteArrayOf(0x02) + generatorX
-        val attestation = buildAttestationObject(generatorX, generatorY)
-        val ex = assertFailsWith<ValidationException.InvalidInput> {
+        assertFailsWith<ValidationException.InvalidInput> {
             SmartAccountUtils.extractPublicKeyFromRegistration(
                 publicKey = compressed,
-                attestationObject = attestation
+                attestationObject = buildAttestationObject(generatorX, generatorY)
             )
         }
-        assertTrue(ex.message!!.contains("Compressed secp256r1 key format"))
     }
 
     @Test
@@ -697,14 +735,19 @@ class SmartAccountUtilsTest {
     }
 
     @Test
-    fun extractPublicKey_emptyPublicKeyFallsThrough() {
-        // Empty publicKey + no other data = error
+    fun extractPublicKey_emptyPublicKeyCountsAsAbsent() {
         val ex = assertFailsWith<ValidationException.InvalidInput> {
             SmartAccountUtils.extractPublicKeyFromRegistration(
                 publicKey = ByteArray(0)
             )
         }
         assertTrue(ex.message!!.contains("Could not extract public key"))
+
+        val result = SmartAccountUtils.extractPublicKeyFromRegistration(
+            publicKey = ByteArray(0),
+            attestationObject = buildAttestationObject(generatorX, generatorY)
+        )
+        assertContentEquals(validUncompressedKey, result)
     }
 
     @Test
@@ -715,18 +758,50 @@ class SmartAccountUtilsTest {
         assertTrue(ex.message!!.contains("Could not extract public key"))
     }
 
+    // ========================================================================
+    // requireValidPublicKey
+    // ========================================================================
+
     @Test
-    fun extractPublicKey_nonKeyDataFallsThroughToError() {
-        // Data that is not 65 bytes, not compressed -- falls through strategies
-        val randomData = ByteArray(40) { 0x55 }
+    fun requireValidPublicKey_acceptsUncompressedKeyOnTheCurve() {
+        SmartAccountUtils.requireValidPublicKey(validUncompressedKey)
+        SmartAccountUtils.requireValidPublicKey(byteArrayOf(0x04) + rfc6979PublicKeyX + rfc6979PublicKeyY)
+    }
+
+    @Test
+    fun requireValidPublicKey_refusesWrongPrefix() {
         val ex = assertFailsWith<ValidationException.InvalidInput> {
-            SmartAccountUtils.extractPublicKeyFromRegistration(publicKey = randomData)
+            SmartAccountUtils.requireValidPublicKey(byteArrayOf(0x02) + generatorX + generatorY)
         }
-        assertTrue(ex.message!!.contains("Could not extract public key"))
+        assertEquals(
+            "Invalid input for publicKey: Expected an uncompressed secp256r1 key of 65 bytes with the " +
+                "0x04 prefix, got 65 bytes with the prefix 0x02",
+            ex.message
+        )
+    }
+
+    @Test
+    fun requireValidPublicKey_refusesOffCurvePoint() {
+        // G with its Y coordinate's last byte changed is not on the curve
+        val offCurve = validUncompressedKey.copyOf().also { it[64] = (it[64] + 1).toByte() }
+        val ex = assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.requireValidPublicKey(offCurve)
+        }
+        assertTrue(ex.message!!.contains("not on the P-256 curve"))
+    }
+
+    @Test
+    fun requireValidPublicKey_refusesOtherSizes() {
+        for (key in listOf(validUncompressedKey + byteArrayOf(0x00), validUncompressedKey.copyOf(64), ByteArray(0))) {
+            val ex = assertFailsWith<ValidationException.InvalidInput> {
+                SmartAccountUtils.requireValidPublicKey(key)
+            }
+            assertTrue(ex.message!!.contains("got ${key.size} bytes"))
+        }
     }
 
     // ========================================================================
-    // extractPublicKeyFromRegistration - Strategy 2 (authenticator data)
+    // extractPublicKeyFromRegistration - authenticator data
     // ========================================================================
 
     @Test
@@ -739,53 +814,71 @@ class SmartAccountUtilsTest {
         val result = SmartAccountUtils.extractPublicKeyFromRegistration(
             authenticatorData = authData
         )
-        assertEquals(65, result.size)
-        assertEquals(0x04.toByte(), result[0])
-        assertContentEquals(generatorX, result.copyOfRange(1, 33))
-        assertContentEquals(generatorY, result.copyOfRange(33, 65))
+        assertContentEquals(validUncompressedKey, result)
     }
 
     @Test
-    fun extractPublicKeyFromAuthData_tooShort() {
-        val result = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(ByteArray(54))
-        assertNull(result)
+    fun extractPublicKeyFromAuthData_tooShortThrows() {
+        val ex = assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.extractPublicKeyFromAuthenticatorData(ByteArray(54))
+        }
+        assertTrue(ex.message!!.contains("carries no attested credential data"))
     }
 
     @Test
-    fun extractPublicKeyFromAuthData_noATFlag() {
-        // AT flag (bit 6) not set
-        val authData = ByteArray(132)
-        authData[32] = 0x01 // flags byte, no AT flag
-        val result = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData)
-        assertNull(result)
+    fun extractPublicKeyFromAuthData_noATFlagThrows() {
+        val authData = buildAuthenticatorData(credentialId = ByteArray(0), x = generatorX, y = generatorY)
+        authData[32] = 0x01 // UP only, no AT flag
+        val ex = assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData)
+        }
+        assertTrue(ex.message!!.contains("carries no attested credential data"))
     }
 
     @Test
-    fun extractPublicKeyFromAuthData_wrongCosePrefix() {
-        // AT flag set but COSE prefix doesn't match ES256
-        val authData = ByteArray(132)
-        authData[32] = 0x41 // flags with AT flag set (bit 6)
-        // credentialIdLength = 0 at bytes 53-54 (already zero)
-        // COSE key starts at offset 55; write wrong prefix
-        authData[55] = 0xFF.toByte()
-        val result = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData)
-        assertNull(result)
+    fun extractPublicKeyFromAuthData_coseKeyInAnotherOrder() {
+        // y, x, crv, alg, kty: the order of the map entries does not matter
+        val coseKey = byteArrayOf(0xA5.toByte(), 0x22, 0x58, 0x20) + generatorY +
+            byteArrayOf(0x21, 0x58, 0x20) + generatorX +
+            byteArrayOf(0x20, 0x01, 0x03, 0x26, 0x01, 0x02)
+        val result = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authenticatorDataWithCoseKey(coseKey))
+        assertContentEquals(validUncompressedKey, result)
     }
 
     @Test
-    fun extractPublicKeyFromAuthData_invalidYMarkerThrows() {
-        // Build valid authenticator data but corrupt the Y marker
+    fun extractPublicKeyFromAuthData_refusesOtherKeyParameters() {
+        val x = byteArrayOf(0x21, 0x58, 0x20) + generatorX
+        val y = byteArrayOf(0x22, 0x58, 0x20) + generatorY
+        val variants = mapOf(
+            "kty OKP" to byteArrayOf(0xA5.toByte(), 0x01, 0x01, 0x03, 0x26, 0x20, 0x01) + x + y,
+            "alg EdDSA" to byteArrayOf(0xA5.toByte(), 0x01, 0x02, 0x03, 0x27, 0x20, 0x01) + x + y,
+            "crv P-384" to byteArrayOf(0xA5.toByte(), 0x01, 0x02, 0x03, 0x26, 0x20, 0x02) + x + y,
+            "no crv" to byteArrayOf(0xA4.toByte(), 0x01, 0x02, 0x03, 0x26) + x + y,
+            "x twice" to byteArrayOf(0xA6.toByte(), 0x01, 0x02, 0x03, 0x26, 0x20, 0x01) + x + x + y,
+            "31-byte y" to byteArrayOf(0xA5.toByte(), 0x01, 0x02, 0x03, 0x26, 0x20, 0x01) + x +
+                byteArrayOf(0x22, 0x58, 0x1F) + generatorY.copyOf(31)
+        )
+        for ((name, coseKey) in variants) {
+            val ex = assertFailsWith<ValidationException.InvalidInput>(name) {
+                SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authenticatorDataWithCoseKey(coseKey))
+            }
+            assertTrue(ex.message!!.contains("not an ES256 COSE key"), name)
+        }
+    }
+
+    @Test
+    fun extractPublicKeyFromAuthData_invalidYLabelThrows() {
         val authData = buildAuthenticatorData(
             credentialId = ByteArray(0),
             x = generatorX,
             y = generatorY
         )
-        // Y marker is at offset 55 + 10 + 32 = 97
-        authData[97] = 0xFF.toByte()
+        // The Y label at offset 55 + 10 + 32 = 97 becomes label -4
+        authData[97] = 0x23
         val ex = assertFailsWith<ValidationException.InvalidInput> {
             SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData)
         }
-        assertTrue(ex.message!!.contains("COSE key structure is invalid"))
+        assertTrue(ex.message!!.contains("not an ES256 COSE key"))
     }
 
     @Test
@@ -814,11 +907,7 @@ class SmartAccountUtilsTest {
             y = generatorY
         )
         val result = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData)
-        assertNotNull(result)
-        assertEquals(65, result.size)
-        assertEquals(0x04.toByte(), result[0])
-        assertContentEquals(generatorX, result.copyOfRange(1, 33))
-        assertContentEquals(generatorY, result.copyOfRange(33, 65))
+        assertContentEquals(validUncompressedKey, result)
     }
 
     @Test
@@ -830,7 +919,6 @@ class SmartAccountUtilsTest {
             y = rfc6979PublicKeyY
         )
         val result = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData)
-        assertNotNull(result)
         assertContentEquals(rfc6979PublicKeyX, result.copyOfRange(1, 33))
         assertContentEquals(rfc6979PublicKeyY, result.copyOfRange(33, 65))
     }
@@ -842,19 +930,6 @@ class SmartAccountUtilsTest {
             credentialId = ByteArray(16) { 0x04 },
             x = ByteArray(32),
             y = generatorY
-        )
-        val ex = assertFailsWith<ValidationException.InvalidInput> {
-            SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData)
-        }
-        assertTrue(ex.message!!.contains("zero component"))
-    }
-
-    @Test
-    fun extractPublicKeyFromAuthData_zeroYRejected() {
-        val authData = buildAuthenticatorData(
-            credentialId = ByteArray(16) { 0x05 },
-            x = generatorX,
-            y = ByteArray(32)
         )
         val ex = assertFailsWith<ValidationException.InvalidInput> {
             SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData)
@@ -877,6 +952,19 @@ class SmartAccountUtilsTest {
     }
 
     @Test
+    fun extractPublicKeyFromAuthData_zeroYRejected() {
+        val authData = buildAuthenticatorData(
+            credentialId = ByteArray(16) { 0x05 },
+            x = generatorX,
+            y = ByteArray(32)
+        )
+        val ex = assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData)
+        }
+        assertTrue(ex.message!!.contains("zero component"))
+    }
+
+    @Test
     fun extractPublicKeyFromAuthData_yExceedsFieldPrimeRejected() {
         val authData = buildAuthenticatorData(
             credentialId = ByteArray(16) { 0x11 },
@@ -890,22 +978,28 @@ class SmartAccountUtilsTest {
     }
 
     @Test
-    fun extractPublicKeyFromAuthData_dataTooShortForCoseKey() {
-        // AT flag set, credentialIdLength = 0, but data truncated before full COSE key
-        val authData = ByteArray(80)
-        authData[32] = 0x41.toByte() // AT flag set
-        // COSE prefix at offset 55
-        val cosePrefix = byteArrayOf(
-            0xA5.toByte(), 0x01, 0x02, 0x03, 0x26.toByte(), 0x20,
-            0x01, 0x21, 0x58, 0x20
-        )
-        cosePrefix.copyInto(authData, 55)
-        val result = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData)
-        assertNull(result)
+    fun extractPublicKeyFromAuthData_truncatedCoseKeyThrows() {
+        // The data ends after the first 25 bytes of the COSE key
+        val authData = buildAuthenticatorData(credentialId = ByteArray(0), x = generatorX, y = generatorY)
+            .copyOf(80)
+        val ex = assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData)
+        }
+        assertTrue(ex.message!!.contains("not an ES256 COSE key"))
+    }
+
+    @Test
+    fun extractPublicKeyFromAuthData_credentialIdLengthBeyondDataThrows() {
+        val authData = buildAuthenticatorData(credentialId = ByteArray(0), x = generatorX, y = generatorY)
+        authData[53] = 0x01 // credentialIdLength 256, beyond the end of the data
+        val ex = assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData)
+        }
+        assertTrue(ex.message!!.contains("not an ES256 COSE key"))
     }
 
     // ========================================================================
-    // extractPublicKeyFromRegistration - Strategy 3 (attestation object)
+    // extractPublicKeyFromRegistration - attestation object
     // ========================================================================
 
     @Test
@@ -914,43 +1008,27 @@ class SmartAccountUtilsTest {
         val result = SmartAccountUtils.extractPublicKeyFromRegistration(
             attestationObject = attestation
         )
-        assertEquals(65, result.size)
-        assertContentEquals(generatorX, result.copyOfRange(1, 33))
-        assertContentEquals(generatorY, result.copyOfRange(33, 65))
+        assertContentEquals(validUncompressedKey, result)
     }
 
     @Test
-    fun extractPublicKeyFromAttestation_noPrefixThrows() {
+    fun extractPublicKeyFromAttestation_withoutAuthDataThrows() {
         val ex = assertFailsWith<ValidationException.InvalidInput> {
             SmartAccountUtils.extractPublicKeyFromAttestationObject(ByteArray(100) { 0x00 })
         }
-        assertTrue(ex.message!!.contains("COSE key prefix not found"))
+        assertTrue(ex.message!!.contains("not a CBOR map with an authData byte string"))
     }
 
     @Test
-    fun extractPublicKeyFromAttestation_truncatedAfterPrefixThrows() {
-        val cosePrefix = byteArrayOf(
-            0xa5.toByte(), 0x01, 0x02, 0x03, 0x26.toByte(), 0x20.toByte(),
-            0x01, 0x21, 0x58, 0x20.toByte()
-        )
-        // Only 10 bytes of data after prefix (need 67: 32 X + 3 sep + 32 Y)
-        val data = cosePrefix + ByteArray(10)
-        val ex = assertFailsWith<ValidationException.InvalidInput> {
-            SmartAccountUtils.extractPublicKeyFromAttestationObject(data)
-        }
-        assertTrue(ex.message!!.contains("COSE key structure is malformed"))
-    }
-
-    @Test
-    fun extractPublicKeyFromAttestation_invalidYMarkerThrows() {
-        val attestation = buildAttestationObject(generatorX, generatorY)
-        // COSE prefix is at offset 5 (arbitrary padding in buildAttestationObject)
-        // Y marker is at 5 + 10 + 32 = 47
-        attestation[47] = 0xFF.toByte()
+    fun extractPublicKeyFromAttestation_coseKeyOutsideAuthDataIsNotUsed() {
+        // A COSE key after a map whose authData has no attested credential data is not read
+        val authDataWithoutKey = ByteArray(37).also { it[32] = 0x01 }
+        val coseKey = buildAuthenticatorData(ByteArray(0), generatorX, generatorY).copyOfRange(55, 55 + 77)
+        val attestation = attestationObjectWithAuthData(authDataWithoutKey) + coseKey
         val ex = assertFailsWith<ValidationException.InvalidInput> {
             SmartAccountUtils.extractPublicKeyFromAttestationObject(attestation)
         }
-        assertTrue(ex.message!!.contains("COSE key structure is malformed"))
+        assertTrue(ex.message!!.contains("carries no attested credential data"))
     }
 
     @Test
@@ -964,42 +1042,8 @@ class SmartAccountUtilsTest {
         assertTrue(ex.message!!.contains("not on the P-256 curve"))
     }
 
-    // ========================================================================
-    // extractPublicKeyFromRegistration - Strategy fallthrough
-    // ========================================================================
-
     @Test
-    fun extractPublicKey_fallsThroughToAuthenticatorData() {
-        // publicKey is non-key garbage, authenticatorData is valid
-        val garbage = ByteArray(20) { 0x55 }
-        val authData = buildAuthenticatorData(
-            credentialId = ByteArray(0),
-            x = generatorX,
-            y = generatorY
-        )
-        val result = SmartAccountUtils.extractPublicKeyFromRegistration(
-            publicKey = garbage,
-            authenticatorData = authData
-        )
-        assertContentEquals(validUncompressedKey, result)
-    }
-
-    @Test
-    fun extractPublicKey_fallsThroughToAttestationObject() {
-        // publicKey is garbage, authenticatorData returns null, attestationObject works
-        val garbage = ByteArray(20) { 0x55 }
-        val shortAuthData = ByteArray(30) // too short
-        val attestation = buildAttestationObject(generatorX, generatorY)
-        val result = SmartAccountUtils.extractPublicKeyFromRegistration(
-            publicKey = garbage,
-            authenticatorData = shortAuthData,
-            attestationObject = attestation
-        )
-        assertContentEquals(validUncompressedKey, result)
-    }
-
-    @Test
-    fun extractPublicKey_nullPublicKeyUsesAuthData() {
+    fun extractPublicKey_authenticatorDataBeforeAttestationObject() {
         val authData = buildAuthenticatorData(
             credentialId = ByteArray(0),
             x = generatorX,
@@ -1007,22 +1051,37 @@ class SmartAccountUtilsTest {
         )
         val result = SmartAccountUtils.extractPublicKeyFromRegistration(
             publicKey = null,
-            authenticatorData = authData
+            authenticatorData = authData,
+            attestationObject = buildAttestationObject(rfc6979PublicKeyX, rfc6979PublicKeyY)
         )
         assertContentEquals(validUncompressedKey, result)
     }
 
+    // ========================================================================
+    // canonicalCredentialId
+    // ========================================================================
+
     @Test
-    fun extractPublicKey_cborDataFallsThroughToAttestationObject() {
-        // A 65-byte blob whose first byte is neither 0x04 nor a compressed prefix is not
-        // key material, so the attestation object strategy runs
-        val cborData = byteArrayOf(0xA3.toByte()) + ByteArray(64) { 0x11 }
-        val attestation = buildAttestationObject(generatorX, generatorY)
-        val result = SmartAccountUtils.extractPublicKeyFromRegistration(
-            publicKey = cborData,
-            attestationObject = attestation
-        )
-        assertContentEquals(validUncompressedKey, result)
+    fun canonicalCredentialId_dropsPadding() {
+        assertEquals("AQID", SmartAccountUtils.canonicalCredentialId("AQID"))
+        assertEquals("AQ", SmartAccountUtils.canonicalCredentialId("AQ=="))
+        assertEquals("AQI", SmartAccountUtils.canonicalCredentialId("AQI="))
+        assertEquals("-_8", SmartAccountUtils.canonicalCredentialId("-_8="))
+    }
+
+    @Test
+    fun canonicalCredentialId_refusesEmptyAndNonBase64url() {
+        val empty = assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.canonicalCredentialId("")
+        }
+        assertTrue(empty.message!!.contains("Credential ID cannot be empty"))
+        // "AR" carries non-zero bits after its single byte; "+/" uses the standard alphabet
+        for (id in listOf("AR", "A", "+/8=", "not base64url!!")) {
+            val ex = assertFailsWith<ValidationException.InvalidInput>(id) {
+                SmartAccountUtils.canonicalCredentialId(id)
+            }
+            assertTrue(ex.message!!.contains("Credential ID is not base64url"), id)
+        }
     }
 
     // ========================================================================
@@ -1142,77 +1201,6 @@ class SmartAccountUtilsTest {
     }
 
     // ========================================================================
-    // findSubarray
-    // ========================================================================
-
-    @Test
-    fun findSubarray_findsAtBeginning() {
-        val array = byteArrayOf(0x01, 0x02, 0x03, 0x04)
-        val sub = byteArrayOf(0x01, 0x02)
-        assertEquals(0, SmartAccountUtils.findSubarray(array, sub))
-    }
-
-    @Test
-    fun findSubarray_findsInMiddle() {
-        val array = byteArrayOf(0x00, 0x01, 0x02, 0x03)
-        val sub = byteArrayOf(0x01, 0x02)
-        assertEquals(1, SmartAccountUtils.findSubarray(array, sub))
-    }
-
-    @Test
-    fun findSubarray_findsAtEnd() {
-        val array = byteArrayOf(0x00, 0x01, 0x02, 0x03)
-        val sub = byteArrayOf(0x02, 0x03)
-        assertEquals(2, SmartAccountUtils.findSubarray(array, sub))
-    }
-
-    @Test
-    fun findSubarray_notFound() {
-        val array = byteArrayOf(0x01, 0x02, 0x03)
-        val sub = byteArrayOf(0x04, 0x05)
-        assertEquals(-1, SmartAccountUtils.findSubarray(array, sub))
-    }
-
-    @Test
-    fun findSubarray_emptySubarray() {
-        val array = byteArrayOf(0x01, 0x02)
-        assertEquals(-1, SmartAccountUtils.findSubarray(array, ByteArray(0)))
-    }
-
-    @Test
-    fun findSubarray_subarrayLargerThanArray() {
-        val array = byteArrayOf(0x01)
-        val sub = byteArrayOf(0x01, 0x02)
-        assertEquals(-1, SmartAccountUtils.findSubarray(array, sub))
-    }
-
-    @Test
-    fun findSubarray_exactMatch() {
-        val array = byteArrayOf(0x01, 0x02, 0x03)
-        assertEquals(0, SmartAccountUtils.findSubarray(array, array.copyOf()))
-    }
-
-    @Test
-    fun findSubarray_singleByteMatch() {
-        val array = byteArrayOf(0x00, 0x01, 0x02)
-        val sub = byteArrayOf(0x01)
-        assertEquals(1, SmartAccountUtils.findSubarray(array, sub))
-    }
-
-    @Test
-    fun findSubarray_firstOccurrence() {
-        // Pattern appears twice; should return first index
-        val array = byteArrayOf(0x01, 0x02, 0x01, 0x02)
-        val sub = byteArrayOf(0x01, 0x02)
-        assertEquals(0, SmartAccountUtils.findSubarray(array, sub))
-    }
-
-    @Test
-    fun findSubarray_bothEmpty() {
-        assertEquals(-1, SmartAccountUtils.findSubarray(ByteArray(0), ByteArray(0)))
-    }
-
-    // ========================================================================
     // Helper functions
     // ========================================================================
 
@@ -1270,19 +1258,19 @@ class SmartAccountUtilsTest {
         return data
     }
 
-    /**
-     * Builds a synthetic attestation object containing a COSE key.
-     * Prefixed with 5 bytes of arbitrary padding to simulate real attestation structure.
-     */
-    private fun buildAttestationObject(x: ByteArray, y: ByteArray): ByteArray {
-        val padding = ByteArray(5) { 0xAA.toByte() }
-        val cosePrefix = byteArrayOf(
-            0xa5.toByte(), 0x01, 0x02, 0x03, 0x26.toByte(), 0x20.toByte(),
-            0x01, 0x21, 0x58, 0x20.toByte()
-        )
-        val ySeparator = byteArrayOf(0x22, 0x58, 0x20)
-        return padding + cosePrefix + x + ySeparator + y
-    }
+    /** Builds a CBOR attestation object `{fmt: "none", attStmt: {}, authData: ...}` with an ES256 key. */
+    private fun buildAttestationObject(x: ByteArray, y: ByteArray): ByteArray =
+        attestationObjectWithAuthData(buildAuthenticatorData(ByteArray(16) { 0x07 }, x, y))
+
+    private fun attestationObjectWithAuthData(authData: ByteArray): ByteArray =
+        byteArrayOf(0xA3.toByte(), 0x63) + "fmt".encodeToByteArray() + byteArrayOf(0x64) + "none".encodeToByteArray() +
+            byteArrayOf(0x67) + "attStmt".encodeToByteArray() + byteArrayOf(0xA0.toByte()) +
+            byteArrayOf(0x68) + "authData".encodeToByteArray() +
+            byteArrayOf(0x59, (authData.size shr 8).toByte(), authData.size.toByte()) + authData
+
+    /** Authenticator data whose attested credential data holds an empty credential ID and [coseKey]. */
+    private fun authenticatorDataWithCoseKey(coseKey: ByteArray): ByteArray =
+        ByteArray(32) + byteArrayOf(0x41) + ByteArray(4) + ByteArray(16) + byteArrayOf(0x00, 0x00) + coseKey
 
     private fun hexToBytes(hex: String): ByteArray {
         val cleanHex = hex.replace(" ", "")

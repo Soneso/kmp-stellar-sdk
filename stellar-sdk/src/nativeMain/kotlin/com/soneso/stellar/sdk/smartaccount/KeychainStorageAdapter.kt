@@ -40,7 +40,9 @@ import kotlinx.serialization.json.Json
 import platform.CoreFoundation.CFDictionaryRef
 import platform.CoreFoundation.CFStringRef
 import platform.CoreFoundation.CFTypeRefVar
+import platform.Foundation.NSArray
 import platform.Foundation.NSData
+import platform.Foundation.NSDictionary
 import platform.Foundation.NSMutableDictionary
 import platform.Foundation.NSString
 import platform.Foundation.NSUTF8StringEncoding
@@ -60,7 +62,9 @@ import platform.Security.kSecAttrService
 import platform.Security.kSecClass
 import platform.Security.kSecClassGenericPassword
 import platform.Security.kSecMatchLimit
+import platform.Security.kSecMatchLimitAll
 import platform.Security.kSecMatchLimitOne
+import platform.Security.kSecReturnAttributes
 import platform.Security.kSecReturnData
 import platform.Security.kSecValueData
 import platform.darwin.OSStatus
@@ -231,12 +235,14 @@ class KeychainStorageAdapter(
         }
     }
 
+    /**
+     * Removes the credentials by their account prefix, the credential index and the session,
+     * without decoding stored data, so it also clears data that cannot be read.
+     */
     override suspend fun clear(): Unit = mutex.withLock {
         try {
-            // Remove all credential entries
-            val index = readIndex()
-            for (id in index.ids) {
-                keychainDelete(account = KEY_PREFIX_CREDENTIAL + id)
+            for (account in keychainAccounts()) {
+                if (account.startsWith(KEY_PREFIX_CREDENTIAL)) keychainDelete(account = account)
             }
 
             // Remove the index itself
@@ -270,16 +276,7 @@ class KeychainStorageAdapter(
     override suspend fun getSession(): StoredSession? = mutex.withLock {
         try {
             val jsonString = keychainRead(account = KEY_SESSION) ?: return@withLock null
-            val serializable = json.decodeFromString<SerializableSession>(jsonString)
-            val session = serializable.toStoredSession()
-
-            if (session.isExpired) {
-                // Clear expired session
-                keychainDelete(account = KEY_SESSION)
-                return@withLock null
-            }
-
-            session
+            json.decodeFromString<SerializableSession>(jsonString).toStoredSession()
         } catch (e: Exception) {
             if (e is StorageException) throw e
             throw StorageException.ReadFailed(
@@ -389,6 +386,39 @@ class KeychainStorageAdapter(
             errSecItemNotFound -> null
             else -> throw StorageException.ReadFailed(
                 "Keychain read failed for account '$account' with OSStatus: $status"
+            )
+        }
+    }
+
+    /**
+     * Lists the Keychain accounts stored under [serviceName].
+     *
+     * @throws StorageException.ReadFailed if the Keychain query fails with an unexpected error.
+     */
+    @Suppress("UNCHECKED_CAST")
+    private fun keychainAccounts(): List<String> = memScoped {
+        val query = NSMutableDictionary()
+        query.setObject(kSecClassGenericPassword.asNSString(), forKey = kSecClass.asNSString()!!)
+        query.setObject(serviceName, forKey = kSecAttrService.asNSString()!!)
+        query.setObject(true, forKey = kSecReturnAttributes.asNSString()!!)
+        query.setObject(kSecMatchLimitAll.asNSString()!!, forKey = kSecMatchLimit.asNSString()!!)
+
+        val result = alloc<ObjCObjectVar<Any?>>()
+        val status: OSStatus = SecItemCopyMatching(
+            query as CFDictionaryRef,
+            result.ptr as CPointer<CFTypeRefVar>
+        )
+
+        when (status) {
+            errSecSuccess -> {
+                val items = result.value as? NSArray ?: return emptyList()
+                (0uL until items.count).mapNotNull { i ->
+                    (items.objectAtIndex(i) as? NSDictionary)?.objectForKey(kSecAttrAccount.asNSString()!!) as? String
+                }
+            }
+            errSecItemNotFound -> emptyList()
+            else -> throw StorageException.ReadFailed(
+                "Keychain query for the accounts of service '$serviceName' failed with OSStatus: $status"
             )
         }
     }

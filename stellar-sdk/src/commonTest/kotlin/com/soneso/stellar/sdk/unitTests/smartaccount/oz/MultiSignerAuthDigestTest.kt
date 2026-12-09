@@ -269,8 +269,8 @@ class MultiSignerAuthDigestTest {
         )
 
     private val validDerSignature = Util.hexToBytes(
-        "3044022001020304050607080910111213141516171819202122232425262728293031320220" +
-            "0000000000000000000000000000000000000000000000000000000000000005"
+        "302502200102030405060708091011121314151617181920212223242526272829303132" +
+            "020105"
     )
 
     private fun passkeyProvider(credIdBytes: ByteArray): MockWebAuthnProvider = MockWebAuthnProvider().apply {

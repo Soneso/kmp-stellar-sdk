@@ -194,27 +194,6 @@ internal suspend fun assertNoSigningPromptAfterCancellation(multiple: Boolean) {
     kit.close()
 }
 
-/**
- * Storage adapter that returns the saved session verbatim, including once it has expired.
- *
- * The adapters bundled with the SDK drop expired sessions inside `getSession()`. This one
- * models a third-party adapter that leaves the expiry decision to the caller, which is what
- * drives [OZWalletOperations.connectWallet]'s own expired-session handling.
- */
-internal class RawSessionStorage : StorageAdapter by InMemoryStorageAdapter() {
-    private var stored: StoredSession? = null
-
-    override suspend fun saveSession(session: StoredSession) {
-        stored = session
-    }
-
-    override suspend fun getSession(): StoredSession? = stored
-
-    override suspend fun clearSession() {
-        stored = null
-    }
-}
-
 internal suspend fun assertLastUsedCancellation(multiple: Boolean) {
     val failures = mutableListOf<String>()
     for (answer in listOf("credential", "null", "error", "signing", "dependency")) {
@@ -263,7 +242,9 @@ internal suspend fun assertLastUsedCancellation(multiple: Boolean) {
                 assertEquals(3, requests, answer)
                 if (!multiple) assertTrue(events.isEmpty(), answer)
             }
-            assertEquals(if (answer == "signing") 0 else 1, reads, answer)
+            // A credential lookup also reads the padded spelling of the ID unless the first read fails.
+            val expectedReads = when (answer) { "signing" -> 0; "error", "dependency" -> 1; else -> 2 }
+            assertEquals(expectedReads, reads, answer)
             assertEquals(0, writes, answer)
         } catch (e: AssertionError) {
             failures.add("$answer: ${e.message}")

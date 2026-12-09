@@ -102,22 +102,17 @@ data class WebAuthnAuthenticationResult(
  * uncompressed secp256r1 key (0x04 prefix + X + Y). Most WebAuthn APIs expose the
  * public key via `response.getPublicKey()` or equivalent.
  *
- * **Fallback**: If the provider cannot extract the public key directly, it can pass
- * the raw bytes from the WebAuthn API in [publicKey] and supply [attestationObject].
- * Callers can then use [SmartAccountUtils.extractPublicKeyFromRegistration] which
- * supports three extraction strategies: direct validation, authenticator data parsing,
- * and attestation object pattern matching.
+ * **Other forms**: A provider may instead pass a P-256 SubjectPublicKeyInfo in [publicKey], or
+ * an empty [publicKey] together with [attestationObject].
+ * [SmartAccountUtils.extractPublicKeyFromRegistration] then takes the point from the
+ * SubjectPublicKeyInfo or the COSE key in the attestation object.
  *
  * @property credentialId The WebAuthn credential identifier (raw bytes)
- * @property publicKey Uncompressed secp256r1 public key (65 bytes, starting with 0x04).
- *           This is the primary extraction path. If the platform WebAuthn API wraps
- *           the key in COSE/SPKI encoding, pass the raw bytes and use
- *           [SmartAccountUtils.extractPublicKeyFromRegistration] for extraction with
- *           fallback strategies.
+ * @property publicKey Uncompressed secp256r1 public key (65 bytes, starting with 0x04), or a
+ *           P-256 SubjectPublicKeyInfo, or empty when [attestationObject] carries the key.
  * @property attestationObject Raw attestation object from WebAuthn registration. Always
- *           provided by the WebAuthn ceremony. Used for public key extraction when the
- *           platform returns the key in COSE or SPKI encoding rather than as a raw
- *           65-byte uncompressed key.
+ *           provided by the WebAuthn ceremony. The key is taken from its COSE key when
+ *           [publicKey] is empty.
  * @property transports Authenticator transport hints indicating how the browser can
  *   communicate with the authenticator (e.g., "usb", "nfc", "ble", "internal").
  *   Used when constructing allowCredentials for future authentication ceremonies.

@@ -33,7 +33,9 @@ internal data class SerializableCredential(
     val isPrimary: Boolean = false,
     val transports: List<String>? = null,
     val deviceType: String? = null,
-    val backedUp: Boolean? = null
+    val backedUp: Boolean? = null,
+    val contextRuleId: UInt? = null,
+    val birthWasmHash: String? = null
 )
 
 /**
@@ -73,7 +75,9 @@ internal fun StoredCredential.toSerializable(): SerializableCredential = Seriali
     isPrimary = isPrimary,
     transports = transports,
     deviceType = deviceType,
-    backedUp = backedUp
+    backedUp = backedUp,
+    contextRuleId = contextRuleId,
+    birthWasmHash = birthWasmHash
 )
 
 /**
@@ -94,7 +98,9 @@ internal fun SerializableCredential.toStoredCredential(): StoredCredential = Sto
     isPrimary = isPrimary,
     transports = transports,
     deviceType = deviceType,
-    backedUp = backedUp
+    backedUp = backedUp,
+    contextRuleId = contextRuleId,
+    birthWasmHash = birthWasmHash
 )
 
 /**

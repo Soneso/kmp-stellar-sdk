@@ -40,6 +40,12 @@ enum class SmartAccountErrorCode(val code: Int) {
     WALLET_HEADLESS_CONNECTION(2004),
     /** The smart account runs code the config does not accept. */
     WALLET_CODE_NOT_ACCEPTED(2005),
+    /** The smart account's creation could not be verified against the configuration. */
+    WALLET_PROVENANCE_UNVERIFIED(2006),
+    /** The passkey's control of the smart account could not be verified. */
+    WALLET_OWNERSHIP_UNVERIFIED(2007),
+    /** The indexer has not yet indexed the ledger that would list the smart account. */
+    WALLET_INDEXER_BEHIND(2008),
 
     // 3xxx: Credential errors
     CREDENTIAL_NOT_FOUND(3001),
@@ -152,6 +158,12 @@ sealed class SmartAccountException(
                     WalletException.HeadlessConnection(message, err)
                 SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED ->
                     WalletException.CodeNotAccepted(message, err)
+                SmartAccountErrorCode.WALLET_PROVENANCE_UNVERIFIED ->
+                    WalletException.ProvenanceUnverified(message, err)
+                SmartAccountErrorCode.WALLET_OWNERSHIP_UNVERIFIED ->
+                    WalletException.OwnershipUnverified(message, err)
+                SmartAccountErrorCode.WALLET_INDEXER_BEHIND ->
+                    WalletException.IndexerBehind(message, err)
                 SmartAccountErrorCode.CREDENTIAL_NOT_FOUND ->
                     CredentialException.NotFound(message, err)
                 SmartAccountErrorCode.CREDENTIAL_ALREADY_EXISTS ->
@@ -320,6 +332,78 @@ sealed class WalletException(
         constructor(message: String, cause: Throwable? = null) : this(message, null, null, emptyList(), cause)
     }
 
+    /**
+     * A passkey connect could not verify the smart account's creation: the creation contradicts
+     * the configuration, or it cannot be proven from the available sources. An instance made by
+     * [SmartAccountException.wrapError] carries no contract ID and no reason.
+     *
+     * @property contractId The smart account; null for an instance made by
+     *   [SmartAccountException.wrapError].
+     * @property reason Why the creation was not verified; null for an instance made by
+     *   [SmartAccountException.wrapError].
+     */
+    class ProvenanceUnverified(
+        message: String,
+        val contractId: String?,
+        val reason: WalletProvenanceReason?,
+        cause: Throwable? = null
+    ) : WalletException(SmartAccountErrorCode.WALLET_PROVENANCE_UNVERIFIED, message, cause) {
+        /**
+         * Creates the error without a contract ID and a reason; [SmartAccountException.wrapError]
+         * uses it.
+         */
+        constructor(message: String, cause: Throwable? = null) : this(message, null, null, cause)
+    }
+
+    /**
+     * A passkey connect, or adding or confirming a passkey, could not verify that the passkey
+     * controls the smart account. An instance made by [SmartAccountException.wrapError] carries no
+     * contract ID and no credential ID.
+     *
+     * @property contractId The smart account; null for an instance made by
+     *   [SmartAccountException.wrapError].
+     * @property credentialId The passkey's credential ID; null for an instance made by
+     *   [SmartAccountException.wrapError].
+     */
+    class OwnershipUnverified(
+        message: String,
+        val contractId: String?,
+        val credentialId: String?,
+        cause: Throwable? = null
+    ) : WalletException(SmartAccountErrorCode.WALLET_OWNERSHIP_UNVERIFIED, message, cause) {
+        /**
+         * Creates the error without a contract ID and a credential ID;
+         * [SmartAccountException.wrapError] uses it.
+         */
+        constructor(message: String, cause: Throwable? = null) : this(message, null, null, cause)
+    }
+
+    /**
+     * The indexer does not list the smart account and has not indexed up to the latest ledger,
+     * so it may list the account later. An instance made by [SmartAccountException.wrapError]
+     * carries no contract ID and no ledgers.
+     *
+     * @property contractId The smart account; null for an instance made by
+     *   [SmartAccountException.wrapError].
+     * @property indexedThroughLedger The last ledger the indexer has indexed; null for an instance
+     *   made by [SmartAccountException.wrapError].
+     * @property latestLedger The latest ledger the RPC reported; null for an instance made by
+     *   [SmartAccountException.wrapError].
+     */
+    class IndexerBehind(
+        message: String,
+        val contractId: String?,
+        val indexedThroughLedger: Long?,
+        val latestLedger: Long?,
+        cause: Throwable? = null
+    ) : WalletException(SmartAccountErrorCode.WALLET_INDEXER_BEHIND, message, cause) {
+        /**
+         * Creates the error without a contract ID and ledgers; [SmartAccountException.wrapError]
+         * uses it.
+         */
+        constructor(message: String, cause: Throwable? = null) : this(message, null, null, null, cause)
+    }
+
     companion object {
         /**
          * Creates a wallet not connected error.
@@ -392,7 +476,136 @@ sealed class WalletException(
             acceptedWasmHashes = acceptedWasmHashes,
             cause = cause
         )
+
+        /**
+         * Creates the error for a smart account whose creation a passkey connect could not verify.
+         *
+         * @param contractId The smart account
+         * @param reason Why the creation was not verified
+         * @param details What was found, for the message
+         * @param cause Optional underlying cause
+         * @return ProvenanceUnverified exception instance
+         */
+        fun provenanceUnverified(
+            contractId: String,
+            reason: WalletProvenanceReason,
+            details: String,
+            cause: Throwable? = null
+        ) = ProvenanceUnverified(
+            message = "Cannot verify the creation of smart account $contractId: $details",
+            contractId = contractId,
+            reason = reason,
+            cause = cause
+        )
+
+        /**
+         * Creates the error for a passkey whose control of a smart account could not be verified.
+         *
+         * @param contractId The smart account
+         * @param credentialId The passkey's credential ID
+         * @param details What was found, for the message
+         * @param cause Optional underlying cause
+         * @return OwnershipUnverified exception instance
+         */
+        fun ownershipUnverified(
+            contractId: String,
+            credentialId: String,
+            details: String,
+            cause: Throwable? = null
+        ) = OwnershipUnverified(
+            message = "Cannot verify that passkey $credentialId controls smart account $contractId: $details",
+            contractId = contractId,
+            credentialId = credentialId,
+            cause = cause
+        )
+
+        /**
+         * Creates the error for a smart account that an indexer behind the latest ledger does not
+         * list yet.
+         *
+         * @param contractId The smart account
+         * @param indexedThroughLedger The last ledger the indexer has indexed
+         * @param latestLedger The latest ledger the RPC reported
+         * @param cause Optional underlying cause
+         * @return IndexerBehind exception instance
+         */
+        fun indexerBehind(
+            contractId: String,
+            indexedThroughLedger: Long,
+            latestLedger: Long,
+            cause: Throwable? = null
+        ) = IndexerBehind(
+            message = "The indexer has indexed through ledger $indexedThroughLedger of $latestLedger " +
+                "and does not list smart account $contractId yet; connect again once it has caught up.",
+            contractId = contractId,
+            indexedThroughLedger = indexedThroughLedger,
+            latestLedger = latestLedger,
+            cause = cause
+        )
     }
+}
+
+/**
+ * Why a passkey connect could not verify a smart account's creation; see
+ * [WalletException.ProvenanceUnverified].
+ *
+ * @property isPermanent Whether the creation stays unverifiable with this device's records and
+ *   the configured sources, so that checking again gives the same result.
+ */
+enum class WalletProvenanceReason(val isPermanent: Boolean) {
+    /**
+     * The named contract is neither at an address derived from the passkey and an accepted
+     * deployer nor the contract of the passkey's record.
+     */
+    NOT_DERIVED_ADDRESS(false),
+
+    /** The wallet was created with a build outside `acceptedBirthWasmHashes`. */
+    BIRTH_BUILD_NOT_ACCEPTED(false),
+
+    /**
+     * The wallet's creation lies outside the birth profile: a CreateContract (v1) creation, or a
+     * deployer, salt, constructor signer or policy map the configuration does not accept.
+     */
+    BIRTH_PROFILE_MISMATCH(false),
+
+    /**
+     * The claimed creation transaction does not match the claim: another hash, a failed
+     * transaction, another ledger or WASM, or not exactly one creation of the wallet.
+     */
+    CLAIM_MISMATCH(false),
+
+    /**
+     * The claimed transaction succeeded without a top-level creation of the wallet, so its
+     * envelope cannot prove how a contract call created it.
+     */
+    NOT_TOP_LEVEL_CREATION(true),
+
+    /** The creation transaction read from history could not be decoded. */
+    HISTORY_UNDECODABLE(false),
+
+    /** No creation hash is known: the record holds none and no indexer is configured. */
+    CREATION_HASH_UNKNOWN(true),
+
+    /** Neither the RPC nor the configured Horizon server holds the creation transaction. */
+    CREATION_HISTORY_UNAVAILABLE(true),
+
+    /** The indexer answer is not a valid schema-2 answer. */
+    INDEXER_MALFORMED(false),
+
+    /** The indexer answer reports reducer errors. */
+    INDEXER_REDUCER_ERRORS(false),
+
+    /**
+     * The indexer lists the wallet as incomplete, or as created after the ledger it has indexed
+     * through.
+     */
+    INDEXER_TARGET_INCOMPLETE(false),
+
+    /** The indexer lists the wallet more than once. */
+    INDEXER_TARGET_DUPLICATE(false),
+
+    /** An indexer answer that is current with the latest ledger does not list the wallet. */
+    INDEXER_TARGET_MISSING(true)
 }
 
 // ============================================================================

@@ -10,6 +10,7 @@ package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.StrKey
 import com.soneso.stellar.sdk.scval.Scv
+import com.soneso.stellar.sdk.xdr.SCValXdr
 import com.soneso.stellar.sdk.unitTests.smartaccount.KeyPairDeployerSigner
 import com.soneso.stellar.sdk.unitTests.smartaccount.MockWebAuthnProvider
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
@@ -976,11 +977,163 @@ class ConfigValidationTest {
             base.copy(externalEd25519Adapter = StubEd25519Adapter()), base.copy(maxContextRuleScanId = 1u),
             base.copy(defaultPolicies = mapOf(validVerifier to Scv.toVoid())), base.copy(useUpgradedAuthForWalletSigners = false),
             base.copy(useUpgradedAuth = false), base.copy(authDigestSchemes = mapOf(v08Hash to AuthDigestScheme.PREIMAGE_V1)),
-            base.copy(acceptedWasmHashes = listOf(validWasmHash))
+            base.copy(acceptedWasmHashes = listOf(validWasmHash)),
+            base.copy(acceptedDeployers = listOf(KeyPair.random().getAccountId())),
+            base.copy(acceptedBirthWasmHashes = listOf(validWasmHash)),
+            base.copy(acceptedPolicySets = listOf(emptyMap())),
+            base.copy(horizonUrl = OZHorizonUrl.Disabled)
         )
         variants.forEachIndexed { index, variant -> assertNotEquals(base, variant, "field variant $index") }
         val keypairBase = base.copy(deployerSigner = null)
         assertNotEquals(keypairBase, keypairBase.copy(deployerKeypair = KeyPair.fromAccountId(address)), "deployerKeypair")
+    }
+
+    // MARK: - Accepted deployers, birth builds, policy sets and Horizon
+
+    private val otherBuildHash = "203e2970" + "a".repeat(56)
+
+    private fun xdrHex(value: SCValXdr): String = Util.bytesToHex(OZPolicyManager.scValToXdrBytes(value))
+
+    @Test
+    fun testConnectPathDefaults() {
+        val config = validConfig()
+        assertEquals(emptyList(), config.acceptedDeployers)
+        assertNull(config.acceptedBirthWasmHashes)
+        assertEquals(listOf(validWasmHash), config.resolvedAcceptedBirthWasmHashes)
+        assertEquals(emptyList(), config.acceptedPolicySets)
+        assertEquals(OZHorizonUrl.NetworkDefault, config.horizonUrl)
+        assertEquals(listOf(xdrHex(OZPolicyManager.policiesToScVal(emptyMap()))), config.acceptedBirthPolicyMaps.map { xdrHex(it) })
+    }
+
+    @Test
+    fun testEffectiveHorizonUrl() {
+        assertEquals("https://horizon-testnet.stellar.org", validConfig().effectiveHorizonUrl())
+        assertEquals("https://horizon.stellar.org", validConfig(networkPassphrase = Network.PUBLIC.networkPassphrase).effectiveHorizonUrl())
+        assertNull(validConfig(networkPassphrase = "Custom Network ; 2026").effectiveHorizonUrl())
+        assertNull(validConfig().copy(horizonUrl = OZHorizonUrl.Disabled).effectiveHorizonUrl())
+        assertEquals(
+            "https://history.example.com",
+            validConfig(networkPassphrase = "Custom Network ; 2026")
+                .copy(horizonUrl = OZHorizonUrl.Custom("https://history.example.com")).effectiveHorizonUrl()
+        )
+    }
+
+    @Test
+    fun testHorizonUrl_customUrlUsesTheIndexerUrlRule() {
+        for (url in listOf("https://history.example.com", "http://localhost", "http://localhost:8000/horizon")) {
+            assertEquals(url, validConfig().copy(horizonUrl = OZHorizonUrl.Custom(url)).effectiveHorizonUrl())
+        }
+        val refused = mapOf(
+            "http://history.example.com" to "Invalid configuration: Horizon URL must use HTTPS (or http://localhost " +
+                "for development): http://history.example.com",
+            "http://localhost.evil.com" to "Invalid configuration: Horizon URL must use HTTPS (or http://localhost " +
+                "for development): http://localhost.evil.com",
+            " " to "Invalid configuration: Horizon URL is required"
+        )
+        for ((url, message) in refused) {
+            val ex = assertFailsWith<ConfigurationException.InvalidConfig>(url) {
+                OZSmartAccountConfig.builder(validRpcUrl, validPassphrase, validWasmHash, validVerifier)
+                    .horizonUrl(OZHorizonUrl.Custom(url)).build()
+            }
+            assertEquals(message, ex.message)
+        }
+    }
+
+    @Test
+    fun testAcceptedBirthWasmHashes_normalizedAndNeedNoDigestScheme() {
+        // otherBuildHash has no digest scheme; a hash listed only for births needs none
+        val config = validConfig().copy(
+            acceptedBirthWasmHashes = listOf(otherBuildHash.uppercase(), validWasmHash.uppercase(), otherBuildHash)
+        )
+        assertEquals(listOf(otherBuildHash, validWasmHash), config.resolvedAcceptedBirthWasmHashes)
+        assertEquals(listOf(validWasmHash), config.resolvedAcceptedWasmHashes)
+    }
+
+    @Test
+    fun testAcceptedBirthWasmHashes_invalidListsRefused() {
+        val cases = mapOf(
+            emptyList<String>() to "acceptedBirthWasmHashes must not be empty; omit it to accept only accountWasmHash",
+            listOf(validWasmHash, "abc") to "acceptedBirthWasmHashes entry must be a 64-character hex string (SHA-256 of WASM), got: abc",
+            listOf(otherBuildHash) to "acceptedBirthWasmHashes must contain accountWasmHash ($validWasmHash)"
+        )
+        for ((hashes, reason) in cases) {
+            val ex = assertFailsWith<ConfigurationException.InvalidConfig>(reason) {
+                builder().acceptedBirthWasmHashes(hashes).build()
+            }
+            assertEquals("Invalid configuration: $reason", ex.message)
+        }
+    }
+
+    @Test
+    fun testAcceptedDeployers_acceptAccountsAndRefuseOtherAddresses() = runTest {
+        val accounts = listOf(KeyPair.random().getAccountId(), KeyPair.random().getAccountId())
+        assertEquals(accounts, builder().acceptedDeployers(accounts).build().acceptedDeployers)
+
+        val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val contract = StrKey.encodeContract(ByteArray(32) { 2 })
+        val cases = listOf(
+            contract to "a contract (C...) address: $contract",
+            seed to "a secret seed (S...)"
+        )
+        for ((address, kind) in cases) {
+            val ex = assertFailsWith<ConfigurationException.InvalidConfig>(kind) {
+                validConfig().copy(acceptedDeployers = accounts + address)
+            }
+            assertEquals("Invalid configuration: acceptedDeployers entry must be an account (G...) address, got $kind", ex.message)
+        }
+    }
+
+    @Test
+    fun testPolicySets_validatedAndEncodedAtConstruction() {
+        val policy = StrKey.encodeContract(ByteArray(32) { 5 })
+        val otherPolicy = StrKey.encodeContract(ByteArray(32) { 6 })
+        val defaults = mapOf(policy to Scv.toVoid())
+        val earlier = mapOf(otherPolicy to Scv.toUint32(7u), policy to Scv.toVoid())
+        val config = builder().defaultPolicies(defaults).acceptedPolicySets(listOf(earlier)).build()
+
+        assertEquals(listOf(earlier), config.acceptedPolicySets)
+        assertEquals(
+            listOf(defaults, earlier).map { xdrHex(OZPolicyManager.policiesToScVal(it)) },
+            config.acceptedBirthPolicyMaps.map { xdrHex(it) }
+        )
+    }
+
+    @Test
+    fun testPolicySets_invalidMapsRefusedNamingTheField() = runTest {
+        val account = KeyPair.random().getAccountId()
+        val tooMany = (1..OZConstants.MAX_POLICIES + 1).associate {
+            StrKey.encodeContract(ByteArray(32) { _ -> it.toByte() }) to Scv.toVoid()
+        }
+        val defaultsError = assertFailsWith<ConfigurationException.InvalidConfig> {
+            builder().defaultPolicies(mapOf(account to Scv.toVoid())).build()
+        }
+        assertTrue(defaultsError.message!!.startsWith("Invalid configuration: defaultPolicies is invalid: "))
+        assertTrue(defaultsError.cause is ValidationException.InvalidAddress)
+
+        val setError = assertFailsWith<ConfigurationException.InvalidConfig> {
+            builder().acceptedPolicySets(listOf(emptyMap(), tooMany)).build()
+        }
+        assertTrue(setError.message!!.startsWith("Invalid configuration: acceptedPolicySets[1] is invalid: "))
+    }
+
+    @Test
+    fun testConnectPathFields_carriedByBuilderAndCopy() = runTest {
+        val deployer = KeyPair.random().getAccountId()
+        val policySet = mapOf(StrKey.encodeContract(ByteArray(32) { 5 }) to Scv.toVoid())
+        val built = builder()
+            .acceptedDeployers(listOf(deployer))
+            .acceptedBirthWasmHashes(listOf(validWasmHash, otherBuildHash))
+            .acceptedPolicySets(listOf(policySet))
+            .horizonUrl(OZHorizonUrl.Custom("https://history.example.com"))
+            .build()
+        val constructed = validConfig().copy(
+            acceptedDeployers = listOf(deployer),
+            acceptedBirthWasmHashes = listOf(validWasmHash, otherBuildHash),
+            acceptedPolicySets = listOf(policySet),
+            horizonUrl = OZHorizonUrl.Custom("https://history.example.com")
+        )
+        assertEquals(constructed, built)
+        assertEquals(constructed.hashCode(), built.hashCode())
     }
 }
 

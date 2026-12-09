@@ -11,6 +11,7 @@ import com.soneso.stellar.sdk.SecretSeedRedaction
 import com.ionspin.kotlin.bignum.integer.BigInteger
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.StrKey
+import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.crypto.getSha256Crypto
 import com.soneso.stellar.sdk.xdr.ContractIDPreimageFromAddressXdr
 import com.soneso.stellar.sdk.xdr.ContractIDPreimageXdr
@@ -37,6 +38,12 @@ object SmartAccountUtils {
     )
     private val halfCurveOrder = curveOrder / BigInteger.TWO
 
+    private const val DER_SEQUENCE_TAG: Byte = 0x30
+    private const val DER_INTEGER_TAG: Byte = 0x02
+
+    /** The AT flag of the authenticator data flags byte: attested credential data follows. */
+    private const val ATTESTED_CREDENTIAL_DATA_FLAG = 0x40
+
     // secp256r1 curve parameters for point-on-curve validation (FIPS 186-4 / SEC 2).
     // p:  the prime field modulus
     // a:  curve coefficient a = p - 3
@@ -61,13 +68,10 @@ object SmartAccountUtils {
     /**
      * Parses a DER-encoded secp256r1 signature and returns R and S as BigIntegers.
      *
-     * Validates the full DER structure, strips leading 0x00 padding bytes from both
-     * components, and enforces secp256r1-specific constraints:
-     * - R and S must each be at most 32 bytes after stripping
-     * - R and S must not be all-zero (invalid ECDSA values)
-     * - R and S must each be strictly less than the curve order
-     *
-     * DER format: `0x30 [total_len] 0x02 [r_len] [r_bytes] 0x02 [s_len] [s_bytes]`
+     * The parse is strict: `0x30 [len] 0x02 [r_len] [r] 0x02 [s_len] [s]` with short-form
+     * lengths that span the signature exactly, each INTEGER 1 to 33 bytes, non-negative and
+     * minimally encoded (a leading 0x00 only before a byte with the high bit set), and each value
+     * in [1, n) for the curve order n.
      *
      * @param derSignature DER-encoded signature bytes
      * @return Pair of (r, s) as validated BigIntegers in [1, n-1]
@@ -75,127 +79,61 @@ object SmartAccountUtils {
      *         the R/S values violate secp256r1 constraints
      */
     internal fun parseDerSignature(derSignature: ByteArray): Pair<BigInteger, BigInteger> {
-        if (derSignature.size < 8 || derSignature[0] != 0x30.toByte()) {
-            throw ValidationException.invalidInput(
-                "derSignature",
-                "Invalid DER signature format"
-            )
+        // SEQUENCE header plus two INTEGERs of at least one byte each.
+        if (derSignature.size < 8 || derSignature[0] != DER_SEQUENCE_TAG) {
+            throw invalidDer("Invalid DER signature format")
         }
-
-        // Validate total length field: byte 1 encodes the length of the remaining contents,
-        // so the full signature must be exactly 2 + totalLength bytes.
         val totalLength = derSignature[1].toInt() and 0xFF
         if (2 + totalLength != derSignature.size) {
-            throw ValidationException.invalidInput(
-                "derSignature",
-                "Invalid DER signature format: declared length does not match actual size"
-            )
+            throw invalidDer("Invalid DER signature format: declared length does not match actual size")
         }
-
-        // Parse R component
-        var offset = 2
-        if (offset + 1 >= derSignature.size || derSignature[offset] != 0x02.toByte()) {
-            throw ValidationException.invalidInput(
-                "derSignature",
-                "Invalid DER signature format: missing r component marker"
-            )
-        }
-
-        val rLength = derSignature[offset + 1].toInt() and 0xFF
-        if (rLength == 0 || offset + 2 + rLength > derSignature.size) {
-            throw ValidationException.invalidInput(
-                "derSignature",
-                "Invalid DER signature format: truncated r component"
-            )
-        }
-
-        var r = derSignature.copyOfRange(offset + 2, offset + 2 + rLength)
-
-        // Strip leading 0x00 padding from R
-        while (r.size > 1 && r[0] == 0x00.toByte()) {
-            r = r.copyOfRange(1, r.size)
-        }
-
-        // Parse S component
-        offset = offset + 2 + rLength
-        if (offset + 1 >= derSignature.size || derSignature[offset] != 0x02.toByte()) {
-            throw ValidationException.invalidInput(
-                "derSignature",
-                "Invalid DER signature format: missing s component marker"
-            )
-        }
-
-        val sLength = derSignature[offset + 1].toInt() and 0xFF
-        if (sLength == 0 || offset + 2 + sLength > derSignature.size) {
-            throw ValidationException.invalidInput(
-                "derSignature",
-                "Invalid DER signature format: truncated s component"
-            )
-        }
-
-        var s = derSignature.copyOfRange(offset + 2, offset + 2 + sLength)
-
-        // Strip leading 0x00 padding from S
-        while (s.size > 1 && s[0] == 0x00.toByte()) {
-            s = s.copyOfRange(1, s.size)
-        }
-
-        // Validate no trailing bytes after S component
-        val endOffset = offset + 2 + sLength
+        val (r, sOffset) = readDerSignatureComponent(derSignature, 2, "r")
+        val (s, endOffset) = readDerSignatureComponent(derSignature, sOffset, "s")
         if (endOffset != derSignature.size) {
-            throw ValidationException.invalidInput(
-                "derSignature",
-                "Invalid DER signature format: trailing bytes after s component"
-            )
+            throw invalidDer("Invalid DER signature format: trailing bytes after s component")
         }
-
-        // secp256r1 is a 256-bit curve: R and S must each fit in 32 bytes
-        if (r.size > 32) {
-            throw ValidationException.invalidInput(
-                "derSignature",
-                "Invalid DER signature: r component exceeds 32 bytes after stripping (${r.size} bytes)"
-            )
-        }
-        if (s.size > 32) {
-            throw ValidationException.invalidInput(
-                "derSignature",
-                "Invalid DER signature: s component exceeds 32 bytes after stripping (${s.size} bytes)"
-            )
-        }
-
-        // R = 0 and S = 0 are invalid ECDSA values
-        if (r.size == 1 && r[0] == 0x00.toByte()) {
-            throw ValidationException.invalidInput(
-                "derSignature",
-                "Invalid DER signature: r component is zero (invalid ECDSA value)"
-            )
-        }
-        if (s.size == 1 && s[0] == 0x00.toByte()) {
-            throw ValidationException.invalidInput(
-                "derSignature",
-                "Invalid DER signature: s component is zero (invalid ECDSA value)"
-            )
-        }
-
-        // R and S must be in [1, n-1]; validate the upper bound here.
-        // The zero check above already guarantees the lower bound (> 0).
-        val rBigInt = bytesToUnsignedBigInteger(r)
-        if (rBigInt >= curveOrder) {
-            throw ValidationException.invalidInput(
-                "derSignature",
-                "Invalid DER signature: r component exceeds curve order"
-            )
-        }
-        val sBigInt = bytesToUnsignedBigInteger(s)
-        if (sBigInt >= curveOrder) {
-            throw ValidationException.invalidInput(
-                "derSignature",
-                "Invalid DER signature: s component exceeds curve order"
-            )
-        }
-
-        return Pair(rBigInt, sBigInt)
+        return Pair(r, s)
     }
+
+    /**
+     * Reads the DER INTEGER at [offset] as a signature component and returns its value and the
+     * offset after it.
+     */
+    private fun readDerSignatureComponent(
+        der: ByteArray,
+        offset: Int,
+        name: String
+    ): Pair<BigInteger, Int> {
+        if (offset + 1 >= der.size || der[offset] != DER_INTEGER_TAG) {
+            throw invalidDer("Invalid DER signature format: missing $name component marker")
+        }
+        val length = der[offset + 1].toInt() and 0xFF
+        val start = offset + 2
+        // A 32-byte value with the high bit set takes one leading zero byte, so 33 is the maximum.
+        if (length == 0 || length > 33) {
+            throw invalidDer("Invalid DER signature format: $name component length $length is out of range")
+        }
+        if (start + length > der.size) {
+            throw invalidDer("Invalid DER signature format: truncated $name component")
+        }
+        val bytes = der.copyOfRange(start, start + length)
+        if (bytes[0] < 0) {
+            throw invalidDer("Invalid DER signature: $name component is negative")
+        }
+        if (bytes.size > 1 && bytes[0] == 0x00.toByte() && bytes[1] >= 0) {
+            throw invalidDer("Invalid DER signature: $name component has a superfluous leading zero")
+        }
+        val value = bytesToUnsignedBigInteger(bytes)
+        if (value == BigInteger.ZERO) {
+            throw invalidDer("Invalid DER signature: $name component is zero (invalid ECDSA value)")
+        }
+        if (value >= curveOrder) {
+            throw invalidDer("Invalid DER signature: $name component exceeds curve order")
+        }
+        return Pair(value, start + length)
+    }
+
+    private fun invalidDer(reason: String) = ValidationException.invalidInput("derSignature", reason)
 
     /**
      * Normalizes a DER-encoded secp256r1 signature to compact format with low-S normalization.
@@ -238,52 +176,31 @@ object SmartAccountUtils {
     // ========================================================================
 
     /**
-     * Extracts the secp256r1 public key from a WebAuthn registration response using
-     * multiple fallback strategies.
+     * Extracts the secp256r1 public key from a WebAuthn registration response.
      *
-     * Tries three strategies in order:
+     * The first source given decides; an empty [publicKey] counts as not given:
      *
-     * 1. **Direct public key**: If [publicKey] is provided, validate it as a 65-byte
-     *    uncompressed secp256r1 key (0x04 prefix) and verify the point lies on the
-     *    secp256r1 curve. This is the primary path -- WebAuthnProvider implementations
-     *    should return the public key directly in
-     *    [com.soneso.stellar.sdk.smartaccount.oz.WebAuthnRegistrationResult.publicKey].
+     * 1. [publicKey]: a raw uncompressed key (65 bytes with the 0x04 prefix) or a P-256
+     *    SubjectPublicKeyInfo, the form of the browser's `getPublicKey()` and of the `publicKey`
+     *    member of a registration response.
+     * 2. [authenticatorData]: the COSE key in its attested credential data.
+     * 3. [attestationObject]: the COSE key in the attested credential data of its `authData`.
      *
-     * 2. **Authenticator data parsing**: If [authenticatorData] is provided, parse the
-     *    attested credential data structure to extract X/Y coordinates from the COSE key.
+     * A COSE key must be an ES256 key on P-256 (kty 2, alg -7, crv 1, 32-byte coordinates). The
+     * extracted key must lie on the secp256r1 curve.
      *
-     * 3. **Attestation object pattern matching**: If [attestationObject] is provided,
-     *    search for the COSE key prefix pattern and extract X/Y coordinates.
-     *
-     * At least one of the three parameters must be non-null.
-     *
-     * **Compressed keys (0x02/0x03 prefix) are not supported.** WebAuthn platforms must
-     * provide uncompressed keys. If a compressed key is detected, an exception is thrown
-     * immediately and no fallback is attempted.
-     *
-     * @param publicKey Optional direct public key bytes (may include COSE/SPKI wrapping;
-     *        the last 65 bytes are used if longer than 65 bytes)
+     * @param publicKey Optional raw key or P-256 SubjectPublicKeyInfo
      * @param authenticatorData Optional raw authenticator data from WebAuthn registration
      * @param attestationObject Optional raw attestation object from WebAuthn registration
      * @return Uncompressed secp256r1 public key (65 bytes: 0x04 prefix + X + Y)
-     * @throws ValidationException.InvalidInput if a compressed key prefix (0x02 or 0x03)
-     *         is detected, or if the public key cannot be extracted from any provided source
+     * @throws ValidationException.InvalidInput if no source is given, or the first source given
+     *         holds no valid secp256r1 key
      *
      * Example:
      * ```kotlin
-     * // Strategy 1: Direct public key from provider
      * val pk = SmartAccountUtils.extractPublicKeyFromRegistration(
-     *     publicKey = registrationResult.publicKey
-     * )
-     *
-     * // Strategy 2: From authenticator data
-     * val pk = SmartAccountUtils.extractPublicKeyFromRegistration(
-     *     authenticatorData = authData
-     * )
-     *
-     * // Strategy 3: From attestation object (fallback)
-     * val pk = SmartAccountUtils.extractPublicKeyFromRegistration(
-     *     attestationObject = attestObj
+     *     publicKey = registrationResult.publicKey,
+     *     attestationObject = registrationResult.attestationObject
      * )
      * ```
      */
@@ -292,252 +209,145 @@ object SmartAccountUtils {
         authenticatorData: ByteArray? = null,
         attestationObject: ByteArray? = null
     ): ByteArray {
-        // Strategy 1: Try direct public key
         if (publicKey != null && publicKey.isNotEmpty()) {
-            val candidate = if (publicKey.size > SmartAccountConstants.SECP256R1_PUBLIC_KEY_SIZE) {
-                // Take the last 65 bytes (handles COSE/SPKI-wrapped keys)
-                publicKey.copyOfRange(
-                    publicKey.size - SmartAccountConstants.SECP256R1_PUBLIC_KEY_SIZE,
-                    publicKey.size
-                )
-            } else {
+            val key = if (publicKey.size == SmartAccountConstants.SECP256R1_PUBLIC_KEY_SIZE) {
                 publicKey
-            }
-
-            if (candidate.size == SmartAccountConstants.SECP256R1_PUBLIC_KEY_SIZE &&
-                candidate[0] == SmartAccountConstants.UNCOMPRESSED_PUBKEY_PREFIX
-            ) {
-                // Validate the extracted point before accepting it.
-                // This ensures even directly-supplied keys are rejected when off-curve,
-                // consistent with the validation applied by Strategies 2 and 3.
-                validatePointOnCurve(
-                    candidate.copyOfRange(1, 33),
-                    candidate.copyOfRange(33, 65)
-                )
-                return candidate
-            }
-
-            // Compressed point formats (0x02 even-Y, 0x03 odd-Y) are not supported.
-            // Soroban expects uncompressed keys and WebAuthn platforms must provide them.
-            // Throw immediately — do not silently fall through to other strategies.
-            if (candidate[0] == 0x02.toByte() || candidate[0] == 0x03.toByte()) {
-                throw ValidationException.invalidInput(
+            } else {
+                WebAuthnCborParser.extractPublicKeyFromSpki(publicKey) ?: throw ValidationException.invalidInput(
                     "publicKey",
-                    "Compressed secp256r1 key format (prefix 0x${candidate[0].toInt().and(0xFF).toString(16).padStart(2, '0')}) " +
-                        "is not supported; the platform must provide an uncompressed key (0x04 prefix)"
+                    "Expected a raw uncompressed secp256r1 key of " +
+                        "${SmartAccountConstants.SECP256R1_PUBLIC_KEY_SIZE} bytes or a P-256 " +
+                        "SubjectPublicKeyInfo, got ${publicKey.size} bytes"
                 )
             }
-
-            // Non-key data (e.g. CBOR/attestation bytes): fall through to other strategies.
+            requireValidPublicKey(key)
+            return key
         }
-
-        // Strategy 2: Try authenticator data parsing
-        if (authenticatorData != null) {
-            val extracted = extractPublicKeyFromAuthenticatorData(authenticatorData)
-            if (extracted != null) {
-                return extracted
-            }
-        }
-
-        // Strategy 3: Try attestation object pattern matching
-        if (attestationObject != null) {
-            return extractPublicKeyFromAttestationObject(attestationObject)
-        }
+        if (authenticatorData != null) return extractPublicKeyFromAuthenticatorData(authenticatorData)
+        if (attestationObject != null) return extractPublicKeyFromAttestationObject(attestationObject)
 
         throw ValidationException.invalidInput(
             "registration",
             "Could not extract public key from attestation response: " +
-                "no valid publicKey, authenticatorData, or attestationObject provided"
+                "no publicKey, authenticatorData, or attestationObject provided"
         )
     }
 
     /**
-     * Extracts the secp256r1 public key from WebAuthn authenticator data.
+     * Checks that [publicKey] is an uncompressed secp256r1 key on the curve: 65 bytes, the 0x04
+     * prefix, then X and Y, each below the field prime.
      *
-     * Parses the authenticator data structure (defined in the WebAuthn specification)
-     * to locate and extract the COSE public key from the attested credential data.
-     *
-     * This is an internal extraction strategy used by [extractPublicKeyFromRegistration].
-     * Callers should use [extractPublicKeyFromRegistration] instead of calling this directly.
+     * @throws ValidationException.InvalidInput naming the field `publicKey` if the key is not
+     *         such a key
+     */
+    internal fun requireValidPublicKey(publicKey: ByteArray) {
+        if (publicKey.size != SmartAccountConstants.SECP256R1_PUBLIC_KEY_SIZE ||
+            publicKey[0] != SmartAccountConstants.UNCOMPRESSED_PUBKEY_PREFIX
+        ) {
+            val prefix = publicKey.firstOrNull()?.let { " with the prefix 0x${Util.bytesToHex(byteArrayOf(it))}" }
+            throw ValidationException.invalidInput(
+                "publicKey",
+                "Expected an uncompressed secp256r1 key of ${SmartAccountConstants.SECP256R1_PUBLIC_KEY_SIZE} " +
+                    "bytes with the 0x04 prefix, got ${publicKey.size} bytes${prefix.orEmpty()}"
+            )
+        }
+        validatePointOnCurve(publicKey.copyOfRange(1, 33), publicKey.copyOfRange(33, 65))
+    }
+
+    /**
+     * Extracts the secp256r1 public key from the attested credential data of WebAuthn
+     * authenticator data.
      *
      * Authenticator data layout:
      * ```
      * [0..31]   rpIdHash          (32 bytes)
-     * [32]      flags             (1 byte)
+     * [32]      flags             (1 byte, AT flag 0x40 marks attested credential data)
      * [33..36]  signCount         (4 bytes, big-endian)
-     * [37..52]  aaguid            (16 bytes) -- if AT flag set
-     * [53..54]  credentialIdLen   (2 bytes, big-endian) -- if AT flag set
-     * [55..55+N-1] credentialId  (N bytes) -- if AT flag set
-     * [55+N..]  COSE public key   (variable) -- if AT flag set
+     * [37..52]  aaguid            (16 bytes)
+     * [53..54]  credentialIdLen   (2 bytes, big-endian)
+     * [55..55+N-1] credentialId  (N bytes)
+     * [55+N..]  COSE public key   (CBOR map)
      * ```
-     *
-     * The COSE public key for ES256 (P-256) has this structure:
-     * ```
-     * a5 01 02 03 26 20 01 21 58 20   (10-byte prefix)
-     * [32 bytes X coordinate]
-     * 22 58 20                         (3-byte separator)
-     * [32 bytes Y coordinate]
-     * ```
-     *
-     * **Validation performed:**
-     * - The 10-byte ES256 COSE key prefix is verified at the credential data offset before
-     *   parsing. A prefix mismatch causes null to be returned (not an exception),
-     *   consistent with the early-exit pattern for non-ES256 or missing credential data.
-     * - Coordinate parsing is delegated to [WebAuthnCborParser.extractPublicKeyFromCoseKey],
-     *   which handles CBOR map iteration (order-tolerant) and a strict pattern fallback
-     *   that validates the 3-byte Y-coordinate separator (0x22, 0x58, 0x20).
-     * - The extracted (X, Y) point is verified to lie on the secp256r1 curve.
      *
      * @param authenticatorData Raw authenticator data bytes
-     * @return Uncompressed secp256r1 public key (65 bytes), or null if the data
-     *         is too short, does not contain attested credential data, or does not carry
-     *         an ES256 COSE key at the expected offset
-     * @throws ValidationException.InvalidInput if the COSE key structure is malformed or
-     *         the extracted key coordinates do not lie on the secp256r1 curve
+     * @return Uncompressed secp256r1 public key (65 bytes)
+     * @throws ValidationException.InvalidInput if the data carries no attested credential data,
+     *         its COSE key is not an ES256 key on P-256, or the key does not lie on the curve
      */
-    internal fun extractPublicKeyFromAuthenticatorData(authenticatorData: ByteArray): ByteArray? {
-        // Header minimum: 37 (rpIdHash + flags + signCount) + 16 (AAGUID) + 2 (credIdLen) = 55.
-        // Only the header is checked here; the COSE key portion (prefix 10 + X 32 +
-        // separator 3 + Y 32) is gated downstream by the prefix and full-key-length checks.
-        if (authenticatorData.size < 55) {
-            return null
-        }
-
-        // Check AT (attested credential data) flag (bit 6 of flags byte)
-        val flags = authenticatorData[32].toInt() and 0xFF
-        if (flags and 0x40 == 0) {
-            // No attested credential data present
-            return null
-        }
-
-        // Read credential ID length from bytes 53-54 (big-endian uint16)
-        val credentialIdLength =
-            ((authenticatorData[53].toInt() and 0xFF) shl 8) or
-                (authenticatorData[54].toInt() and 0xFF)
-
-        // COSE key starts at offset 55 + credentialIdLength
-        // The COSE prefix is 10 bytes, then X is 32 bytes, separator is 3 bytes, Y is 32 bytes
-        val coseKeyStart = 55 + credentialIdLength
-
-        // Validate the 10-byte ES256 COSE key prefix before reading X and Y.
-        // The prefix [0xA5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20] encodes
-        // the CBOR map header and the kty, alg, and crv parameters for an ES256 P-256 key.
-        // If the prefix does not match, this is not an ES256 COSE key; return null so the
-        // caller can fall through to the next extraction strategy.
-        val expectedCosePrefix = byteArrayOf(
-            0xA5.toByte(), 0x01, 0x02, 0x03, 0x26.toByte(), 0x20,
-            0x01, 0x21, 0x58, 0x20
-        )
-        if (authenticatorData.size < coseKeyStart + 10) {
-            return null
-        }
-        val actualPrefix = authenticatorData.copyOfRange(coseKeyStart, coseKeyStart + 10)
-        if (!actualPrefix.contentEquals(expectedCosePrefix)) {
-            return null  // Not an ES256 COSE key
-        }
-
-        // Full-key length guard. Returns null (not throw) so the public method falls
-        // through to the attestation-object strategy when the buffer is truncated after
-        // the prefix but before the complete key (prefix 10 + X 32 + separator 3 + Y 32).
-        val fullKeyRequiredLength = coseKeyStart + 10 + 32 + 3 + 32
-        if (authenticatorData.size < fullKeyRequiredLength) {
-            return null
-        }
-
-        // All structural gates passed — delegate parsing to WebAuthnCborParser, which
-        // handles CBOR map iteration (order-tolerant) and a strict pattern fallback
-        // (validates the [0x22, 0x58, 0x20] Y-coordinate separator).
-        val coseKeySlice = authenticatorData.copyOfRange(coseKeyStart, authenticatorData.size)
-        val publicKey = WebAuthnCborParser.extractPublicKeyFromCoseKey(coseKeySlice)
-            ?: throw ValidationException.invalidInput(
+    internal fun extractPublicKeyFromAuthenticatorData(authenticatorData: ByteArray): ByteArray {
+        val headerSize = WebAuthnCborParser.ATTESTED_CRED_DATA_HEADER_SIZE
+        if (authenticatorData.size < headerSize ||
+            authenticatorData[WebAuthnCborParser.FLAGS_OFFSET].toInt() and ATTESTED_CREDENTIAL_DATA_FLAG == 0
+        ) {
+            throw ValidationException.invalidInput(
                 "authenticatorData",
-                "COSE key structure is invalid: could not extract secp256r1 " +
-                    "coordinates from authenticator data"
+                "Authenticator data of ${authenticatorData.size} bytes carries no attested credential data"
             )
-
-        // Verify the extracted point lies on the secp256r1 curve.
-        // This prevents accepting garbage coordinates that happen to follow the COSE prefix.
-        validatePointOnCurve(
-            publicKey.copyOfRange(1, 33),
-            publicKey.copyOfRange(33, 65)
-        )
-
+        }
+        val credentialIdLength =
+            ((authenticatorData[headerSize - 2].toInt() and 0xFF) shl 8) or
+                (authenticatorData[headerSize - 1].toInt() and 0xFF)
+        val coseKeyStart = headerSize + credentialIdLength
+        val publicKey = if (coseKeyStart < authenticatorData.size) {
+            WebAuthnCborParser.extractPublicKeyFromCoseKey(
+                authenticatorData.copyOfRange(coseKeyStart, authenticatorData.size)
+            )
+        } else {
+            null
+        }
+        if (publicKey == null) {
+            throw ValidationException.invalidInput(
+                "authenticatorData",
+                "The credential public key in the authenticator data is not an ES256 COSE key " +
+                    "on P-256 with 32-byte coordinates"
+            )
+        }
+        requireValidPublicKey(publicKey)
         return publicKey
     }
 
     /**
-     * Extracts the secp256r1 public key from a raw WebAuthn attestation object.
-     *
-     * Searches for the COSE key structure prefix in raw attestation data and extracts
-     * the X and Y coordinates of the public key. The result is formatted as an
-     * uncompressed public key with the 0x04 prefix.
-     *
-     * This is an internal extraction strategy used by [extractPublicKeyFromRegistration].
-     * Callers should use [extractPublicKeyFromRegistration] instead of calling this directly.
-     *
-     * This strategy works regardless of the CBOR structure surrounding the key: it
-     * probes for the known 10-byte COSE key prefix for ES256 (P-256) keys, then
-     * delegates parsing to [WebAuthnCborParser.extractPublicKeyFromCoseKey].
-     *
-     * COSE key structure:
-     * ```
-     * Prefix: [0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]
-     * X coordinate: next 32 bytes
-     * Y marker:  3 bytes [0x22, 0x58, 0x20]
-     * Y coordinate: next 32 bytes
-     * Result: 0x04 || X (32 bytes) || Y (32 bytes) = 65 bytes total
-     * ```
-     *
-     * **Validation performed:**
-     * - The 10-byte ES256 COSE key prefix must be present somewhere in the data;
-     *   its absence is reported as a distinct error.
-     * - Coordinate parsing is delegated to [WebAuthnCborParser.extractPublicKeyFromCoseKey],
-     *   which handles CBOR map iteration (order-tolerant) and a strict pattern fallback
-     *   that validates the 3-byte Y-coordinate separator (0x22, 0x58, 0x20) and the
-     *   available data length.
-     * - The extracted (X, Y) point is verified to lie on the secp256r1 curve.
+     * Extracts the secp256r1 public key from a CBOR-encoded WebAuthn attestation object: the
+     * COSE key in the attested credential data of its `authData` byte string.
      *
      * @param attestationObject Raw attestation object data from WebAuthn registration
      * @return Uncompressed secp256r1 public key (65 bytes: 0x04 prefix + X + Y)
-     * @throws ValidationException.InvalidInput if the COSE key prefix is not found,
-     *         if the COSE key structure is malformed (truncated data or an invalid
-     *         Y-coordinate separator), or if the extracted coordinates do not lie on
-     *         the secp256r1 curve
+     * @throws ValidationException.InvalidInput if the object is not a CBOR map with an `authData`
+     *         byte string, or its authenticator data holds no valid key
      */
     internal fun extractPublicKeyFromAttestationObject(attestationObject: ByteArray): ByteArray {
-        // COSE key prefix for secp256r1 public keys in WebAuthn attestation
-        val prefix = byteArrayOf(
-            0xa5.toByte(), 0x01, 0x02, 0x03, 0x26.toByte(), 0x20.toByte(),
-            0x01, 0x21, 0x58, 0x20.toByte()
-        )
-
-        // Search for prefix in attestation object
-        val prefixIndex = findSubarray(attestationObject, prefix)
-        if (prefixIndex < 0) {
-            throw ValidationException.invalidInput(
-                "attestationObject",
-                "COSE key prefix not found in attestation"
-            )
-        }
-
-        // Prefix present — delegate parsing to WebAuthnCborParser. Its pattern fallback
-        // locates the prefix, checks the available data length, and strictly validates
-        // the [0x22, 0x58, 0x20] Y-coordinate separator.
-        val publicKey = WebAuthnCborParser.extractPublicKeyFromCoseKey(attestationObject)
+        val authenticatorData = WebAuthnCborParser.extractAuthenticatorDataFromAttestation(attestationObject)
             ?: throw ValidationException.invalidInput(
                 "attestationObject",
-                "COSE key structure is malformed: could not extract secp256r1 " +
-                    "coordinates from attestation object"
+                "The attestation object is not a CBOR map with an authData byte string"
             )
+        return extractPublicKeyFromAuthenticatorData(authenticatorData)
+    }
 
-        // Verify the extracted point lies on the secp256r1 curve.
-        // This prevents accepting garbage coordinates that happen to surround the COSE prefix.
-        validatePointOnCurve(
-            publicKey.copyOfRange(1, 33),
-            publicKey.copyOfRange(33, 65)
-        )
+    // ========================================================================
+    // Credential ID
+    // ========================================================================
 
-        return publicKey
+    /**
+     * Returns the canonical form of a base64url credential ID: the decoded bytes encoded again
+     * as unpadded base64url, so a padded and an unpadded spelling name the same credential.
+     *
+     * @throws ValidationException.InvalidInput if [credentialId] is empty or not base64url
+     */
+    internal fun canonicalCredentialId(credentialId: String): String {
+        if (credentialId.isEmpty()) {
+            throw ValidationException.invalidInput("credentialId", "Credential ID cannot be empty")
+        }
+        val bytes = try {
+            Util.base64urlDecode(credentialId)
+        } catch (e: IllegalArgumentException) {
+            throw ValidationException.invalidInput(
+                "credentialId",
+                "Credential ID is not base64url: ${SecretSeedRedaction.keyPositionText(credentialId)}",
+                e
+            )
+        }
+        return Util.base64urlEncode(bytes)
     }
 
     // ========================================================================
@@ -694,9 +504,6 @@ object SmartAccountUtils {
      * - a  = p - 3 = 0xffffffff00000001000000000000000000000000fffffffffffffffffffffffc
      * - b  = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b
      *
-     * This check prevents accepting coordinates extracted from malformed or adversarially
-     * crafted COSE structures that happen to match the expected byte patterns.
-     *
      * Also verifies that both coordinates are strictly less than the field prime p.
      * Values >= p are not valid field elements and must be rejected to prevent
      * multiple byte-encodings from being accepted for the same logical point.
@@ -714,7 +521,7 @@ object SmartAccountUtils {
         if (xBig == BigInteger.ZERO || yBig == BigInteger.ZERO) {
             throw ValidationException.invalidInput(
                 "publicKey",
-                "Extracted secp256r1 coordinates contain a zero component; " +
+                "The secp256r1 public key coordinates contain a zero component; " +
                     "the point is not a valid curve point"
             )
         }
@@ -725,7 +532,7 @@ object SmartAccountUtils {
         if (xBig >= curveP || yBig >= curveP) {
             throw ValidationException.invalidInput(
                 "publicKey",
-                "Extracted secp256r1 coordinates exceed the field prime"
+                "The secp256r1 public key coordinates exceed the field prime"
             )
         }
 
@@ -740,8 +547,7 @@ object SmartAccountUtils {
         if (lhs != rhs) {
             throw ValidationException.invalidInput(
                 "publicKey",
-                "Extracted secp256r1 public key coordinates are not on the P-256 curve; " +
-                    "the attestation data may be malformed or corrupted"
+                "The secp256r1 public key coordinates are not on the P-256 curve"
             )
         }
     }
@@ -800,38 +606,6 @@ object SmartAccountUtils {
                 "BigInteger value requires ${bytes.size} bytes, exceeds target size of $byteCount"
             )
         }
-    }
-
-    /**
-     * Finds the first occurrence of a subarray within a larger array.
-     *
-     * Uses a simple but efficient sliding window algorithm to search for
-     * the subarray. Returns -1 if not found.
-     *
-     * @param array The array to search in
-     * @param subarray The subarray to search for
-     * @return Index of first occurrence, or -1 if not found
-     */
-    internal fun findSubarray(array: ByteArray, subarray: ByteArray): Int {
-        if (subarray.isEmpty() || array.size < subarray.size) {
-            return -1
-        }
-
-        // Search for the subarray
-        for (i in 0..(array.size - subarray.size)) {
-            var found = true
-            for (j in subarray.indices) {
-                if (array[i + j] != subarray[j]) {
-                    found = false
-                    break
-                }
-            }
-            if (found) {
-                return i
-            }
-        }
-
-        return -1
     }
 }
 

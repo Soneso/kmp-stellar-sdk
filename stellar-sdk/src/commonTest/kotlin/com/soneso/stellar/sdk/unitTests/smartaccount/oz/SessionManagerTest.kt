@@ -7,9 +7,9 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
-import com.soneso.stellar.sdk.unitTests.smartaccount.RawSessionStorage
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.Network
+import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.smartaccount.oz.*
 import kotlinx.coroutines.test.runTest
@@ -38,7 +38,7 @@ import kotlin.test.assertTrue
 class SessionManagerTest {
     @Test
     fun testExpiredSession_cancelledEvent_keepsSession() = runTest {
-        val (kit, storage) = createKit(storage = RawSessionStorage())
+        val (kit, storage) = createKit()
         val session = StoredSession("credential", testContractId, 0, 0)
         storage.saveSession(session)
         var cancel: () -> Unit = {}
@@ -70,6 +70,12 @@ class SessionManagerTest {
     }
 
     private val testContractId = "CBCD1234" + "A".repeat(48)
+
+    /** The P-256 generator point in uncompressed form, a key on the curve. */
+    private val p256GeneratorKey = Util.hexToBytes(
+        "04" + "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296" +
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+    )
 
     // MARK: - StoredSession.isExpired Edge Cases
 
@@ -225,30 +231,6 @@ class SessionManagerTest {
         assertNull(storage.getSession())
     }
 
-    // MARK: - Session Expiry Auto-Clear via Storage
-
-    @Test
-    fun testExpiredSession_autoClearedOnGet() = runTest {
-        val (_, storage) = createKit()
-
-        // Save a session that is already expired
-        val expiredSession = StoredSession(
-            credentialId = "expired-cred",
-            contractId = testContractId,
-            connectedAt = 1000L,
-            expiresAt = 2000L // well in the past
-        )
-        storage.saveSession(expiredSession)
-
-        // getSession should detect expiry and return null
-        val result = storage.getSession()
-        assertNull(result, "Expired session should return null")
-
-        // Verify it was actually removed
-        val secondResult = storage.getSession()
-        assertNull(secondResult, "Expired session should remain cleared")
-    }
-
     // MARK: - Kit Disconnect Clears Session
 
     @Test
@@ -257,7 +239,7 @@ class SessionManagerTest {
 
         // Manually save a session
         storage.saveSession(StoredSession(
-            credentialId = "cred-1",
+            credentialId = "cred-1AA",
             contractId = testContractId,
             connectedAt = 1700000000000L,
             expiresAt = Long.MAX_VALUE
@@ -281,13 +263,13 @@ class SessionManagerTest {
 
         // Save a credential and a session
         kit.credentialManager.createPendingCredential(
-            credentialId = "cred-1",
-            publicKey = ByteArray(65) { if (it == 0) 0x04.toByte() else it.toByte() },
+            credentialId = "cred-1AA",
+            publicKey = p256GeneratorKey,
             contractId = testContractId
         )
 
         storage.saveSession(StoredSession(
-            credentialId = "cred-1",
+            credentialId = "cred-1AA",
             contractId = testContractId,
             connectedAt = 1700000000000L,
             expiresAt = Long.MAX_VALUE
@@ -306,13 +288,13 @@ class SessionManagerTest {
         val (kit, storage) = createKit()
 
         kit.credentialManager.createPendingCredential(
-            credentialId = "cred-1",
-            publicKey = ByteArray(65) { if (it == 0) 0x04.toByte() else it.toByte() },
+            credentialId = "cred-1AA",
+            publicKey = p256GeneratorKey,
             contractId = testContractId
         )
 
         storage.saveSession(StoredSession(
-            credentialId = "cred-1",
+            credentialId = "cred-1AA",
             contractId = testContractId,
             connectedAt = 1700000000000L,
             expiresAt = Long.MAX_VALUE
@@ -321,9 +303,9 @@ class SessionManagerTest {
         storage.clearSession()
 
         // Credentials should remain
-        val cred = kit.credentialManager.getCredential("cred-1")
+        val cred = kit.credentialManager.getCredential("cred-1AA")
         assertNotNull(cred)
-        assertEquals("cred-1", cred.credentialId)
+        assertEquals("cred-1AA", cred.credentialId)
     }
 
     // MARK: - Config SessionExpiryMs

@@ -27,8 +27,20 @@ enum class CredentialDeploymentStatus {
     /**
      * The deployment transaction failed.
      */
-    FAILED
-    // Note: No SUCCESS status - credential is deleted from storage on successful deployment
+    FAILED,
+
+    /**
+     * This device verified the credential's wallet: the record is approved and holds the
+     * wallet's [StoredCredential.birthWasmHash].
+     */
+    DEPLOYED,
+
+    /**
+     * Another creation occupies the credential's wallet address: the contract there was created
+     * outside the birth profile or the accepted lists the configuration sets. Sync and connect
+     * verify the address again, so a corrected configuration recovers the wallet.
+     */
+    OCCUPIED
 }
 
 // MARK: - Stored Credential
@@ -138,7 +150,19 @@ data class StoredCredential(
     val backedUp: Boolean? = null,
 
     /** The last known deployment transaction hash, recorded at its outcome. */
-    val deploymentTransactionHash: String? = null
+    val deploymentTransactionHash: String? = null,
+
+    /**
+     * The context rule that holds this passkey's signer, for a passkey added to or confirmed on
+     * an existing wallet; null for the passkey that created the wallet.
+     */
+    val contextRuleId: UInt? = null,
+
+    /**
+     * The WASM hash, in lowercase hex, that the wallet was created with. Set once this device
+     * verified the wallet's creation; null before.
+     */
+    val birthWasmHash: String? = null
 ) {
     /**
      * Custom equals implementation that properly compares ByteArray.
@@ -169,6 +193,8 @@ data class StoredCredential(
         if (transports != other.transports) return false
         if (deviceType != other.deviceType) return false
         if (backedUp != other.backedUp) return false
+        if (contextRuleId != other.contextRuleId) return false
+        if (birthWasmHash != other.birthWasmHash) return false
 
         return true
     }
@@ -196,6 +222,8 @@ data class StoredCredential(
         result = 31 * result + (transports?.hashCode() ?: 0)
         result = 31 * result + (deviceType?.hashCode() ?: 0)
         result = 31 * result + (backedUp?.hashCode() ?: 0)
+        result = 31 * result + (contextRuleId?.hashCode() ?: 0)
+        result = 31 * result + (birthWasmHash?.hashCode() ?: 0)
         return result
     }
 }
@@ -350,6 +378,12 @@ fun StoredCredential.applyUpdate(updates: StoredCredentialUpdate): StoredCredent
  * Storage adapters provide a pluggable persistence layer for credentials and sessions.
  * Implementations must be thread-safe and support concurrent access.
  *
+ * An implementation stores every field of [StoredCredential] and returns it unchanged, the
+ * deployment status values, [StoredCredential.contextRuleId] and
+ * [StoredCredential.birthWasmHash] included: these fields carry this device's approval of a
+ * wallet, and a record that loses them reads as unapproved. A read that cannot decode stored
+ * data throws [StorageException.ReadFailed] instead of reporting the record or session as absent.
+ *
  * The default implementation is InMemoryStorageAdapter, which stores data in memory
  * only. Platform-specific implementations can provide persistent storage.
  */
@@ -426,9 +460,12 @@ interface StorageAdapter {
     suspend fun saveSession(session: StoredSession)
 
     /**
-     * Retrieves the current session.
+     * Retrieves the current session, an expired one included.
      *
-     * @return The session, or null if no session exists or if the session is expired
+     * The kit clears an expired session and emits [SmartAccountEvent.SessionExpired]. An adapter
+     * that returns null for an expired session works, but the kit then emits no such event.
+     *
+     * @return The session, or null if no session is stored
      * @throws StorageException.ReadFailed if reading fails
      */
     suspend fun getSession(): StoredSession?
@@ -505,15 +542,7 @@ class InMemoryStorageAdapter : StorageAdapter {
         this.session = session
     }
 
-    override suspend fun getSession(): StoredSession? = mutex.withLock {
-        val currentSession = session
-        if (currentSession != null && currentSession.isExpired) {
-            // Clear expired session
-            session = null
-            return@withLock null
-        }
-        currentSession
-    }
+    override suspend fun getSession(): StoredSession? = mutex.withLock { session }
 
     override suspend fun clearSession(): Unit = mutex.withLock {
         session = null

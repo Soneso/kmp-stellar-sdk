@@ -15,8 +15,7 @@ package com.soneso.stellar.sdk.smartaccount.core
  * source set.
  *
  * All methods are designed to be resilient to malformed or truncated input. They return
- * null instead of throwing when data cannot be parsed, allowing callers to implement
- * graceful fallback strategies.
+ * null instead of throwing when data cannot be parsed.
  *
  * Authenticator data structure (WebAuthn specification):
  * ```
@@ -39,9 +38,6 @@ internal object WebAuthnCborParser {
     // =========================================================================
     // Named constants for all magic numbers
     // =========================================================================
-
-    /** Minimum length of valid authenticator data (rpIdHash + flags + signCount). */
-    const val AUTH_DATA_MIN_LENGTH: Int = 37
 
     /** Byte offset of the flags field within authenticator data. */
     const val FLAGS_OFFSET: Int = 32
@@ -80,18 +76,31 @@ internal object WebAuthnCborParser {
         0x61, 0x75, 0x74, 0x68, 0x44, 0x61, 0x74, 0x61    // "authData"
     )
 
+    // COSE key labels (RFC 9053) and the values an ES256 key on P-256 carries.
+    private const val COSE_LABEL_KTY = 1
+    private const val COSE_LABEL_ALG = 3
+    private const val COSE_LABEL_CRV = -1
+    private const val COSE_LABEL_X = -2
+    private const val COSE_LABEL_Y = -3
+    private val COSE_EC2_LABELS = setOf(COSE_LABEL_KTY, COSE_LABEL_ALG, COSE_LABEL_CRV, COSE_LABEL_X, COSE_LABEL_Y)
+
+    /** CBOR encodings of kty 2 (EC2), alg -7 (ES256) and crv 1 (P-256). */
+    private const val CBOR_KTY_EC2: Byte = 0x02
+    private const val CBOR_ALG_ES256: Byte = 0x26
+    private const val CBOR_CRV_P256: Byte = 0x01
+
+    /** Size of a P-256 coordinate in bytes. */
+    private const val P256_COORDINATE_SIZE = 32
+
     /**
-     * The 10-byte CBOR map prefix that begins an ES256 COSE key for secp256r1.
-     *
-     * Encodes the first four CBOR map entries:
-     * - 1 (kty): 2 (EC2)
-     * - 3 (alg): -7 (ES256)
-     * - -1 (crv): 1 (P-256)
-     * - -2 (x): bstr of length 32 (header only)
+     * The DER bytes that begin a P-256 SubjectPublicKeyInfo with an uncompressed point (RFC 5480):
+     * SEQUENCE(89) { SEQUENCE(19) { OID id-ecPublicKey, OID prime256v1 }, BIT STRING(66) with no
+     * unused bits }. The 65-byte point follows.
      */
-    private val COSE_ES256_KEY_PREFIX: ByteArray = byteArrayOf(
-        0xa5.toByte(), 0x01, 0x02, 0x03, 0x26.toByte(),
-        0x20.toByte(), 0x01, 0x21, 0x58, 0x20.toByte()
+    private val P256_SPKI_PREFIX: ByteArray = byteArrayOf(
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86.toByte(), 0x48, 0xce.toByte(), 0x3d, 0x02,
+        0x01, 0x06, 0x08, 0x2a, 0x86.toByte(), 0x48, 0xce.toByte(), 0x3d, 0x03, 0x01, 0x07, 0x03,
+        0x42, 0x00
     )
 
     /**
@@ -186,160 +195,59 @@ internal object WebAuthnCborParser {
     /**
      * Extracts the uncompressed secp256r1 public key from a CBOR-encoded COSE key.
      *
-     * A COSE key for ES256 (secp256r1) is a CBOR map. The relevant entries are:
-     * - Key label -2 (CBOR: 0x21): X coordinate (32-byte bstr)
-     * - Key label -3 (CBOR: 0x22): Y coordinate (32-byte bstr)
-     *
-     * CBOR encodes negative integers as: `-(n+1)`, so -2 is encoded as major type 1,
-     * additional info 1 (byte 0x21), and -3 as major type 1, additional info 2 (byte 0x22).
-     *
-     * If the data does not begin with a CBOR map header, or if either coordinate cannot
-     * be found by map iteration, this method falls back to pattern matching using
-     * [COSE_ES256_KEY_PREFIX] to locate the key structure directly.
+     * The data must begin with a CBOR map that holds kty 2 (EC2, label 1), alg -7 (ES256,
+     * label 3), crv 1 (P-256, label -1), and 32-byte byte strings for X (label -2) and Y
+     * (label -3), each label once and in any order. Other entries are skipped, and bytes after
+     * the map are ignored, since extensions may follow the key in authenticator data.
      *
      * @param coseKeyData Raw CBOR-encoded COSE key bytes, starting at the first byte of
      *   the COSE map (i.e., the portion of authenticator data from the credential offset
      *   onwards).
-     * @return Uncompressed secp256r1 public key (65 bytes: 0x04 || X || Y), or null if
-     *   neither the map iteration nor the pattern-matching fallback can locate valid
-     *   32-byte X and Y coordinates.
+     * @return Uncompressed secp256r1 public key (65 bytes: 0x04 || X || Y), or null if the data
+     *   is not such a COSE key.
      */
     fun extractPublicKeyFromCoseKey(coseKeyData: ByteArray): ByteArray? {
-        if (coseKeyData.isEmpty()) return null
+        if (coseKeyData.isEmpty() || (coseKeyData[0].toInt() and 0xFF) shr 5 != 5) return null
+        val (entryCount, entriesStart) = readCborLength(coseKeyData, 0) ?: return null
 
-        val firstByte = coseKeyData[0].toInt() and 0xFF
-        val majorType = firstByte shr 5
-
-        if (majorType == 5) {
-            // Full CBOR map iteration
-            val result = extractCoseKeyByMapIteration(coseKeyData)
-            if (result != null) return result
+        val valueOffsets = HashMap<Int, Int>()
+        var offset = entriesStart
+        repeat(entryCount) {
+            val valueOffset = skipCborValue(coseKeyData, offset) ?: return null
+            val label = readCborSmallInt(coseKeyData, offset)
+            if (label != null && label in COSE_EC2_LABELS && valueOffsets.put(label, valueOffset) != null) return null
+            offset = skipCborValue(coseKeyData, valueOffset) ?: return null
         }
 
-        // Fallback: pattern matching for the well-known ES256 key prefix
-        return extractPublicKeyByPattern(coseKeyData)
-    }
-
-    /**
-     * Iterates the CBOR map in the given data to find key labels -2 (X) and -3 (Y).
-     *
-     * @param coseKeyData Raw CBOR data beginning with a map header.
-     * @return Uncompressed 65-byte public key, or null if X or Y are not found or
-     *   the map header is malformed.
-     */
-    private fun extractCoseKeyByMapIteration(coseKeyData: ByteArray): ByteArray? {
-        val firstByte = coseKeyData[0].toInt() and 0xFF
-        val additionalInfo = firstByte and 0x1F
-
-        val mapSize: Int
-        var offset: Int
-
-        when {
-            additionalInfo < 24 -> {
-                mapSize = additionalInfo
-                offset = 1
-            }
-            additionalInfo == 24 -> {
-                if (coseKeyData.size < 2) return null
-                mapSize = coseKeyData[1].toInt() and 0xFF
-                offset = 2
-            }
-            else -> return null
-        }
-
-        var x: ByteArray? = null
-        var y: ByteArray? = null
-
-        for (i in 0 until mapSize) {
-            if (offset >= coseKeyData.size) break
-
-            val keyByte = coseKeyData[offset].toInt() and 0xFF
-            val keyMajorType = keyByte shr 5
-            val keyInfo = keyByte and 0x1F
-
-            when {
-                keyMajorType == 1 && keyInfo == 1 -> {
-                    // CBOR negative integer 0x21 = -2 => X coordinate
-                    offset++
-                    val result = readCborByteString(coseKeyData, offset)
-                    if (result != null) {
-                        x = result.first
-                        offset = result.second
-                    } else {
-                        offset = skipCborValue(coseKeyData, offset) ?: return null
-                    }
-                }
-                keyMajorType == 1 && keyInfo == 2 -> {
-                    // CBOR negative integer 0x22 = -3 => Y coordinate
-                    offset++
-                    val result = readCborByteString(coseKeyData, offset)
-                    if (result != null) {
-                        y = result.first
-                        offset = result.second
-                    } else {
-                        offset = skipCborValue(coseKeyData, offset) ?: return null
-                    }
-                }
-                else -> {
-                    // Skip this key-value pair
-                    offset = skipCborHead(coseKeyData, offset) ?: return null
-                    offset = skipCborValue(coseKeyData, offset) ?: return null
-                }
-            }
-
-            if (x != null && y != null) break
-        }
-
-        if (x == null || y == null || x.size != 32 || y.size != 32) return null
-
-        return buildUncompressedKey(x, y)
-    }
-
-    /**
-     * Pattern-matching fallback that searches for the ES256 COSE key prefix and extracts
-     * X and Y coordinates from the fixed offsets that follow the prefix.
-     *
-     * Searches for [COSE_ES256_KEY_PREFIX] (10 bytes) anywhere in [data]. If found:
-     * - X is the 32 bytes immediately after the prefix.
-     * - Y is the 32 bytes starting 3 bytes after X (the 3 bytes are the CBOR-encoded
-     *   map key -3 followed by a 32-byte bstr header: `0x22 0x58 0x20`).
-     *
-     * The 3-byte Y-coordinate separator is validated at its fixed offset before Y is
-     * extracted. A mismatch means the prefix match is coincidental or the key data is
-     * structurally malformed, and null is returned.
-     *
-     * @param data Byte array to search within.
-     * @return Uncompressed 65-byte public key, or null if the prefix is not found,
-     *   there is insufficient data following it, or the Y-coordinate separator does
-     *   not match `0x22 0x58 0x20`.
-     */
-    private fun extractPublicKeyByPattern(data: ByteArray): ByteArray? {
-        val prefixIndex = findSubarray(data, COSE_ES256_KEY_PREFIX)
-        if (prefixIndex < 0) return null
-
-        val xStart = prefixIndex + COSE_ES256_KEY_PREFIX.size
-        val separatorStart = xStart + 32
-        // 3 bytes: CBOR key -3 (0x22) + bstr header (0x58 0x20)
-        val yStart = separatorStart + 3
-        val requiredLength = yStart + 32
-
-        if (data.size < requiredLength) return null
-
-        // Validate the 3-byte Y-coordinate separator [0x22, 0x58, 0x20] at the fixed
-        // offset. This confirms the X coordinate occupies exactly the 32 bytes preceding
-        // it and that the surrounding structure is a valid ES256 COSE key, not a
-        // coincidental prefix match elsewhere in the data.
-        if (data[separatorStart] != 0x22.toByte() ||
-            data[separatorStart + 1] != 0x58.toByte() ||
-            data[separatorStart + 2] != 0x20.toByte()
+        fun headByteAt(label: Int): Byte? = valueOffsets[label]?.let { coseKeyData[it] }
+        if (headByteAt(COSE_LABEL_KTY) != CBOR_KTY_EC2 ||
+            headByteAt(COSE_LABEL_ALG) != CBOR_ALG_ES256 ||
+            headByteAt(COSE_LABEL_CRV) != CBOR_CRV_P256
         ) {
             return null
         }
-
-        val x = data.copyOfRange(xStart, xStart + 32)
-        val y = data.copyOfRange(yStart, yStart + 32)
+        val x = readCborByteString(coseKeyData, valueOffsets[COSE_LABEL_X] ?: return null)?.first
+        val y = readCborByteString(coseKeyData, valueOffsets[COSE_LABEL_Y] ?: return null)?.first
+        if (x?.size != P256_COORDINATE_SIZE || y?.size != P256_COORDINATE_SIZE) return null
 
         return buildUncompressedKey(x, y)
+    }
+
+    /**
+     * Reads a CBOR integer whose value fits in the initial byte (-24 to 23), the form of COSE
+     * key labels.
+     *
+     * @return The integer, or null if the item at [offset] is not such an integer.
+     */
+    private fun readCborSmallInt(data: ByteArray, offset: Int): Int? {
+        val initialByte = data[offset].toInt() and 0xFF
+        val additionalInfo = initialByte and 0x1F
+        if (additionalInfo >= 24) return null
+        return when (initialByte shr 5) {
+            0 -> additionalInfo
+            1 -> -1 - additionalInfo
+            else -> null
+        }
     }
 
     // =========================================================================
@@ -347,9 +255,10 @@ internal object WebAuthnCborParser {
     // =========================================================================
 
     /**
-     * Extracts an uncompressed secp256r1 public key from SubjectPublicKeyInfo (SPKI) bytes.
+     * Extracts the uncompressed point from a P-256 SubjectPublicKeyInfo (SPKI), the form of
+     * `response.getPublicKey()` in the WebAuthn browser API.
      *
-     * The SPKI structure for a P-256 key (RFC 5480 / SEC 1) is:
+     * The structure for a P-256 key (RFC 5480 / SEC 1) is:
      * ```
      * SEQUENCE {
      *   SEQUENCE {
@@ -360,26 +269,17 @@ internal object WebAuthnCborParser {
      * }
      * ```
      *
-     * The total SPKI encoding is typically 91 bytes. The uncompressed public key
-     * (65 bytes) occupies the last 65 bytes of the structure and always starts
-     * with the 0x04 uncompressed point prefix.
+     * DER has one encoding of this structure, so the input must be those 91 bytes exactly: the
+     * fixed 26-byte prefix and the 65-byte point. The point is returned unchecked; the caller
+     * validates it.
      *
-     * This method uses pure byte slicing: if [spkiBytes] is at least 65 bytes long
-     * and the byte at `size - 65` equals 0x04, the last 65 bytes are returned.
-     *
-     * @param spkiBytes Raw SPKI/DER-encoded public key bytes (typically from
-     *   `response.getPublicKey()` in the WebAuthn browser API).
-     * @return Uncompressed 65-byte secp256r1 public key (0x04 || X || Y), or null if
-     *   the input is shorter than 65 bytes or does not have the expected 0x04 prefix
-     *   at the computed offset.
+     * @param spkiBytes Raw SPKI/DER-encoded public key bytes.
+     * @return The 65 bytes of the point, or null if the input is not a P-256 SPKI.
      */
     fun extractPublicKeyFromSpki(spkiBytes: ByteArray): ByteArray? {
-        if (spkiBytes.size < UNCOMPRESSED_KEY_SIZE) return null
-
-        val candidateStart = spkiBytes.size - UNCOMPRESSED_KEY_SIZE
-        if (spkiBytes[candidateStart] != UNCOMPRESSED_KEY_PREFIX) return null
-
-        return spkiBytes.copyOfRange(candidateStart, spkiBytes.size)
+        if (spkiBytes.size != P256_SPKI_PREFIX.size + UNCOMPRESSED_KEY_SIZE) return null
+        if (!spkiBytes.copyOfRange(0, P256_SPKI_PREFIX.size).contentEquals(P256_SPKI_PREFIX)) return null
+        return spkiBytes.copyOfRange(P256_SPKI_PREFIX.size, spkiBytes.size)
     }
 
     // =========================================================================
@@ -713,27 +613,5 @@ internal object WebAuthnCborParser {
         x.copyInto(publicKey, 1)
         y.copyInto(publicKey, 33)
         return publicKey
-    }
-
-    /**
-     * Searches for the first occurrence of [needle] within [haystack].
-     *
-     * Uses a naive linear scan. WebAuthn attestation objects are small (typically
-     * a few hundred bytes), so the performance of a naive scan is acceptable.
-     *
-     * @param haystack The byte array to search within.
-     * @param needle The byte array to search for.
-     * @return The index of the first occurrence of [needle] in [haystack], or -1 if
-     *   [needle] is not found or is longer than [haystack].
-     */
-    private fun findSubarray(haystack: ByteArray, needle: ByteArray): Int {
-        if (needle.isEmpty() || needle.size > haystack.size) return -1
-        outer@ for (i in 0..haystack.size - needle.size) {
-            for (j in needle.indices) {
-                if (haystack[i + j] != needle[j]) continue@outer
-            }
-            return i
-        }
-        return -1
     }
 }

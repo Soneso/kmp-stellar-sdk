@@ -231,14 +231,7 @@ class OZIndexerClient(
     private val baseUrl: String
 
     init {
-        if (indexerUrl.isBlank()) {
-            throw ConfigurationException.invalidConfig("Indexer URL is required")
-        }
-        if (!indexerUrl.startsWith("https://") && !isLocalhostUrl(indexerUrl)) {
-            throw ConfigurationException.invalidConfig(
-                "Indexer URL must use HTTPS (or http://localhost for development): $indexerUrl"
-            )
-        }
+        requireSecureEndpointUrl(indexerUrl, "Indexer")
         baseUrl = indexerUrl.trimEnd('/')
     }
 

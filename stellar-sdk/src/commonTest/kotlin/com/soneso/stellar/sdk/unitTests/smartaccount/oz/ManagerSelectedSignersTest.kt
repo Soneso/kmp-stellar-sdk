@@ -583,8 +583,8 @@ class ManagerSelectedSignersTest {
     private val defaultWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"
     private val v08WasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
     private val validDerSignature = Util.hexToBytes(
-        "3044022001020304050607080910111213141516171819202122232425262728293031320220" +
-            "0000000000000000000000000000000000000000000000000000000000000005"
+        "302502200102030405060708091011121314151617181920212223242526272829303132" +
+            "020105"
     )
     private val ed25519Verifier = StrKey.encodeContract(ByteArray(32) { (it + 40).toByte() })
     private val policyContract = StrKey.encodeContract(ByteArray(32) { (it + 50).toByte() })

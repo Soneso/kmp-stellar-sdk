@@ -152,7 +152,9 @@ class KeychainStorageAdapterTest {
         transports = listOf("internal", "usb"),
         deviceType = "multiDevice",
         backedUp = true,
-        deploymentTransactionHash = "a".repeat(64)
+        deploymentTransactionHash = "a".repeat(64),
+        contextRuleId = 2u,
+        birthWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"
     )
 
     /**
@@ -618,10 +620,23 @@ class KeychainStorageAdapterTest {
         assertEquals(1_700_001_000_000L, retrieved.connectedAt)
     }
 
-    // MARK: - Session: Expiry Auto-Clear
+    // MARK: - Credential: New Statuses
 
     @Test
-    fun testExpiredSessionAutoClearedOnGetSession() = runTest {
+    fun testDeployedAndOccupiedCredentialsRoundTrip() = runTest {
+        if (!keychainAvailable) return@runTest
+        val adapter = newAdapter()
+        for (status in listOf(CredentialDeploymentStatus.DEPLOYED, CredentialDeploymentStatus.OCCUPIED)) {
+            val stored = fullCredential().copy(deploymentStatus = status)
+            adapter.save(stored)
+            assertEquals(stored, adapter.get(stored.credentialId), status.name)
+        }
+    }
+
+    // MARK: - Session: Expired
+
+    @Test
+    fun testExpiredSessionIsReturnedAndKept() = runTest {
         if (!keychainAvailable) return@runTest
         val adapter = newAdapter()
         val session = StoredSession(
@@ -632,12 +647,43 @@ class KeychainStorageAdapterTest {
         )
         adapter.saveSession(session)
 
-        val result = adapter.getSession()
-        assertNull(result, "Expired session must be auto-cleared and return null")
+        // The kit clears an expired session itself, so the adapter returns it unchanged
+        assertEquals(session, adapter.getSession())
+        assertEquals(session, adapter.getSession())
+    }
 
-        // Second call must also return null - the item should be gone from Keychain
-        val secondResult = adapter.getSession()
-        assertNull(secondResult, "Session must remain cleared after auto-eviction")
+    // MARK: - Clear: Undecodable Data
+
+    @OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, kotlinx.cinterop.BetaInteropApi::class)
+    @Test
+    fun testClearRemovesDataItCannotDecode() = runTest {
+        if (!keychainAvailable) return@runTest
+        fun CFStringRef?.string(): NSString = interpretObjCPointerOrNull<NSString>(this!!.rawValue)!!
+        fun addItem(account: String) {
+            val query = NSMutableDictionary().apply {
+                setObject(kSecClassGenericPassword.string(), forKey = kSecClass.string())
+                setObject(testServiceName, forKey = kSecAttrService.string())
+                setObject(account, forKey = kSecAttrAccount.string())
+                setObject(("invalid-json" as NSString).dataUsingEncoding(NSUTF8StringEncoding)!!, forKey = kSecValueData.string())
+            }
+            val retained = CFBridgingRetain(query)!!
+            try {
+                assertEquals(errSecSuccess, SecItemAdd(retained as CFDictionaryRef, null))
+            } finally {
+                CFRelease(retained)
+            }
+        }
+        val adapter = newAdapter()
+        addItem("credential_index")
+        addItem("cred_unreadable")
+        adapter.saveSession(StoredSession("unreadable", "CONTRACT", 1_000L, Long.MAX_VALUE))
+        assertFailsWith<StorageException.ReadFailed> { adapter.getAll() }
+
+        adapter.clear()
+
+        assertNull(adapter.get("unreadable"))
+        assertTrue(adapter.getAll().isEmpty())
+        assertNull(adapter.getSession())
     }
 
     @Test

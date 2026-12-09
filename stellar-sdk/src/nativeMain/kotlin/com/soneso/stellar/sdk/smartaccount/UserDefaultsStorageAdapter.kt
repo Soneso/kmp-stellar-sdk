@@ -179,15 +179,18 @@ class UserDefaultsStorageAdapter(
         }
     }
 
+    /**
+     * Removes the credentials by their key prefix, the credential index and the session, without
+     * decoding stored data, so it also clears data that cannot be read.
+     */
     override suspend fun clear(): Unit = mutex.withLock {
         try {
-            // Remove all credential entries
-            val index = readIndex()
-            for (id in index.ids) {
-                defaults.removeObjectForKey(KEY_PREFIX_CREDENTIAL + id)
+            val credentialKeys = defaults.dictionaryRepresentation().keys
+                .filterIsInstance<String>()
+                .filter { it.startsWith(KEY_PREFIX_CREDENTIAL) }
+            for (key in credentialKeys) {
+                defaults.removeObjectForKey(key)
             }
-
-            // Remove the index itself
             defaults.removeObjectForKey(KEY_CREDENTIAL_INDEX)
 
             // Remove the session
@@ -218,16 +221,7 @@ class UserDefaultsStorageAdapter(
     override suspend fun getSession(): StoredSession? = mutex.withLock {
         try {
             val jsonString = defaults.stringForKey(KEY_SESSION) ?: return@withLock null
-            val serializable = json.decodeFromString<SerializableSession>(jsonString)
-            val session = serializable.toStoredSession()
-
-            if (session.isExpired) {
-                // Clear expired session
-                defaults.removeObjectForKey(KEY_SESSION)
-                return@withLock null
-            }
-
-            session
+            json.decodeFromString<SerializableSession>(jsonString).toStoredSession()
         } catch (e: Exception) {
             if (e is StorageException) throw e
             throw StorageException.ReadFailed(

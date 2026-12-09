@@ -12,6 +12,7 @@ import com.soneso.stellar.sdk.unitTests.smartaccount.buildNoRpcMockServer
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.StrKey
 import com.soneso.stellar.sdk.Util
+import com.soneso.stellar.sdk.smartaccount.core.ConfigurationException
 import com.soneso.stellar.sdk.smartaccount.core.TransactionException
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
@@ -129,14 +130,11 @@ class OZConstructorPoliciesTest {
     }
 
     @Test
-    fun testCreateWallet_usesConfigDefaultWhenNoOverride() = runTest {
-        // No per-call policies -> the invalid config default is used -> throws before the ceremony.
-        val provider = MockWebAuthnProvider()
-        val kit = OZSmartAccountKit.create(config(provider, defaultPolicies = policies(6)))
-        assertFailsWith<ValidationException.InvalidInput> {
-            kit.walletOperations.createWallet()
+    fun testConfig_invalidDefaultPolicies_refusedAtConstruction() = runTest {
+        // The config validates its default policies, so no kit and no ceremony can use them.
+        assertFailsWith<ConfigurationException.InvalidConfig> {
+            config(MockWebAuthnProvider(), defaultPolicies = policies(6))
         }
-        assertEquals(0, provider.registerCallCount)
     }
 
     @Test
@@ -201,19 +199,5 @@ class OZConstructorPoliciesTest {
         assertFailsWith<TransactionException> {
             kit.walletOperations.deployPendingCredential(credentialId = credentialId, policies = policies(2), autoSubmit = false)
         }
-    }
-
-    @Test
-    fun testCreateWallet_perCallOverridesInvalidConfigDefault() = runTest {
-        // A valid per-call override supersedes an invalid config default: validation passes and
-        // the ceremony proceeds (a later network step then fails, which is irrelevant here).
-        val provider = MockWebAuthnProvider()
-        val kit = OZSmartAccountKit.create(config(provider, defaultPolicies = policies(6)))
-        try {
-            kit.walletOperations.createWallet(policies = emptyMap())
-        } catch (_: Throwable) {
-            // Expected: a post-ceremony step fails without network access.
-        }
-        assertEquals(1, provider.registerCallCount, "a valid per-call override must supersede the invalid config default")
     }
 }

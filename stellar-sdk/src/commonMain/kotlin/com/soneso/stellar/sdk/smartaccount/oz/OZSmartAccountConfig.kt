@@ -10,6 +10,7 @@ import com.soneso.stellar.sdk.SecretSeedRedaction
 import com.soneso.stellar.sdk.smartaccount.core.*
 
 import com.soneso.stellar.sdk.KeyPair
+import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.StrKey
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.crypto.getSha256Crypto
@@ -70,12 +71,18 @@ import com.soneso.stellar.sdk.xdr.SCValXdr
  * | authDigestSchemes | No | empty |
  * | acceptedWasmHashes | No | accountWasmHash alone |
  * | deployerSigner | No | null |
+ * | acceptedDeployers | No | empty |
+ * | acceptedBirthWasmHashes | No | accountWasmHash alone |
+ * | acceptedPolicySets | No | empty |
+ * | horizonUrl | No | OZHorizonUrl.NetworkDefault |
  *
  * @throws ConfigurationException if required parameters are blank or invalid
  *   (e.g., accountWasmHash or an authDigestSchemes key is not a 64-character hex string, two
  *   authDigestSchemes keys that differ only in case map to different schemes,
  *   webauthnVerifierAddress is not a valid C-address, deployerSigner is set together with
- *   deployerKeypair, or the deployerSigner address is not an account address).
+ *   deployerKeypair, the deployerSigner address or an acceptedDeployers entry is not an account
+ *   address, defaultPolicies or an accepted policy set is invalid, or a custom horizonUrl does
+ *   not use HTTPS).
  */
 data class OZSmartAccountConfig(
     // Required Configuration
@@ -284,7 +291,40 @@ data class OZSmartAccountConfig(
      * hold. Like the shared default deployer it only signs, so transactions go through a relayer.
      * Configs compare it by identity.
      */
-    val deployerSigner: OZDeployerSigner? = null
+    val deployerSigner: OZDeployerSigner? = null,
+
+    /**
+     * Account (G...) addresses of further deployers, beside the configured deployer, whose
+     * wallets this kit connects to by passkey. A passkey connect accepts a wallet at an address
+     * derived from the passkey and one of these deployers; list a deployer the app used before so
+     * that its wallets stay reachable. Empty by default.
+     */
+    val acceptedDeployers: List<String> = emptyList(),
+
+    /**
+     * The account builds a wallet may have been created with, as WASM hashes (64-character hex,
+     * any case). A device verifies a wallet's creation once and refuses a wallet created with a
+     * build outside this list. The default is [accountWasmHash] alone, and the list must contain
+     * it. A hash listed only here needs no digest scheme; list it in [acceptedWasmHashes] too
+     * while wallets run that build.
+     */
+    val acceptedBirthWasmHashes: List<String>? = null,
+
+    /**
+     * Policy maps, in the form of [defaultPolicies], that a wallet's constructor may have
+     * installed besides [defaultPolicies]. A device verifies a wallet's creation once and refuses
+     * a wallet whose constructor policies equal neither [defaultPolicies] nor one of these sets.
+     * List the earlier map when [defaultPolicies] changes. Empty by default.
+     */
+    val acceptedPolicySets: List<Map<String, SCValXdr>> = emptyList(),
+
+    /**
+     * The Horizon server a device reads a wallet's creation transaction from when the RPC no
+     * longer holds it. SDF's public Horizon, the default on testnet and mainnet, keeps about one
+     * year of history; a wallet created earlier needs a full-history server on a device that has
+     * not verified it yet. See [OZHorizonUrl] for the options.
+     */
+    val horizonUrl: OZHorizonUrl = OZHorizonUrl.NetworkDefault
 ) {
     /**
      * The accepted WASM hashes as the kit applies them: lowercase, duplicates collapsed,
@@ -294,6 +334,18 @@ data class OZSmartAccountConfig(
 
     /** The digest scheme of each accepted WASM hash, keyed by the lowercase hash. */
     internal val acceptedCodeSchemes: Map<String, AuthDigestScheme>
+
+    /**
+     * The accepted birth WASM hashes as the kit applies them: lowercase, duplicates collapsed,
+     * [accountWasmHash] alone when [acceptedBirthWasmHashes] is null.
+     */
+    val resolvedAcceptedBirthWasmHashes: List<String>
+
+    /**
+     * The constructor policy maps a wallet's creation may carry, encoded as the constructor
+     * argument: [defaultPolicies] first, then each of [acceptedPolicySets].
+     */
+    internal val acceptedBirthPolicyMaps: List<SCValXdr>
 
     /** The [deployerSigner] address, read and checked once at construction. */
     private val deployerSignerAccountId: String?
@@ -320,11 +372,18 @@ data class OZSmartAccountConfig(
             schemeTable = authDigestSchemeTable
         )
         resolvedAcceptedWasmHashes = acceptedCodeSchemes.keys.toList()
+        resolvedAcceptedBirthWasmHashes = normalizeWasmHashList(
+            acceptedBirthWasmHashes, accountWasmHash, "acceptedBirthWasmHashes"
+        )
+        acceptedBirthPolicyMaps = listOf(encodePolicies(defaultPolicies, "defaultPolicies")) +
+            acceptedPolicySets.mapIndexed { i, set -> encodePolicies(set, "acceptedPolicySets[$i]") }
 
         if (deployerSigner != null && deployerKeypair != null) throw ConfigurationException.invalidConfig(
             "Set either deployerKeypair or deployerSigner, not both"
         )
-        deployerSignerAccountId = deployerSigner?.address?.also { requireDeployerSignerAddress(it) }
+        deployerSignerAccountId = deployerSigner?.address?.also { requireAccountAddress(it, "deployerSigner.address") }
+        acceptedDeployers.forEach { requireAccountAddress(it, "acceptedDeployers entry") }
+        (horizonUrl as? OZHorizonUrl.Custom)?.let { requireSecureEndpointUrl(it.url, "Horizon") }
     }
 
     // A signer has no value equality; two configs are equal only with the same signer instance.
@@ -338,13 +397,18 @@ data class OZSmartAccountConfig(
         sessionExpiryMs, signatureExpirationLedgers, timeoutInSeconds, relayerUrl, indexerUrl,
         webauthnProvider, storage, externalWallet, externalEd25519Adapter, maxContextRuleScanId,
         defaultPolicies, useUpgradedAuthForWalletSigners, useUpgradedAuth, authDigestSchemes,
-        acceptedWasmHashes
+        acceptedWasmHashes, acceptedDeployers, acceptedBirthWasmHashes, acceptedPolicySets, horizonUrl
     )
 
     companion object {
         private val WASM_HASH_PATTERN = Regex("[0-9a-fA-F]{64}")
 
-        private fun requireDeployerSignerAddress(address: String) {
+        private val DEFAULT_HORIZON_URLS: Map<String, String> = mapOf(
+            Network.TESTNET.networkPassphrase to "https://horizon-testnet.stellar.org",
+            Network.PUBLIC.networkPassphrase to "https://horizon.stellar.org"
+        )
+
+        private fun requireAccountAddress(address: String, field: String) {
             if (StrKey.isValidEd25519PublicKey(address)) return
             val kind = when {
                 StrKey.isValidMed25519PublicKey(address) -> "a muxed account (M...) address: $address"
@@ -353,8 +417,50 @@ data class OZSmartAccountConfig(
                 else -> SecretSeedRedaction.keyPositionText(address)
             }
             throw ConfigurationException.invalidConfig(
-                "deployerSigner.address must be an account (G...) address, got $kind"
+                "$field must be an account (G...) address, got $kind"
             )
+        }
+
+        /**
+         * Validates a policy map as the constructor takes it and encodes it as the constructor
+         * argument, so a map that would fail at creation fails at construction.
+         */
+        private fun encodePolicies(policies: Map<String, SCValXdr>, field: String): SCValXdr = try {
+            requireValidPolicies(policies)
+            OZPolicyManager.policiesToScVal(policies)
+        } catch (e: ValidationException) {
+            throw ConfigurationException.invalidConfig("$field is invalid: ${e.message}", e)
+        }
+
+        /**
+         * Lowercases [hashes] and collapses duplicates; null gives [accountWasmHash] alone.
+         *
+         * @throws ConfigurationException.InvalidConfig if the list is empty, an entry is not a
+         *   64-character hex string, or the list lacks [accountWasmHash]
+         */
+        private fun normalizeWasmHashList(
+            hashes: List<String>?,
+            accountWasmHash: String,
+            field: String
+        ): List<String> {
+            val normalizedAccountHash = accountWasmHash.lowercase()
+            if (hashes == null) return listOf(normalizedAccountHash)
+            if (hashes.isEmpty()) throw ConfigurationException.invalidConfig(
+                "$field must not be empty; omit it to accept only accountWasmHash"
+            )
+            val seen = LinkedHashSet<String>()
+            for (entry in hashes) {
+                if (!entry.matches(WASM_HASH_PATTERN)) throw ConfigurationException.invalidConfig(
+                    "$field entry must be a 64-character hex string (SHA-256 of WASM), got: $entry"
+                )
+                seen.add(entry.lowercase())
+            }
+            // createWallet deploys accountWasmHash, so a list without it would refuse the
+            // wallets this kit creates.
+            if (normalizedAccountHash !in seen) throw ConfigurationException.invalidConfig(
+                "$field must contain accountWasmHash ($normalizedAccountHash)"
+            )
+            return seen.toList()
         }
 
         private fun mergeAuthDigestSchemes(
@@ -381,27 +487,7 @@ data class OZSmartAccountConfig(
             accountWasmHash: String,
             schemeTable: Map<String, AuthDigestScheme>
         ): Map<String, AuthDigestScheme> {
-            val normalizedAccountHash = accountWasmHash.lowercase()
-            val resolvedHashes = if (acceptedWasmHashes == null) {
-                listOf(normalizedAccountHash)
-            } else {
-                if (acceptedWasmHashes.isEmpty()) throw ConfigurationException.invalidConfig(
-                    "acceptedWasmHashes must not be empty; omit it to accept only accountWasmHash"
-                )
-                val seen = LinkedHashSet<String>()
-                for (entry in acceptedWasmHashes) {
-                    if (!entry.matches(WASM_HASH_PATTERN)) throw ConfigurationException.invalidConfig(
-                        "acceptedWasmHashes entry must be a 64-character hex string (SHA-256 of WASM), got: $entry"
-                    )
-                    seen.add(entry.lowercase())
-                }
-                // createWallet deploys accountWasmHash, so a list without it would refuse the
-                // wallets this kit creates.
-                if (normalizedAccountHash !in seen) throw ConfigurationException.invalidConfig(
-                    "acceptedWasmHashes must contain accountWasmHash ($normalizedAccountHash)"
-                )
-                seen.toList()
-            }
+            val resolvedHashes = normalizeWasmHashList(acceptedWasmHashes, accountWasmHash, "acceptedWasmHashes")
 
             // A hash without a scheme would fail at the first signature, after the passkey prompt;
             // the config fails at construction.
@@ -509,6 +595,19 @@ data class OZSmartAccountConfig(
     }
 
     /**
+     * Returns the Horizon URL that [horizonUrl] resolves to: SDF's Horizon on testnet and
+     * mainnet for [OZHorizonUrl.NetworkDefault], the configured URL for [OZHorizonUrl.Custom].
+     *
+     * @return The resolved Horizon URL, or null when Horizon is disabled or the network has no
+     *   default
+     */
+    fun effectiveHorizonUrl(): String? = when (val source = horizonUrl) {
+        OZHorizonUrl.NetworkDefault -> DEFAULT_HORIZON_URLS[networkPassphrase]
+        OZHorizonUrl.Disabled -> null
+        is OZHorizonUrl.Custom -> source.url
+    }
+
+    /**
      * Builder for creating OZSmartAccountConfig with a fluent API.
      *
      * Example:
@@ -549,6 +648,10 @@ data class OZSmartAccountConfig(
         private var authDigestSchemes: Map<String, AuthDigestScheme> = emptyMap()
         private var acceptedWasmHashes: List<String>? = null
         private var deployerSigner: OZDeployerSigner? = null
+        private var acceptedDeployers: List<String> = emptyList()
+        private var acceptedBirthWasmHashes: List<String>? = null
+        private var acceptedPolicySets: List<Map<String, SCValXdr>> = emptyList()
+        private var horizonUrl: OZHorizonUrl = OZHorizonUrl.NetworkDefault
 
         /**
          * Sets the deployer keypair.
@@ -738,6 +841,51 @@ data class OZSmartAccountConfig(
         }
 
         /**
+         * Sets the further deployers whose wallets the kit connects to by passkey.
+         *
+         * @param value Account (G...) addresses; see [OZSmartAccountConfig.acceptedDeployers]
+         * @return This builder for chaining
+         */
+        fun acceptedDeployers(value: List<String>): Builder {
+            acceptedDeployers = value
+            return this
+        }
+
+        /**
+         * Sets the account builds a wallet may have been created with.
+         *
+         * @param value The accepted birth WASM hashes; see [OZSmartAccountConfig.acceptedBirthWasmHashes]
+         * @return This builder for chaining
+         */
+        fun acceptedBirthWasmHashes(value: List<String>): Builder {
+            acceptedBirthWasmHashes = value
+            return this
+        }
+
+        /**
+         * Sets the constructor policy maps accepted besides the default policies.
+         *
+         * @param value Policy maps in the form of `defaultPolicies`; see
+         *   [OZSmartAccountConfig.acceptedPolicySets]
+         * @return This builder for chaining
+         */
+        fun acceptedPolicySets(value: List<Map<String, SCValXdr>>): Builder {
+            acceptedPolicySets = value
+            return this
+        }
+
+        /**
+         * Sets the Horizon server for creation transactions.
+         *
+         * @param value The Horizon source; see [OZSmartAccountConfig.horizonUrl]
+         * @return This builder for chaining
+         */
+        fun horizonUrl(value: OZHorizonUrl): Builder {
+            horizonUrl = value
+            return this
+        }
+
+        /**
          * Builds the OZSmartAccountConfig.
          *
          * @return A new OZSmartAccountConfig instance
@@ -765,10 +913,33 @@ data class OZSmartAccountConfig(
                 useUpgradedAuth = useUpgradedAuth,
                 authDigestSchemes = authDigestSchemes,
                 acceptedWasmHashes = acceptedWasmHashes,
-                deployerSigner = deployerSigner
+                deployerSigner = deployerSigner,
+                acceptedDeployers = acceptedDeployers,
+                acceptedBirthWasmHashes = acceptedBirthWasmHashes,
+                acceptedPolicySets = acceptedPolicySets,
+                horizonUrl = horizonUrl
             )
         }
     }
+}
+
+/**
+ * The Horizon server a kit reads a wallet's creation transaction from; see
+ * [OZSmartAccountConfig.horizonUrl].
+ */
+sealed interface OZHorizonUrl {
+    /** SDF's Horizon on testnet and mainnet; no Horizon server on other networks. */
+    data object NetworkDefault : OZHorizonUrl
+
+    /** No Horizon server: creation transactions are read from the RPC only. */
+    data object Disabled : OZHorizonUrl
+
+    /**
+     * The Horizon server at [url], which must use HTTPS (or http://localhost for development).
+     *
+     * @property url The Horizon base URL
+     */
+    data class Custom(val url: String) : OZHorizonUrl
 }
 
 /** A deployer that signs deployment authorizations and never sources or pays a transaction. */

@@ -14,6 +14,7 @@ import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.StrKey
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.unitTests.smartaccount.KeyPairDeployerSigner
+import com.soneso.stellar.sdk.unitTests.smartaccount.MockWebAuthnProvider
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildNoRpcMockServer
 import com.ionspin.kotlin.bignum.integer.BigInteger
 import com.soneso.stellar.sdk.Network
@@ -525,10 +526,9 @@ class SmartAccountKitTest {
         )
 
         storage.saveSession(session)
-        val retrieved = storage.getSession()
 
-        // Expired session should be automatically cleared
-        assertNull(retrieved)
+        // The kit clears an expired session itself, so the adapter returns it
+        assertEquals(session, storage.getSession())
     }
 
     @Test
@@ -555,17 +555,16 @@ class SmartAccountKitTest {
         val config = createTestConfig()
         val kit = OZSmartAccountKit.create(config)
 
-        val publicKey = ByteArray(65)
-        publicKey[0] = SmartAccountConstants.UNCOMPRESSED_PUBKEY_PREFIX
+        val publicKey = MockWebAuthnProvider.testPublicKey()
 
         val credential = kit.credentialManager.createPendingCredential(
-            credentialId = "test-credential-1",
+            credentialId = "test-credential-1AAA",
             publicKey = publicKey,
             contractId = "CBCD1234" + "A".repeat(48)
         )
 
         assertNotNull(credential)
-        assertEquals("test-credential-1", credential.credentialId)
+        assertEquals("test-credential-1AAA", credential.credentialId)
         assertEquals(CredentialDeploymentStatus.PENDING, credential.deploymentStatus)
         assertFalse(credential.isPrimary)
     }
@@ -606,18 +605,17 @@ class SmartAccountKitTest {
         val config = createTestConfig()
         val kit = OZSmartAccountKit.create(config)
 
-        val publicKey = ByteArray(65)
-        publicKey[0] = SmartAccountConstants.UNCOMPRESSED_PUBKEY_PREFIX
+        val publicKey = MockWebAuthnProvider.testPublicKey()
 
         kit.credentialManager.createPendingCredential(
-            credentialId = "test-credential-1",
+            credentialId = "test-credential-1AAA",
             publicKey = publicKey,
             contractId = "CBCD1234" + "A".repeat(48)
         )
 
-        kit.credentialManager.deleteCredential("test-credential-1")
+        kit.credentialManager.deleteCredential("test-credential-1AAA")
 
-        val credential = kit.credentialManager.getCredential("test-credential-1")
+        val credential = kit.credentialManager.getCredential("test-credential-1AAA")
         assertNull(credential)
     }
 
@@ -2208,7 +2206,7 @@ class SmartAccountKitTest {
 
         assertFailsWith<CredentialException> {
             kit.walletOperations.deployPendingCredential(
-                credentialId = "nonexistent-credential"
+                credentialId = "nonexistent-credentialAA"
             )
         }
     }
@@ -2798,12 +2796,7 @@ private class CancellableWebAuthnProvider(
         val crypto = getEd25519Crypto()
         val credentialId = crypto.generatePrivateKey() // 32 random bytes
 
-        val publicKey = ByteArray(65)
-        publicKey[0] = SmartAccountConstants.UNCOMPRESSED_PUBKEY_PREFIX
-        // Fill rest with deterministic data
-        for (i in 1 until 65) {
-            publicKey[i] = (i % 256).toByte()
-        }
+        val publicKey = MockWebAuthnProvider.testPublicKey()
 
         val attestationObject = ByteArray(100) { 0x00 }
 

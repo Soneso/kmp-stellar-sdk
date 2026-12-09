@@ -89,58 +89,15 @@ class LocalStorageAdapter(
     }
 
     override suspend fun get(credentialId: String): StoredCredential? = mutex.withLock {
-        val storage = requireLocalStorage()
-        val key = credentialKey(credentialId)
-        val json = storage.getItem(key) ?: return@withLock null
-        return@withLock try {
-            deserializeCredential(json)
-        } catch (e: dynamic) {
-            throw StorageException.readFailed(
-                "credential:$credentialId",
-                Exception(e?.message?.toString() ?: "Failed to deserialize credential")
-            )
-        }
+        readCredential(requireLocalStorage(), credentialId)
     }
 
     override suspend fun getByContract(contractId: String): List<StoredCredential> = mutex.withLock {
-        val storage = requireLocalStorage()
-        val index = readIndex(storage)
-        val result = mutableListOf<StoredCredential>()
-        for (id in index) {
-            val key = credentialKey(id)
-            val json = storage.getItem(key)
-            if (json != null) {
-                try {
-                    val cred = deserializeCredential(json)
-                    if (cred.contractId == contractId) result.add(cred)
-                } catch (e: dynamic) {
-                    val message = e?.message?.toString() ?: "unknown error"
-                    consoleWarn("LocalStorageAdapter: corrupted credential data for '$id', skipping: $message")
-                }
-            }
-        }
-        result
+        readAllCredentials(requireLocalStorage()).filter { it.contractId == contractId }
     }
 
     override suspend fun getAll(): List<StoredCredential> = mutex.withLock {
-        val storage = requireLocalStorage()
-        val index = readIndex(storage)
-        val result = mutableListOf<StoredCredential>()
-        for (credentialId in index) {
-            val key = credentialKey(credentialId)
-            val json = storage.getItem(key)
-            if (json != null) {
-                try {
-                    result.add(deserializeCredential(json))
-                } catch (e: dynamic) {
-                    val message = e?.message?.toString() ?: "unknown error"
-                    val warning = "LocalStorageAdapter: corrupted credential data" +
-                        " for '$credentialId', skipping: $message"
-                    consoleWarn(warning)
-                }
-            }
-        }
-        result
+        readAllCredentials(requireLocalStorage())
     }
 
     override suspend fun delete(credentialId: String): Unit = mutex.withLock {
@@ -152,33 +109,30 @@ class LocalStorageAdapter(
 
     override suspend fun update(credentialId: String, updates: StoredCredentialUpdate): Unit = mutex.withLock {
         val storage = requireLocalStorage()
-        val key = credentialKey(credentialId)
-        val json = storage.getItem(key)
+        val existing = readCredential(storage, credentialId)
             ?: throw CredentialException.notFound(credentialId)
-        val existing = try {
-            deserializeCredential(json)
-        } catch (e: dynamic) {
-            throw StorageException.readFailed(
-                "credential:$credentialId",
-                Exception(e?.message?.toString() ?: "Failed to deserialize credential")
-            )
-        }
 
-        val updated = existing.applyUpdate(updates)
-        val updatedJson = serializeCredential(updated)
+        val updatedJson = serializeCredential(existing.applyUpdate(updates))
         try {
-            storage.setItem(key, updatedJson)
+            storage.setItem(credentialKey(credentialId), updatedJson)
         } catch (e: dynamic) {
             val message = e?.message?.toString() ?: "Unknown error"
             throw StorageException.writeFailed("credential:$credentialId", Exception(message))
         }
     }
 
+    /**
+     * Removes the credentials by their key prefix, the credential index and the session,
+     * without decoding stored data, so it also clears data that cannot be read.
+     */
     override suspend fun clear(): Unit = mutex.withLock {
         val storage = requireLocalStorage()
-        val index = readIndex(storage)
-        for (credentialId in index) {
-            storage.removeItem(credentialKey(credentialId))
+        val credentialKeyPrefix = prefixedKey(CRED_KEY_PREFIX)
+        val credentialKeys = (0 until (storage.length as Int))
+            .mapNotNull { storage.key(it) as? String }
+            .filter { it.startsWith(credentialKeyPrefix) }
+        for (key in credentialKeys) {
+            storage.removeItem(key)
         }
         storage.removeItem(prefixedKey(CRED_INDEX_KEY))
         clearSessionUnlocked(storage)
@@ -201,13 +155,7 @@ class LocalStorageAdapter(
         val storage = requireLocalStorage()
         val json = storage.getItem(prefixedKey(SESSION_KEY)) ?: return@withLock null
         return@withLock try {
-            val session = deserializeSession(json)
-            if (session.isExpired) {
-                clearSessionUnlocked(storage)
-                null
-            } else {
-                session
-            }
+            deserializeSession(json)
         } catch (e: dynamic) {
             throw StorageException.readFailed(
                 "session",
@@ -224,7 +172,7 @@ class LocalStorageAdapter(
      * Removes the session entry from localStorage without acquiring the mutex.
      *
      * Must only be called from within a [mutex]-locked context to avoid
-     * deadlocks when composed with other locked operations (e.g., [clear], [getSession]).
+     * deadlocks when composed with other locked operations (e.g., [clear], [clearSession]).
      */
     private fun clearSessionUnlocked(storage: dynamic) {
         storage.removeItem(prefixedKey(SESSION_KEY))
@@ -239,16 +187,35 @@ class LocalStorageAdapter(
         return prefixedKey("${CRED_KEY_PREFIX}$hexId")
     }
 
+    // MARK: - Credential Reads
+
+    private fun readCredential(storage: dynamic, credentialId: String): StoredCredential? {
+        val json = storage.getItem(credentialKey(credentialId)) as? String ?: return null
+        return try {
+            deserializeCredential(json)
+        } catch (e: dynamic) {
+            throw StorageException.readFailed(
+                "credential:$credentialId",
+                Exception(e?.message?.toString() ?: "Failed to deserialize credential")
+            )
+        }
+    }
+
+    private fun readAllCredentials(storage: dynamic): List<StoredCredential> =
+        readIndex(storage).mapNotNull { readCredential(storage, it) }
+
     // MARK: - Index Management
 
     private fun readIndex(storage: dynamic): List<String> {
         val indexKey = prefixedKey(CRED_INDEX_KEY)
         val raw = storage.getItem(indexKey) as? String ?: return emptyList()
         return try {
-            val parsed = JSON.parse<Array<String>>(raw)
-            parsed.toList()
-        } catch (_: dynamic) {
-            emptyList()
+            JSON.parse<Array<String>>(raw).toList()
+        } catch (e: dynamic) {
+            throw StorageException.readFailed(
+                "credential index",
+                Exception(e?.message?.toString() ?: "Failed to parse the credential index")
+            )
         }
     }
 
@@ -358,6 +325,8 @@ private fun serializeCredential(credential: StoredCredential): String {
     obj.transports = credential.transports?.toTypedArray()
     obj.deviceType = credential.deviceType
     obj.backedUp = credential.backedUp
+    obj.contextRuleId = credential.contextRuleId?.toDouble()
+    obj.birthWasmHash = credential.birthWasmHash
     return JSON.stringify(obj)
 }
 
@@ -409,8 +378,35 @@ private fun deserializeCredential(json: String): StoredCredential {
         isPrimary = obj.isPrimary as Boolean,
         transports = transports,
         deviceType = obj.deviceType as? String,
-        backedUp = backedUp
+        backedUp = backedUp,
+        contextRuleId = storedContextRuleId(obj.contextRuleId),
+        birthWasmHash = storedOptionalString(obj.birthWasmHash, "birthWasmHash")
     )
+}
+
+/**
+ * Reads a stored context rule ID of the browser adapters.
+ *
+ * @throws IllegalArgumentException if the value is present but not a whole number in the
+ *   range of [UInt]
+ */
+internal fun storedContextRuleId(raw: dynamic): UInt? {
+    if (raw == null || raw == undefined) return null
+    val number = raw as? Double ?: throw IllegalArgumentException("contextRuleId is not a number")
+    require(number % 1.0 == 0.0 && number >= 0.0 && number <= UInt.MAX_VALUE.toDouble()) {
+        "contextRuleId $number is not a context rule ID"
+    }
+    return number.toLong().toUInt()
+}
+
+/**
+ * Reads an optional stored string field of the browser adapters.
+ *
+ * @throws IllegalArgumentException if the value is present but not a string
+ */
+internal fun storedOptionalString(raw: dynamic, field: String): String? {
+    if (raw == null || raw == undefined) return null
+    return raw as? String ?: throw IllegalArgumentException("$field is not a string")
 }
 
 /**
@@ -436,13 +432,4 @@ private fun deserializeSession(json: String): StoredSession {
         connectedAt = (obj.connectedAt as Double).toLong(),
         expiresAt = (obj.expiresAt as Double).toLong()
     )
-}
-
-/**
- * Emits a warning to the browser/Node.js console.
- *
- * Equivalent to `console.warn(message)` in JavaScript.
- */
-private fun consoleWarn(message: String) {
-    js("console.warn")(message)
 }

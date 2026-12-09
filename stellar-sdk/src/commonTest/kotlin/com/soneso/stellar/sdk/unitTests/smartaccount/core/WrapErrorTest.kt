@@ -127,6 +127,31 @@ class WrapErrorTest {
         assertSame(cause, result.cause)
     }
 
+    @Test
+    fun testWrapError_walletVerificationErrors() {
+        val cause = RuntimeException("unverified")
+
+        val provenance = SmartAccountException.wrapError(cause, SmartAccountErrorCode.WALLET_PROVENANCE_UNVERIFIED)
+        assertIs<WalletException.ProvenanceUnverified>(provenance)
+        assertEquals("unverified", provenance.message)
+        assertNull(provenance.contractId)
+        assertNull(provenance.reason)
+        assertSame(cause, provenance.cause)
+
+        val ownership = SmartAccountException.wrapError(cause, SmartAccountErrorCode.WALLET_OWNERSHIP_UNVERIFIED)
+        assertIs<WalletException.OwnershipUnverified>(ownership)
+        assertNull(ownership.contractId)
+        assertNull(ownership.credentialId)
+        assertSame(cause, ownership.cause)
+
+        val behind = SmartAccountException.wrapError(cause, SmartAccountErrorCode.WALLET_INDEXER_BEHIND)
+        assertIs<WalletException.IndexerBehind>(behind)
+        assertNull(behind.contractId)
+        assertNull(behind.indexedThroughLedger)
+        assertNull(behind.latestLedger)
+        assertSame(cause, behind.cause)
+    }
+
     // MARK: - Credential exceptions (3xxx)
 
     @Test

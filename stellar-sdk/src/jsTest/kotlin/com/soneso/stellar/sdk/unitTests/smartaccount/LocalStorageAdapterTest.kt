@@ -67,6 +67,11 @@ class LocalStorageAdapterTest {
         js("Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: indexed })")
         try {
             for (adapter in listOf<StorageAdapter>(LocalStorageAdapter(keyPrefix = testPrefix), IndexedDBStorageAdapter())) {
+                for (status in listOf(CredentialDeploymentStatus.DEPLOYED, CredentialDeploymentStatus.OCCUPIED)) {
+                    val stored = fullCredential().copy(deploymentStatus = status)
+                    adapter.save(stored)
+                    assertEquals(stored, adapter.get(stored.credentialId), status.name)
+                }
                 val credential = fullCredential().copy(deploymentTransactionHash = "a".repeat(64))
                 adapter.save(credential)
                 assertEquals(credential, adapter.get(credential.credentialId))
@@ -94,6 +99,107 @@ class LocalStorageAdapterTest {
             else js("Object.defineProperty(globalThis, 'localStorage', localDescriptor)")
             if (indexedDescriptor == null) js("delete globalThis.indexedDB")
             else js("Object.defineProperty(globalThis, 'indexedDB', indexedDescriptor)")
+        }
+    }
+
+    @Test
+    fun localStorage_corruptDataThrowsAndClearRemovesItByPrefix() = runTest {
+        val descriptor = js("Object.getOwnPropertyDescriptor(globalThis, 'localStorage')")
+        val values = js("({})")
+        val local = js("({})")
+        local.getItem = { key: String -> values[key] ?: null }
+        local.setItem = { key: String, value: String -> values[key] = value }
+        local.removeItem = { key: String -> js("Reflect").deleteProperty(values, key) }
+        fun keys(): Array<String> = js("Object").keys(values).unsafeCast<Array<String>>()
+        local.key = { index: Int -> keys()[index] }
+        val lengthProperty = js("({})")
+        lengthProperty.get = { keys().size }
+        js("Object").defineProperty(local, "length", lengthProperty)
+        js("Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: local })")
+        try {
+            val adapter = LocalStorageAdapter(keyPrefix = testPrefix)
+            adapter.save(fullCredential())
+            adapter.save(minimalCredential())
+            val expired = StoredSession("cred-full-001", "CONTRACT", connectedAt = 1000L, expiresAt = 2000L)
+            adapter.saveSession(expired)
+            assertEquals(expired, adapter.getSession())
+            assertEquals(expired, adapter.getSession())
+
+            // A record whose status an earlier release cannot have written makes every read of it fail
+            for (key in keys()) {
+                val record = JSON.parse<dynamic>(values[key] as String)
+                if (record.credentialId == "cred-minimal-001") {
+                    record.deploymentStatus = "UNKNOWN"
+                    values[key] = JSON.stringify(record)
+                }
+            }
+            assertFailsWith<StorageException.ReadFailed> { adapter.get("cred-minimal-001") }
+            assertFailsWith<StorageException.ReadFailed> { adapter.getAll() }
+            assertFailsWith<StorageException.ReadFailed> { adapter.getByContract("CONTRACT") }
+
+            values[testPrefix + "cred_index"] = "{"
+            assertFailsWith<StorageException.ReadFailed> { adapter.getAll() }
+
+            values["other_app_key"] = "kept"
+            adapter.clear()
+            assertEquals(listOf("other_app_key"), keys().toList())
+        } finally {
+            if (descriptor == null) js("delete globalThis.localStorage")
+            else js("Object.defineProperty(globalThis, 'localStorage', descriptor)")
+        }
+    }
+
+    @Test
+    fun indexedDb_corruptRecordThrowsAndExpiredSessionIsReturned() = runTest {
+        val descriptor = js("Object.getOwnPropertyDescriptor(globalThis, 'indexedDB')")
+        val records = js("({})")
+        fun request(value: dynamic): dynamic {
+            val result = js("({})")
+            result.result = value
+            kotlin.js.Promise.resolve(Unit).then { result.onsuccess(null); Unit }
+            return result
+        }
+        val store = js("({})")
+        store.put = { value: dynamic ->
+            val key = value.key ?: value.credentialId
+            records[key] = value
+            request(key)
+        }
+        store.get = { key: String -> request(records[key] ?: null) }
+        val transaction = js("({})")
+        transaction.objectStore = { _: String -> store }
+        val database = js("({})")
+        database.transaction = { _: dynamic, _: dynamic -> transaction }
+        database.close = { Unit }
+        val indexed = js("({})")
+        indexed.open = { _: dynamic, _: dynamic -> request(database) }
+        js("Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: indexed })")
+        try {
+            val adapter = IndexedDBStorageAdapter()
+            val expired = StoredSession("cred-full-001", "CONTRACT", connectedAt = 1000L, expiresAt = 2000L)
+            adapter.saveSession(expired)
+            assertEquals(expired, adapter.getSession())
+            assertEquals(expired, adapter.getSession())
+
+            // Each value a release cannot have written makes the read fail instead of being dropped
+            val corruptions = listOf<(dynamic) -> Unit>(
+                { record -> record.deploymentStatus = "UNKNOWN" },
+                { record -> record.contextRuleId = 1.5 },
+                { record -> record.contextRuleId = -1 },
+                { record -> record.birthWasmHash = 7 },
+                { record -> record.contextRuleId = 4294967296.0 },
+                { record -> record.contextRuleId = "2" }
+            )
+            for ((index, corrupt) in corruptions.withIndex()) {
+                adapter.save(fullCredential())
+                corrupt(records["cred-full-001"])
+                val error = assertFailsWith<StorageException.ReadFailed>("corruption $index") { adapter.get("cred-full-001") }
+                assertTrue(error.message.contains("cred-full-001"))
+            }
+            adapter.close()
+        } finally {
+            if (descriptor == null) js("delete globalThis.indexedDB")
+            else js("Object.defineProperty(globalThis, 'indexedDB', descriptor)")
         }
     }
 
@@ -168,7 +274,9 @@ class LocalStorageAdapterTest {
         isPrimary = true,
         transports = listOf("internal", "usb"),
         deviceType = "multiDevice",
-        backedUp = true
+        backedUp = true,
+        contextRuleId = 2u,
+        birthWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"
     )
 
     /**
@@ -559,25 +667,6 @@ class LocalStorageAdapterTest {
         assertNotNull(retrieved)
         assertEquals("cred-session-2", retrieved.credentialId)
         assertEquals("CONTRACT_2", retrieved.contractId)
-    }
-
-    // MARK: - Session: Expiry Auto-Clear
-
-    @Test
-    fun testExpiredSessionAutoClearedOnGetSession() = runTest {
-        if (!isBrowserEnvironment()) return@runTest
-        val adapter = newAdapter()
-        val session = StoredSession(
-            credentialId = "cred-expired",
-            contractId = "CONTRACT_EXPIRED",
-            connectedAt = 1000L,
-            expiresAt = 2000L // well in the past
-        )
-        adapter.saveSession(session)
-
-        // getSession should detect expiry and return null
-        val result = adapter.getSession()
-        assertNull(result, "Expired session should be auto-cleared and return null")
     }
 
     // MARK: - Session: Clear

@@ -11,6 +11,7 @@ import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.currentTimeMillis
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.scval.Scv
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
@@ -77,12 +78,12 @@ class OZCredentialManager internal constructor(
      * - createdAt: current timestamp
      *
      * Validation:
-     * - Public key must be exactly 65 bytes (uncompressed secp256r1 format)
-     * - Credential ID must not be empty
+     * - Public key must be an uncompressed secp256r1 key on the curve (65 bytes, 0x04 prefix)
+     * - Credential ID must be non-empty base64url; it is stored in its unpadded form
      * - Credential ID must be unique (no existing credential with same ID)
      *
      * @param credentialId The Base64URL-encoded credential ID (must be unique and non-empty)
-     * @param publicKey The uncompressed secp256r1 public key (must be 65 bytes)
+     * @param publicKey The uncompressed secp256r1 public key (65 bytes, 0x04 prefix)
      * @param contractId The smart account contract address (C-address)
      * @param nickname Optional user-friendly display name for the credential
      * @param transports Authenticator transport hints (e.g., "usb", "nfc", "ble", "internal")
@@ -128,31 +129,15 @@ class OZCredentialManager internal constructor(
         deviceType: String?,
         backedUp: Boolean?
     ): StoredCredential {
-        // Validate public key size
-        if (publicKey.size != SmartAccountConstants.SECP256R1_PUBLIC_KEY_SIZE) {
-            throw ValidationException.invalidInput(
-                field = "publicKey",
-                reason = "Expected ${SmartAccountConstants.SECP256R1_PUBLIC_KEY_SIZE} bytes, got ${publicKey.size}"
-            )
+        SmartAccountUtils.requireValidPublicKey(publicKey)
+        val canonicalId = SmartAccountUtils.canonicalCredentialId(credentialId)
+
+        if (readRecord(canonicalId) != null) {
+            throw CredentialException.alreadyExists(canonicalId)
         }
 
-        // Validate credential ID is not empty
-        if (credentialId.isEmpty()) {
-            throw ValidationException.invalidInput(
-                field = "credentialId",
-                reason = "Credential ID cannot be empty"
-            )
-        }
-
-        // Check for existing credential with same ID
-        val existing = storage.get(credentialId)
-        if (existing != null) {
-            throw CredentialException.alreadyExists(credentialId)
-        }
-
-        // Create the credential
         val credential = StoredCredential(
-            credentialId = credentialId,
+            credentialId = canonicalId,
             publicKey = publicKey,
             contractId = contractId,
             deploymentStatus = CredentialDeploymentStatus.PENDING,
@@ -164,21 +149,8 @@ class OZCredentialManager internal constructor(
             backedUp = backedUp
         )
 
-        // Save to storage
         currentCoroutineContext().ensureActive()
-        try {
-            storage.save(credential)
-        } catch (e: CredentialException) {
-            throw e
-        } catch (e: StorageException) {
-            throw e
-        } catch (e: Exception) {
-            throw StorageException.writeFailed(
-                key = credentialId,
-                cause = e
-            )
-        }
-
+        writeRecord(credential, paddedId = null)
         return credential
     }
 
@@ -187,18 +159,23 @@ class OZCredentialManager internal constructor(
      *
      * Saves a credential directly to storage with PENDING deployment status and
      * isPrimary = false. Unlike [createPendingCredential], this does not set deployment
-     * metadata (transports, deviceType, backedUp) and does not check for duplicates —
-     * if a credential with the same ID already exists, it is silently overwritten.
+     * metadata (transports, deviceType, backedUp). An existing record of the credential is
+     * replaced, unless it is approved: a record with status
+     * [CredentialDeploymentStatus.DEPLOYED] and a [StoredCredential.birthWasmHash] holds this
+     * device's verification of its wallet, which a public writer does not overwrite.
      *
-     * Validates that credentialId is non-empty and publicKey is exactly 65 bytes.
-     * A null [contractId] is stored as an empty string.
+     * Validates that credentialId is non-empty base64url, stored in its unpadded form, and that
+     * publicKey is an uncompressed secp256r1 key on the curve. A null [contractId] is stored as an
+     * empty string.
      *
      * @param credentialId The Base64URL-encoded credential ID (must not be empty)
-     * @param publicKey The uncompressed secp256r1 public key (65 bytes)
+     * @param publicKey The uncompressed secp256r1 public key (65 bytes, 0x04 prefix)
      * @param nickname Optional user-friendly name for the credential
      * @param contractId Optional smart account contract address (C-address). Null is stored as empty string.
      * @return The saved credential
-     * @throws ValidationException.InvalidInput if credentialId is empty or publicKey is wrong size
+     * @throws ValidationException.InvalidInput if credentialId is not base64url or publicKey is
+     *   not a valid key
+     * @throws CredentialException.AlreadyExists if the stored record of the credential is approved
      * @throws StorageException.WriteFailed if saving fails
      *
      * Example:
@@ -226,42 +203,26 @@ class OZCredentialManager internal constructor(
         nickname: String?,
         contractId: String?
     ): StoredCredential {
-        // Validate credential ID is not empty
-        if (credentialId.isEmpty()) {
-            throw ValidationException.invalidInput(
-                field = "credentialId",
-                reason = "Credential ID cannot be empty"
-            )
-        }
+        val canonicalId = SmartAccountUtils.canonicalCredentialId(credentialId)
+        SmartAccountUtils.requireValidPublicKey(publicKey)
 
-        // Validate public key size
-        if (publicKey.size != SmartAccountConstants.SECP256R1_PUBLIC_KEY_SIZE) {
-            throw ValidationException.invalidInput(
-                field = "publicKey",
-                reason = "Expected ${SmartAccountConstants.SECP256R1_PUBLIC_KEY_SIZE} bytes, got ${publicKey.size}"
+        val existing = readRecord(canonicalId)
+        if (existing != null && existing.credential.isApproved) {
+            throw CredentialException.AlreadyExists(
+                "Credential $canonicalId holds this device's approval of wallet " +
+                    "${existing.credential.contractId}; saveCredential does not overwrite it"
             )
         }
 
         val credential = StoredCredential(
-            credentialId = credentialId,
+            credentialId = canonicalId,
             publicKey = publicKey,
             contractId = contractId ?: "",
             nickname = nickname,
             createdAt = currentTimeMillis(),
             deploymentStatus = CredentialDeploymentStatus.PENDING
         )
-
-        try {
-            storage.save(credential)
-        } catch (e: StorageException) {
-            throw e
-        } catch (e: Exception) {
-            throw StorageException.writeFailed(
-                key = credentialId,
-                cause = e
-            )
-        }
-
+        writeRecord(credential, existing?.paddedId)
         return credential
     }
 
@@ -280,6 +241,7 @@ class OZCredentialManager internal constructor(
      *
      * @param credentialId The ID of the credential to sync
      * @return true if the contract exists on-chain (credential was deployed), false otherwise
+     * @throws ValidationException.InvalidInput if credentialId is empty or not base64url
      * @throws CredentialException.NotFound if the credential does not exist in storage
      * @throws StorageException.ReadFailed if reading the credential fails
      *
@@ -298,16 +260,9 @@ class OZCredentialManager internal constructor(
     }
 
     private suspend fun syncInternal(credentialId: String): Boolean {
-        val credential = try {
-            storage.get(credentialId)
-        } catch (e: StorageException) {
-            throw e
-        } catch (e: Exception) {
-            throw StorageException.readFailed(
-                key = credentialId,
-                cause = e
-            )
-        } ?: throw CredentialException.notFound(credentialId)
+        val found = readRecord(SmartAccountUtils.canonicalCredentialId(credentialId))
+            ?: throw CredentialException.notFound(credentialId)
+        val credential = found.credential
 
         val contractAddress = credential.contractId
         if (contractAddress.isNullOrEmpty()) {
@@ -324,7 +279,7 @@ class OZCredentialManager internal constructor(
             if (result != null) {
                 // Contract exists on-chain -- remove credential from storage
                 currentCoroutineContext().ensureActive()
-                storage.delete(credentialId)
+                deleteRecord(found)
                 true
             } else {
                 false
@@ -399,6 +354,7 @@ class OZCredentialManager internal constructor(
      * exists on-chain and the credential has already been removed by sync.
      *
      * @param credentialId The ID of the credential to delete
+     * @throws ValidationException.InvalidInput if credentialId is empty or not base64url
      * @throws CredentialException.NotFound if the credential does not exist
      * @throws CredentialException.Invalid if the credential is already deployed on-chain
      * @throws StorageException.WriteFailed if deletion fails
@@ -413,39 +369,22 @@ class OZCredentialManager internal constructor(
     }
 
     private suspend fun deleteCredentialInternal(credentialId: String) {
+        val canonicalId = SmartAccountUtils.canonicalCredentialId(credentialId)
         // Verify credential exists before sync
-        val credential = try {
-            storage.get(credentialId)
-        } catch (e: StorageException) {
-            throw e
-        } catch (e: Exception) {
-            throw StorageException.readFailed(
-                key = credentialId,
-                cause = e
-            )
-        } ?: throw CredentialException.notFound(credentialId)
+        val found = readRecord(canonicalId) ?: throw CredentialException.notFound(credentialId)
 
         // Check on-chain status -- if deployed, sync removes it and we throw
-        val isDeployed = sync(credentialId)
+        val isDeployed = sync(canonicalId)
         if (isDeployed) {
             throw CredentialException.invalid(
                 "Cannot delete a deployed credential. The wallet exists on-chain."
             )
         }
 
-        try {
-            storage.delete(credentialId)
-        } catch (e: StorageException) {
-            throw e
-        } catch (e: Exception) {
-            throw StorageException.writeFailed(
-                key = credentialId,
-                cause = e
-            )
-        }
+        deleteRecord(found)
 
         // Emit credential deleted event
-        kit.events.emit(SmartAccountEvent.CredentialDeleted(credentialId = credentialId))
+        kit.events.emit(SmartAccountEvent.CredentialDeleted(credentialId = canonicalId))
     }
 
     /**
@@ -453,6 +392,7 @@ class OZCredentialManager internal constructor(
      *
      * @param credentialId The credential ID to look up
      * @return The stored credential, or null if not found
+     * @throws ValidationException.InvalidInput if credentialId is empty or not base64url
      * @throws StorageException.ReadFailed if reading fails
      *
      * Example:
@@ -466,16 +406,7 @@ class OZCredentialManager internal constructor(
      * ```
      */
     suspend fun getCredential(credentialId: String): StoredCredential? = preserveCallerCancellation {
-        try {
-            storage.get(credentialId)
-        } catch (e: StorageException) {
-            throw e
-        } catch (e: Exception) {
-            throw StorageException.readFailed(
-                key = credentialId,
-                cause = e
-            )
-        }
+        readRecord(SmartAccountUtils.canonicalCredentialId(credentialId))?.credential
     }
 
     /**
@@ -557,13 +488,14 @@ class OZCredentialManager internal constructor(
     }
 
     /**
-     * Retrieves credentials that are pending deployment or have failed deployment.
+     * Retrieves credentials that are pending deployment, have failed deployment, or whose
+     * address another creation occupies.
      *
-     * Returns all credentials with deployment status PENDING or FAILED. These are
-     * credentials that have not been confirmed on-chain and may need attention
+     * Returns all credentials with deployment status PENDING, FAILED or OCCUPIED. These are
+     * credentials whose wallet this device has not verified and may need attention
      * (retry, sync, or delete).
      *
-     * @return List of pending and failed credentials (empty if none exist)
+     * @return List of pending, failed and occupied credentials (empty if none exist)
      * @throws StorageException.ReadFailed if reading fails
      *
      * Example:
@@ -577,10 +509,7 @@ class OZCredentialManager internal constructor(
     suspend fun getPendingCredentials(): List<StoredCredential> {
         val all = getAllCredentials()
 
-        return all.filter {
-            it.deploymentStatus == CredentialDeploymentStatus.PENDING ||
-                it.deploymentStatus == CredentialDeploymentStatus.FAILED
-        }
+        return all.filter { it.deploymentStatus != CredentialDeploymentStatus.DEPLOYED }
     }
 
     /**
@@ -604,20 +533,23 @@ class OZCredentialManager internal constructor(
      * ```
      */
     internal suspend fun updateCredential(credentialId: String, updates: StoredCredentialUpdate) {
-        // Verify credential exists
-        storage.get(credentialId) ?: throw CredentialException.notFound(credentialId)
+        val canonicalId = SmartAccountUtils.canonicalCredentialId(credentialId)
+        val found = readRecord(canonicalId) ?: throw CredentialException.notFound(credentialId)
 
-        // Apply update
         currentCoroutineContext().ensureActive()
+        if (found.paddedId != null) {
+            writeRecord(found.credential.applyUpdate(updates), found.paddedId)
+            return
+        }
         try {
-            storage.update(credentialId, updates)
+            storage.update(canonicalId, updates)
         } catch (e: CredentialException) {
             throw e
         } catch (e: StorageException) {
             throw e
         } catch (e: Exception) {
             throw StorageException.writeFailed(
-                key = credentialId,
+                key = canonicalId,
                 cause = e
             )
         }
@@ -647,6 +579,7 @@ class OZCredentialManager internal constructor(
      *
      * @param credentialId The credential ID to update
      * @param nickname The new nickname (null to clear)
+     * @throws ValidationException.InvalidInput if credentialId is empty or not base64url
      * @throws CredentialException.NotFound if the credential does not exist
      * @throws StorageException.WriteFailed if the update fails
      *
@@ -676,8 +609,8 @@ class OZCredentialManager internal constructor(
      * ```
      */
     internal suspend fun setPrimary(credentialId: String) {
-        // Verify credential exists
-        val credential = storage.get(credentialId)
+        val canonicalId = SmartAccountUtils.canonicalCredentialId(credentialId)
+        val credential = readRecord(canonicalId)?.credential
             ?: throw CredentialException.notFound(credentialId)
 
         // First, unset any existing primary credentials for the same contract
@@ -688,7 +621,8 @@ class OZCredentialManager internal constructor(
             storage.getAll()
         }
         for (cred in allCredentials) {
-            if (cred.isPrimary && cred.credentialId != credentialId) {
+            // A record under the padded spelling of the target is the target itself.
+            if (cred.isPrimary && cred.credentialId.trimEnd('=') != canonicalId) {
                 currentCoroutineContext().ensureActive()
                 try {
                     storage.update(
@@ -703,20 +637,76 @@ class OZCredentialManager internal constructor(
             }
         }
 
-        // Set this credential as primary
-        val update = StoredCredentialUpdate(isPrimary = true)
-        currentCoroutineContext().ensureActive()
+        updateCredential(canonicalId, StoredCredentialUpdate(isPrimary = true))
+    }
+
+    // MARK: - Records by canonical credential ID
+
+    /**
+     * The record of a credential, under its canonical ID, and the padded spelling of that ID
+     * when a record is also stored under it.
+     */
+    private class FoundRecord(val credential: StoredCredential, val paddedId: String?)
+
+    /**
+     * Reads the record of [canonicalId]. A credential ID may be stored under its padded
+     * spelling, so that spelling is read too. Of two records the approved one wins, otherwise the one under the
+     * canonical ID. The returned record carries the canonical ID.
+     *
+     * @throws StorageException.ReadFailed if reading fails
+     */
+    private suspend fun readRecord(canonicalId: String): FoundRecord? {
+        val padding = (4 - canonicalId.length % 4) % 4
+        val paddedId = (canonicalId + "=".repeat(padding)).takeIf { padding > 0 }
+        val canonical = readStored(canonicalId)
+        val padded = paddedId?.let { readStored(it) }
+        val chosen = when {
+            padded != null && padded.isApproved && canonical?.isApproved != true -> padded
+            else -> canonical ?: padded ?: return null
+        }
+        return FoundRecord(chosen.copy(credentialId = canonicalId), paddedId.takeIf { padded != null })
+    }
+
+    private suspend fun readStored(credentialId: String): StoredCredential? = try {
+        storage.get(credentialId)
+    } catch (e: StorageException) {
+        throw e
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        throw StorageException.readFailed(key = credentialId, cause = e)
+    }
+
+    /**
+     * Saves [credential] under its canonical ID and removes the record stored under [paddedId],
+     * so the credential keeps one record.
+     *
+     * @throws StorageException.WriteFailed if writing fails
+     */
+    private suspend fun writeRecord(credential: StoredCredential, paddedId: String?) {
         try {
-            storage.update(credentialId, update)
-        } catch (e: CredentialException) {
-            throw e
+            storage.save(credential)
+            if (paddedId != null) storage.delete(paddedId)
         } catch (e: StorageException) {
             throw e
         } catch (e: Exception) {
-            throw StorageException.writeFailed(
-                key = credentialId,
-                cause = e
-            )
+            throw StorageException.writeFailed(key = credential.credentialId, cause = e)
+        }
+    }
+
+    /**
+     * Removes the record of a credential under its canonical ID and its padded spelling.
+     *
+     * @throws StorageException.WriteFailed if deleting fails
+     */
+    private suspend fun deleteRecord(found: FoundRecord) {
+        try {
+            storage.delete(found.credential.credentialId)
+            if (found.paddedId != null) storage.delete(found.paddedId)
+        } catch (e: StorageException) {
+            throw e
+        } catch (e: Exception) {
+            throw StorageException.writeFailed(key = found.credential.credentialId, cause = e)
         }
     }
 
@@ -762,3 +752,11 @@ data class SyncResult(
     val pending: Int,
     val failed: Int
 )
+
+/**
+ * Whether this record holds this device's verification of its wallet: status
+ * [CredentialDeploymentStatus.DEPLOYED] together with the wallet's
+ * [StoredCredential.birthWasmHash].
+ */
+internal val StoredCredential.isApproved: Boolean
+    get() = deploymentStatus == CredentialDeploymentStatus.DEPLOYED && birthWasmHash != null

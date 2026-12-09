@@ -13,6 +13,7 @@ import com.soneso.stellar.sdk.StrKey
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.addressCredentials
 import com.soneso.stellar.sdk.requireContractStrKey
+import com.soneso.stellar.sdk.smartaccount.core.ConfigurationException
 import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
 import com.soneso.stellar.sdk.smartaccount.core.ExternalSigner
 import com.soneso.stellar.sdk.smartaccount.core.SignerScValFields
@@ -68,6 +69,21 @@ internal fun isLocalhostUrl(url: String): Boolean {
     if (!url.startsWith("http://localhost")) return false
     val suffix = url.removePrefix("http://localhost")
     return suffix.isEmpty() || suffix[0] == ':' || suffix[0] == '/'
+}
+
+/**
+ * Checks the URL of a service the kit reads from: not blank, and HTTPS or http://localhost for
+ * development.
+ *
+ * @param url The configured URL
+ * @param name The service name the error message starts with, such as "Indexer"
+ * @throws ConfigurationException.InvalidConfig if the URL is blank or uses another scheme
+ */
+internal fun requireSecureEndpointUrl(url: String, name: String) {
+    if (url.isBlank()) throw ConfigurationException.invalidConfig("$name URL is required")
+    if (!url.startsWith("https://") && !isLocalhostUrl(url)) throw ConfigurationException.invalidConfig(
+        "$name URL must use HTTPS (or http://localhost for development): $url"
+    )
 }
 
 internal fun requireStellarAddress(address: String, fieldName: String) {

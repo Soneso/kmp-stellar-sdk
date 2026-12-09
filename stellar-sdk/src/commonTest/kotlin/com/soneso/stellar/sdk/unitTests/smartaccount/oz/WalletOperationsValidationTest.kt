@@ -9,7 +9,6 @@ package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
 import com.soneso.stellar.sdk.smartaccount.oz.requireStellarAddress
 import com.soneso.stellar.sdk.unitTests.smartaccount.yieldingStorage
-import com.soneso.stellar.sdk.unitTests.smartaccount.RawSessionStorage
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertCancellationBoundaries
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.unitTests.smartaccount.KeyPairDeployerSigner
@@ -347,10 +346,9 @@ class WalletOperationsValidationTest {
      * normalization only re-encodes it into the 64-byte compact form.
      */
     private fun lowSDerSignature(): ByteArray = hexBytes(
-        "30440220" +
+        "30250220" +
             "0102030405060708091011121314151617181920212223242526272829303132" +
-            "0220" +
-            "0000000000000000000000000000000000000000000000000000000000000005"
+            "020105"
     )
 
     /**
@@ -1312,16 +1310,16 @@ class WalletOperationsValidationTest {
     }
 
     @Test
-    fun testCreateWallet_credentialStorageFailure_wrappedAsStorageException() = runTest {
+    fun testCreateWallet_credentialStorageReadFailure_wrappedAsStorageException() = runTest {
         // A storage backend that fails to read cannot support the duplicate check inside
-        // createPendingCredential; the raw failure is normalized to StorageException.WriteFailed
-        // naming the credential it could not persist.
+        // createPendingCredential; the failure is reported as StorageException.ReadFailed
+        // naming the credential it could not read.
         val provider = registeringProvider()
         val kit = mockKit(buildNoRpcMockServer(), provider, storage = FailingReadStorage())
 
         val connected = recordConnections(kit)
 
-        val exception = assertFailsWith<StorageException.WriteFailed> {
+        val exception = assertFailsWith<StorageException.ReadFailed> {
             kit.walletOperations.createWallet()
         }
         assertTrue(
@@ -2545,7 +2543,7 @@ class WalletOperationsValidationTest {
     @Test
     fun testConnectWallet_expiredSession_emitsSessionExpiredAndClearsIt() = runTest {
         // The RPC-less server proves the expired session short-circuits before any contract check.
-        val storage = RawSessionStorage()
+        val storage = InMemoryStorageAdapter()
         val kit = mockKit(buildNoRpcMockServer(), storage = storage)
         val now = currentTimeMillis()
         storage.saveSession(
@@ -4150,14 +4148,14 @@ class WalletOperationsValidationTest {
         // Bypass createPendingCredential validation by saving directly to storage
         kit.getStorage().save(
             StoredCredential(
-                credentialId = "cred-empty-pk",
+                credentialId = "cred-empty-pkAAA",
                 publicKey = ByteArray(0),
                 contractId = validContractAddress
             )
         )
         assertFailsWith<CredentialException.Invalid> {
             kit.walletOperations.deployPendingCredential(
-                credentialId = "cred-empty-pk",
+                credentialId = "cred-empty-pkAAA",
                 autoSubmit = false
             )
         }
@@ -4188,14 +4186,14 @@ class WalletOperationsValidationTest {
         // Bypass createPendingCredential validation by saving directly to storage
         kit.getStorage().save(
             StoredCredential(
-                credentialId = "cred-empty-contract",
+                credentialId = "cred-empty-contractA",
                 publicKey = testPublicKey(),
                 contractId = ""
             )
         )
         assertFailsWith<CredentialException.Invalid> {
             kit.walletOperations.deployPendingCredential(
-                credentialId = "cred-empty-contract",
+                credentialId = "cred-empty-contractA",
                 autoSubmit = false
             )
         }
@@ -4215,9 +4213,9 @@ class WalletOperationsValidationTest {
     }
 
     @Test
-    fun testDeployPendingCredential_malformedBase64UrlCredentialId_throwsInvalid() = runTest {
+    fun testDeployPendingCredential_malformedBase64UrlCredentialId_throwsInvalidInput() = runTest {
         // The deploy salt is derived from the raw credential bytes, so a credential ID that is not
-        // decodable Base64URL cannot produce a deploy transaction.
+        // decodable Base64URL is refused at the credential lookup.
         val kit = mockKit(buildNoRpcMockServer())
         kit.getStorage().save(
             StoredCredential(
@@ -4227,11 +4225,11 @@ class WalletOperationsValidationTest {
             )
         )
 
-        val exception = assertFailsWith<CredentialException.Invalid> {
+        val exception = assertFailsWith<ValidationException.InvalidInput> {
             kit.walletOperations.deployPendingCredential(credentialId = "not base64url!!")
         }
         assertTrue(
-            exception.message.contains("Base64URL"),
+            exception.message.contains("not base64url"),
             "the failure must name the malformed encoding; got: ${exception.message}"
         )
     }
