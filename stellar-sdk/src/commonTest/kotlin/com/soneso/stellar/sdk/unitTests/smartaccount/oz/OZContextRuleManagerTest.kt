@@ -31,6 +31,7 @@ import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
 import com.soneso.stellar.sdk.smartaccount.core.ExternalSigner
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
+import com.soneso.stellar.sdk.smartaccount.core.TransactionException
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
 import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
@@ -782,7 +783,7 @@ class OZContextRuleManagerTest {
     }
 
     @Test
-    fun testGetAllContextRules_removedRuleLeavesGap_skipsFailedIdAndContinues() = runTest {
+    fun testGetAllContextRules_removedRuleLeavesGap_skipsMissingIdAndContinues() = runTest {
         val deployer = KeyPair.random()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         val rule1 = ruleScVal(id = 1u, name = "Survivor")
@@ -790,7 +791,7 @@ class OZContextRuleManagerTest {
         val server = scriptedMockServer(
             listOf(
                 simulateCountResponseJson(SCValXdr.U32(Uint32Xdr(1u)).toXdrBase64(), sorobanDataXdr),
-                simulateErrorResponseJson("HostError: context rule 0 not found"),
+                simulateErrorResponseJson("HostError: Error(Contract, #3000)"),
                 simulateCountResponseJson(rule1.toXdrBase64(), sorobanDataXdr)
             )
         )
@@ -803,6 +804,27 @@ class OZContextRuleManagerTest {
         assertEquals(1, rules.size, "The removed ID must be skipped, not reported as a rule")
         assertEquals(1u, rules[0].id)
         assertEquals("Survivor", rules[0].name)
+    }
+
+    @Test
+    fun testGetAllContextRules_failedReadOtherThanAMissingRule_isThrown() = runTest {
+        val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
+        for (error in listOf("HostError: Error(Contract, #3001)", "HostError: Error(WasmVm, InvalidAction)")) {
+            val server = scriptedMockServer(
+                listOf(
+                    simulateCountResponseJson(SCValXdr.U32(Uint32Xdr(1u)).toXdrBase64(), sorobanDataXdr),
+                    simulateErrorResponseJson(error),
+                    simulateCountResponseJson(ruleScVal(id = 1u, name = "Survivor").toXdrBase64(), sorobanDataXdr)
+                )
+            )
+            val kit = OZSmartAccountKit.createWithServer(buildConfig(KeyPair.random()), server)
+            kit.setConnectedState("test-credential-id", smartAccount)
+
+            val thrown = assertFailsWith<TransactionException.SimulationFailed>(error) { kit.contextRuleManager.getAllContextRules() }
+
+            assertTrue(thrown.message.contains(error), thrown.message)
+            kit.close()
+        }
     }
 
     @Test

@@ -569,7 +569,26 @@ class OZMultiSignerManager internal constructor(
         resolveContextRuleIds: ResolveContextRuleIds? = null,
         mutationIntent: OZMutationIntent
     ): TransactionResult = preserveCallerCancellation {
-        submitWithMultipleSignersWithIntentInternal(hostFunction, selectedSigners, forceMethod, resolveContextRuleIds, mutationIntent)
+        submitWithMultipleSignersWithIntentInternal(
+            hostFunction, selectedSigners, forceMethod, resolveContextRuleIds, mutationIntent, SubmissionObserver()
+        ).toTransactionResult()
+    }
+
+    /**
+     * Submits a wallet-changing [hostFunction] on the admin signing path as
+     * [submitWithMultipleSignersWithIntent] does, reports the submission to [observer], and
+     * returns what is known about the transaction.
+     */
+    internal suspend fun submitForOutcome(
+        hostFunction: HostFunctionXdr,
+        selectedSigners: List<SelectedSigner>,
+        forceMethod: SubmissionMethod?,
+        resolveContextRuleIds: ResolveContextRuleIds?,
+        observer: SubmissionObserver
+    ): SubmissionOutcome = preserveCallerCancellation {
+        submitWithMultipleSignersWithIntentInternal(
+            hostFunction, selectedSigners, forceMethod, resolveContextRuleIds, OZMutationIntent.ADMIN, observer
+        )
     }
 
     private suspend fun submitWithMultipleSignersWithIntentInternal(
@@ -577,8 +596,9 @@ class OZMultiSignerManager internal constructor(
         selectedSigners: List<SelectedSigner>,
         forceMethod: SubmissionMethod?,
         resolveContextRuleIds: ResolveContextRuleIds?,
-        mutationIntent: OZMutationIntent
-    ): TransactionResult {
+        mutationIntent: OZMutationIntent,
+        observer: SubmissionObserver
+    ): SubmissionOutcome {
         // Freeze the host function before any suspension point so caller mutations cannot
         // alter the call between guard validation and submission.
         val frozenHostFunction = cloneHostFunction(hostFunction)
@@ -722,7 +742,8 @@ class OZMultiSignerManager internal constructor(
             signedAuthEntries = signedAuthEntries,
             signedTransaction = signedTransaction,
             simulation = resignedSimulation,
-            forceMethod = forceMethod
+            forceMethod = forceMethod,
+            observer = observer
         )
     }
 

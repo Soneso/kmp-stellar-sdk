@@ -191,6 +191,17 @@ data class ParsedContextRule(
 )
 
 /**
+ * Whether this rule has expired at [latestLedger]. As in smart-account-kit, a rule valid until
+ * ledger N still authorizes in ledger N.
+ */
+internal fun ParsedContextRule.isExpiredAt(latestLedger: Long): Boolean =
+    validUntil.let { it != null && it.toLong() < latestLedger }
+
+/** How many times this rule holds [signer]. */
+internal fun ParsedContextRule.countOf(signer: SmartAccountSigner): Int =
+    signers.count { SmartAccountBuilders.signersEqual(it, signer) }
+
+/**
  * Manages context rules for OpenZeppelin Smart Accounts.
  *
  * A public suspend call whose coroutine is cancelled ends with
@@ -450,35 +461,66 @@ class OZContextRuleManager internal constructor(
         fun refuse(details: String): Nothing =
             throw WalletException.ownershipUnverified(contractId, credentialId, details)
 
+        val read = readRule(contractId, ruleId) ?: refuse("context rule $ruleId does not exist")
+        val rule = try {
+            parseContextRule(read.rule ?: throw ValidationException.invalidInput("contextRule", "No return value"))
+        } catch (e: ValidationException) {
+            refuse("context rule $ruleId does not decode: ${e.message}")
+        }
+        if (rule.isExpiredAt(read.latestLedger)) {
+            refuse("context rule $ruleId expired at ledger ${rule.validUntil}, before the latest ledger ${read.latestLedger}")
+        }
+        val signer = ExternalSigner(kit.config.webauthnVerifierAddress, publicKey + credentialIdBytes)
+        val matches = rule.countOf(signer)
+        if (matches != 1) refuse("context rule $ruleId holds the passkey's signer $matches times")
+    }
+
+    /**
+     * Whether context rule [ruleId] of [contractId] passes [requireLiveSigner]; a missing,
+     * undecodable or expired rule, or one without the passkey's signer exactly once, does not.
+     *
+     * @throws TransactionException.SimulationFailed for any other simulation failure
+     */
+    internal suspend fun holdsLiveSigner(
+        contractId: String,
+        ruleId: UInt,
+        credentialId: String,
+        publicKey: ByteArray,
+        credentialIdBytes: ByteArray
+    ): Boolean = try {
+        requireLiveSigner(contractId, ruleId, credentialId, publicKey, credentialIdBytes)
+        true
+    } catch (_: WalletException.OwnershipUnverified) {
+        false
+    }
+
+    /**
+     * A context rule as read by simulation, null when the simulation returned no value, and the
+     * latest ledger of that simulation.
+     */
+    internal class RuleRead(val rule: SCValXdr?, val latestLedger: Long) {
+        /** The rule value; a simulation without one is a failed read. */
+        fun requireRule(): SCValXdr = rule ?: throw TransactionException.simulationFailed("No return value in simulation result")
+    }
+
+    /**
+     * Reads context rule [ruleId] of [contractId] by simulation, without a connected wallet.
+     *
+     * @return The rule, or null when the wallet holds no rule with this ID (contract error #3000)
+     * @throws TransactionException.SimulationFailed for any other simulation failure, or a
+     *   simulation without a latest ledger
+     */
+    internal suspend fun readRule(contractId: String, ruleId: UInt): RuleRead? {
         val simulation = kit.transactionOperations.simulate(getContextRuleCall(contractId, ruleId))
         if (simulation.error != null) {
-            if (simulation.reportedContractError()?.code == ContractErrorCodes.CONTEXT_RULE_NOT_FOUND.toUInt()) {
-                refuse("context rule $ruleId does not exist")
-            }
+            if (simulation.reportedContractError()?.code == ContractErrorCodes.CONTEXT_RULE_NOT_FOUND.toUInt()) return null
             throw TransactionException.simulationFailed(
                 "Simulation error: ${simulation.error}", simulation.events.orEmpty(), simulation.reportedContractError()
             )
         }
         val latestLedger = simulation.latestLedger
             ?: throw TransactionException.simulationFailed("The rule simulation reported no latest ledger")
-        val rule = try {
-            parseContextRule(
-                simulation.results?.firstOrNull()?.parseXdr()
-                    ?: throw ValidationException.invalidInput("contextRule", "No return value")
-            )
-        } catch (e: ValidationException) {
-            refuse("context rule $ruleId does not decode: ${e.message}")
-        }
-        // As in smart-account-kit, a rule valid until ledger N still authorizes in ledger N.
-        val validUntil = rule.validUntil
-        if (validUntil != null && validUntil.toLong() < latestLedger) {
-            refuse("context rule $ruleId expired at ledger $validUntil, before the latest ledger $latestLedger")
-        }
-        val keyData = publicKey + credentialIdBytes
-        val matches = rule.signers.count {
-            it is ExternalSigner && it.verifierAddress == kit.config.webauthnVerifierAddress && it.keyData.contentEquals(keyData)
-        }
-        if (matches != 1) refuse("context rule $ruleId holds the passkey's signer $matches times")
+        return RuleRead(simulation.results?.firstOrNull()?.parseXdr(), latestLedger)
     }
 
     // MARK: - Get Context Rules Count
@@ -505,7 +547,10 @@ class OZContextRuleManager internal constructor(
     suspend fun getContextRulesCount(): UInt {
         currentCoroutineContext().ensureActive()
         val (_, contractId) = kit.requireConnected()
+        return rulesCount(contractId)
+    }
 
+    private suspend fun rulesCount(contractId: String): UInt {
         // Build invocation (no arguments)
         val invokeArgs = InvokeContractArgsXdr(
             contractAddress = Address(contractId).toSCAddress(),
@@ -537,32 +582,44 @@ class OZContextRuleManager internal constructor(
      * The contract uses monotonically increasing IDs. When a rule is removed, its
      * ID slot becomes empty but is never reused, creating gaps. This method iterates
      * IDs from 0 upward until all existing rules (per [getContextRulesCount]) have been
-     * found, with [maxScanId] as a safety bound.
+     * found, with [maxScanId] as a safety bound. An ID without a rule (contract error #3000) is
+     * skipped; any other failed read throws.
      *
      * @param maxScanId Upper bound on rule IDs to scan. Defaults to
      *   [OZSmartAccountConfig.maxContextRuleScanId].
      * @return List of raw ScVal objects, one per context rule found.
-     * @throws TransactionException if simulation fails
+     * @throws TransactionException if a simulation fails other than for a missing rule
      * @throws ValidationException if the count result cannot be parsed
      */
     suspend fun getAllContextRules(maxScanId: UInt = kit.config.maxContextRuleScanId): List<SCValXdr> {
-        val activeCount = getContextRulesCount()
+        currentCoroutineContext().ensureActive()
+        val (_, contractId) = kit.requireConnected()
+        return scanRules(contractId, maxScanId).rules.map { it.requireRule() }
+    }
 
-        if (activeCount == 0u) return emptyList()
+    /**
+     * The context rules of a wallet found below a scan bound, and the number of rules the wallet
+     * reports, which exceeds the rules found when some lie at or above the bound.
+     */
+    internal class RuleScan(val count: UInt, val rules: List<RuleRead>)
 
-        val result = mutableListOf<SCValXdr>()
-
-        for (id in 0u until maxScanId) {
-            if (result.size.toUInt() >= activeCount) break
-            try {
-                val ruleScVal = getContextRule(id)
-                result.add(ruleScVal)
-            } catch (_: TransactionException.SimulationFailed) {
-                // Gap from removed rule — skip
-            }
+    /**
+     * Reads the context rules of [contractId] with an ID lower than [maxScanId] until all
+     * [rulesCount] rules are found, skipping IDs without a rule.
+     *
+     * @throws TransactionException if a simulation fails other than for a missing rule
+     * @throws ValidationException if the count result cannot be parsed
+     */
+    internal suspend fun scanRules(contractId: String, maxScanId: UInt): RuleScan {
+        val count = rulesCount(contractId)
+        val rules = mutableListOf<RuleRead>()
+        var id = 0u
+        // Removed rules leave gaps, since IDs are never reused.
+        while (rules.size.toUInt() < count && id < maxScanId) {
+            readRule(contractId, id)?.let { rules.add(it) }
+            id++
         }
-
-        return result
+        return RuleScan(count, rules)
     }
 
     // MARK: - List Context Rules
@@ -576,7 +633,7 @@ class OZContextRuleManager internal constructor(
      * @param maxScanId Upper bound on rule IDs to scan
      * @return List of parsed context rules
      * @throws ValidationException if a rule ScVal cannot be parsed
-     * @throws TransactionException if simulation fails
+     * @throws TransactionException if a simulation fails other than for a missing rule
      */
     suspend fun listContextRules(maxScanId: UInt = kit.config.maxContextRuleScanId): List<ParsedContextRule> {
         return getAllContextRules(maxScanId).map { scVal -> parseContextRule(scVal) }
@@ -835,8 +892,7 @@ class OZContextRuleManager internal constructor(
     ): List<UInt> {
         val contexts = buildInvocationContextTypes(entry)
         val (activeRules, expiredRules) = rules.partition { rule ->
-            val validUntil = rule.validUntil
-            latestLedger == null || validUntil == null || validUntil >= latestLedger
+            latestLedger == null || !rule.isExpiredAt(latestLedger.toLong())
         }
 
         return contexts.map { contextType ->

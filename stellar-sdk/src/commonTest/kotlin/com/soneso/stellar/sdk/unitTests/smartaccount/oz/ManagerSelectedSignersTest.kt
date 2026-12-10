@@ -34,6 +34,7 @@ import com.soneso.stellar.sdk.smartaccount.core.SubmissionMethod
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
 import com.soneso.stellar.sdk.smartaccount.core.WalletException
 import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
+import com.soneso.stellar.sdk.smartaccount.oz.CredentialDeploymentStatus
 import com.soneso.stellar.sdk.smartaccount.oz.InMemoryStorageAdapter
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
@@ -850,12 +851,15 @@ class ManagerSelectedSignersTest {
                 try {
                     val deployer = KeyPair.random()
                     val storage = InMemoryStorageAdapter()
+                    // An approved record of the connected passkey, which addNewPasskeySigner requires.
                     storage.save(
                         StoredCredential(
                             credentialId = credId,
                             publicKey = pubKey,
                             contractId = validContractId,
-                            transports = listOf("internal")
+                            transports = listOf("internal"),
+                            deploymentStatus = CredentialDeploymentStatus.DEPLOYED,
+                            birthWasmHash = defaultWasmHash
                         )
                     )
                     val provider = MockWebAuthnProvider().apply {

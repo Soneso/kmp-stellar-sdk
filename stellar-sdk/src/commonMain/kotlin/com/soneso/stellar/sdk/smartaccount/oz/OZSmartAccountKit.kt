@@ -320,18 +320,29 @@ class OZSmartAccountKit private constructor(
     }
 
     private suspend fun disconnectInternal() {
-        val contractIdToEmit = stateLock.withLock {
-            val currentContractId = _contractId
-            _credentialId = null
-            _contractId = null
-            currentContractId
-        }
+        val contractIdToEmit = takeConnection()
         storage.clearSession()
 
         // Emit wallet disconnected event (if a wallet was connected)
         contractIdToEmit?.let { cId ->
             events.emit(SmartAccountEvent.WalletDisconnected(contractId = cId))
         }
+    }
+
+    /**
+     * Ends the in-memory connection and emits [SmartAccountEvent.WalletDisconnected] when one
+     * existed. The stored session is left to the caller.
+     */
+    internal suspend fun endConnection() {
+        takeConnection()?.let { events.emit(SmartAccountEvent.WalletDisconnected(contractId = it)) }
+    }
+
+    /** Clears the in-memory connection and returns the contract it was connected to. */
+    private suspend fun takeConnection(): String? = stateLock.withLock {
+        val currentContractId = _contractId
+        _credentialId = null
+        _contractId = null
+        currentContractId
     }
 
     /**

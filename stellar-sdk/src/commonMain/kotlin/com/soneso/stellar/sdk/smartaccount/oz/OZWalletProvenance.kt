@@ -255,6 +255,15 @@ internal class OZWalletProvenance(private val kit: OZSmartAccountKit) {
         return Address.deriveContractId(Address.fromSCAddress(fromAddress.address), fromAddress.salt.value, network) == target
     }
 
+    /**
+     * Whether transaction [hash], sent for the wallet [contractId], succeeded, as the RPC or the
+     * Horizon server reports it.
+     *
+     * @return The success flag, or null when no source holds the transaction
+     * @throws WalletException.ProvenanceUnverified if an answer does not decode
+     */
+    suspend fun readTransactionSuccess(contractId: String, hash: String): Boolean? = fetchTransaction(contractId, hash)?.success
+
     /** A transaction as a history source returned it. */
     private class FetchedTransaction(val envelopeXdr: String?, val success: Boolean, val ledger: Long)
 

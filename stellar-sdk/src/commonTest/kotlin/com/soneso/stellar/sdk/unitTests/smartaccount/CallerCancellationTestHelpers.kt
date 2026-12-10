@@ -126,7 +126,7 @@ internal suspend fun assertCancellationBoundaries(
         // Guard: Ktor also stops the on-entry RPC cases before a request is sent.
         for (onEntry in if (onEntryOnly) listOf(true) else listOf(true, false)) {
             val fixture = CancellationBoundaryFixture(KeyPair.random())
-            if (!onEntryOnly) fixture.kit.setConnectedState("credential", fixture.otherContract)
+            if (!onEntryOnly) fixture.kit.setConnectedState("credentialAA", fixture.otherContract)
             try {
                 assertCallerCancellation { cancel ->
                     fixture.cancel = cancel
@@ -264,3 +264,12 @@ internal fun yieldingStorage(backing: InMemoryStorageAdapter): StorageAdapter = 
     override suspend fun saveSession(session: StoredSession) { kotlinx.coroutines.yield(); backing.saveSession(session) }
     override suspend fun clearSession() { kotlinx.coroutines.yield(); backing.clearSession() }
 }
+
+/** The approved record of [cancellationCredentialId] for the wallet of [cancellationSigningKit], which adding a passkey requires. */
+internal val approvedCancellationRecord = StoredCredential(
+    credentialId = cancellationCredentialId,
+    publicKey = MockWebAuthnProvider.testPublicKey(),
+    contractId = cancellationWallet,
+    deploymentStatus = CredentialDeploymentStatus.DEPLOYED,
+    birthWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"
+)

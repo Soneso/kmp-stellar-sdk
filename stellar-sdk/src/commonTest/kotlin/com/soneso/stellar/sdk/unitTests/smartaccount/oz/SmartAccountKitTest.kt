@@ -15,7 +15,10 @@ import com.soneso.stellar.sdk.StrKey
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.unitTests.smartaccount.KeyPairDeployerSigner
 import com.soneso.stellar.sdk.unitTests.smartaccount.MockWebAuthnProvider
+import com.soneso.stellar.sdk.unitTests.smartaccount.ConnectWorld
+import com.soneso.stellar.sdk.unitTests.smartaccount.TEST_ACCOUNT_WASM
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildNoRpcMockServer
+import com.soneso.stellar.sdk.unitTests.smartaccount.contextRuleScVal
 import com.ionspin.kotlin.bignum.integer.BigInteger
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.crypto.getEd25519Crypto
@@ -904,29 +907,35 @@ class SmartAccountKitTest {
         }
     }
 
+    /**
+     * A kit connected to a wallet that holds context rule 0, with this device's approved record of
+     * the connected passkey, over a [ConnectWorld] that refuses the `add_signer` simulation.
+     */
+    private suspend fun additionKit(provider: WebAuthnProvider, storage: InMemoryStorageAdapter): OZSmartAccountKit {
+        val contractId = StrKey.encodeContract(ByteArray(32) { (it + 61).toByte() })
+        val connected = Util.base64urlEncode(ByteArray(16) { 5 })
+        storage.save(StoredCredential(connected, MockWebAuthnProvider.testPublicKey(seed = 1), contractId,
+            deploymentStatus = CredentialDeploymentStatus.DEPLOYED, birthWasmHash = TEST_ACCOUNT_WASM))
+        val world = ConnectWorld()
+        world.rules[contractId to 0u] = contextRuleScVal(emptyList())
+        val kit = world.kit(createTestConfig(deployer = KeyPair.random(), webauthnProvider = provider).copy(storage = storage))
+        kit.setConnectedState(connected, contractId)
+        return kit
+    }
+
     @Test
     fun testAddNewPasskeySigner_registersCredentialAndEmitsEvent() = runTest {
         // addNewPasskeySigner registers the passkey, stores the credential and announces it
-        // before it ever reaches the contract, so all three are observable even though the
-        // RPC boundary here is closed.
-        val mockProvider = CancellableWebAuthnProvider()
-        val config = createTestConfig(deployer = KeyPair.random(), webauthnProvider = mockProvider)
+        // before it reaches the contract; a submission that fails before sending marks it failed.
         val storage = InMemoryStorageAdapter()
-        val contractId = StrKey.encodeContract(ByteArray(32) { (it + 61).toByte() })
-        val kit = OZSmartAccountKit.createWithServer(
-            config.copy(storage = storage),
-            buildNoRpcMockServer()
-        )
-
-        kit.setConnectedState("existing-credential", contractId)
-        assertTrue(kit.isConnected)
+        val kit = additionKit(CancellableWebAuthnProvider(), storage)
 
         var credentialCreatedEvent: SmartAccountEvent.CredentialCreated? = null
         kit.events.on<SmartAccountEvent.CredentialCreated> { event ->
             credentialCreatedEvent = event
         }
 
-        // The mock server rejects every request, so the call fails at the on-chain step.
+        // The world refuses the add_signer simulation, so the call fails at the on-chain step.
         // Asserting that it is not a validation failure is what keeps the assertions below
         // meaningful: a malformed fixture would otherwise abort before any of them applies.
         val failure = assertFails {
@@ -936,8 +945,8 @@ class SmartAccountKitTest {
             )
         }
         assertFalse(
-            failure is ValidationException,
-            "The flow must reach the on-chain step rather than fail local validation, got: $failure"
+            failure is ValidationException || failure is WalletException,
+            "The flow must reach the on-chain step rather than fail a local check, got: $failure"
         )
 
         val emittedCredential = assertNotNull(
@@ -947,11 +956,11 @@ class SmartAccountKitTest {
         assertTrue(emittedCredential.credentialId.isNotEmpty())
         assertEquals(65, emittedCredential.publicKey.size)
         assertEquals(SmartAccountConstants.UNCOMPRESSED_PUBKEY_PREFIX, emittedCredential.publicKey[0])
-        assertEquals(contractId, emittedCredential.contractId)
+        assertEquals(kit.contractId, emittedCredential.contractId)
         assertEquals(CredentialDeploymentStatus.PENDING, emittedCredential.deploymentStatus)
+        assertEquals(0u, emittedCredential.contextRuleId)
 
-        // The announced credential is the one that reached storage, and it is still pending
-        // because the on-chain step never completed.
+        // The announced credential reached storage and is failed: its transaction never left the device.
         val newCredential = assertNotNull(
             storage.get(emittedCredential.credentialId),
             "The announced credential must be persisted"
@@ -960,19 +969,17 @@ class SmartAccountKitTest {
             emittedCredential.publicKey.contentEquals(newCredential.publicKey),
             "The stored public key must be the one the authenticator produced"
         )
-        assertEquals(contractId, newCredential.contractId)
-        assertEquals(CredentialDeploymentStatus.PENDING, newCredential.deploymentStatus)
+        assertEquals(kit.contractId, newCredential.contractId)
+        assertEquals(CredentialDeploymentStatus.FAILED, newCredential.deploymentStatus)
+        kit.close()
     }
 
     @Test
     fun testAddNewPasskeySigner_registrationFailurePropagatesAsWebAuthnException() = runTest {
         // When the WebAuthn provider throws during registration, addNewPasskeySigner
         // should wrap it in a WebAuthnException.RegistrationFailed
-        val mockProvider = CancellableWebAuthnProvider(shouldCancel = true)
-        val config = createTestConfig(deployer = KeyPair.random(), webauthnProvider = mockProvider)
-        val kit = OZSmartAccountKit.create(config)
-
-        kit.setConnectedState("existing-credential", "CBCD1234" + "A".repeat(48))
+        val storage = InMemoryStorageAdapter()
+        val kit = additionKit(CancellableWebAuthnProvider(shouldCancel = true), storage)
 
         val exception = assertFailsWith<WebAuthnException.RegistrationFailed> {
             kit.signerManager.addNewPasskeySigner(
@@ -981,6 +988,8 @@ class SmartAccountKitTest {
             )
         }
         assertTrue(exception.message.contains("WebAuthn registration failed"))
+        assertEquals(1, storage.getAll().size, "No record without a registration")
+        kit.close()
     }
 
     // MARK: - 6b. AddPasskeySignerResult Tests

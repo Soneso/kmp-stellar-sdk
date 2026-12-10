@@ -66,6 +66,7 @@ import com.soneso.stellar.sdk.smartaccount.core.WalletException
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectedWallet
 import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
 import com.soneso.stellar.sdk.smartaccount.oz.ExternalWalletAdapter
+import com.soneso.stellar.sdk.smartaccount.oz.CredentialDeploymentStatus
 import com.soneso.stellar.sdk.smartaccount.oz.InMemoryStorageAdapter
 import com.soneso.stellar.sdk.smartaccount.oz.OZConstants
 import com.soneso.stellar.sdk.smartaccount.oz.OZDeployerSigner
@@ -73,6 +74,7 @@ import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
 import com.soneso.stellar.sdk.smartaccount.oz.OZRelayerClient
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
 import com.soneso.stellar.sdk.smartaccount.oz.OZWalletOperations
+import com.soneso.stellar.sdk.smartaccount.oz.SubmissionObserver
 import com.soneso.stellar.sdk.smartaccount.oz.PolicyInstallParams
 import com.soneso.stellar.sdk.smartaccount.oz.RelayerErrorCodes
 import com.soneso.stellar.sdk.smartaccount.oz.ResolveContextRuleIds
@@ -1231,12 +1233,15 @@ class TransactionOperationsValidationTest {
     ): OZSmartAccountKit {
         val storage = InMemoryStorageAdapter()
         if (withStoredCredential && connectedCredentialId != null) {
+            // Approved, as adding a passkey requires.
             storage.save(
                 StoredCredential(
                     credentialId = connectedCredentialId,
                     publicKey = storedPublicKey,
                     contractId = contractId,
-                    transports = listOf("internal")
+                    transports = listOf("internal"),
+                    deploymentStatus = CredentialDeploymentStatus.DEPLOYED,
+                    birthWasmHash = defaultTestWasmHash
                 )
             )
         }
@@ -1647,10 +1652,14 @@ class TransactionOperationsValidationTest {
         assertEquals(0, provider.authenticateCallCount)
     }
 
-    /** One submitting method of the forwarding test: its name, the rule its lookup reads, and the call. */
+    /**
+     * One submitting method of the forwarding test: its name, the rule its lookup reads, whether it
+     * reads that rule again after the confirmation, and the call.
+     */
     private class ForwardingCase(
         val name: String,
         val lookupRule: SCValXdr? = null,
+        val readsRuleAfterConfirmation: Boolean = false,
         val call: suspend (OZSmartAccountKit, ResolveContextRuleIds) -> TransactionResult
     )
 
@@ -1677,6 +1686,12 @@ class TransactionOperationsValidationTest {
             add(accountJson)
             add(simulateAuth)
             add(sendTransactionResponseJson("PENDING", hash = txHash))
+            if (case.readsRuleAfterConfirmation) add(getTransactionResponseJson("SUCCESS", ledger = 1001L))
+        }
+        val trailing = if (case.readsRuleAfterConfirmation) {
+            simulateValueResponseJson(assertNotNull(case.lookupRule).toXdrBase64(), sorobanData)
+        } else {
+            getTransactionResponseJson("SUCCESS", ledger = 1001L)
         }
 
         val provider = passkeyProvider()
@@ -1692,7 +1707,7 @@ class TransactionOperationsValidationTest {
         val kit = createSigningKit(
             deployer = deployer,
             responses = responses,
-            trailingResponse = getTransactionResponseJson("SUCCESS", ledger = 1001L),
+            trailingResponse = trailing,
             webauthnProvider = provider,
             withStoredCredential = true,
             acceptedWasmHashes = listOf(defaultTestWasmHash, v08WasmHash)
@@ -1728,7 +1743,7 @@ class TransactionOperationsValidationTest {
                     resolveContextRuleIds = r
                 )
             },
-            ForwardingCase("addNewPasskeySigner") { kit, r ->
+            ForwardingCase("addNewPasskeySigner", lookupRule, readsRuleAfterConfirmation = true) { kit, r ->
                 kit.signerManager.addNewPasskeySigner(
                     contextRuleId = 0u,
                     userName = "user",
@@ -1895,7 +1910,8 @@ class TransactionOperationsValidationTest {
         deployer: KeyPair? = null,
         deployerAccountJson: String? = null,
         onRequest: ((index: Int, body: String) -> Unit)? = null,
-        deployerSigner: OZDeployerSigner? = null
+        deployerSigner: OZDeployerSigner? = null,
+        leadingResponses: List<String> = emptyList()
     ): OZSmartAccountKit {
         val source = deployer ?: KeyPair.random()
         val accountJson = deployerAccountJson ?: ledgerEntriesResponseJson(buildAccountEntryXdr(source).toXdrBase64())
@@ -1906,7 +1922,7 @@ class TransactionOperationsValidationTest {
         )
         return createSigningKit(
             deployer = source,
-            responses = listOf(simulateAuthResponseJson(entries.map { it.toXdrBase64() }, sorobanData)) +
+            responses = leadingResponses + listOf(simulateAuthResponseJson(entries.map { it.toXdrBase64() }, sorobanData)) +
                 signingReads +
                 // The relayer route without source-account entries re-simulates without an account request.
                 listOfNotNull(accountJson.takeIf { relayer == null || entries.any { it.credentials is SorobanCredentialsXdr.Void } }) +
@@ -3079,21 +3095,28 @@ class TransactionOperationsValidationTest {
 
     @Test
     fun executeAndSubmit_pendingSubmissionWithoutHash_throwsSubmissionFailed() = runTest {
-        val kit = createSubmissionKit(
-            deployer = KeyPair.random(),
-            sendResponse = sendTransactionResponseJson(status = "PENDING")
-        )
-
-        val ex = assertFailsWith<TransactionException.SubmissionFailed> {
-            kit.transactionOperations.executeAndSubmit(
-                target = validContractAddress,
-                targetFn = "increment"
+        // A missing and an empty hash leave nothing to poll.
+        for (hash in listOf(null, "")) {
+            val kit = createSubmissionKit(
+                deployer = KeyPair.random(),
+                sendResponse = sendTransactionResponseJson(status = "PENDING", hash = hash)
             )
+            val submitted = mutableListOf<SmartAccountEvent.TransactionSubmitted>()
+            kit.events.on<SmartAccountEvent.TransactionSubmitted> { submitted.add(it) }
+
+            val ex = assertFailsWith<TransactionException.SubmissionFailed>("hash '$hash'") {
+                kit.transactionOperations.executeAndSubmit(
+                    target = validContractAddress,
+                    targetFn = "increment"
+                )
+            }
+            assertTrue(
+                ex.message.contains("No transaction hash returned from send result"),
+                "A pending submission with no hash cannot be polled; got: ${ex.message}"
+            )
+            assertTrue(submitted.isEmpty(), "hash '$hash'")
+            kit.close()
         }
-        assertTrue(
-            ex.message.contains("No transaction hash returned from send result"),
-            "A pending submission with no hash cannot be polled; got: ${ex.message}"
-        )
     }
 
     @Test
@@ -3208,8 +3231,10 @@ class TransactionOperationsValidationTest {
             hostFunction = hostFunction,
             signedAuthEntries = emptyList(),
             signedTransaction = signedTransaction,
-            simulation = simulation
-        )
+            simulation = simulation,
+            forceMethod = null,
+            observer = SubmissionObserver()
+        ).toTransactionResult()
 
         assertTrue(result.success, "Submission must succeed; error=${result.error}")
         assertEquals(txHash, result.hash)
@@ -4404,7 +4429,8 @@ class TransactionOperationsValidationTest {
 
     @Test
     fun relayerRoute_sourceAccountEntryWithSharedDeployer_refusedBeforeSigning() = runTest {
-        // addNewPasskeySigner registers its passkey before the simulation reveals the source-account entry.
+        // addNewPasskeySigner reads its rule and registers its passkey before the simulation reveals the source-account entry.
+        val rule = simulateValueResponseJson(defaultContextRuleScVal(id = 0u).toXdrBase64(), buildMinimalSorobanData().toXdrBase64())
         val calls = listOf<Triple<String, Int, suspend (OZSmartAccountKit) -> Unit>>(
             Triple("submit", 0) { submitWalletCall(it, false) },
             Triple("submitWithMultipleSigners", 0) { submitWalletCall(it, true) },
@@ -4419,12 +4445,13 @@ class TransactionOperationsValidationTest {
             val methods = mutableListOf<String>()
             val kit = createSubmittingKit(
                 listOf(sourceAccountAuthEntry(), buildAuthEntry(validContractAddress2)), provider, relayer = relayer,
-                deployer = deployer.keypair, onRequest = { _, body -> methods.add(rpcMethodOf(body)) }, deployerSigner = deployer.signer
+                deployer = deployer.keypair, onRequest = { _, body -> methods.add(rpcMethodOf(body)) }, deployerSigner = deployer.signer,
+                leadingResponses = listOfNotNull(rule.takeIf { registrations == 1 })
             )
 
             val ex = assertFailsWith<TransactionException.SubmissionFailed>(case) { call(kit) }
             assertEquals(deployer.refusal, ex.message, case)
-            assertEquals(listOf("simulateTransaction"), methods, "$case: nothing after the simulation")
+            assertEquals(List(1 + registrations) { "simulateTransaction" }, methods, "$case: nothing after the simulation")
             assertEquals(registrations, provider.registerCallCount, case)
             assertEquals(0, provider.authenticateCallCount, "$case: no authorization prompt")
             assertTrue(relayer.requestBodies.isEmpty(), case)
@@ -4566,7 +4593,7 @@ class TransactionOperationsValidationTest {
             )
 
             val ex = assertFailsWith<TransactionException.SubmissionFailed>(deployer.name) {
-                kit.transactionOperations.submitMultiSignerTransaction(hostFunction, emptyList(), transaction, simulation)
+                kit.transactionOperations.submitMultiSignerTransaction(hostFunction, emptyList(), transaction, simulation, null, SubmissionObserver())
             }
             assertEquals(refusal, ex.message)
             assertEquals(0, requests, "${deployer.name}: no send request")
@@ -4731,39 +4758,46 @@ class TransactionOperationsValidationTest {
 
     @Test
     fun contractCall_relayerAcceptsWithoutHash_returnsFailedResult() = runTest {
-        // A relayer that acknowledges the submission but withholds the hash leaves nothing to
-        // poll, so the call reports failure rather than a success it cannot confirm.
-        val deployer = KeyPair.random()
-        val sorobanData = buildMinimalSorobanData().toXdrBase64()
-        val simulateAuth = simulateAuthResponseJson(
-            listOf(buildAuthEntry(validContractAddress2).toXdrBase64()),
-            sorobanData
-        )
-        val countZero = simulateValueResponseJson(SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64(), sorobanData)
+        // A relayer that acknowledges the submission but withholds the hash, or sends an empty
+        // one, leaves nothing to poll, so the call reports failure rather than a success it cannot confirm.
+        for (reply in listOf(relayerSuccessWithoutHashJson(), relayerSuccessJson(""))) {
+            val deployer = KeyPair.random()
+            val sorobanData = buildMinimalSorobanData().toXdrBase64()
+            val simulateAuth = simulateAuthResponseJson(
+                listOf(buildAuthEntry(validContractAddress2).toXdrBase64()),
+                sorobanData
+            )
+            val countZero = simulateValueResponseJson(SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64(), sorobanData)
 
-        val relayer = MockRelayer(relayerSuccessWithoutHashJson())
-        val kit = createSigningKit(
-            deployer = deployer,
-            responses = listOf(
-                simulateAuth,
-                walletInstanceResponse(),
-                countZero,
-                simulateAuth
-            ),
-            webauthnProvider = passkeyProvider(),
-            withStoredCredential = true,
-            relayerClient = relayer.client
-        )
+            val relayer = MockRelayer(reply)
+            // The scripted RPC holds no poll answer, so polling would fail the call.
+            val kit = createSigningKit(
+                deployer = deployer,
+                responses = listOf(
+                    simulateAuth,
+                    walletInstanceResponse(),
+                    countZero,
+                    simulateAuth
+                ),
+                webauthnProvider = passkeyProvider(),
+                withStoredCredential = true,
+                relayerClient = relayer.client
+            )
+            val submitted = mutableListOf<SmartAccountEvent.TransactionSubmitted>()
+            kit.events.on<SmartAccountEvent.TransactionSubmitted> { submitted.add(it) }
 
-        val result = kit.transactionOperations.contractCall(
-            target = validContractAddress,
-            targetFn = "increment",
-            resolveContextRuleIds = { _, _ -> listOf(0u) }
-        )
+            val result = kit.transactionOperations.contractCall(
+                target = validContractAddress,
+                targetFn = "increment",
+                resolveContextRuleIds = { _, _ -> listOf(0u) }
+            )
 
-        assertFalse(result.success)
-        assertEquals("Relayer submission failed", result.error)
-        assertNull(result.hash)
+            assertFalse(result.success, reply)
+            assertEquals("Relayer submission failed", result.error, reply)
+            assertNull(result.hash, reply)
+            assertTrue(submitted.isEmpty(), reply)
+            kit.close()
+        }
     }
 
     @Test
@@ -4812,8 +4846,10 @@ class TransactionOperationsValidationTest {
             hostFunction = hostFunction,
             signedAuthEntries = emptyList(),
             signedTransaction = signedTransaction,
-            simulation = simulation
-        )
+            simulation = simulation,
+            forceMethod = null,
+            observer = SubmissionObserver()
+        ).toTransactionResult()
 
         assertTrue(result.success, "Submission must succeed; error=${result.error}")
         assertEquals(txHash, result.hash)

@@ -531,9 +531,118 @@ class OZAuthDigestLiveIntegrationTest {
         }
     }
 
+    // ========================================================================
+    // Sync, adding and confirming
+    // ========================================================================
+
+    @Test
+    fun testSyncAndAddition_approvedAndUnapprovedRecords_addedPasskeyConnectsWithoutAssertion() = live {
+        val deployer = fundedAccount()
+        val provider = SoftwareP256WebAuthnProvider()
+        val storage = InMemoryStorageAdapter()
+        val kit = kit(v080, deployer, webauthnProvider = provider, storage = storage)
+        try {
+            val created = kit.walletOperations.createWallet(userName = "Sync", autoSubmit = true)
+            val creationHash = assertNotNull(created.transactionHash)
+            result("create", v080, created.contractId, creationHash)
+
+            // The approved record reads rule 0; an unapproved record with the creation hash verifies the birth.
+            assertTrue(kit.credentialManager.sync(created.credentialId))
+            println("RESULT case=sync-approved build=${v080.label} wallet=${created.contractId} synced=true")
+            val approved = assertNotNull(storage.get(created.credentialId))
+            val unapproved = approved.copy(
+                deploymentStatus = CredentialDeploymentStatus.FAILED, birthWasmHash = null, deploymentTransactionHash = creationHash,
+                deploymentError = "earlier attempt"
+            )
+            val unapprovedStorage = InMemoryStorageAdapter().also { it.save(unapproved) }
+            val syncKit = kit(v080, deployer, storage = unapprovedStorage)
+            try {
+                assertTrue(syncKit.credentialManager.sync(created.credentialId))
+                val after = assertNotNull(unapprovedStorage.get(created.credentialId))
+                assertEquals(CredentialDeploymentStatus.PENDING, after.deploymentStatus)
+                assertNull(after.birthWasmHash)
+                println("RESULT case=sync-unapproved build=${v080.label} wallet=${created.contractId} synced=true status=${after.deploymentStatus}")
+            } finally {
+                syncKit.close()
+            }
+
+            val added = kit.signerManager.addNewPasskeySigner(contextRuleId = 0u, userName = "Second")
+            assertTrue(added.transactionResult.success, "${added.transactionResult.error}")
+            val addedRecord = assertNotNull(storage.get(added.credentialId))
+            assertEquals(CredentialDeploymentStatus.DEPLOYED, addedRecord.deploymentStatus)
+            assertEquals(0u, addedRecord.contextRuleId)
+            assertEquals(v080.wasmHash, addedRecord.birthWasmHash)
+            result("add-passkey", v080, created.contractId, added.transactionResult.hash)
+
+            val addedKit = kit(v080, deployer, webauthnProvider = NoPromptProvider, storage = storage)
+            try {
+                val connected = assertIs<ConnectWalletResult.Connected>(addedKit.walletOperations.connectWallet(
+                    OZWalletOperations.ConnectWalletOptions(credentialId = added.credentialId, contractId = created.contractId)
+                ))
+                assertEquals(added.credentialId, connected.credentialId)
+                assertTrue(addedKit.credentialManager.sync(added.credentialId))
+                println("RESULT case=connect-added build=${v080.label} wallet=${connected.contractId} credential=${connected.credentialId} prompt=false")
+            } finally {
+                addedKit.close()
+            }
+        } finally {
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testPasskeyConfirmation_secondKitWithEmptyStorage_confirmsTheAddedPasskeyAndConnectsWithIt() = live {
+        val deployer = fundedAccount()
+        val provider = SoftwareP256WebAuthnProvider()
+        val firstStorage = InMemoryStorageAdapter()
+        val created = createWalletAndAwaitIndexing(v080, deployer, provider, storage = firstStorage)
+
+        val firstKit = kit(v080, deployer, webauthnProvider = provider, storage = firstStorage)
+        val added = try {
+            firstKit.walletOperations.connectWallet(
+                OZWalletOperations.ConnectWalletOptions(credentialId = created.credentialId, contractId = created.contractId)
+            )
+            firstKit.signerManager.addNewPasskeySigner(contextRuleId = 0u, userName = "Second").also {
+                assertTrue(it.transactionResult.success, "${it.transactionResult.error}")
+                result("add-passkey", v080, created.contractId, it.transactionResult.hash)
+            }
+        } finally {
+            firstKit.close()
+        }
+
+        // The second device connects with the creating passkey, then confirms the added one.
+        val secondStorage = InMemoryStorageAdapter()
+        val secondKit = kit(v080, deployer, webauthnProvider = provider, storage = secondStorage)
+        try {
+            assertIs<ConnectWalletResult.Connected>(secondKit.walletOperations.connectWallet(
+                OZWalletOperations.ConnectWalletOptions(credentialId = created.credentialId)
+            ))
+            val confirmed = secondKit.signerManager.confirmPasskeySigner(added.credentialId)
+            assertEquals(CredentialDeploymentStatus.DEPLOYED, confirmed.deploymentStatus)
+            assertEquals(0u, confirmed.contextRuleId)
+            assertEquals(v080.wasmHash, confirmed.birthWasmHash)
+            assertTrue(added.publicKey.contentEquals(confirmed.publicKey))
+            println("RESULT case=confirm-added build=${v080.label} wallet=${created.contractId} ruleId=${confirmed.contextRuleId}")
+        } finally {
+            secondKit.close()
+        }
+
+        val addedKit = kit(v080, deployer, webauthnProvider = NoPromptProvider, storage = secondStorage)
+        try {
+            val connected = assertIs<ConnectWalletResult.Connected>(addedKit.walletOperations.connectWallet(
+                OZWalletOperations.ConnectWalletOptions(credentialId = added.credentialId, contractId = created.contractId)
+            ))
+            assertEquals(added.credentialId, connected.credentialId)
+            println("RESULT case=connect-confirmed build=${v080.label} wallet=${connected.contractId} prompt=false")
+        } finally {
+            addedKit.close()
+        }
+    }
+
     /**
      * Creates a passkey wallet of [build] from [deployer] through the RPC with [policies] and waits
-     * until the indexer lists it as a complete candidate at or after its creation ledger. The own
+     * until the indexer lists it as a complete candidate at or after its creation ledger. The
+     * creating passkey's approved record lands in [storage]. The own
      * funded deployer is used because the relayer proxy allowlists no 0.7.0 creation by the shared
      * deployer.
      */
@@ -541,10 +650,11 @@ class OZAuthDigestLiveIntegrationTest {
         build: AccountBuild,
         deployer: KeyPair,
         provider: WebAuthnProvider,
-        policies: Map<String, SCValXdr>? = null
+        policies: Map<String, SCValXdr>? = null,
+        storage: StorageAdapter = InMemoryStorageAdapter()
     ): CreateWalletResult {
         assumeIndexerReachable(assertNotNull(OZIndexerClient.getDefaultUrl(network.networkPassphrase)))
-        val kit = kit(build, deployer, webauthnProvider = provider, acceptedPolicySets = listOfNotNull(policies))
+        val kit = kit(build, deployer, webauthnProvider = provider, acceptedPolicySets = listOfNotNull(policies), storage = storage)
         val created = try {
             kit.walletOperations.createWallet(userName = "Connect", autoSubmit = true, policies = policies)
         } finally {
@@ -622,7 +732,7 @@ class OZAuthDigestLiveIntegrationTest {
             throw AssertionError("no registration expected")
 
         override suspend fun authenticate(challenge: ByteArray, allowCredentials: List<AllowCredential>?): WebAuthnAuthenticationResult =
-            throw AssertionError("a restore with an approved record must not prompt")
+            throw AssertionError("a connect with an approved record must not prompt")
     }
 
     // ========================================================================
@@ -1014,11 +1124,11 @@ class OZAuthDigestLiveIntegrationTest {
     /**
      * A WebAuthn authenticator in software: a P-256 key generated per registration, assertions
      * with the user present and user verified flags over client data that carries the
-     * challenge as given.
+     * challenge as given. It keeps every passkey it registered and signs with the first allowed
+     * one, or with the first registered one when the request allows any.
      */
     private class SoftwareP256WebAuthnProvider : WebAuthnProvider {
-        private var credentialId: ByteArray? = null
-        private var privateKey: java.security.PrivateKey? = null
+        private val keys = mutableListOf<Pair<ByteArray, java.security.PrivateKey>>()
 
         override suspend fun register(challenge: ByteArray, userId: ByteArray, userName: String): WebAuthnRegistrationResult {
             val generator = KeyPairGenerator.getInstance("EC")
@@ -1026,8 +1136,7 @@ class OZAuthDigestLiveIntegrationTest {
             val keyPair = generator.generateKeyPair()
             val point = (keyPair.public as ECPublicKey).w
             val id = secureRandomBytes(16)
-            credentialId = id
-            privateKey = keyPair.private
+            keys.add(id to keyPair.private)
             return WebAuthnRegistrationResult(
                 credentialId = id,
                 publicKey = byteArrayOf(0x04) + point.affineX.toFixed32() + point.affineY.toFixed32(),
@@ -1043,11 +1152,9 @@ class OZAuthDigestLiveIntegrationTest {
             challenge: ByteArray,
             allowCredentials: List<AllowCredential>?
         ): WebAuthnAuthenticationResult {
-            val id = checkNotNull(credentialId) { "authenticate called before register" }
-            val key = checkNotNull(privateKey) { "authenticate called before register" }
-            check(allowCredentials == null || allowCredentials.any { it.id.contentEquals(id) }) {
-                "the allowed credentials do not include the registered one"
-            }
+            val (id, key) = checkNotNull(
+                keys.firstOrNull { (id, _) -> allowCredentials == null || allowCredentials.any { it.id.contentEquals(id) } }
+            ) { "no registered passkey is allowed" }
             val clientDataJson = (
                 "{\"type\":\"webauthn.get\",\"challenge\":\"" +
                     Base64.UrlSafe.withPadding(Base64.PaddingOption.ABSENT).encode(challenge) +

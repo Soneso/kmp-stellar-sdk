@@ -7,10 +7,9 @@
 
 package com.soneso.stellar.sdk.smartaccount.oz
 import com.soneso.stellar.sdk.SecretSeedRedaction
+import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.currentTimeMillis
-import com.soneso.stellar.sdk.rpc.SorobanServer
-import com.soneso.stellar.sdk.scval.Scv
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -27,15 +26,20 @@ import kotlinx.coroutines.ensureActive
  *
  * Credential State Machine:
  * ```
- * pending --[confirmed creation or verified connect]--> deployed (approved, birthWasmHash set)
- * pending --[failure before sending, or on-chain failure at an empty address]--> failed (deploymentError set)
- * pending --[sent creation with unknown outcome]--> pending (hash set)
- * pending --[sync discovers contract on-chain]--> credential DELETED from storage
- * failed  --[deleteCredential]--> credential DELETED from storage
+ * pending  --[confirmed creation, verified connect, or the signer of an added passkey found]--> deployed (approved)
+ * pending  --[failure before sending, or on-chain failure at an empty address or without the added signer]--> failed
+ * pending  --[sent creation or addition with unknown outcome]--> pending (hash set)
+ * pending  --[sync finds a creation outside the birth profile at the address]--> occupied (deploymentError set)
+ * occupied --[sync verifies the creation]--> pending
+ * failed   --[sync verifies the creation]--> pending
+ * failed   --[the signer of an added passkey found]--> deployed
+ * any      --[confirmPasskeySigner]--> deployed
+ * any      --[deleteCredential, when the passkey does not control its wallet]--> credential DELETED from storage
  * ```
  *
- * An approved record lets later connects on this device skip the creation history. Failed
- * deployments can be retried with [OZWalletOperations.deployPendingCredential].
+ * An approved record (status deployed with `birthWasmHash`) lets later connects on this device
+ * skip the creation history. Failed deployments can be retried with
+ * [OZWalletOperations.deployPendingCredential], failed additions with [OZSignerManager.addPasskey].
  *
  * Thread Safety:
  * All operations delegate to the StorageAdapter, which is responsible for thread-safety.
@@ -50,8 +54,8 @@ import kotlinx.coroutines.ensureActive
  * // Get pending and failed credentials
  * val pending = manager.getPendingCredentials()
  *
- * // Sync a credential with on-chain state (deletes if deployed)
- * val isDeployed = manager.sync(credentialId = "base64url-id")
+ * // Check a credential against the chain
+ * val confirmed = manager.sync(credentialId = "base64url-id")
  *
  * // Delete a pending credential
  * manager.deleteCredential(credentialId = "base64url-id")
@@ -121,7 +125,8 @@ class OZCredentialManager internal constructor(
 
     /**
      * Creates a pending credential as [createPendingCredential] does; [isPrimary] marks the
-     * passkey that creates its wallet, written in the same save.
+     * passkey that creates its wallet, and [contextRuleId] with [birthWasmHash] mark a passkey
+     * added to the wallet, each written in the same save.
      */
     internal suspend fun createPendingCredentialInternal(
         credentialId: String,
@@ -131,7 +136,9 @@ class OZCredentialManager internal constructor(
         transports: List<String>?,
         deviceType: String?,
         backedUp: Boolean?,
-        isPrimary: Boolean = false
+        isPrimary: Boolean = false,
+        contextRuleId: UInt? = null,
+        birthWasmHash: String? = null
     ): StoredCredential {
         SmartAccountUtils.requireValidPublicKey(publicKey)
         val canonicalId = SmartAccountUtils.canonicalCredentialId(credentialId)
@@ -150,7 +157,9 @@ class OZCredentialManager internal constructor(
             nickname = nickname,
             transports = transports,
             deviceType = deviceType,
-            backedUp = backedUp
+            backedUp = backedUp,
+            contextRuleId = contextRuleId,
+            birthWasmHash = birthWasmHash
         )
 
         currentCoroutineContext().ensureActive()
@@ -231,83 +240,158 @@ class OZCredentialManager internal constructor(
     }
 
     /**
-     * Syncs a credential with on-chain state.
+     * Checks a credential's wallet on chain and returns whether the passkey controls it.
      *
-     * Checks whether the smart account contract for this credential exists on-chain
-     * by querying the contract instance via Soroban RPC. If the contract exists, the
-     * credential is deleted from storage (deployment is confirmed) and the method
-     * returns true. If the contract does not exist, or if the on-chain check fails
-     * (e.g., network error, storage deletion failure), the method returns false.
+     * The record's kind decides the check:
+     * - A record of the passkey that created its wallet (no context rule ID, and no contract or one
+     *   at an address derived from the passkey and an accepted deployer; without a contract the
+     *   configured deployer's address): false when no wallet exists there. An approved record gives
+     *   true when context rule 0 is unexpired and holds the passkey's signer exactly once, otherwise
+     *   false. An unapproved record gives true when the wallet's creation verifies with this passkey
+     *   as its single constructor signer, as a passkey connect verifies it; a record that was
+     *   [CredentialDeploymentStatus.OCCUPIED] or [CredentialDeploymentStatus.FAILED] then returns to
+     *   [CredentialDeploymentStatus.PENDING]. A creation that contradicts the birth profile or accepted
+     *   builds, or that names another constructor signer, marks the record
+     *   [CredentialDeploymentStatus.OCCUPIED] with the reason in `deploymentError` and gives false.
+     * - A record of a passkey added to its wallet (with a context rule ID): false when the wallet
+     *   does not exist. Otherwise true when the stored rule is unexpired and holds the passkey's
+     *   signer exactly once, which approves a record of a passkey added on this device. When the
+     *   rule does not, false; an unapproved record whose stored addition transaction failed is
+     *   marked [CredentialDeploymentStatus.FAILED].
+     * - Any other record: false.
      *
-     * This is essential for the pending credentials workflow: when a deployment
-     * transaction is submitted but the app closes before confirmation, sync() allows
-     * the app to discover on next launch whether the deployment actually succeeded.
+     * No approval is written for the creating passkey; the next passkey connect asserts and
+     * approves it.
      *
      * @param credentialId The ID of the credential to sync
-     * @return true if the contract exists on-chain (credential was deployed), false otherwise
+     * @return true if the passkey controls the wallet as described above, false otherwise
      * @throws ValidationException.InvalidInput if credentialId is empty or not base64url
      * @throws CredentialException.NotFound if the credential does not exist in storage
      * @throws StorageException.ReadFailed if reading the credential fails
+     * @throws WalletException.ProvenanceUnverified if the wallet's creation cannot be verified
+     *   for a reason other than a contradiction; the record stays unchanged
+     * @throws WalletException.IndexerBehind if an indexer behind the latest ledger does not list
+     *   the wallet; the record stays unchanged
+     * @throws TransactionException.SimulationFailed if a context rule read fails other than for a
+     *   missing rule; the record stays unchanged
      *
      * Example:
      * ```kotlin
-     * val isDeployed = manager.sync(credentialId = "abc123")
-     * if (isDeployed) {
-     *     println("Contract is deployed on-chain, credential removed from storage")
-     * } else {
-     *     println("Contract not yet deployed, credential still pending")
+     * if (manager.sync(credentialId = "abc123")) {
+     *     println("The passkey controls its wallet on chain")
      * }
      * ```
      */
     suspend fun sync(credentialId: String): Boolean = preserveCallerCancellation {
-        syncInternal(credentialId)
-    }
-
-    private suspend fun syncInternal(credentialId: String): Boolean {
-        val found = readRecord(SmartAccountUtils.canonicalCredentialId(credentialId))
-            ?: throw CredentialException.notFound(credentialId)
-        val credential = found.credential
-
-        val contractAddress = credential.contractId
-        if (contractAddress.isNullOrEmpty()) {
-            return false
-        }
-
-        // Check on-chain contract existence via getContractData
-        return try {
-            val result = kit.sorobanServer.getContractData(
-                contractId = contractAddress,
-                key = Scv.toLedgerKeyContractInstance(),
-                durability = SorobanServer.Durability.PERSISTENT
-            )
-            if (result != null) {
-                // Contract exists on-chain -- remove credential from storage
-                currentCoroutineContext().ensureActive()
-                deleteRecord(found)
-                true
-            } else {
-                false
-            }
-        } catch (e: Exception) {
-            // Contract does not exist or RPC error -- treat as not deployed
-            false
-        }
+        val canonicalId = SmartAccountUtils.canonicalCredentialId(credentialId)
+        val found = readRecord(canonicalId) ?: throw CredentialException.notFound(credentialId)
+        syncRecord(found.credential) == CredentialSyncOutcome.DEPLOYED
     }
 
     /**
-     * Syncs all stored credentials with on-chain state.
+     * Syncs [record] as [sync] describes.
      *
-     * Iterates through all stored credentials and checks each one against on-chain
-     * state. Deployed credentials are removed from storage. Returns a summary of
-     * deployment statuses.
+     * @return [CredentialSyncOutcome.DEPLOYED] when [sync] returns true,
+     *   [CredentialSyncOutcome.NOT_APPLICABLE] for a record of neither kind, otherwise the outcome
+     *   of the record's status after the sync
+     */
+    private suspend fun syncRecord(record: StoredCredential): CredentialSyncOutcome {
+        val credentialIdBytes = Util.base64urlDecode(record.credentialId)
+        val derivedAddresses = derivedAddresses(credentialIdBytes)
+        return when (record.kind(derivedAddresses)) {
+            RecordKind.NEITHER -> CredentialSyncOutcome.NOT_APPLICABLE
+            RecordKind.BIRTH_SIGNER -> syncBirthSigner(record, credentialIdBytes, derivedAddresses.first())
+            RecordKind.SECONDARY -> syncSecondary(record, credentialIdBytes)
+        }
+    }
+
+    private suspend fun syncBirthSigner(
+        record: StoredCredential,
+        credentialIdBytes: ByteArray,
+        configuredAddress: String
+    ): CredentialSyncOutcome {
+        val target = record.contractId?.takeIf { it.isNotEmpty() } ?: configuredAddress
+        val instance = kit.readInstance(target)
+        if (instance.entry == null) return record.deploymentStatus.syncOutcome()
+        if (record.isApproved) {
+            return if (holdsLiveSigner(target, BIRTH_RULE_ID, record, credentialIdBytes)) {
+                CredentialSyncOutcome.DEPLOYED
+            } else {
+                record.deploymentStatus.syncOutcome()
+            }
+        }
+        val contradiction = try {
+            val birth = kit.walletProvenance.verifyBirth(
+                target, record.credentialId, record.deploymentTransactionHash, instance.latestLedger
+            )
+            // The salt ties the creating signer to the record's credential ID; its key may differ.
+            "the wallet's creating passkey has another public key"
+                .takeUnless { birth.signer.publicKey.contentEquals(record.publicKey) }
+        } catch (e: WalletException.ProvenanceUnverified) {
+            // Only the creation's own content proves the address taken; other reasons leave it open.
+            if (e.reason != WalletProvenanceReason.BIRTH_PROFILE_MISMATCH &&
+                e.reason != WalletProvenanceReason.BIRTH_BUILD_NOT_ACCEPTED
+            ) {
+                throw e
+            }
+            e.message
+        }
+        if (contradiction != null) {
+            markStatus(record.credentialId, CredentialDeploymentStatus.OCCUPIED, "Address $target is occupied: $contradiction")
+            return CredentialSyncOutcome.OCCUPIED
+        }
+        val status = record.deploymentStatus
+        if (status == CredentialDeploymentStatus.OCCUPIED || status == CredentialDeploymentStatus.FAILED) {
+            markStatus(record.credentialId, CredentialDeploymentStatus.PENDING)
+        }
+        return CredentialSyncOutcome.DEPLOYED
+    }
+
+    private suspend fun syncSecondary(record: StoredCredential, credentialIdBytes: ByteArray): CredentialSyncOutcome {
+        val target = record.contractId.orEmpty()
+        if (kit.readInstance(target).entry == null) return record.deploymentStatus.syncOutcome()
+        if (holdsLiveSigner(target, checkNotNull(record.contextRuleId), record, credentialIdBytes)) {
+            if (record.isAdditionMarker) markStatus(record.credentialId, CredentialDeploymentStatus.DEPLOYED)
+            return CredentialSyncOutcome.DEPLOYED
+        }
+        val additionHash = record.deploymentTransactionHash
+        if (!record.isApproved && additionHash != null &&
+            kit.walletProvenance.readTransactionSuccess(target, additionHash) == false
+        ) {
+            markStatus(record.credentialId, CredentialDeploymentStatus.FAILED, "The addition transaction $additionHash failed")
+            return CredentialSyncOutcome.FAILED
+        }
+        return record.deploymentStatus.syncOutcome()
+    }
+
+    private suspend fun holdsLiveSigner(
+        contractId: String,
+        ruleId: UInt,
+        record: StoredCredential,
+        credentialIdBytes: ByteArray
+    ) = kit.contextRuleManager.holdsLiveSigner(contractId, ruleId, record.credentialId, record.publicKey, credentialIdBytes)
+
+    private fun CredentialDeploymentStatus.syncOutcome(): CredentialSyncOutcome = when (this) {
+        CredentialDeploymentStatus.PENDING -> CredentialSyncOutcome.PENDING
+        CredentialDeploymentStatus.FAILED -> CredentialSyncOutcome.FAILED
+        CredentialDeploymentStatus.OCCUPIED -> CredentialSyncOutcome.OCCUPIED
+        CredentialDeploymentStatus.DEPLOYED -> CredentialSyncOutcome.SIGNER_ABSENT
+    }
+
+    /**
+     * Syncs all stored credentials as [sync] does and reports each credential's outcome.
      *
-     * @return A [SyncResult] containing counts of deployed, pending, and failed credentials
-     * @throws StorageException.ReadFailed if reading credentials fails
+     * A credential whose sync throws is reported with [CredentialSyncOutcome.ERROR] and its error
+     * in [SyncResult.errors]; the remaining credentials are still synced.
+     *
+     * @return A [SyncResult] with the outcome of every stored credential and the counts per outcome
+     * @throws StorageException.ReadFailed if reading the credential list fails
      *
      * Example:
      * ```kotlin
      * val result = manager.syncAll()
-     * println("Deployed: ${result.deployed}, Pending: ${result.pending}, Failed: ${result.failed}")
+     * println("Deployed: ${result.deployed}, Pending: ${result.pending}, Occupied: ${result.occupied}")
+     * result.errors.forEach { (id, error) -> println("$id: ${error.message}") }
      * ```
      */
     suspend fun syncAll(): SyncResult = preserveCallerCancellation {
@@ -326,41 +410,56 @@ class OZCredentialManager internal constructor(
             )
         }
 
-        var deployed = 0
-        var pending = 0
-        var failed = 0
-
-        for (credential in all) {
-            val exists = try {
-                sync(credential.credentialId)
-            } catch (e: CredentialException) {
-                // Credential may have been deleted by a previous sync in this loop
-                false
+        val outcomes = linkedMapOf<String, CredentialSyncOutcome>()
+        val errors = linkedMapOf<String, Exception>()
+        for (listed in all) {
+            // A credential stored under both spellings of its ID syncs once, as one record.
+            val id = try {
+                SmartAccountUtils.canonicalCredentialId(listed.credentialId)
+            } catch (_: ValidationException) {
+                listed.credentialId
             }
-
-            if (exists) {
-                deployed++
-            } else if (credential.deploymentStatus == CredentialDeploymentStatus.FAILED) {
-                failed++
-            } else {
-                pending++
+            if (id in outcomes) continue
+            try {
+                val found = readRecord(SmartAccountUtils.canonicalCredentialId(id)) ?: throw CredentialException.notFound(id)
+                outcomes[id] = syncRecord(found.credential)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                outcomes[id] = CredentialSyncOutcome.ERROR
+                errors[id] = e
             }
         }
 
-        return SyncResult(deployed = deployed, pending = pending, failed = failed)
+        fun count(outcome: CredentialSyncOutcome) = outcomes.values.count { it == outcome }
+        return SyncResult(
+            deployed = count(CredentialSyncOutcome.DEPLOYED),
+            pending = count(CredentialSyncOutcome.PENDING),
+            failed = count(CredentialSyncOutcome.FAILED),
+            occupied = count(CredentialSyncOutcome.OCCUPIED),
+            signerAbsent = count(CredentialSyncOutcome.SIGNER_ABSENT),
+            notApplicable = count(CredentialSyncOutcome.NOT_APPLICABLE),
+            outcomes = outcomes,
+            errors = errors
+        )
     }
 
     /**
-     * Deletes a pending credential from storage.
+     * Deletes a credential from storage.
      *
-     * Before deleting, checks whether the contract exists on-chain by calling [sync].
-     * If the contract is already deployed, the deletion is rejected because the wallet
-     * exists on-chain and the credential has already been removed by sync.
+     * Before deleting, checks the credential as [sync] does. The deletion is refused when the
+     * check returns true, since the passkey controls its wallet, and when it throws, since the
+     * passkey may control it. A check that throws [WalletException.ProvenanceUnverified] with a
+     * permanent [WalletProvenanceReason] allows the deletion: the wallet's creation stays
+     * unverifiable, so checking again cannot change the result.
      *
      * @param credentialId The ID of the credential to delete
      * @throws ValidationException.InvalidInput if credentialId is empty or not base64url
      * @throws CredentialException.NotFound if the credential does not exist
-     * @throws CredentialException.Invalid if the credential is already deployed on-chain
+     * @throws CredentialException.Invalid if the passkey controls its wallet or the check fails;
+     *   the check's error is the cause
+     * @throws StorageException.ReadFailed if the stored credential cannot be read; [clearAll]
+     *   removes such data
      * @throws StorageException.WriteFailed if deletion fails
      *
      * Example:
@@ -374,22 +473,37 @@ class OZCredentialManager internal constructor(
 
     private suspend fun deleteCredentialInternal(credentialId: String) {
         val canonicalId = SmartAccountUtils.canonicalCredentialId(credentialId)
-        // Verify credential exists before sync
-        val found = readRecord(canonicalId) ?: throw CredentialException.notFound(credentialId)
-
-        // Check on-chain status -- if deployed, sync removes it and we throw
-        val isDeployed = sync(canonicalId)
-        if (isDeployed) {
-            throw CredentialException.invalid(
-                "Cannot delete a deployed credential. The wallet exists on-chain."
+        val found = try {
+            readRecord(canonicalId)
+        } catch (e: StorageException.ReadFailed) {
+            throw StorageException.ReadFailed(
+                "Credential $canonicalId cannot be read, so it cannot be checked before deletion; " +
+                    "clearAll() removes all stored credentials without reading them",
+                e
             )
-        }
+        } ?: throw CredentialException.notFound(credentialId)
 
+        val controlsWallet = try {
+            syncRecord(found.credential) == CredentialSyncOutcome.DEPLOYED
+        } catch (e: WalletException.ProvenanceUnverified) {
+            if (e.reason?.isPermanent != true) throw deletionRefused(canonicalId, "its wallet cannot be checked: ${e.message}", e)
+            false
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw deletionRefused(canonicalId, "its wallet cannot be checked: ${e.message}", e)
+        }
+        if (controlsWallet) throw deletionRefused(canonicalId, "the passkey controls its wallet on chain", null)
+
+        currentCoroutineContext().ensureActive()
         deleteRecord(found)
 
         // Emit credential deleted event
         kit.events.emit(SmartAccountEvent.CredentialDeleted(credentialId = canonicalId))
     }
+
+    private fun deletionRefused(credentialId: String, reason: String, cause: Throwable?) =
+        CredentialException.invalid("Cannot delete credential $credentialId: $reason", cause)
 
     /**
      * Retrieves a credential by its ID.
@@ -622,34 +736,46 @@ class OZCredentialManager internal constructor(
     }
 
     /**
-     * Saves the record of a verified primary connect: approved with [birthWasmHash], the birth
-     * signer's [publicKey], [contractId] and primary, without rule ID, error or transaction hash.
-     * The app's metadata of an existing record is kept; without one the record is created.
+     * Saves the approved record of a verified passkey of [contractId]: [publicKey], [birthWasmHash]
+     * and [contextRuleId], without error or transaction hash. A record without rule ID is the
+     * wallet's creating passkey and primary. The app's metadata of an existing record is kept, for
+     * any wallet; without one the record is created.
+     *
+     * @return The saved record
      */
-    internal suspend fun saveVerifiedPrimary(
+    internal suspend fun saveApprovedRecord(
         credentialId: String,
         contractId: String,
         publicKey: ByteArray,
-        birthWasmHash: String
-    ) {
+        birthWasmHash: String,
+        contextRuleId: UInt?
+    ): StoredCredential {
         val canonicalId = SmartAccountUtils.canonicalCredentialId(credentialId)
         val found = readRecord(canonicalId)
         val base = found?.credential ?: StoredCredential(credentialId = canonicalId, publicKey = publicKey)
-        currentCoroutineContext().ensureActive()
-        writeRecord(
-            base.copy(
-                publicKey = publicKey,
-                contractId = contractId,
-                deploymentStatus = CredentialDeploymentStatus.DEPLOYED,
-                deploymentError = null,
-                deploymentTransactionHash = null,
-                isPrimary = true,
-                contextRuleId = null,
-                birthWasmHash = birthWasmHash
-            ),
-            found?.paddedId
+        val approved = base.copy(
+            publicKey = publicKey,
+            contractId = contractId,
+            deploymentStatus = CredentialDeploymentStatus.DEPLOYED,
+            deploymentError = null,
+            deploymentTransactionHash = null,
+            isPrimary = contextRuleId == null,
+            contextRuleId = contextRuleId,
+            birthWasmHash = birthWasmHash
         )
+        currentCoroutineContext().ensureActive()
+        writeRecord(approved, found?.paddedId)
+        return approved
     }
+
+    /**
+     * Sets the status of the stored record of [credentialId] with [error] as its
+     * `deploymentError`, which is cleared when [error] is null.
+     *
+     * @throws CredentialException.NotFound if no record is stored
+     */
+    internal suspend fun markStatus(credentialId: String, status: CredentialDeploymentStatus, error: String? = null) =
+        rewriteRecord(credentialId) { it.copy(deploymentStatus = status, deploymentError = error) }
 
     // MARK: - Records by canonical credential ID
 
@@ -722,11 +848,13 @@ class OZCredentialManager internal constructor(
     }
 
     /**
-     * Clears all credentials and the stored session from storage.
+     * Clears all credentials and the stored session from storage and ends the kit's connection,
+     * without any check. Emits [SmartAccountEvent.WalletDisconnected] when a wallet was connected.
      *
+     * Every step runs even when an earlier one fails; the first failure is thrown afterwards.
      * This operation is irreversible. Use with caution.
      *
-     * @throws StorageException.WriteFailed if clearing fails
+     * @throws StorageException.WriteFailed if clearing the credentials or the session fails
      *
      * Example:
      * ```kotlin
@@ -735,34 +863,72 @@ class OZCredentialManager internal constructor(
      * ```
      */
     suspend fun clearAll() = preserveCallerCancellation {
-        try {
-            storage.clear()
-        } catch (e: StorageException) {
-            throw e
-        } catch (e: Exception) {
-            throw StorageException.writeFailed(
-                key = "all",
-                cause = e
-            )
+        var failure: Exception? = null
+        for (clear in listOf<suspend () -> Unit>({ storage.clear() }, { storage.clearSession() })) {
+            try {
+                clear()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (failure == null) failure = e
+            }
         }
+        kit.endConnection()
+        failure?.let { throw it as? StorageException ?: StorageException.writeFailed(key = "all", cause = it) }
     }
 }
 
 /**
  * Result of syncing all credentials with on-chain state.
  *
- * Returned by [OZCredentialManager.syncAll] to provide a summary
- * of how many credentials are deployed, pending, or failed.
+ * Returned by [OZCredentialManager.syncAll]: the outcome of every stored credential and the
+ * number of credentials per outcome.
  *
- * @property deployed Number of credentials confirmed as deployed on-chain (removed from storage)
- * @property pending Number of credentials still pending deployment
- * @property failed Number of credentials with failed deployment status
+ * @property deployed Number of credentials whose passkey controls its wallet
+ *   ([CredentialSyncOutcome.DEPLOYED])
+ * @property pending Number of pending credentials whose sync returned false
+ * @property failed Number of failed credentials whose sync returned false
+ * @property occupied Number of occupied credentials
+ * @property signerAbsent Number of approved credentials whose context rule no longer holds the
+ *   passkey or has expired, or whose wallet is absent
+ * @property notApplicable Number of credentials of neither kind that sync checks
+ * @property outcomes The outcome per credential ID
+ * @property errors The error per credential ID whose sync threw ([CredentialSyncOutcome.ERROR])
  */
 data class SyncResult(
     val deployed: Int,
     val pending: Int,
-    val failed: Int
+    val failed: Int,
+    val occupied: Int = 0,
+    val signerAbsent: Int = 0,
+    val notApplicable: Int = 0,
+    val outcomes: Map<String, CredentialSyncOutcome> = emptyMap(),
+    val errors: Map<String, Exception> = emptyMap()
 )
+
+/** The outcome of syncing one credential; see [OZCredentialManager.sync]. */
+enum class CredentialSyncOutcome {
+    /** The sync returned true: the passkey controls its wallet. */
+    DEPLOYED,
+
+    /** The sync returned false and the credential is pending. */
+    PENDING,
+
+    /** The sync returned false and the credential is failed. */
+    FAILED,
+
+    /** The credential's address holds a wallet created outside the birth profile. */
+    OCCUPIED,
+
+    /** The credential is approved, but its context rule no longer holds the passkey or its wallet is absent. */
+    SIGNER_ABSENT,
+
+    /** The credential is of neither kind that sync checks: no context rule ID and a contract off its derived addresses. */
+    NOT_APPLICABLE,
+
+    /** The sync threw; [SyncResult.errors] holds the error. */
+    ERROR
+}
 
 /**
  * Whether this record holds this device's verification of its wallet: status

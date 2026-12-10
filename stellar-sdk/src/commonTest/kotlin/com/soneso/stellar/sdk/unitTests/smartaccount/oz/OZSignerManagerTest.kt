@@ -7,7 +7,13 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.approvedCancellationRecord
 import com.soneso.stellar.sdk.unitTests.smartaccount.cancellationCredentialId
+import com.soneso.stellar.sdk.unitTests.smartaccount.TEST_ACCOUNT_WASM
+import com.soneso.stellar.sdk.unitTests.smartaccount.contextRuleScVal
+import com.soneso.stellar.sdk.unitTests.smartaccount.createThrowingMockClient
+import com.soneso.stellar.sdk.unitTests.smartaccount.passkeySignerScVal
+import com.soneso.stellar.sdk.unitTests.smartaccount.rpcRequestMethod
 import com.soneso.stellar.sdk.unitTests.smartaccount.yieldingStorage
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import kotlin.test.assertSame
@@ -32,6 +38,11 @@ import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
+import com.soneso.stellar.sdk.smartaccount.core.CredentialException
+import com.soneso.stellar.sdk.smartaccount.core.SignerException
+import com.soneso.stellar.sdk.smartaccount.core.SmartAccountUtils
+import com.soneso.stellar.sdk.smartaccount.core.TransactionException
+import com.soneso.stellar.sdk.smartaccount.core.WalletException
 import com.soneso.stellar.sdk.smartaccount.core.ExternalSigner
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountConstants
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
@@ -40,6 +51,8 @@ import com.soneso.stellar.sdk.smartaccount.core.WebAuthnException
 import com.soneso.stellar.sdk.smartaccount.oz.AllowCredential
 import com.soneso.stellar.sdk.smartaccount.oz.CredentialDeploymentStatus
 import com.soneso.stellar.sdk.smartaccount.oz.InMemoryStorageAdapter
+import com.soneso.stellar.sdk.smartaccount.oz.OZRelayerClient
+import com.soneso.stellar.sdk.smartaccount.oz.StoredCredential
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
@@ -78,8 +91,11 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 // ---------------------------------------------------------------------------
@@ -176,7 +192,8 @@ class OZSignerManagerTest {
     fun testAddNewPasskeySigner_completedCancelledRegistration_savesPendingBeforeStopping() = runTest {
         var cancel: () -> Unit = {}
         val backing = InMemoryStorageAdapter()
-        val delegate = MockWebAuthnProvider()
+        // The connected passkey's ID is the provider's default, so the registration returns another one.
+        val delegate = registeringProvider()
         val provider = object : WebAuthnProvider by delegate {
             override suspend fun register(challenge: ByteArray, userId: ByteArray, userName: String): WebAuthnRegistrationResult {
                 val result = delegate.register(challenge, userId, userName)
@@ -184,11 +201,12 @@ class OZSignerManagerTest {
                 return result
             }
         }
+        backing.save(approvedCancellationRecord)
         var requests = 0
         val kit = cancellationSigningKit(yieldingStorage(backing), provider) { requests++ }
         assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.signerManager.addNewPasskeySigner(0u, "new passkey") }
-        assertEquals(CredentialDeploymentStatus.PENDING, assertNotNull(backing.get(cancellationCredentialId)).deploymentStatus)
-        assertEquals(0, requests)
+        assertEquals(CredentialDeploymentStatus.PENDING, assertNotNull(backing.get(newCredential)).deploymentStatus)
+        assertEquals(1, requests, "Only the rule read before the prompt")
         kit.close()
     }
 
@@ -200,7 +218,7 @@ class OZSignerManagerTest {
             val provider = object : WebAuthnProvider by MockWebAuthnProvider() {
                 override suspend fun register(challenge: ByteArray, userId: ByteArray, userName: String): WebAuthnRegistrationResult = throw failure
             }
-            val kit = cancellationSigningKit(InMemoryStorageAdapter(), provider) {}
+            val kit = cancellationSigningKit(InMemoryStorageAdapter().also { it.save(approvedCancellationRecord) }, provider) {}
             if (typed) {
                 val caught = assertFailsWith<WebAuthnException.Cancelled> { kit.signerManager.addNewPasskeySigner(0u, "new passkey") }
                 assertSame(failure, caught)
@@ -828,95 +846,593 @@ class OZSignerManagerTest {
     // addNewPasskeySigner
     // ========================================================================
 
-    @Test
-    fun testAddNewPasskeySigner_registersPasskeyAndAddsItOnChain() = runTest {
-        val deployer = KeyPair.random()
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
-        val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = sourceAccountEntry().toXdrBase64()
+    private val connectedCredentialBytes = ByteArray(16) { (it + 40).toByte() }
+    private val connectedCredential = Util.base64urlEncode(connectedCredentialBytes)
+    private val connectedKey = MockWebAuthnProvider.testPublicKey(seed = 2)
+    private val newCredentialBytes = MockWebAuthnProvider.testCredentialId(seed = 9)
+    private val newCredential = Util.base64urlEncode(newCredentialBytes)
+    private val newKey = MockWebAuthnProvider.testPublicKey(seed = 9)
+    private val newSigner get() = passkeySignerScVal(newKey, newCredentialBytes, VERIFIER_A)
 
-        var simulateBody: String? = null
-        val server = signerMockServer(
-            submitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
-        ) { index, body -> if (index == 0) simulateBody = body }
+    private fun approvedConnectedRecord(contractId: String = smartAccount) = StoredCredential(
+        credentialId = connectedCredential, publicKey = connectedKey, contractId = contractId,
+        deploymentStatus = CredentialDeploymentStatus.DEPLOYED, birthWasmHash = TEST_ACCOUNT_WASM, nickname = "phone"
+    )
 
-        val provider = MockWebAuthnProvider()
-        val registration = WebAuthnRegistrationResult(
-            credentialId = MockWebAuthnProvider.testCredentialId(seed = 9),
-            publicKey = MockWebAuthnProvider.testPublicKey(seed = 9),
-            attestationObject = MockWebAuthnProvider.testAttestationObject(seed = 9),
+    private fun registeringProvider(publicKey: ByteArray = newKey): MockWebAuthnProvider = MockWebAuthnProvider().apply {
+        registrationResult = WebAuthnRegistrationResult(
+            credentialId = newCredentialBytes,
+            publicKey = publicKey,
+            attestationObject = ByteArray(0),
             transports = listOf("internal"),
             deviceType = "multiDevice",
             backedUp = true
         )
-        provider.registrationResult = registration
+    }
 
+    /**
+     * The RPC of [smartAccount] for adding and confirming passkeys, answering by request:
+     * `get_context_rule` from [rules] (from [rulesAfterSend] once a transaction was sent),
+     * `get_context_rules_count` with [ruleCount], `add_signer` with a source-account entry, the
+     * deployer account, `sendTransaction` with [sendStatus] (`FAIL` answers HTTP 500), and
+     * `getTransaction` with [transactionStatus] (`NOT_FOUND`, or `FAIL` for HTTP 500). Every request
+     * is recorded in [calls].
+     */
+    private inner class PasskeyChain(deployer: KeyPair) {
+        val rules = mutableMapOf<UInt, Any>()
+        val rulesAfterSend = mutableMapOf<UInt, Any>()
+        var ruleCount: UInt? = null
+        var addSignerAnswer: Any? = null
+        var sendStatus = "PENDING"
+        var transactionStatus = "SUCCESS"
+        var verifyAnswer: Any = Scv.toBoolean(true)
+        var sent = false
+        val calls = mutableListOf<String>()
+        val verifyKeyData = mutableListOf<ByteArray>()
+        var onSend: suspend () -> Unit = {}
+        var onPoll: suspend () -> Unit = {}
+
+        private val sorobanData = buildMinimalSorobanData().toXdrBase64()
+        private val accountJson = ledgerEntriesResponseJson(buildAccountEntryXdr(deployer).toXdrBase64())
+
+        val server = SorobanServer("https://soroban-testnet.stellar.org", HttpClient(MockEngine { request ->
+            val body = request.body.toByteArray().decodeToString()
+            val method = rpcRequestMethod(body)
+            val answer: String = when (method) {
+                "simulateTransaction" -> simulate(body)
+                "getLatestLedger" -> { calls.add(method); latestLedgerResponseJson() }
+                "getLedgerEntries" -> { calls.add(method); accountJson }
+                "sendTransaction" -> {
+                    calls.add(method)
+                    onSend()
+                    sent = true
+                    if (sendStatus == "FAIL") {
+                        return@MockEngine respond(ByteReadChannel("unavailable"), HttpStatusCode.InternalServerError)
+                    }
+                    """{"jsonrpc":"2.0","id":"t","result":{"status":"$sendStatus","hash":"$txHash","latestLedger":1001,""" +
+                        """"latestLedgerCloseTime":1700000000${if (sendStatus == "ERROR") ""","errorResultXdr":"AAAA"""" else ""}}}"""
+                }
+                "getTransaction" -> {
+                    calls.add(method)
+                    onPoll()
+                    when (transactionStatus) {
+                        "SUCCESS" -> getTransactionSuccessResponseJson(txHash)
+                        "FAIL" -> return@MockEngine respond(ByteReadChannel("unavailable"), HttpStatusCode.InternalServerError)
+                        "NOT_FOUND" -> """{"jsonrpc":"2.0","id":"t","result":{"status":"NOT_FOUND","latestLedger":1002,""" +
+                            """"latestLedgerCloseTime":1700000010,"oldestLedger":900,"oldestLedgerCloseTime":1699990000}}"""
+                        else -> """{"jsonrpc":"2.0","id":"t","result":{"status":"FAILED","latestLedger":1002,"latestLedgerCloseTime":1700000010,""" +
+                            """"oldestLedger":900,"oldestLedgerCloseTime":1699990000,"ledger":1001,"createdAt":1700000000,"resultXdr":"AAAB"}}"""
+                    }
+                }
+                else -> error("unexpected RPC method $method")
+            }
+            respond(ByteReadChannel(answer), HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+        }) {
+            install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true; isLenient = true }) }
+        })
+
+        private fun simulate(body: String): String {
+            val operation = Transaction.fromEnvelopeXdr(
+                Json.parseToJsonElement(body).jsonObject["params"]!!.jsonObject["transaction"]!!.jsonPrimitive.content, Network.TESTNET
+            ).operations.single() as InvokeHostFunctionOperation
+            val invoke = (operation.hostFunction as HostFunctionXdr.InvokeContract).value
+            val function = invoke.functionName.value
+            calls.add("simulate:$function")
+            val answer = when (function) {
+                "get_context_rule" -> (if (sent) rulesAfterSend else rules)[Scv.fromUint32(invoke.args.single())]
+                    ?: "HostError: Error(Contract, #3000)"
+                "get_context_rules_count" -> Scv.toUint32(checkNotNull(ruleCount) { "no rule count scripted" })
+                "verify" -> { verifyKeyData.add(Scv.fromBytes(invoke.args[1])); verifyAnswer }
+                else -> return addSignerAnswer as? String ?: simulateWithAuthResponseJson(sourceAccountEntry().toXdrBase64(), sorobanData)
+            }
+            return when (answer) {
+                is SCValXdr -> """{"jsonrpc":"2.0","id":"t","result":{"transactionData":"$sorobanData","minResourceFee":"100",""" +
+                    """"results":[{"auth":[],"xdr":"${answer.toXdrBase64()}"}],"latestLedger":1000}}"""
+                else -> """{"jsonrpc":"2.0","id":"t","result":{"error":"$answer","latestLedger":1000}}"""
+            }
+        }
+    }
+
+    /** A kit over [chain] connected to [smartAccount] with [connectedCredential] and [storage]. */
+    private suspend fun passkeyKit(
+        chain: PasskeyChain,
+        deployer: KeyPair,
+        provider: WebAuthnProvider,
+        storage: InMemoryStorageAdapter,
+        relayer: OZRelayerClient? = null,
+        connectedCredentialId: String? = connectedCredential
+    ): OZSmartAccountKit {
+        val kit = OZSmartAccountKit.createWithServer(buildConfig(deployer, provider, storage), chain.server, relayerClient = relayer)
+        kit.setConnectedState(connectedCredentialId, smartAccount)
+        return kit
+    }
+
+    /** A chain, storage with the approved connected record and a kit, with rule 1 holding the connected passkey. */
+    private suspend fun additionFixture(
+        provider: WebAuthnProvider = registeringProvider(),
+        relayer: OZRelayerClient? = null
+    ): Triple<PasskeyChain, InMemoryStorageAdapter, OZSmartAccountKit> {
+        val deployer = KeyPair.random()
+        val chain = PasskeyChain(deployer)
+        chain.ruleCount = 0u
+        chain.rules[1u] = contextRuleScVal(listOf(passkeySignerScVal(connectedKey, connectedCredentialBytes, VERIFIER_A)), id = 1u)
         val storage = InMemoryStorageAdapter()
-        val kit = connectedKit(deployer, server, webauthnProvider = provider, storage = storage)
+        storage.save(approvedConnectedRecord())
+        return Triple(chain, storage, passkeyKit(chain, deployer, provider, storage, relayer))
+    }
 
+    private fun ruleWithNewSigner() =
+        contextRuleScVal(listOf(passkeySignerScVal(connectedKey, connectedCredentialBytes, VERIFIER_A), newSigner), id = 1u)
+
+    @Test
+    fun testAddNewPasskeySigner_signerFoundAfterTheTransaction_approvesTheRecord() = runTest {
+        val provider = registeringProvider()
+        val (chain, storage, kit) = additionFixture(provider)
+        chain.rulesAfterSend[1u] = ruleWithNewSigner()
+        // The record is the addition marker before the transaction leaves the device.
+        chain.onSend = {
+            val marker = assertNotNull(storage.get(newCredential))
+            assertEquals(CredentialDeploymentStatus.PENDING, marker.deploymentStatus)
+            assertEquals(1u, marker.contextRuleId)
+            assertEquals(TEST_ACCOUNT_WASM, marker.birthWasmHash)
+            // The hash of the envelope the device built is stored before the envelope leaves.
+            assertNotNull(marker.deploymentTransactionHash)
+        }
+        // The hash is stored before the poll.
+        chain.onPoll = { assertEquals(txHash, storage.get(newCredential)?.deploymentTransactionHash) }
         val createdEvents = mutableListOf<SmartAccountEvent.CredentialCreated>()
         kit.events.on<SmartAccountEvent.CredentialCreated> { createdEvents.add(it) }
 
-        val result = kit.signerManager.addNewPasskeySigner(
-            contextRuleId = 1u,
-            userName = "Recovery Passkey"
-        )
+        val result = kit.signerManager.addNewPasskeySigner(contextRuleId = 1u, userName = "Recovery Passkey")
 
-        // The registration ceremony ran once with fresh 32-byte random material.
-        assertEquals(1, provider.registerCallCount)
         assertEquals("Recovery Passkey", provider.lastRegisterUserName)
         assertEquals(32, assertNotNull(provider.lastRegisterChallenge).size)
-        assertEquals(32, assertNotNull(provider.lastRegisterUserId).size)
-        assertTrue(
-            !assertNotNull(provider.lastRegisterChallenge)
-                .contentEquals(assertNotNull(provider.lastRegisterUserId)),
-            "The challenge and the user ID must be independently generated"
-        )
-
-        // The returned result combines the credential with the on-chain outcome.
-        val expectedCredentialId = Util.base64urlEncode(registration.credentialId)
-        assertEquals(expectedCredentialId, result.credentialId)
-        assertTrue(
-            registration.publicKey.contentEquals(result.publicKey),
-            "The returned public key must be the one the authenticator produced"
-        )
-        assertTrue(result.transactionResult.success, "error=${result.transactionResult.error}")
+        assertEquals(newCredential, result.credentialId)
+        assertTrue(newKey.contentEquals(result.publicKey))
+        assertTrue(result.transactionResult.success, "${result.transactionResult.error}")
         assertEquals(txHash, result.transactionResult.hash)
-
-        // The credential was persisted as pending and announced before the on-chain step.
-        assertEquals(listOf(expectedCredentialId), createdEvents.map { it.credential.credentialId })
-        val stored = assertNotNull(storage.get(expectedCredentialId))
+        assertEquals(listOf(newCredential), createdEvents.map { it.credential.credentialId })
+        val stored = assertNotNull(storage.get(newCredential))
         assertEquals(smartAccount, stored.contractId)
-        assertEquals(CredentialDeploymentStatus.PENDING, stored.deploymentStatus)
+        assertEquals(CredentialDeploymentStatus.DEPLOYED, stored.deploymentStatus)
+        assertEquals(1u, stored.contextRuleId)
+        assertEquals(TEST_ACCOUNT_WASM, stored.birthWasmHash)
+        assertEquals(txHash, stored.deploymentTransactionHash)
+        assertFalse(stored.isPrimary)
+        // The rule is read before the prompt and after the transaction.
+        assertEquals("simulate:get_context_rule", chain.calls.first())
+        assertEquals("simulate:get_context_rule", chain.calls.last())
+        kit.close()
+    }
 
-        // The on-chain step added exactly the freshly registered passkey.
-        val invocation = signerInvocation(assertNotNull(simulateBody))
-        assertEquals("add_signer", invocation.functionName.value)
-        assertEquals(1u, Scv.fromUint32(invocation.args[0]))
-        val (discriminant, verifier, keyData) = decodeSigner(invocation.args[1])
-        assertEquals("External", discriminant)
-        assertEquals(VERIFIER_A, verifier)
-        assertTrue(
-            registration.publicKey.plus(registration.credentialId).contentEquals(keyData),
-            "The added signer must carry the newly registered public key and credential ID"
+    @Test
+    fun testAddNewPasskeySigner_knownOutcomes_decideTheRecordByTheRule() = runTest {
+        // Transaction status, rule after the transaction, expected status.
+        val cases = listOf(
+            Triple("SUCCESS", false, CredentialDeploymentStatus.PENDING),
+            Triple("FAILED", true, CredentialDeploymentStatus.DEPLOYED),
+            Triple("FAILED", false, CredentialDeploymentStatus.FAILED)
         )
+        for ((status, holds, expected) in cases) {
+            val (chain, storage, kit) = additionFixture()
+            chain.transactionStatus = status
+            chain.rulesAfterSend[1u] = if (holds) ruleWithNewSigner() else chain.rules.getValue(1u)
+
+            val result = kit.signerManager.addNewPasskeySigner(contextRuleId = 1u, userName = "user")
+
+            val stored = assertNotNull(storage.get(newCredential))
+            assertEquals(expected, stored.deploymentStatus, "$status, holds=$holds")
+            assertEquals(status == "SUCCESS", result.transactionResult.success)
+            if (expected == CredentialDeploymentStatus.FAILED) {
+                assertTrue(stored.deploymentError?.contains(txHash) == true, "${stored.deploymentError}")
+            }
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testAddNewPasskeySigner_ruleReadFailsAfterTheOutcome_keepsPendingAndThrows() = runTest {
+        val (chain, storage, kit) = additionFixture()
+        chain.rulesAfterSend[1u] = "HostError: Error(WasmVm, InvalidAction)"
+
+        assertFailsWith<TransactionException.SimulationFailed> { kit.signerManager.addNewPasskeySigner(1u, "user") }
+
+        val stored = assertNotNull(storage.get(newCredential))
+        assertEquals(CredentialDeploymentStatus.PENDING, stored.deploymentStatus)
+        assertEquals(txHash, stored.deploymentTransactionHash)
+        kit.close()
+    }
+
+    @Test
+    fun testAddNewPasskeySigner_refusedOrNotSentTransaction_marksTheRecordFailed() = runTest {
+        val (chain, storage, kit) = additionFixture()
+        chain.sendStatus = "ERROR"
+        val refused = kit.signerManager.addNewPasskeySigner(1u, "user")
+        assertFalse(refused.transactionResult.success)
+        assertEquals(CredentialDeploymentStatus.FAILED, storage.get(newCredential)?.deploymentStatus)
+        kit.close()
+
+        // A simulation failure stops the addition before the transaction leaves the device.
+        val (failing, failingStorage, failingKit) = additionFixture()
+        failing.addSignerAnswer = """{"jsonrpc":"2.0","id":"t","result":{"error":"HostError: Error(Contract, #3010)","latestLedger":1000}}"""
+        assertFailsWith<TransactionException.SimulationFailed> { failingKit.signerManager.addNewPasskeySigner(1u, "user") }
+        val failed = assertNotNull(failingStorage.get(newCredential))
+        assertEquals(CredentialDeploymentStatus.FAILED, failed.deploymentStatus)
+        assertTrue(failed.deploymentError?.contains("#3010") == true, "${failed.deploymentError}")
+        assertFalse(failing.sent)
+        failingKit.close()
+    }
+
+    @Test
+    fun testAddNewPasskeySigner_unknownOutcome_keepsPendingAndReturnsAFailedResult_aFailedRequestIsThrown() = runTest {
+        // The network does not report the transaction within the polls: an unknown outcome.
+        val (polled, polledStorage, polledKit) = additionFixture()
+        polled.transactionStatus = "NOT_FOUND"
+        val result = polledKit.signerManager.addNewPasskeySigner(1u, "user").transactionResult
+        assertFalse(result.success)
+        assertEquals(txHash, result.hash)
+        assertEquals("Transaction not confirmed after 30 polling attempts", result.error)
+        assertEquals(30, polled.calls.count { it == "getTransaction" })
+        val pendingAfterPolls = assertNotNull(polledStorage.get(newCredential))
+        assertEquals(CredentialDeploymentStatus.PENDING, pendingAfterPolls.deploymentStatus)
+        assertEquals(txHash, pendingAfterPolls.deploymentTransactionHash)
+        polledKit.close()
+
+        // Every poll request fails: the last failure is thrown after the retries.
+        val (failing, failingStorage, failingKit) = additionFixture()
+        failing.transactionStatus = "FAIL"
+        assertFails { failingKit.signerManager.addNewPasskeySigner(1u, "user") }
+        assertEquals(30, failing.calls.count { it == "getTransaction" })
+        val pendingAfterFailures = assertNotNull(failingStorage.get(newCredential))
+        assertEquals(CredentialDeploymentStatus.PENDING, pendingAfterFailures.deploymentStatus)
+        assertEquals(txHash, pendingAfterFailures.deploymentTransactionHash)
+        failingKit.close()
+
+        // A send request that fails after the transaction left the device is thrown; the record
+        // keeps the hash of the envelope the device built.
+        val (chain, storage, kit) = additionFixture()
+        chain.sendStatus = "FAIL"
+        assertFails { kit.signerManager.addNewPasskeySigner(1u, "user") }
+        val sendFailed = assertNotNull(storage.get(newCredential))
+        assertEquals(CredentialDeploymentStatus.PENDING, sendFailed.deploymentStatus)
+        assertNotNull(sendFailed.deploymentTransactionHash)
+        kit.close()
+
+        // A relayer request without an answer may have been relayed.
+        val relayer = OZRelayerClient("https://relayer.example.com", injectedClient = createThrowingMockClient(IllegalStateException("offline")))
+        val (_, relayedStorage, relayedKit) = additionFixture(relayer = relayer)
+        val relayed = relayedKit.signerManager.addNewPasskeySigner(1u, "user").transactionResult
+        assertFalse(relayed.success)
+        assertTrue(relayed.error?.contains("offline") == true, "${relayed.error}")
+        val pending = assertNotNull(relayedStorage.get(newCredential))
+        assertEquals(CredentialDeploymentStatus.PENDING, pending.deploymentStatus)
+        // The signed envelope the device sent names the transaction.
+        assertEquals(assertNotNull(pending.deploymentTransactionHash), relayed.hash)
+        relayedKit.close()
+    }
+
+    @Test
+    fun testAddNewPasskeySigner_relayerRefusal_marksTheRecordFailed() = runTest {
+        val client = HttpClient(MockEngine {
+            respond(ByteReadChannel("""{"success":false,"error":"not allowlisted"}"""), HttpStatusCode.BadRequest,
+                headersOf(HttpHeaders.ContentType, "application/json"))
+        }) {
+            install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
+        }
+        val (_, storage, kit) = additionFixture(relayer = OZRelayerClient("https://relayer.example.com", injectedClient = client))
+
+        val result = kit.signerManager.addNewPasskeySigner(1u, "user")
+
+        assertFalse(result.transactionResult.success)
+        assertEquals(CredentialDeploymentStatus.FAILED, storage.get(newCredential)?.deploymentStatus)
+        kit.close()
+    }
+
+    @Test
+    fun testAddNewPasskeySigner_headlessConnection_isRefusedBeforeTheCeremonyNamingAddPasskey() = runTest {
+        for (selectedSigners in listOf(emptyList(), listOf(SelectedSigner.Wallet(delegatedAddress)))) {
+            val chain = PasskeyChain(KeyPair.random())
+            val provider = registeringProvider()
+            val kit = passkeyKit(chain, KeyPair.random(), provider, InMemoryStorageAdapter(), connectedCredentialId = null)
+
+            val error = assertFailsWith<WalletException.HeadlessConnection> {
+                kit.signerManager.addNewPasskeySigner(1u, "user", selectedSigners)
+            }
+
+            assertTrue(error.message.contains("addPasskey()"), error.message)
+            assertEquals(0, provider.registerCallCount)
+            assertTrue(chain.calls.isEmpty())
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testAddNewPasskeySigner_withoutApprovedRecordOfTheConnectedPasskey_isRefusedBeforeTheCeremony() = runTest {
+        val records = listOf(
+            null,
+            approvedConnectedRecord().copy(deploymentStatus = CredentialDeploymentStatus.PENDING),
+            approvedConnectedRecord().copy(birthWasmHash = null),
+            approvedConnectedRecord(contractId = VERIFIER_B)
+        )
+        for (record in records) {
+            val chain = PasskeyChain(KeyPair.random())
+            val provider = registeringProvider()
+            val storage = InMemoryStorageAdapter()
+            record?.let { storage.save(it) }
+            val kit = passkeyKit(chain, KeyPair.random(), provider, storage)
+
+            val error = assertFailsWith<WalletException.OwnershipUnverified>("$record") { kit.signerManager.addNewPasskeySigner(1u, "user") }
+
+            assertTrue(error.message.contains("confirmPasskeySigner()"), error.message)
+            assertEquals(0, provider.registerCallCount)
+            assertTrue(chain.calls.isEmpty())
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testAddNewPasskeySigner_missingRule_isRefusedBeforeTheCeremony() = runTest {
+        val provider = registeringProvider()
+        val (chain, _, kit) = additionFixture(provider)
+
+        val error = assertFailsWith<ValidationException.InvalidInput> { kit.signerManager.addNewPasskeySigner(2u, "user") }
+
+        assertTrue(error.message.contains("context rule 2"), error.message)
+        assertEquals(0, provider.registerCallCount)
+        assertEquals(listOf("simulate:get_context_rule"), chain.calls)
+        kit.close()
+    }
+
+    @Test
+    fun testAddNewPasskeySigner_invalidRegisteredKey_isRefusedBeforeTheRecord() = runTest {
+        val offCurve = newKey.copyOf().also { it[64] = (it[64] + 1).toByte() }
+        val (chain, storage, kit) = additionFixture(registeringProvider(publicKey = offCurve))
+
+        assertFailsWith<ValidationException.InvalidInput> { kit.signerManager.addNewPasskeySigner(1u, "user") }
+
+        assertNull(storage.get(newCredential))
+        assertEquals(listOf("simulate:get_context_rule"), chain.calls)
+        kit.close()
+    }
+
+    @Test
+    fun testAddNewPasskeySigner_spkiRegisteredKey_isStoredAsThePoint() = runTest {
+        val spkiHeader = Util.hexToBytes("3059301306072a8648ce3d020106082a8648ce3d030107034200")
+        val (chain, storage, kit) = additionFixture(registeringProvider(publicKey = spkiHeader + newKey))
+        chain.rulesAfterSend[1u] = ruleWithNewSigner()
+
+        val result = kit.signerManager.addNewPasskeySigner(1u, "user")
+
+        assertTrue(newKey.contentEquals(result.publicKey))
+        assertTrue(newKey.contentEquals(assertNotNull(storage.get(newCredential)).publicKey))
+        assertEquals(CredentialDeploymentStatus.DEPLOYED, storage.get(newCredential)?.deploymentStatus)
+        kit.close()
+    }
+
+    @Test
+    fun testAddNewPasskeySigner_registeredCredentialWithARecord_isRefused() = runTest {
+        val (chain, storage, kit) = additionFixture()
+        val existing = StoredCredential(
+            credentialId = newCredential, publicKey = newKey, contractId = smartAccount,
+            deploymentStatus = CredentialDeploymentStatus.DEPLOYED, birthWasmHash = TEST_ACCOUNT_WASM, contextRuleId = 1u
+        )
+        storage.save(existing)
+
+        assertFailsWith<CredentialException.AlreadyExists> { kit.signerManager.addNewPasskeySigner(1u, "user") }
+
+        assertEquals(existing, storage.get(newCredential))
+        assertFalse(chain.sent)
+        kit.close()
     }
 
     @Test
     fun testAddNewPasskeySigner_registrationFailsWithoutMessage_reportsUnknownError() = runTest {
-        val kit = connectedKit(
-            KeyPair.random(),
-            signerMockServer(emptyList()),
-            webauthnProvider = MessagelessFailureWebAuthnProvider()
-        )
+        val (_, _, kit) = additionFixture(MessagelessFailureWebAuthnProvider())
 
         val exception = assertFailsWith<WebAuthnException.RegistrationFailed> {
-            kit.signerManager.addNewPasskeySigner(contextRuleId = 0u, userName = "Recovery Passkey")
+            kit.signerManager.addNewPasskeySigner(contextRuleId = 1u, userName = "Recovery Passkey")
         }
         assertTrue(
             exception.message.contains("Unknown error"),
             "A message-less authenticator failure must still produce a described error; " +
                 "got: ${exception.message}"
         )
+        kit.close()
+    }
+
+    // ========================================================================
+    // confirmPasskeySigner
+    // ========================================================================
+
+    private val confirmedBytes = ByteArray(16) { (it + 90).toByte() }
+    private val confirmed = Util.base64urlEncode(confirmedBytes)
+    private val confirmedKey = MockWebAuthnProvider.testPublicKey(seed = 7)
+    private val confirmedSigner get() = passkeySignerScVal(confirmedKey, confirmedBytes, VERIFIER_A)
+    private val connectedSigner get() = passkeySignerScVal(connectedKey, connectedCredentialBytes, VERIFIER_A)
+
+    private fun assertingProvider(): MockWebAuthnProvider = MockWebAuthnProvider().apply {
+        authenticationResult = WebAuthnAuthenticationResult(
+            credentialId = confirmedBytes,
+            authenticatorData = ByteArray(37) { it.toByte() },
+            clientDataJSON = """{"type":"webauthn.get","challenge":"test"}""".encodeToByteArray(),
+            signature = Util.hexToBytes("3026020101022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254c")
+        )
+    }
+
+    /** A chain with rules 0 (the connected passkey) and those of [extra], the approved connected record, and a kit. */
+    private suspend fun confirmationFixture(
+        vararg extra: Pair<UInt, Any>,
+        provider: MockWebAuthnProvider = assertingProvider()
+    ): Triple<PasskeyChain, InMemoryStorageAdapter, OZSmartAccountKit> {
+        val deployer = KeyPair.random()
+        val chain = PasskeyChain(deployer)
+        chain.rules[0u] = contextRuleScVal(listOf(connectedSigner))
+        extra.forEach { (id, rule) -> chain.rules[id] = rule }
+        chain.ruleCount = (1 + extra.size).toUInt()
+        val storage = InMemoryStorageAdapter()
+        storage.save(approvedConnectedRecord())
+        return Triple(chain, storage, passkeyKit(chain, deployer, provider, storage))
+    }
+
+    @Test
+    fun testConfirmPasskeySigner_scan_savesTheLowestUnexpiredRuleThatHoldsTheSignerOnce() = runTest {
+        val (chain, storage, kit) = confirmationFixture(
+            1u to contextRuleScVal(listOf(confirmedSigner), validUntil = 999u, id = 1u),
+            2u to contextRuleScVal(listOf(confirmedSigner, confirmedSigner), id = 2u),
+            3u to contextRuleScVal(listOf(confirmedSigner), validUntil = 1000u, id = 3u),
+            4u to contextRuleScVal(listOf(confirmedSigner), id = 4u)
+        )
+        // An earlier record of the passkey for another wallet is replaced, keeping its metadata.
+        storage.save(StoredCredential(credentialId = confirmed, publicKey = newKey, contractId = VERIFIER_B, nickname = "laptop",
+            deploymentStatus = CredentialDeploymentStatus.DEPLOYED, birthWasmHash = TEST_ACCOUNT_WASM, isPrimary = true))
+
+        val record = kit.signerManager.confirmPasskeySigner(confirmed)
+
+        assertEquals(storage.get(confirmed), record)
+        assertEquals(smartAccount, record.contractId)
+        assertEquals(CredentialDeploymentStatus.DEPLOYED, record.deploymentStatus)
+        assertEquals(3u, record.contextRuleId)
+        assertEquals(TEST_ACCOUNT_WASM, record.birthWasmHash)
+        assertTrue(confirmedKey.contentEquals(record.publicKey))
+        assertFalse(record.isPrimary)
+        assertEquals("laptop", record.nickname)
+        // The assertion is checked against the signer's key.
+        assertTrue((confirmedKey + confirmedBytes).contentEquals(chain.verifyKeyData.single()))
+        assertFalse(chain.sent)
+        kit.close()
+    }
+
+    @Test
+    fun testConfirmPasskeySigner_withRuleId_readsOnlyThatRule() = runTest {
+        val (chain, _, kit) = confirmationFixture(5u to contextRuleScVal(listOf(confirmedSigner), id = 5u))
+
+        assertEquals(5u, kit.signerManager.confirmPasskeySigner(confirmed, contextRuleId = 5u).contextRuleId)
+        assertEquals(listOf("simulate:get_context_rule", "simulate:verify"), chain.calls)
+        kit.close()
+    }
+
+    @Test
+    fun testConfirmPasskeySigner_scanSkipsMissingRulesAndThrowsOtherFailures() = runTest {
+        val (_, _, kit) = confirmationFixture(3u to contextRuleScVal(listOf(confirmedSigner), id = 3u))
+        assertEquals(3u, kit.signerManager.confirmPasskeySigner(confirmed).contextRuleId)
+        kit.close()
+
+        val (_, _, failing) = confirmationFixture(
+            1u to "HostError: Error(WasmVm, InvalidAction)",
+            2u to contextRuleScVal(listOf(confirmedSigner), id = 2u)
+        )
+        assertFailsWith<TransactionException.SimulationFailed> { failing.signerManager.confirmPasskeySigner(confirmed) }
+        failing.close()
+    }
+
+    @Test
+    fun testConfirmPasskeySigner_refusals_writeNoRecord() = runTest {
+        val otherVerifierSigner = passkeySignerScVal(confirmedKey, confirmedBytes, VERIFIER_B)
+        val offCurveSigner = passkeySignerScVal(confirmedKey.copyOf().also { it[64] = (it[64] + 1).toByte() }, confirmedBytes, VERIFIER_A)
+        val secondSigner = passkeySignerScVal(newKey, confirmedBytes, VERIFIER_A)
+        val cases = listOf<Triple<String, List<Pair<UInt, Any>>, (Throwable) -> Boolean>>(
+            Triple("two distinct signers", listOf(1u to contextRuleScVal(listOf(confirmedSigner), id = 1u), 2u to contextRuleScVal(listOf(secondSigner), id = 2u))) {
+                it is ValidationException.InvalidInput
+            },
+            Triple("other verifier", listOf(1u to contextRuleScVal(listOf(otherVerifierSigner), id = 1u))) { it is ValidationException.InvalidInput },
+            Triple("invalid key", listOf(1u to contextRuleScVal(listOf(offCurveSigner), id = 1u))) { it is ValidationException.InvalidInput },
+            Triple("not found", listOf(1u to contextRuleScVal(listOf(newSigner), id = 1u))) {
+                it is SignerException.NotFound && !it.message!!.contains("maxContextRuleScanId")
+            },
+            Triple("only expired", listOf(1u to contextRuleScVal(listOf(confirmedSigner), validUntil = 999u, id = 1u))) { it is SignerException.NotFound }
+        )
+        for ((case, rules, matches) in cases) {
+            val (chain, storage, kit) = confirmationFixture(*rules.toTypedArray())
+            val error = runCatching { kit.signerManager.confirmPasskeySigner(confirmed) }.exceptionOrNull()
+            assertTrue(error != null && matches(error), "$case: $error")
+            assertNull(storage.get(confirmed), case)
+            assertTrue("simulate:verify" !in chain.calls, case)
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testConfirmPasskeySigner_rulesBeyondTheScanBound_areNamedInTheError() = runTest {
+        val (chain, _, kit) = confirmationFixture(1u to contextRuleScVal(listOf(newSigner), id = 1u))
+        // The wallet reports more rules than the scan finds below its bound.
+        chain.ruleCount = 40u
+
+        val error = assertFailsWith<SignerException.NotFound> { kit.signerManager.confirmPasskeySigner(confirmed) }
+
+        assertTrue(error.message.contains("maxContextRuleScanId"), error.message)
+        kit.close()
+    }
+
+    @Test
+    fun testConfirmPasskeySigner_missingExplicitRule_isNotFoundWithoutTheScanBound() = runTest {
+        val (_, storage, kit) = confirmationFixture()
+
+        val error = assertFailsWith<SignerException.NotFound> { kit.signerManager.confirmPasskeySigner(confirmed, contextRuleId = 7u) }
+
+        assertFalse(error.message.contains("maxContextRuleScanId"), error.message)
+        assertNull(storage.get(confirmed))
+        kit.close()
+    }
+
+    @Test
+    fun testConfirmPasskeySigner_birthSignerOfTheWallet_isRefused() = runTest {
+        val deployer = KeyPair.random()
+        val wallet = SmartAccountUtils.deriveContractAddress(confirmedBytes, deployer.getAccountId(), Network.TESTNET.networkPassphrase)
+        val chain = PasskeyChain(deployer)
+        val storage = InMemoryStorageAdapter()
+        storage.save(approvedConnectedRecord(contractId = wallet))
+        val kit = OZSmartAccountKit.createWithServer(buildConfig(deployer, assertingProvider(), storage), chain.server)
+        kit.setConnectedState(connectedCredential, wallet)
+
+        val error = assertFailsWith<ValidationException.InvalidInput> { kit.signerManager.confirmPasskeySigner(confirmed) }
+
+        assertTrue(error.message.contains("created wallet"), error.message)
+        assertTrue(chain.calls.isEmpty())
+        kit.close()
+    }
+
+    @Test
+    fun testConfirmPasskeySigner_connectionRequirements_areCheckedBeforeAnyRead() = runTest {
+        val chain = PasskeyChain(KeyPair.random())
+        val headless = passkeyKit(chain, KeyPair.random(), assertingProvider(), InMemoryStorageAdapter(), connectedCredentialId = null)
+        assertFailsWith<WalletException.HeadlessConnection> { headless.signerManager.confirmPasskeySigner(confirmed) }
+        headless.close()
+
+        val unapproved = passkeyKit(chain, KeyPair.random(), assertingProvider(), InMemoryStorageAdapter())
+        val error = assertFailsWith<WalletException.OwnershipUnverified> { unapproved.signerManager.confirmPasskeySigner(confirmed) }
+        assertFalse(error.message.contains("confirmPasskeySigner"), error.message)
+        unapproved.close()
+        assertTrue(chain.calls.isEmpty())
+    }
+
+    @Test
+    fun testConfirmPasskeySigner_refusedAssertion_writesNoRecord() = runTest {
+        val (chain, storage, kit) = confirmationFixture(1u to contextRuleScVal(listOf(confirmedSigner), id = 1u))
+        chain.verifyAnswer = Scv.toBoolean(false)
+
+        assertFailsWith<WalletException.OwnershipUnverified> { kit.signerManager.confirmPasskeySigner(confirmed) }
+
+        assertNull(storage.get(confirmed))
+        kit.close()
     }
 }

@@ -841,8 +841,8 @@ class OZWalletOperations internal constructor(
         return (result as ConnectWalletResult.Connected).copy(restoredFromSession = true)
     }
 
-    /** A passkey assertion obtained during a connect, with the challenge it signs. */
-    private class ObtainedAssertion(val challenge: ByteArray, val result: WebAuthnAuthenticationResult)
+    /** A passkey assertion with the challenge it signs. */
+    internal class ObtainedAssertion(val challenge: ByteArray, val result: WebAuthnAuthenticationResult)
 
     /**
      * The connecting passkey's key and context rule, and the wallet's birth build.
@@ -908,7 +908,7 @@ class OZWalletOperations internal constructor(
             val passkey = connectingPasskey(target, credentialId, credentialIdBytes, counted, instance.latestLedger)
             kit.contextRuleManager.requireLiveSigner(target, passkey.ruleId, credentialId, passkey.publicKey, credentialIdBytes)
             if (assertion != null || fresh || !passkey.approved) {
-                val obtained = assertion ?: acquireAssertion(credentialId, credentialIdBytes, record?.transports)
+                val obtained = assertion ?: acquireAssertion(credentialId, credentialIdBytes, record?.transports, "connectWallet")
                 kit.walletProvenance.verifyAssertion(
                     target, credentialId, passkey.publicKey, credentialIdBytes, obtained.challenge, obtained.result
                 )
@@ -986,24 +986,24 @@ class OZWalletOperations internal constructor(
     ) {
         when {
             counted?.contextRuleId == null ->
-                credentialManager.saveVerifiedPrimary(credentialId, target, passkey.publicKey, passkey.birthWasmHash)
-            counted.isAdditionMarker -> credentialManager.rewriteRecord(credentialId) {
-                it.copy(deploymentStatus = CredentialDeploymentStatus.DEPLOYED, deploymentError = null)
-            }
+                credentialManager.saveApprovedRecord(credentialId, target, passkey.publicKey, passkey.birthWasmHash, contextRuleId = null)
+            counted.isAdditionMarker -> credentialManager.markStatus(credentialId, CredentialDeploymentStatus.DEPLOYED)
         }
     }
 
     /**
-     * Runs a passkey ceremony for [credentialId] over a fresh challenge.
+     * Runs a passkey ceremony for [credentialId] over a fresh challenge, for [method].
      *
+     * @throws WebAuthnException.NotSupported if no WebAuthn provider is configured
      * @throws ValidationException.InvalidInput if the ceremony returns another credential
      */
-    private suspend fun acquireAssertion(
+    internal suspend fun acquireAssertion(
         credentialId: String,
         credentialIdBytes: ByteArray,
-        transports: List<String>?
+        transports: List<String>?,
+        method: String
     ): ObtainedAssertion {
-        val provider = requireWebAuthnProvider("connectWallet")
+        val provider = requireWebAuthnProvider(method)
         val challenge = secureRandomBytes(ASSERTION_CHALLENGE_SIZE)
         val result = authenticateWith(provider, challenge, listOf(AllowCredential(credentialIdBytes, transports)))
         if (!result.credentialId.contentEquals(credentialIdBytes)) throw ValidationException.invalidInput(
@@ -1195,6 +1195,15 @@ class OZWalletOperations internal constructor(
      *
      * This path writes no session and performs no WebAuthn or credential-storage work.
      *
+     * ## No verification
+     *
+     * This connection verifies neither the wallet's creation nor that any passkey controls it:
+     * do not show such a wallet as a verified deposit address. A passkey that signs through this
+     * connection in `selectedSigners` passed no connect check. The connection carries no credential
+     * and saves no session, which marks it as unverified. It is the only access to a wallet that
+     * [connectWallet] refuses, for example a wallet created outside the birth profile or one whose
+     * context rule no longer holds its creating passkey.
+     *
      * ## Operating boundary
      *
      * The single-passkey signing paths ([OZTransactionOperations.submit],
@@ -1206,7 +1215,10 @@ class OZWalletOperations internal constructor(
      * multi-signer / external-signer pipeline (calls made with a non-empty `selectedSigners`)
      * instead. [OZTransactionOperations.fundWallet] is the exception: it works headlessly on
      * testnet because it signs with a temporary Friendbot keypair and never routes through the
-     * single-passkey submit path.
+     * single-passkey submit path. [OZSignerManager.addNewPasskeySigner] (also with
+     * `selectedSigners`) and [OZSignerManager.confirmPasskeySigner] throw
+     * [WalletException.HeadlessConnection]; [OZSignerManager.addPasskey] adds a passkey whose key
+     * is known.
      *
      * @param contractId The smart account contract address (C-address) to attach to.
      * @return The connected contract address (the validated [contractId]).
@@ -1646,9 +1658,7 @@ class OZWalletOperations internal constructor(
     private suspend fun recordPending(credentialId: String) {
         currentCoroutineContext().ensureActive()
         try {
-            credentialManager.rewriteRecord(credentialId) {
-                it.copy(deploymentStatus = CredentialDeploymentStatus.PENDING, deploymentError = null)
-            }
+            credentialManager.markStatus(credentialId, CredentialDeploymentStatus.PENDING)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -2010,16 +2020,9 @@ class OZWalletOperations internal constructor(
             } else {
                 relayer.sendXdrInternal(deployment.transaction!!.toEnvelopeXdr(), null)
             }
-            if (!reply.response.success) {
-                val error = TransactionException.submissionFailed(
-                    "Deployment relayer error: ${reply.response.error ?: "Relayer submission failed"}"
-                )
-                return if (reply.reach == RelayerReach.UNANSWERED) {
-                    SubmissionOutcome.Uncertain(null, error)
-                } else {
-                    SubmissionOutcome.NotSent(error)
-                }
-            }
+            if (!reply.response.success) return reply.refusalOutcome(
+                TransactionException.submissionFailed("Deployment relayer error: ${reply.response.error ?: "Relayer submission failed"}")
+            )
             transactionHash = reply.response.hash?.takeIf { it.isNotEmpty() } ?: return SubmissionOutcome.Uncertain(
                 null, TransactionException.submissionFailed("No transaction hash returned from relayer")
             )
@@ -2244,7 +2247,7 @@ internal fun deployedContractNotVisibleMessage(contractId: String): String =
 private const val ASSERTION_CHALLENGE_SIZE = 32
 
 /** The context rule that holds a wallet's creating passkey. */
-private const val BIRTH_RULE_ID = 0u
+internal const val BIRTH_RULE_ID = 0u
 
 /** Polls of the RPC for a deployment's outcome, and the wait before each. */
 private const val DEPLOY_POLL_ATTEMPTS = 10

@@ -14,6 +14,7 @@ import com.soneso.stellar.sdk.Account
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.addressCredentials
+import com.soneso.stellar.sdk.isFatal
 import com.soneso.stellar.sdk.withUpdatedAddressCredentials
 import com.soneso.stellar.sdk.InvokeHostFunctionOperation
 import com.soneso.stellar.sdk.KeyPair
@@ -84,8 +85,11 @@ data class TransactionResult(
  * What the SDK knows about a transaction it submitted.
  */
 internal sealed class SubmissionOutcome {
-    /** The transaction did not leave the device, or the receiver refused it, with [error]. */
-    class NotSent(val error: TransactionException) : SubmissionOutcome()
+    /**
+     * The transaction did not leave the device, or the receiver refused it, with [error]; [hash]
+     * names a transaction the RPC refused.
+     */
+    class NotSent(val error: TransactionException, val hash: String? = null) : SubmissionOutcome()
 
     /** The transaction may have reached the network; its outcome is unknown, as [error] says. */
     class Uncertain(val hash: String?, val error: TransactionException) : SubmissionOutcome()
@@ -98,7 +102,36 @@ internal sealed class SubmissionOutcome {
         val envelopeXdr: String?,
         val resultXdr: String?
     ) : SubmissionOutcome()
+
+    /** The result the public submission methods return for this outcome. */
+    fun toTransactionResult(): TransactionResult = when (this) {
+        is NotSent -> TransactionResult(success = false, hash = hash, error = error.message)
+        is Uncertain -> TransactionResult(success = false, hash = hash, error = error.message)
+        is Known -> TransactionResult(
+            success = success,
+            hash = hash,
+            ledger = ledger.takeIf { it > 0 }?.toUInt(),
+            error = if (success) null else resultXdr ?: "Transaction failed on-chain"
+        )
+    }
 }
+
+/**
+ * The outcome of a relayer reply that accepted no transaction, with [error]: unknown when the
+ * request got no answer, since the relayer may have acted on it, otherwise refused.
+ */
+internal fun RelayerReply.refusalOutcome(error: TransactionException): SubmissionOutcome =
+    if (reach == RelayerReach.UNANSWERED) SubmissionOutcome.Uncertain(null, error) else SubmissionOutcome.NotSent(error)
+
+/**
+ * Observes a submission: [onSending] runs right before the transaction leaves the device, with
+ * the hash of the envelope the device built, or null when the relayer builds it; and
+ * [onSubmittedHash] receives the hash the relayer or the RPC reports for it.
+ */
+internal class SubmissionObserver(
+    val onSending: suspend (String?) -> Unit = {},
+    val onSubmittedHash: suspend (String?) -> Unit = {}
+)
 
 /**
  * Callback for resolving context rule IDs per auth entry.
@@ -609,7 +642,21 @@ class OZTransactionOperations internal constructor(
         resolveContextRuleIds: ResolveContextRuleIds? = null,
         mutationIntent: OZMutationIntent
     ): TransactionResult = preserveCallerCancellation {
-        submitWithIntentInternal(hostFunction, auth, forceMethod, resolveContextRuleIds, mutationIntent)
+        submitWithIntentInternal(hostFunction, auth, forceMethod, resolveContextRuleIds, mutationIntent, SubmissionObserver())
+            .toTransactionResult()
+    }
+
+    /**
+     * Submits a wallet-changing [hostFunction] on the admin signing path as [submitWithIntent]
+     * does, reports the submission to [observer], and returns what is known about the transaction.
+     */
+    internal suspend fun submitForOutcome(
+        hostFunction: HostFunctionXdr,
+        forceMethod: SubmissionMethod?,
+        resolveContextRuleIds: ResolveContextRuleIds?,
+        observer: SubmissionObserver
+    ): SubmissionOutcome = preserveCallerCancellation {
+        submitWithIntentInternal(hostFunction, emptyList(), forceMethod, resolveContextRuleIds, OZMutationIntent.ADMIN, observer)
     }
 
     private suspend fun submitWithIntentInternal(
@@ -617,8 +664,9 @@ class OZTransactionOperations internal constructor(
         auth: List<SorobanAuthorizationEntryXdr>,
         forceMethod: SubmissionMethod?,
         resolveContextRuleIds: ResolveContextRuleIds?,
-        mutationIntent: OZMutationIntent
-    ): TransactionResult {
+        mutationIntent: OZMutationIntent,
+        observer: SubmissionObserver
+    ): SubmissionOutcome {
         // Freeze the host function before any suspension point so caller mutations cannot
         // alter the call between guard validation and submission.
         val frozenHostFunction = cloneHostFunction(hostFunction)
@@ -843,7 +891,8 @@ class OZTransactionOperations internal constructor(
             hostFunction = frozenHostFunction,
             signedAuthEntries = signedAuthEntries,
             signer = kit.getDeployer(),
-            useRelayer = useRelayer
+            useRelayer = useRelayer,
+            observer = observer
         )
     }
 
@@ -864,7 +913,8 @@ class OZTransactionOperations internal constructor(
      * @param signedTransaction The transaction containing signed authorization entries, prior to assembly and envelope signing
      * @param simulation The re-simulation response for transaction assembly
      * @param forceMethod Override the submission method. Null uses the default (relayer if configured, otherwise RPC).
-     * @return TransactionResult with submission outcome
+     * @param observer Observes the submission
+     * @return What is known about the transaction
      * @throws SmartAccountException if submission fails
      */
     internal suspend fun submitMultiSignerTransaction(
@@ -872,8 +922,9 @@ class OZTransactionOperations internal constructor(
         signedAuthEntries: List<SorobanAuthorizationEntryXdr>,
         signedTransaction: Transaction,
         simulation: SimulateTransactionResponse,
-        forceMethod: SubmissionMethod? = null
-    ): TransactionResult {
+        forceMethod: SubmissionMethod?,
+        observer: SubmissionObserver
+    ): SubmissionOutcome {
         val deployer = kit.getDeployer()
 
         val useRelayer = getSubmissionMethod(forceMethod) == SubmissionMethod.RELAYER
@@ -884,7 +935,8 @@ class OZTransactionOperations internal constructor(
             hostFunction = hostFunction,
             signedAuthEntries = signedAuthEntries,
             signer = deployer,
-            useRelayer = useRelayer
+            useRelayer = useRelayer,
+            observer = observer
         )
     }
 
@@ -985,7 +1037,7 @@ class OZTransactionOperations internal constructor(
     private suspend fun fundWalletInternal(
         nativeTokenContract: String,
         forceMethod: SubmissionMethod?,
-        onSubmittedHash: (String?) -> Unit = {}
+        onSubmittedHash: suspend (String?) -> Unit = {}
     ): String {
         val (_, contractId) = kit.requireConnected()
 
@@ -1151,8 +1203,8 @@ class OZTransactionOperations internal constructor(
             signer = tempKeypair,
             useRelayer = useRelayer,
             emitEvents = false,
-            onSubmittedHash = onSubmittedHash
-        )
+            observer = SubmissionObserver(onSubmittedHash = onSubmittedHash)
+        ).toTransactionResult()
 
         if (!result.success) {
             throw TransactionException.submissionFailed(
@@ -1564,7 +1616,9 @@ class OZTransactionOperations internal constructor(
      * @param signer The keypair to sign with when signing is required.
      * @param useRelayer Whether to submit via relayer or RPC.
      * @param emitEvents Whether to emit [SmartAccountEvent.TransactionSubmitted] events (default true).
-     * @return TransactionResult with the outcome after polling for confirmation.
+     * @param observer Observes the submission.
+     * @return What is known about the transaction after polling for its confirmation. A failed
+     *   send or poll request is thrown.
      */
     private suspend fun submitOrRelay(
         signedTransaction: Transaction,
@@ -1574,8 +1628,8 @@ class OZTransactionOperations internal constructor(
         signer: KeyPair,
         useRelayer: Boolean,
         emitEvents: Boolean = true,
-        onSubmittedHash: (String?) -> Unit = {}
-    ): TransactionResult {
+        observer: SubmissionObserver
+    ): SubmissionOutcome {
         val transaction = assembleWithSignedAuth(signedTransaction, simulation, signedAuthEntries)
         val hasSourceAuth = shouldUseRelayerMode2(signedAuthEntries)
 
@@ -1590,114 +1644,85 @@ class OZTransactionOperations internal constructor(
             transaction.sign(signer)
         }
 
-        return if (useRelayer) {
+        if (useRelayer) {
             val relayer = kit.relayerClient
                 ?: throw TransactionException.submissionFailed("Relayer is not configured")
 
             // Mode 2: source_account auth — submit signed transaction XDR
             // Mode 1: no source_account auth — relayer builds the envelope
+            observer.onSending(if (hasSourceAuth) transaction.hashHex() else null)
+            val reply = if (hasSourceAuth) {
+                relayer.sendXdrInternal(transaction.toEnvelopeXdr(), null)
+            } else {
+                relayer.sendInternal(hostFunction, signedAuthEntries, null)
+            }
+            val response = reply.response
+
             // Emit the submitted hash before the public operation observes cancellation.
-            val relayerResponse = if (hasSourceAuth) {
-                relayer.sendXdrInternal(transaction.toEnvelopeXdr(), null).response
-            } else {
-                relayer.sendInternal(hostFunction, signedAuthEntries, null).response
+            observer.onSubmittedHash(response.hash)
+            if (emitEvents && !response.hash.isNullOrEmpty()) {
+                kit.events.emit(SmartAccountEvent.TransactionSubmitted(hash = response.hash, success = response.success))
             }
-
-            onSubmittedHash(relayerResponse.hash)
-            if (emitEvents && relayerResponse.hash != null) {
-                kit.events.emit(
-                    SmartAccountEvent.TransactionSubmitted(
-                        hash = relayerResponse.hash,
-                        success = relayerResponse.success
-                    )
-                )
+            val hash = response.hash?.takeIf { response.success && it.isNotEmpty() }
+            if (hash == null) {
+                val error = TransactionException.SubmissionFailed(response.error ?: "Relayer submission failed")
+                // A relayer that reports success without a usable hash may have sent the transaction.
+                return if (response.success) SubmissionOutcome.Uncertain(null, error) else reply.refusalOutcome(error)
             }
-
-            if (relayerResponse.success && relayerResponse.hash != null) {
-                pollForConfirmation(relayerResponse.hash)
-            } else {
-                TransactionResult(
-                    success = false,
-                    error = relayerResponse.error ?: "Relayer submission failed"
-                )
-            }
-        } else {
-            // Submit via RPC
-            val sendResult = kit.sorobanServer.sendTransaction(transaction)
-            onSubmittedHash(sendResult.hash)
-
-            when (sendResult.status) {
-                SendTransactionStatus.ERROR -> {
-                    return TransactionResult(
-                        success = false,
-                        hash = sendResult.hash ?: "",
-                        error = sendResult.errorResultXdr ?: "Transaction rejected by network"
-                    )
-                }
-                SendTransactionStatus.TRY_AGAIN_LATER -> {
-                    return TransactionResult(
-                        success = false,
-                        hash = sendResult.hash ?: "",
-                        error = "Network is congested. Try again later."
-                    )
-                }
-                else -> {
-                    // PENDING or DUPLICATE — poll for confirmation
-                }
-            }
-
-            val hash = sendResult.hash
-                ?: throw TransactionException.submissionFailed(
-                    "No transaction hash returned from send result"
-                )
-
-            if (emitEvents) {
-                kit.events.emit(
-                    SmartAccountEvent.TransactionSubmitted(
-                        hash = hash,
-                        success = true
-                    )
-                )
-            }
-
-            pollForConfirmation(hash)
+            return pollForConfirmation(hash)
         }
+
+        observer.onSending(transaction.hashHex())
+        val sendResult = kit.sorobanServer.sendTransaction(transaction)
+        observer.onSubmittedHash(sendResult.hash)
+        when (sendResult.status) {
+            SendTransactionStatus.ERROR -> return SubmissionOutcome.NotSent(
+                TransactionException.SubmissionFailed(sendResult.errorResultXdr ?: "Transaction rejected by network"),
+                sendResult.hash ?: ""
+            )
+            SendTransactionStatus.TRY_AGAIN_LATER -> return SubmissionOutcome.NotSent(
+                TransactionException.SubmissionFailed("Network is congested. Try again later."), sendResult.hash ?: ""
+            )
+            // A PENDING or DUPLICATE transaction is queued; polling finds its outcome.
+            else -> Unit
+        }
+        val hash = sendResult.hash?.takeIf { it.isNotEmpty() }
+            ?: throw TransactionException.submissionFailed("No transaction hash returned from send result")
+        if (emitEvents) {
+            kit.events.emit(SmartAccountEvent.TransactionSubmitted(hash = hash, success = true))
+        }
+        return pollForConfirmation(hash)
     }
 
     /**
-     * Polls for transaction confirmation using the SDK's [SorobanServer.pollTransaction].
+     * Polls the RPC for transaction [hash], 30 attempts 3 seconds apart, to account for ledger
+     * close times and potential congestion. A failed request is retried with the next attempt.
      *
-     * Uses 30 attempts with 3-second intervals to account for ledger close
-     * times and potential congestion.
-     *
-     * @param hash The transaction hash to poll
-     * @return TransactionResult indicating success or failure
+     * @return The transaction's outcome, unknown when no attempt found it
+     * @throws Exception the last failure when every attempt failed
      */
-    private suspend fun pollForConfirmation(hash: String): TransactionResult {
-        val txResponse = kit.sorobanServer.pollTransaction(
-            hash = hash,
-            maxAttempts = 30,
-            sleepStrategy = { 3000L }
-        )
-
-        return when (txResponse.status) {
-            GetTransactionStatus.SUCCESS -> TransactionResult(
-                success = true,
-                hash = hash,
-                ledger = txResponse.ledger?.toUInt()
-            )
-            GetTransactionStatus.FAILED -> TransactionResult(
-                success = false,
-                hash = hash,
-                ledger = txResponse.ledger?.toUInt(),
-                error = txResponse.resultXdr ?: "Transaction failed on-chain"
-            )
-            GetTransactionStatus.NOT_FOUND -> TransactionResult(
-                success = false,
-                hash = hash,
-                error = "Transaction not confirmed after 30 polling attempts"
+    private suspend fun pollForConfirmation(hash: String): SubmissionOutcome {
+        var lastFailure: Throwable? = null
+        var answered = false
+        for (attempt in 1..CONFIRMATION_POLL_ATTEMPTS) {
+            if (attempt > 1) delay(CONFIRMATION_POLL_INTERVAL_MS)
+            val response = try {
+                kit.sorobanServer.getTransaction(hash)
+            } catch (e: Throwable) {
+                // Throwable: the Kotlin/JS HTTP engine reports connectivity failures as kotlin.Error.
+                if (e is CancellationException || isFatal(e)) throw e
+                lastFailure = e
+                continue
+            }
+            answered = true
+            if (response.status != GetTransactionStatus.NOT_FOUND) return SubmissionOutcome.Known(
+                hash, response.ledger ?: 0, response.status == GetTransactionStatus.SUCCESS, response.envelopeXdr, response.resultXdr
             )
         }
+        if (!answered) throw checkNotNull(lastFailure)
+        return SubmissionOutcome.Uncertain(
+            hash, TransactionException.Timeout("Transaction not confirmed after $CONFIRMATION_POLL_ATTEMPTS polling attempts")
+        )
     }
 
     /**
@@ -1714,6 +1739,8 @@ class OZTransactionOperations internal constructor(
     }
 
     companion object {
+        private const val CONFIRMATION_POLL_ATTEMPTS = 30
+        private const val CONFIRMATION_POLL_INTERVAL_MS = 3000L
 
         /**
          * Maximum number of decimal places accepted by [amountToBaseUnits].
