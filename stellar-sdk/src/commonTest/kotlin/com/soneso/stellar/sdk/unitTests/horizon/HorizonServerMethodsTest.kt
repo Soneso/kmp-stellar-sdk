@@ -4,6 +4,8 @@ import com.soneso.stellar.sdk.horizon.HorizonServer
 import com.soneso.stellar.sdk.horizon.exceptions.BadRequestException
 import com.soneso.stellar.sdk.horizon.exceptions.BadResponseException
 import com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException
+import com.soneso.stellar.sdk.horizon.exceptions.RequestTimeoutException
+import com.soneso.stellar.sdk.horizon.exceptions.TooManyRequestsException
 import com.soneso.stellar.sdk.horizon.exceptions.UnknownResponseException
 import com.soneso.stellar.sdk.horizon.responses.SubmitTransactionAsyncResponse
 import io.ktor.client.*
@@ -184,6 +186,30 @@ class HorizonServerMethodsTest {
     }
 
     @Test
+    fun testSubmitTransaction_tooManyRequests429_throwsTooManyRequestsWithBody() = runTest {
+        val mockClient = createMockClient("rate limit exceeded", statusCode = HttpStatusCode.TooManyRequests, contentType = "text/plain", expectedPath = "/transactions")
+        val server = HorizonServer("https://horizon-testnet.stellar.org", httpClient = mockClient, submitHttpClient = mockClient)
+        val exception = assertFailsWith<TooManyRequestsException> {
+            server.submitTransaction(VALID_ENVELOPE_XDR, skipMemoRequiredCheck = true)
+        }
+        assertEquals(429, exception.code)
+        assertEquals("rate limit exceeded", exception.body)
+        server.close()
+    }
+
+    @Test
+    fun testSubmitTransaction_gatewayTimeout504_throwsRequestTimeoutWithBody() = runTest {
+        val mockClient = createMockClient("gateway timeout", statusCode = HttpStatusCode.GatewayTimeout, contentType = "text/plain", expectedPath = "/transactions")
+        val server = HorizonServer("https://horizon-testnet.stellar.org", httpClient = mockClient, submitHttpClient = mockClient)
+        val exception = assertFailsWith<RequestTimeoutException> {
+            server.submitTransaction(VALID_ENVELOPE_XDR, skipMemoRequiredCheck = true)
+        }
+        assertEquals(504, exception.code)
+        assertEquals("gateway timeout", exception.body)
+        server.close()
+    }
+
+    @Test
     fun testSubmitTransaction_unknownStatus_throwsUnknownResponseWithBody() = runTest {
         val mockClient = createMockClient("weird", statusCode = HttpStatusCode(600, "Weird"), contentType = "text/plain", expectedPath = "/transactions")
         val server = HorizonServer("https://horizon-testnet.stellar.org", httpClient = mockClient, submitHttpClient = mockClient)
@@ -228,6 +254,30 @@ class HorizonServerMethodsTest {
         }
         assertEquals(500, exception.code)
         assertEquals("server exploded", exception.body)
+        server.close()
+    }
+
+    @Test
+    fun testSubmitTransactionAsync_tooManyRequests429_throwsTooManyRequestsWithBody() = runTest {
+        val mockClient = createMockClient("rate limit exceeded", statusCode = HttpStatusCode.TooManyRequests, contentType = "text/plain", expectedPath = "/transactions_async")
+        val server = HorizonServer("https://horizon-testnet.stellar.org", httpClient = mockClient, submitHttpClient = mockClient)
+        val exception = assertFailsWith<TooManyRequestsException> {
+            server.submitTransactionAsync(VALID_ENVELOPE_XDR, skipMemoRequiredCheck = true)
+        }
+        assertEquals(429, exception.code)
+        assertEquals("rate limit exceeded", exception.body)
+        server.close()
+    }
+
+    @Test
+    fun testSubmitTransactionAsync_gatewayTimeout504_throwsRequestTimeoutWithBody() = runTest {
+        val mockClient = createMockClient("gateway timeout", statusCode = HttpStatusCode.GatewayTimeout, contentType = "text/plain", expectedPath = "/transactions_async")
+        val server = HorizonServer("https://horizon-testnet.stellar.org", httpClient = mockClient, submitHttpClient = mockClient)
+        val exception = assertFailsWith<RequestTimeoutException> {
+            server.submitTransactionAsync(VALID_ENVELOPE_XDR, skipMemoRequiredCheck = true)
+        }
+        assertEquals(504, exception.code)
+        assertEquals("gateway timeout", exception.body)
         server.close()
     }
 
