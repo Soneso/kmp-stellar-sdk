@@ -313,7 +313,7 @@ suspend fun missingDestination(senderSecretSeed: String) {
 
 A missing destination usually fails the operation (`op_no_destination` for a payment or path payment, `op_no_account` for an account merge). An earlier operation of the same transaction can create the account, though, so the check leaves that decision to the network.
 
-A destination lookup that fails for any other reason stops the check, and the submit method throws that error without submitting. The error is the `NetworkException` subclass of the lookup: `TooManyRequestsException` when Horizon rate limits the request, `BadRequestException` for another 4xx status, `BadResponseException` for a 5xx status, `UnknownResponseException` for a status outside the 2xx, 4xx and 5xx ranges, or `ConnectionErrorException` for a transport failure.
+A destination lookup that fails for any other reason stops the check, and the submit method throws that error without submitting. The error is the `NetworkException` subclass of the lookup: `TooManyRequestsException` when Horizon rate limits the request, `BadRequestException` for another 4xx status, `RequestTimeoutException` for a 504 status, `BadResponseException` for another 5xx status, `UnknownResponseException` for a status outside the 2xx, 4xx and 5xx ranges, or `ConnectionErrorException` for a transport failure.
 
 The check validates memo presence, not memo type. SEP-29 leaves the memo type to the recipient, so any memo passes.
 

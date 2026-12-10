@@ -36,10 +36,10 @@ All Horizon HTTP exceptions extend `NetworkException`:
 |-----------|---------|----------------|
 | `NetworkException` | Base class for all network errors | `code: Int?`, `body: String?` |
 | `BadRequestException` | HTTP 4xx client errors (400, 404, etc.) | `code`, `body` (JSON with result codes) |
-| `BadResponseException` | HTTP 5xx server errors, except the HTTP 503 answer with status `TRY_AGAIN_LATER`, which `submitTransactionAsync()` returns as a response | `code`, `body` |
+| `BadResponseException` | HTTP 5xx server errors other than 504, except the HTTP 503 answer with status `TRY_AGAIN_LATER`, which `submitTransactionAsync()` returns as a response | `code`, `body` |
 | `TooManyRequestsException` | HTTP 429 rate limiting | `code`, `body` |
-| `RequestTimeoutException` | HTTP 504 or connection timeout | `code`, `body` |
-| `ConnectionErrorException` | DNS failure, connectivity loss | `cause` (original exception) |
+| `RequestTimeoutException` | HTTP 504 Gateway Timeout from Horizon | `code`, `body` |
+| `ConnectionErrorException` | DNS failure, connectivity loss, client-side connect, socket or request timeout | `cause` (original exception) |
 | `UnknownResponseException` | Unrecognized status code | `code`, `body` |
 
 Non-network SDK exceptions:
@@ -116,7 +116,7 @@ try {
     // HTTP 429 -- rate limited
     println("Rate limited (${e.code}), retry later")
 } catch (e: RequestTimeoutException) {
-    // HTTP 504 or connection timeout
+    // HTTP 504 Gateway Timeout
     println("Timeout: ${e.message}")
 } catch (e: BadRequestException) {
     // HTTP 4xx -- includes 404 Not Found
