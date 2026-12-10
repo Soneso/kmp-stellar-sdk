@@ -98,11 +98,11 @@ class EffectsRequestBuilder(
      * @return [Page] of [EffectResponse]
      * @throws com.soneso.stellar.sdk.horizon.exceptions.NetworkException All the exceptions below are subclasses of NetworkException
      * @throws com.soneso.stellar.sdk.horizon.exceptions.BadRequestException if the request fails due to a bad request (4xx)
-     * @throws com.soneso.stellar.sdk.horizon.exceptions.BadResponseException if the request fails due to a bad response from the server (5xx)
+     * @throws com.soneso.stellar.sdk.horizon.exceptions.BadResponseException if the request fails due to a bad response from the server (5xx other than 504)
      * @throws com.soneso.stellar.sdk.horizon.exceptions.TooManyRequestsException if the request fails due to too many requests sent to the server
-     * @throws com.soneso.stellar.sdk.horizon.exceptions.RequestTimeoutException When Horizon returns a Timeout or connection timeout occurred
+     * @throws com.soneso.stellar.sdk.horizon.exceptions.RequestTimeoutException When Horizon returns HTTP 504 (Gateway Timeout)
      * @throws com.soneso.stellar.sdk.horizon.exceptions.UnknownResponseException if the server returns an unknown status code
-     * @throws com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException When the request cannot be executed due to cancellation or connectivity problems
+     * @throws com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException When the request cannot be executed due to connectivity problems or a client-side timeout
      */
     suspend fun execute(): Page<EffectResponse> {
         return executeGetRequest(buildUrl())

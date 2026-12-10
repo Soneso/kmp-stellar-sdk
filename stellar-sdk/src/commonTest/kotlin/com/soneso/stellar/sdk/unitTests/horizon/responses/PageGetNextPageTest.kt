@@ -261,6 +261,41 @@ class PageGetNextPageTest {
     }
 
     @Test
+    fun testGetNextPageGatewayTimeout504() = runTest {
+        val mockEngine = MockEngine {
+            respond(
+                content = "Gateway Timeout",
+                status = HttpStatusCode.GatewayTimeout,
+                headers = headersOf(HttpHeaders.ContentType, "text/plain")
+            )
+        }
+
+        val client = HttpClient(mockEngine) {
+            install(ContentNegotiation) {
+                json(json)
+            }
+        }
+
+        val page = Page<TestRecord>(
+            embedded = Page.Embedded(emptyList()),
+            links = Page.Links(
+                self = Link("https://horizon.stellar.org/accounts"),
+                next = Link("https://horizon.stellar.org/accounts?cursor=timeout"),
+                prev = Link("https://horizon-testnet.stellar.org/prev")
+            )
+        )
+
+        val exception = assertFailsWith<RequestTimeoutException> {
+            page.getNextPage<TestRecord>(client)
+        }
+
+        assertEquals(504, exception.code)
+        assertEquals("Gateway Timeout", exception.body)
+
+        client.close()
+    }
+
+    @Test
     fun testGetNextPageUnknownStatus() = runTest {
         val mockEngine = MockEngine {
             respond(

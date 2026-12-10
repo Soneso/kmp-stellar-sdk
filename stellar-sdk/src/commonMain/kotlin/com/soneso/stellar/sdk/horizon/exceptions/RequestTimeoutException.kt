@@ -1,8 +1,11 @@
 package com.soneso.stellar.sdk.horizon.exceptions
 
 /**
- * Exception thrown when a request times out.
- * This can occur when Horizon returns a Timeout status or when a connection timeout occurs.
+ * Exception thrown when Horizon returns HTTP 504 (Gateway Timeout).
+ *
+ * Horizon returns 504 when a request does not complete in time. A submitted transaction that
+ * timed out this way can still succeed, so check its status by hash before resubmitting it.
+ * A client-side connect, socket or request timeout throws [ConnectionErrorException] instead.
  */
 class RequestTimeoutException(
     message: String? = null,

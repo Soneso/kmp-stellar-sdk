@@ -1,7 +1,8 @@
 package com.soneso.stellar.sdk.horizon.exceptions
 
 /**
- * Exception thrown when the server returns a 5xx server error status code.
+ * Exception thrown when the server returns a 5xx server error status code other than 504,
+ * which throws [RequestTimeoutException].
  * This indicates that the server encountered an error while processing the request.
  *
  * @property code The HTTP status code (5xx)
