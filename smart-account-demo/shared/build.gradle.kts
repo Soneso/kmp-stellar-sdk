@@ -181,3 +181,24 @@ kotlin {
         }
     }
 }
+
+// Reown 1.6.12 brings library versions with published advisories into the Android app. Each
+// constraint raises one library to a patched release; remove it once Reown ships one itself.
+// The host test compile classpath takes the androidMain dependencies without their constraints,
+// so the host test source set declares the jackson and Bouncy Castle ones too; its junit already
+// resolves to 4.13.2 through kotlin-test-junit.
+dependencies {
+    constraints {
+        listOf("androidMainImplementation", "androidHostTestImplementation").forEach { configuration ->
+            // Dependabot alerts 46, 53 to 56, 59, 69 to 75 and 77, all fixed in 2.18.11; Reown
+            // brings 2.14.2 through web3j crypto.
+            add(configuration, "com.fasterxml.jackson.core:jackson-core:2.18.12")
+            add(configuration, "com.fasterxml.jackson.core:jackson-databind:2.18.12")
+            // GHSA-574f-3g2m-x479, GHSA-p93r-85wp-75v3, GHSA-c3fc-8qff-9hwx, GHSA-9pwp-9qqc-pr26
+            // and GHSA-qp49-qgx5-5m26; Reown brings 1.78.1. 1.85.2 is the version the SDK uses.
+            add(configuration, "org.bouncycastle:bcprov-jdk18on:1.85.2")
+        }
+        // GHSA-269g-pwp5-87pp; Reown brings 4.12 through spongycastle prov.
+        add("androidMainImplementation", "junit:junit:4.13.2")
+    }
+}

@@ -187,6 +187,7 @@ val transaction = TransactionBuilder(account, Network.TESTNET)
         )
     )
     .addMemo(MemoText("Payment for services"))
+    .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
     .build()
 
 // Sign and submit
@@ -220,6 +221,7 @@ val transaction = TransactionBuilder(account, Network.TESTNET)
             asset = usdcAsset
         )
     ))
+    .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
     .build()
 
 // Both accounts must sign (source account pays fees and sends USDC, new account authorizes trustline)
@@ -485,6 +487,7 @@ val userAccount = server.loadAccount(userKeypair.getAccountId())
 // Step 1: Create trustline for pool shares
 val trustlineTx = TransactionBuilder(userAccount, Network.TESTNET)
     .addOperation(poolTrustlineOp)
+    .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
     .build()
 trustlineTx.sign(userKeypair)
 server.submitTransaction(trustlineTx.toEnvelopeXdrBase64())
@@ -503,6 +506,7 @@ val depositTx = TransactionBuilder(userAccount, Network.TESTNET)
             maxPrice = Price.fromString("1.05")
         )
     )
+    .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
     .build()
 depositTx.sign(userKeypair)
 server.submitTransaction(depositTx.toEnvelopeXdrBase64())
@@ -650,6 +654,7 @@ val sourceAccountId = sourceKeypair.getAccountId()
 val account = sorobanServer.getAccount(sourceAccountId)
 val transaction = TransactionBuilder(account, Network.TESTNET)
     .addOperation(invokeOp)
+    .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
     .build()
 
 // 3. Simulate to check the invocation succeeds (REQUIRED for Soroban)
@@ -1764,6 +1769,7 @@ val transaction = TransactionBuilder(sourceAccount, Network.TESTNET)
             )
         )
     )
+    .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
     .build()
 
 // Simulate transaction to calculate resource requirements and preview results
@@ -1856,7 +1862,7 @@ For asynchronous submission, use the signed `transaction` above:
 ```kotlin
 import kotlinx.coroutines.delay
 
-// server, transaction: from the previous steps of this flow
+// server, sourceKeypair, transaction: from the previous steps of this flow
 // Submit asynchronously (returns Stellar Core's submission status)
 // PENDING: poll for the result below; TRY_AGAIN_LATER: submit the transaction again later
 // Faster response time but requires polling to confirm ledger inclusion
@@ -1887,21 +1893,23 @@ if (asyncResponse.txStatus == SubmitTransactionAsyncResponse.TransactionStatus.P
             if (e.code != 404) throw e
         }
     }
-    if (!found) println("Transaction outcome is unknown after 30 attempts")
-}
+    if (!found) {
+        println("Transaction outcome is unknown after 30 attempts")
 
-// Fee bump for stuck transactions due to insufficient fees
-// Use this when network fees spike or you need to prioritize a pending transaction
-// The fee source account pays the additional fee (can be different from original source)
-val feeSourceKeypair = KeyPair.random()  // Account that will pay the fee increase
-val feeBump = FeeBumpTransaction.createWithBaseFee(
-    feeSource = feeSourceKeypair.getAccountId(),
-    baseFee = 1000,  // Must be higher than original transaction's base fee
-    innerTransaction = transaction
-)
-// Fee bump requires signature from the fee source account
-feeBump.sign(feeSourceKeypair)
-server.submitTransaction(feeBump.toEnvelopeXdrBase64())
+        // Still pending: a fee bump with a higher fee replaces it in the queue
+        // Use this when network fees spike or you need to prioritize a pending transaction
+        // The fee source account pays the full fee of the fee bump transaction (can be different from original source)
+        val feeSourceKeypair = sourceKeypair  // Funded account that pays the fee bump
+        val feeBump = FeeBumpTransaction.createWithBaseFee(
+            feeSource = feeSourceKeypair.getAccountId(),
+            baseFee = 1000,  // Must be higher than original transaction's base fee
+            innerTransaction = transaction
+        )
+        // Fee bump requires signature from the fee source account
+        feeBump.sign(feeSourceKeypair)
+        server.submitTransaction(feeBump.toEnvelopeXdrBase64())
+    }
+}
 ```
 
 ## Assets
