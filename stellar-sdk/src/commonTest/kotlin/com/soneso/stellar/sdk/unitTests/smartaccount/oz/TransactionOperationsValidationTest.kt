@@ -1618,18 +1618,12 @@ class TransactionOperationsValidationTest {
             config = buildSigningConfig(deployer, provider, storage),
             sorobanServer = buildScriptedMockServer(
                 responses = listOf(
-                    walletInstanceResponse(),
                     simulateAuth,
                     walletInstanceResponse(v08Executable)
                 )
             )
         )
-        kit.walletOperations.connectWallet(
-            OZWalletOperations.ConnectWalletOptions(
-                credentialId = credentialId,
-                contractId = validContractAddress2
-            )
-        )
+        kit.setConnectedState(credentialId = credentialId, contractId = validContractAddress2)
         storage.save(
             StoredCredential(
                 credentialId = credentialId,

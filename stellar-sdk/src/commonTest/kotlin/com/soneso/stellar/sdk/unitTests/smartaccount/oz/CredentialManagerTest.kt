@@ -49,7 +49,6 @@ import kotlin.test.assertTrue
  * - deleteCredential
  * - createPendingCredential with duplicate ID
  * - clearAll
- * - setPrimary
  * - getCredentialsByContract
  * - getForConnectedWallet
  * - sync / syncAll against on-chain contract state
@@ -60,33 +59,6 @@ import kotlin.test.assertTrue
  * [OZCredentialManager.sync] are served by a Ktor MockEngine.
  */
 class CredentialManagerTest {
-    @Test
-    fun testSetPrimary_cancelledBeforeDemotion_doesNotWrite() = runTest {
-        assertPrimaryWriteCancellation(existingPrimary = true)
-    }
-
-    @Test
-    fun testSetPrimary_cancelledBeforePromotion_doesNotWrite() = runTest {
-        assertPrimaryWriteCancellation(existingPrimary = false)
-    }
-
-    private suspend fun assertPrimaryWriteCancellation(existingPrimary: Boolean) {
-        var cancel: () -> Unit = {}
-        var writes = 0
-        val storage = object : StorageAdapter by InMemoryStorageAdapter() {
-            override suspend fun get(credentialId: String) = storedCredential(credentialId)
-            override suspend fun getByContract(contractId: String): List<StoredCredential> {
-                cancel()
-                return if (existingPrimary) listOf(storedCredential("previous", isPrimary = true)) else emptyList()
-            }
-            override suspend fun update(credentialId: String, updates: StoredCredentialUpdate) { writes++ }
-        }
-        val kit = createKitWith(storage)
-        assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.credentialManager.setPrimary("credentialAA") }
-        assertEquals(0, writes)
-        kit.close()
-    }
-
     @Test
     fun testCredentialWrites_cancelledOnEntry_keepStoredData() = runTest {
         // Guards: the entry boundary protects writes without an earlier suspension.
@@ -560,28 +532,6 @@ class CredentialManagerTest {
     }
 
     @Test
-    fun testSetPrimary_recordUnderPaddedSpellingIsTheTargetNotAnotherPrimary() = runTest {
-        val backing = InMemoryStorageAdapter()
-        val updatedIds = mutableListOf<String>()
-        val storage = object : StorageAdapter by backing {
-            override suspend fun update(credentialId: String, updates: StoredCredentialUpdate) {
-                updatedIds.add(credentialId)
-                backing.update(credentialId, updates)
-            }
-        }
-        backing.save(storedCredential("AQI=", isPrimary = true))
-        backing.save(storedCredential("AQID", isPrimary = true))
-        val kit = createKitWith(storage)
-
-        kit.credentialManager.setPrimary("AQI")
-
-        assertEquals(listOf("AQID"), updatedIds)
-        assertEquals(false, backing.get("AQID")?.isPrimary)
-        assertEquals(true, backing.get("AQI")?.isPrimary)
-        assertNull(backing.get("AQI="))
-    }
-
-    @Test
     fun testCredentialIds_ofTwoUnapprovedSpellingsTheCanonicalRecordWins() = runTest {
         val kit = createKitWith(InMemoryStorageAdapter())
         kit.getStorage().save(storedCredential("AQI=", contractId = null, deploymentStatus = CredentialDeploymentStatus.FAILED))
@@ -848,132 +798,6 @@ class CredentialManagerTest {
         assertNotNull(updated)
         assertNotNull(updated.lastUsedAt)
         assertTrue(updated.lastUsedAt!! > 0)
-    }
-
-    // MARK: - setPrimary Tests
-
-    @Test
-    fun testSetPrimary_unsetsPreviousPrimary() = runTest {
-        val kit = createKit()
-
-        kit.credentialManager.createPendingCredential(
-            credentialId = "cred-aAA",
-            publicKey = testPublicKey(),
-            contractId = testContractId
-        )
-
-        // saveCredential does not check for duplicates, so we can use it for a second
-        kit.credentialManager.saveCredential(
-            credentialId = "cred-bAA",
-            publicKey = testPublicKey(),
-            contractId = testContractId
-        )
-
-        // Both credentials are stored non-primary, so cred-a has to be promoted first for the
-        // handover to have something to unset.
-        kit.credentialManager.setPrimary("cred-aAA")
-        assertEquals(true, kit.credentialManager.getCredential("cred-aAA")?.isPrimary)
-
-        kit.credentialManager.setPrimary("cred-bAA")
-
-        val credA = kit.credentialManager.getCredential("cred-aAA")
-        val credB = kit.credentialManager.getCredential("cred-bAA")
-
-        assertNotNull(credA)
-        assertNotNull(credB)
-        assertEquals(false, credA.isPrimary, "Promoting cred-b must unset the previous primary")
-        assertEquals(true, credB.isPrimary)
-    }
-
-    @Test
-    fun testSetPrimary_nonExistentThrows() = runTest {
-        val kit = createKit()
-
-        assertFailsWith<CredentialException.NotFound> {
-            kit.credentialManager.setPrimary("nonexistentA")
-        }
-    }
-
-    @Test
-    fun testSetPrimary_sameContract_unsetsOnlyTheOtherPrimary() = runTest {
-        val storage = FaultyStorageAdapter()
-        storage.putDirectly(storedCredential("cred-old-primary", isPrimary = true))
-        storage.putDirectly(storedCredential("cred-secondaryAA", isPrimary = false))
-        storage.putDirectly(storedCredential("cred-targetA", isPrimary = true))
-        val kit = createKitWith(storage)
-
-        kit.credentialManager.setPrimary("cred-targetA")
-
-        val oldPrimary = kit.credentialManager.getCredential("cred-old-primary")
-        val secondary = kit.credentialManager.getCredential("cred-secondaryAA")
-        val target = kit.credentialManager.getCredential("cred-targetA")
-        assertNotNull(oldPrimary)
-        assertNotNull(secondary)
-        assertNotNull(target)
-
-        assertFalse(oldPrimary.isPrimary, "The previous primary for this contract must be unset")
-        assertFalse(secondary.isPrimary, "A non-primary credential must stay non-primary")
-        assertTrue(target.isPrimary, "The target credential must become primary")
-    }
-
-    @Test
-    fun testSetPrimary_credentialWithoutContract_unsetsPrimariesAcrossAllCredentials() = runTest {
-        val storage = FaultyStorageAdapter()
-        storage.putDirectly(storedCredential("cred-targetA", contractId = null, isPrimary = false))
-        storage.putDirectly(storedCredential("cred-orphan-primaryA", contractId = null, isPrimary = true))
-        // A primary belonging to a different contract is also unset: with no contract to scope
-        // the search to, setPrimary falls back to every stored credential.
-        storage.putDirectly(storedCredential("cred-other-contract-primaryA", isPrimary = true))
-        val kit = createKitWith(storage)
-
-        kit.credentialManager.setPrimary("cred-targetA")
-
-        val target = kit.credentialManager.getCredential("cred-targetA")
-        val orphanPrimary = kit.credentialManager.getCredential("cred-orphan-primaryA")
-        val otherContractPrimary = kit.credentialManager.getCredential("cred-other-contract-primaryA")
-        assertNotNull(target)
-        assertNotNull(orphanPrimary)
-        assertNotNull(otherContractPrimary)
-
-        assertTrue(target.isPrimary)
-        assertFalse(orphanPrimary.isPrimary)
-        assertFalse(otherContractPrimary.isPrimary)
-    }
-
-    @Test
-    fun testSetPrimary_unsettingPreviousPrimaryFails_newPrimaryStillSet() = runTest {
-        val storage = FaultyStorageAdapter()
-        storage.putDirectly(storedCredential("cred-stuck-primaryAA", isPrimary = true))
-        storage.putDirectly(storedCredential("cred-new-primary", isPrimary = false))
-        storage.updateFailures["cred-stuck-primaryAA"] = IllegalStateException("write barrier")
-        val kit = createKitWith(storage)
-
-        kit.credentialManager.setPrimary("cred-new-primary")
-
-        val newPrimary = kit.credentialManager.getCredential("cred-new-primary")
-        val stuckPrimary = kit.credentialManager.getCredential("cred-stuck-primaryAA")
-        assertNotNull(newPrimary)
-        assertNotNull(stuckPrimary)
-
-        assertTrue(newPrimary.isPrimary, "The new primary must be set even if unsetting the old one failed")
-        assertTrue(
-            stuckPrimary.isPrimary,
-            "A failed unset is non-fatal and leaves the stale primary flag in place"
-        )
-    }
-
-    @Test
-    fun testSetPrimary_storageUpdateFails_throwsStorageWriteFailed() = runTest {
-        val storage = FaultyStorageAdapter()
-        storage.putDirectly(storedCredential("cred-primary-failAAA"))
-        storage.updateFailures["cred-primary-failAAA"] = IllegalStateException("write barrier")
-        val kit = createKitWith(storage)
-
-        val ex = assertFailsWith<StorageException.WriteFailed> {
-            kit.credentialManager.setPrimary("cred-primary-failAAA")
-        }
-        assertTrue(ex.message.contains("cred-primary-failAAA"), "The error must name the key; got: ${ex.message}")
-        assertEquals("write barrier", ex.cause?.message)
     }
 
     // MARK: - saveCredential Contract ID Defaulting

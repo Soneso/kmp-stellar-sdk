@@ -11,7 +11,9 @@ import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Util
+import com.soneso.stellar.sdk.horizon.HorizonServer
 import com.soneso.stellar.sdk.rpc.SorobanServer
+import com.soneso.stellar.sdk.rpc.responses.GetLedgerEntriesResponse
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.xdr.ContractDataDurabilityXdr
 import com.soneso.stellar.sdk.xdr.ContractExecutableXdr
@@ -24,8 +26,6 @@ import com.soneso.stellar.sdk.xdr.SorobanAuthorizationEntryXdr
 import kotlinx.coroutines.sync.Mutex
 import kotlin.concurrent.Volatile
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 
 /**
  * Main orchestrator for OpenZeppelin Smart Account operations on Stellar/Soroban.
@@ -146,7 +146,13 @@ class OZSmartAccountKit private constructor(
     /**
      * Soroban RPC server shared by all operation managers. Closed by [close].
      */
-    internal val sorobanServer: SorobanServer
+    internal val sorobanServer: SorobanServer,
+
+    /**
+     * Horizon server a passkey connect reads creation transactions from when the RPC no longer
+     * holds them; null when [OZSmartAccountConfig.effectiveHorizonUrl] is null. Closed by [close].
+     */
+    internal val horizonServer: HorizonServer?
 ) {
     // MARK: - Connection State
 
@@ -222,6 +228,9 @@ class OZSmartAccountKit private constructor(
      * Manages credential operations (storing, retrieving, updating credentials).
      */
     val credentialManager: OZCredentialManager by lazy { OZCredentialManager(this) }
+
+    /** Verifies wallet creations and passkey assertions for the passkey connect and sync. */
+    internal val walletProvenance: OZWalletProvenance by lazy { OZWalletProvenance(this) }
 
     // MARK: - Public State Accessors
 
@@ -328,16 +337,12 @@ class OZSmartAccountKit private constructor(
     /**
      * Removes the stored session when it names this contract.
      */
-    internal suspend fun removeSessionIfFor(contractId: String, checkActive: Boolean = false) {
+    private suspend fun removeSessionIfFor(contractId: String) {
         // The comparison keeps the session of another wallet. A connect that saves its session
         // between the read and the clear still loses it; smart-account-kit clears without a
         // comparison.
         val stored = storage.getSession()
-        if (stored?.contractId == contractId) {
-            // Restore cleanup must not start a write after the session read cancels its caller.
-            if (checkActive) currentCoroutineContext().ensureActive()
-            storage.clearSession()
-        }
+        if (stored?.contractId == contractId) storage.clearSession()
     }
 
     /**
@@ -368,7 +373,7 @@ class OZSmartAccountKit private constructor(
     // MARK: - Resource Management
 
     /**
-     * Closes this kit and releases all held resources: the Soroban RPC, indexer, and
+     * Closes this kit and releases all held resources: the Soroban RPC, Horizon, indexer, and
      * relayer HTTP clients, plus in-memory state (event listeners and registered
      * signing keys).
      *
@@ -388,6 +393,7 @@ class OZSmartAccountKit private constructor(
      */
     fun close() {
         sorobanServer.close()
+        horizonServer?.close()
         indexerClient?.close()
         relayerClient?.close()
 
@@ -519,15 +525,8 @@ class OZSmartAccountKit private constructor(
      * @throws WalletException.CodeNotAccepted if the smart account runs code that is not accepted
      */
     internal suspend fun resolveAuthDigestScheme(contractId: String): AuthDigestSchemeRead {
-        val instanceKey = LedgerKeyXdr.ContractData(
-            LedgerKeyContractDataXdr(
-                contract = Address(contractId).toSCAddress(),
-                key = Scv.toLedgerKeyContractInstance(),
-                durability = ContractDataDurabilityXdr.PERSISTENT
-            )
-        )
-        val response = sorobanServer.getLedgerEntries(listOf(instanceKey))
-        val entry = response.entries?.firstOrNull()
+        val read = readInstance(contractId)
+        val entry = read.entry
             ?: throw TransactionException.signingFailed(
                 "Smart account $contractId has no contract instance entry, so its code cannot be checked before signing"
             )
@@ -547,7 +546,25 @@ class OZSmartAccountKit private constructor(
             "The instance entry of $contractId is not a contract instance (${data.discriminant})"
         )
         val scheme = requireAcceptedCode(contractId, instance.executable)
-        return AuthDigestSchemeRead(scheme, response.latestLedger)
+        return AuthDigestSchemeRead(scheme, read.latestLedger)
+    }
+
+    /**
+     * Reads the persistent contract instance entry of [contractId] with one `getLedgerEntries`
+     * request. RPC errors propagate.
+     *
+     * @return The entry, null when the RPC holds none, and the latest ledger of the response
+     */
+    internal suspend fun readInstance(contractId: String): InstanceRead {
+        val instanceKey = LedgerKeyXdr.ContractData(
+            LedgerKeyContractDataXdr(
+                contract = Address(contractId).toSCAddress(),
+                key = Scv.toLedgerKeyContractInstance(),
+                durability = ContractDataDurabilityXdr.PERSISTENT
+            )
+        )
+        val response = sorobanServer.getLedgerEntries(listOf(instanceKey))
+        return InstanceRead(response.entries?.firstOrNull(), response.latestLedger)
     }
 
     /** Cached deployer keypair to avoid repeated creation. See [getDeployer]. */
@@ -640,20 +657,22 @@ class OZSmartAccountKit private constructor(
                     walletAdapter = config.externalWallet,
                     ed25519Adapter = config.externalEd25519Adapter,
                 ),
-                sorobanServer = SorobanServer(config.rpcUrl)
+                sorobanServer = SorobanServer(config.rpcUrl),
+                horizonServer = config.effectiveHorizonUrl()?.let { HorizonServer(it) }
             )
         }
 
         /**
-         * Creates a kit with a pre-built [SorobanServer] and optional pre-built relayer and
-         * indexer clients, used in tests to inject mock HTTP engines. Not intended for
+         * Creates a kit with a pre-built [SorobanServer] and optional pre-built relayer, indexer
+         * and Horizon clients, used in tests to inject mock HTTP engines. Not intended for
          * production use.
          */
         internal fun createWithServer(
             config: OZSmartAccountConfig,
             sorobanServer: SorobanServer,
             relayerClient: OZRelayerClient? = null,
-            indexerClient: OZIndexerClient? = null
+            indexerClient: OZIndexerClient? = null,
+            horizonServer: HorizonServer? = null
         ): OZSmartAccountKit = OZSmartAccountKit(
             config = config,
             storage = config.storage,
@@ -664,7 +683,8 @@ class OZSmartAccountKit private constructor(
                 walletAdapter = config.externalWallet,
                 ed25519Adapter = config.externalEd25519Adapter,
             ),
-            sorobanServer = sorobanServer
+            sorobanServer = sorobanServer,
+            horizonServer = horizonServer
         )
     }
 }
@@ -692,6 +712,17 @@ internal data class SigningOperationState(
         "No digest scheme was resolved for the auth entry of $contractId"
     }
 }
+
+/**
+ * The persistent contract instance entry of a smart account as one read returned it.
+ *
+ * @property entry The entry, or null when the RPC holds none
+ * @property latestLedger The latest ledger the RPC reported with the read
+ */
+internal class InstanceRead(
+    val entry: GetLedgerEntriesResponse.LedgerEntryResult?,
+    val latestLedger: Long
+)
 
 /**
  * The result of one instance read of a smart account.

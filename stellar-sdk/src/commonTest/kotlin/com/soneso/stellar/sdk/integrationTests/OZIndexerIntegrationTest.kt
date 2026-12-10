@@ -74,7 +74,7 @@ class OZIndexerIntegrationTest {
     }
 
     @Test
-    fun testLookupByUnknownCredentialId_returnsWellFormedEmptyResult() = runTest(timeout = 60.seconds) {
+    fun testLookupByUnknownCredentialId_returnsWellFormedSchema2EmptyResult() = runTest(timeout = 60.seconds) {
         withContext(Dispatchers.Default) {
             val client = client()
             try {
@@ -84,6 +84,8 @@ class OZIndexerIntegrationTest {
                 val credentialBytes = Random.nextBytes(16)
                 val response = client.lookupByCredentialId(Util.base64urlEncode(credentialBytes))
                 assertEquals(credentialBytes.toHex(), response.credentialId, "response must echo the queried credential ID as hex")
+                assertEquals(2, response.schema, "the live answer is a schema-2 answer")
+                assertTrue(response.indexedThroughLedger >= 1, "got indexed_through_ledger ${response.indexedThroughLedger}")
                 assertEquals(0, response.count)
                 assertTrue(response.contracts.isEmpty())
             } finally {

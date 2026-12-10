@@ -81,6 +81,26 @@ data class TransactionResult(
 )
 
 /**
+ * What the SDK knows about a transaction it submitted.
+ */
+internal sealed class SubmissionOutcome {
+    /** The transaction did not leave the device, or the receiver refused it, with [error]. */
+    class NotSent(val error: TransactionException) : SubmissionOutcome()
+
+    /** The transaction may have reached the network; its outcome is unknown, as [error] says. */
+    class Uncertain(val hash: String?, val error: TransactionException) : SubmissionOutcome()
+
+    /** The network reports the transaction [hash] in [ledger] as [success] or failed. */
+    class Known(
+        val hash: String,
+        val ledger: Long,
+        val success: Boolean,
+        val envelopeXdr: String?,
+        val resultXdr: String?
+    ) : SubmissionOutcome()
+}
+
+/**
  * Callback for resolving context rule IDs per auth entry.
  *
  * Called during the signing flow for each authorization entry that matches the connected
@@ -1202,19 +1222,7 @@ class OZTransactionOperations internal constructor(
     private suspend fun simulateAndExtractResultInternal(
         hostFunction: HostFunctionXdr
     ): SCValXdr {
-        val operation = InvokeHostFunctionOperation(hostFunction, emptyList())
-
-        val transaction = TransactionBuilder(placeholderSourceAccount(), Network(kit.config.networkPassphrase))
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .addOperation(operation)
-            .addMemo(MemoNone)
-            .setTimeout(kit.config.timeoutInSeconds.toLong())
-            .build()
-
-        val simulation = kit.sorobanServer.simulateTransaction(
-            transaction,
-            useUpgradedAuth = kit.config.useUpgradedAuth
-        )
+        val simulation = simulate(hostFunction)
 
         if (simulation.error != null) {
             throw TransactionException.simulationFailed(
@@ -1231,6 +1239,20 @@ class OZTransactionOperations internal constructor(
 
         return results[0].parseXdr()
             ?: throw TransactionException.simulationFailed("No return value in simulation result")
+    }
+
+    /**
+     * Simulates [hostFunction] from the placeholder source account, without a connected wallet,
+     * and returns the raw simulation response, its error and latest ledger included.
+     */
+    internal suspend fun simulate(hostFunction: HostFunctionXdr): SimulateTransactionResponse {
+        val transaction = TransactionBuilder(placeholderSourceAccount(), Network(kit.config.networkPassphrase))
+            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
+            .addOperation(InvokeHostFunctionOperation(hostFunction, emptyList()))
+            .addMemo(MemoNone)
+            .setTimeout(kit.config.timeoutInSeconds.toLong())
+            .build()
+        return kit.sorobanServer.simulateTransaction(transaction, useUpgradedAuth = kit.config.useUpgradedAuth)
     }
 
     // MARK: - Private Helpers
@@ -1576,9 +1598,9 @@ class OZTransactionOperations internal constructor(
             // Mode 1: no source_account auth — relayer builds the envelope
             // Emit the submitted hash before the public operation observes cancellation.
             val relayerResponse = if (hasSourceAuth) {
-                relayer.sendXdrInternal(transaction.toEnvelopeXdr(), null)
+                relayer.sendXdrInternal(transaction.toEnvelopeXdr(), null).response
             } else {
-                relayer.sendInternal(hostFunction, signedAuthEntries, null)
+                relayer.sendInternal(hostFunction, signedAuthEntries, null).response
             }
 
             onSubmittedHash(relayerResponse.hash)

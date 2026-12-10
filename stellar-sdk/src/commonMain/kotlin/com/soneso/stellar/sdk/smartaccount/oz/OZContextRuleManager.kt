@@ -417,19 +417,68 @@ class OZContextRuleManager internal constructor(
         currentCoroutineContext().ensureActive()
         val (_, contractId) = kit.requireConnected()
 
-        // Build invocation
-        val functionArgs: List<SCValXdr> = listOf(Scv.toUint32(id))
+        // Query operation - simulate to get return value
+        return kit.transactionOperations.simulateAndExtractResult(hostFunction = getContextRuleCall(contractId, id))
+    }
 
-        val invokeArgs = InvokeContractArgsXdr(
+    private fun getContextRuleCall(contractId: String, id: UInt): HostFunctionXdr = HostFunctionXdr.InvokeContract(
+        InvokeContractArgsXdr(
             contractAddress = Address(contractId).toSCAddress(),
             functionName = SCSymbolXdr("get_context_rule"),
-            args = functionArgs
+            args = listOf(Scv.toUint32(id))
         )
+    )
 
-        val hostFunction = HostFunctionXdr.InvokeContract(invokeArgs)
+    /**
+     * Reads context rule [ruleId] of [contractId] by simulation, without a connected wallet, and
+     * checks the passkey's signer in it: the rule must be unexpired at the latest ledger of the
+     * simulation and hold the External signer of the configured WebAuthn verifier with
+     * [publicKey] followed by [credentialIdBytes] exactly once. Other signers do not matter.
+     *
+     * @param credentialId The passkey's credential ID, for the error
+     * @throws WalletException.OwnershipUnverified if the rule does not exist (contract error
+     *   #3000), does not decode, has expired, or does not hold that signer exactly once
+     * @throws TransactionException.SimulationFailed for any other simulation failure
+     */
+    internal suspend fun requireLiveSigner(
+        contractId: String,
+        ruleId: UInt,
+        credentialId: String,
+        publicKey: ByteArray,
+        credentialIdBytes: ByteArray
+    ) {
+        fun refuse(details: String): Nothing =
+            throw WalletException.ownershipUnverified(contractId, credentialId, details)
 
-        // Query operation - simulate to get return value
-        return kit.transactionOperations.simulateAndExtractResult(hostFunction = hostFunction)
+        val simulation = kit.transactionOperations.simulate(getContextRuleCall(contractId, ruleId))
+        if (simulation.error != null) {
+            if (simulation.reportedContractError()?.code == ContractErrorCodes.CONTEXT_RULE_NOT_FOUND.toUInt()) {
+                refuse("context rule $ruleId does not exist")
+            }
+            throw TransactionException.simulationFailed(
+                "Simulation error: ${simulation.error}", simulation.events.orEmpty(), simulation.reportedContractError()
+            )
+        }
+        val latestLedger = simulation.latestLedger
+            ?: throw TransactionException.simulationFailed("The rule simulation reported no latest ledger")
+        val rule = try {
+            parseContextRule(
+                simulation.results?.firstOrNull()?.parseXdr()
+                    ?: throw ValidationException.invalidInput("contextRule", "No return value")
+            )
+        } catch (e: ValidationException) {
+            refuse("context rule $ruleId does not decode: ${e.message}")
+        }
+        // As in smart-account-kit, a rule valid until ledger N still authorizes in ledger N.
+        val validUntil = rule.validUntil
+        if (validUntil != null && validUntil.toLong() < latestLedger) {
+            refuse("context rule $ruleId expired at ledger $validUntil, before the latest ledger $latestLedger")
+        }
+        val keyData = publicKey + credentialIdBytes
+        val matches = rule.signers.count {
+            it is ExternalSigner && it.verifierAddress == kit.config.webauthnVerifierAddress && it.keyData.contentEquals(keyData)
+        }
+        if (matches != 1) refuse("context rule $ruleId holds the passkey's signer $matches times")
     }
 
     // MARK: - Get Context Rules Count
@@ -539,7 +588,9 @@ class OZContextRuleManager internal constructor(
      * The Soroban named struct serializes as ScVal::Map with Symbol-keyed entries
      * sorted lexicographically. Fields are looked up by key name, not by position.
      * Expected keys (alphabetical): context_type, id, name, policies, policy_ids,
-     * signer_ids, signers, valid_until.
+     * signer_ids, signers, valid_until. Every key must be one of these symbols, present once; every
+     * field is required except signer_ids and policy_ids, which builds before stellar-contracts
+     * 1e513890 lack and which then read as empty, as smart-account-kit decodes them.
      *
      * @param scVal The raw ScVal containing the context rule data
      * @return The parsed context rule
@@ -549,11 +600,12 @@ class OZContextRuleManager internal constructor(
         val mapEntries = (scVal as? SCValXdr.Map)?.value?.value
             ?: throw ValidationException.invalidInput("contextRule", "Expected Map ScVal for context rule")
 
-        // Build a lookup by symbol key; a key that is not valid UTF-8 names no field
         val fields = mutableMapOf<String, SCValXdr>()
         for (entry in mapEntries) {
-            val key = (entry.key as? SCValXdr.Sym)?.let { Util.utf8OrNull(it.value.bytes) } ?: continue
-            fields[key] = entry.`val`
+            val key = (entry.key as? SCValXdr.Sym)?.let { Util.utf8OrNull(it.value.bytes) }
+            if (key == null || key !in CONTEXT_RULE_FIELDS || fields.put(key, entry.`val`) != null) {
+                throw ValidationException.invalidInput("contextRule", "Unexpected or repeated key in context rule: ${entry.key}")
+            }
         }
 
         // Parse id (U32)
@@ -580,7 +632,7 @@ class OZContextRuleManager internal constructor(
                 throw ValidationException.invalidInput("signers", "Expected Vec for signers: ${e.message}")
             }
             signerVec.map { parseSigner(it) }
-        } ?: emptyList()
+        } ?: throw ValidationException.invalidInput("contextRule", "Missing required field: signers")
 
         // Parse signer_ids (Vec of U32)
         val signerIds = fields["signer_ids"]?.let { signerIdsScVal ->
@@ -604,7 +656,7 @@ class OZContextRuleManager internal constructor(
                     throw ValidationException.invalidInput("policies", "Expected Address entries in policies: ${e.message}")
                 }
             }
-        } ?: emptyList()
+        } ?: throw ValidationException.invalidInput("contextRule", "Missing required field: policies")
 
         // Parse policy_ids (Vec of U32)
         val policyIds = fields["policy_ids"]?.let { policyIdsScVal ->
@@ -619,12 +671,12 @@ class OZContextRuleManager internal constructor(
         } ?: emptyList()
 
         // Parse valid_until (Option<U32>: void = null, U32 = value)
-        val validUntil = fields["valid_until"]?.let { validUntilScVal ->
-            when (validUntilScVal) {
-                is SCValXdr.Void -> null
-                else -> try { Scv.fromUint32(validUntilScVal) } catch (e: Exception) {
-                    throw ValidationException.invalidInput("valid_until", "Expected U32 or Void for valid_until: ${e.message}")
-                }
+        val validUntilScVal = fields["valid_until"]
+            ?: throw ValidationException.invalidInput("contextRule", "Missing required field: valid_until")
+        val validUntil = when (validUntilScVal) {
+            is SCValXdr.Void -> null
+            else -> try { Scv.fromUint32(validUntilScVal) } catch (e: Exception) {
+                throw ValidationException.invalidInput("valid_until", "Expected U32 or Void for valid_until: ${e.message}")
             }
         }
 
@@ -1199,3 +1251,8 @@ class OZContextRuleManager internal constructor(
         }
     }
 }
+
+/** The fields of the context rule struct. */
+private val CONTEXT_RULE_FIELDS = setOf(
+    "context_type", "id", "name", "policies", "policy_ids", "signer_ids", "signers", "valid_until"
+)

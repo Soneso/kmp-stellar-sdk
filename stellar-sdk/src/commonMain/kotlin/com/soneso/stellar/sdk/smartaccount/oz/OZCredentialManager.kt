@@ -27,16 +27,15 @@ import kotlinx.coroutines.ensureActive
  *
  * Credential State Machine:
  * ```
- * pending --[deploy success]--> credential DELETED from storage
- * pending --[build failure, rejection or on-chain failure]--> failed (deploymentError set)
- * pending --[unconfirmed submitted deployment]--> pending (hash and error set)
+ * pending --[confirmed creation or verified connect]--> deployed (approved, birthWasmHash set)
+ * pending --[failure before sending, or on-chain failure at an empty address]--> failed (deploymentError set)
+ * pending --[sent creation with unknown outcome]--> pending (hash set)
  * pending --[sync discovers contract on-chain]--> credential DELETED from storage
  * failed  --[deleteCredential]--> credential DELETED from storage
  * ```
  *
- * After successful deployment (or sync discovery), credentials are deleted from storage.
- * Reconnection works via sessions or the indexer. Failed deployments can be retried by
- * deleting the credential and creating a new one.
+ * An approved record lets later connects on this device skip the creation history. Failed
+ * deployments can be retried with [OZWalletOperations.deployPendingCredential].
  *
  * Thread Safety:
  * All operations delegate to the StorageAdapter, which is responsible for thread-safety.
@@ -120,14 +119,19 @@ class OZCredentialManager internal constructor(
         createPendingCredentialInternal(credentialId, publicKey, contractId, nickname, transports, deviceType, backedUp)
     }
 
-    private suspend fun createPendingCredentialInternal(
+    /**
+     * Creates a pending credential as [createPendingCredential] does; [isPrimary] marks the
+     * passkey that creates its wallet, written in the same save.
+     */
+    internal suspend fun createPendingCredentialInternal(
         credentialId: String,
         publicKey: ByteArray,
         contractId: String,
         nickname: String?,
         transports: List<String>?,
         deviceType: String?,
-        backedUp: Boolean?
+        backedUp: Boolean?,
+        isPrimary: Boolean = false
     ): StoredCredential {
         SmartAccountUtils.requireValidPublicKey(publicKey)
         val canonicalId = SmartAccountUtils.canonicalCredentialId(credentialId)
@@ -141,7 +145,7 @@ class OZCredentialManager internal constructor(
             publicKey = publicKey,
             contractId = contractId,
             deploymentStatus = CredentialDeploymentStatus.PENDING,
-            isPrimary = false,
+            isPrimary = isPrimary,
             createdAt = currentTimeMillis(),
             nickname = nickname,
             transports = transports,
@@ -593,51 +597,58 @@ class OZCredentialManager internal constructor(
         updateCredential(credentialId, update)
     }
 
+    // MARK: - Records of the connect path
+
     /**
-     * Sets a credential as the primary credential.
-     *
-     * First unsets any existing primary credential for the same contract,
-     * then sets this credential as primary.
-     *
-     * @param credentialId The credential ID to set as primary
-     * @throws CredentialException.NotFound if the credential does not exist
-     * @throws StorageException.WriteFailed if the update fails
-     *
-     * Example:
-     * ```kotlin
-     * manager.setPrimary(credentialId = "abc123")
-     * ```
+     * The addresses of the wallets [credentialIdBytes] would create with the configured deployer
+     * and with each of [OZSmartAccountConfig.acceptedDeployers], the configured deployer's first.
      */
-    internal suspend fun setPrimary(credentialId: String) {
-        val canonicalId = SmartAccountUtils.canonicalCredentialId(credentialId)
-        val credential = readRecord(canonicalId)?.credential
+    internal suspend fun derivedAddresses(credentialIdBytes: ByteArray): List<String> =
+        (listOf(kit.getDeployer().getAccountId()) + kit.config.acceptedDeployers).distinct().map { deployer ->
+            SmartAccountUtils.deriveContractAddress(credentialIdBytes, deployer, kit.config.networkPassphrase)
+        }
+
+    /**
+     * Applies [change] to the stored record of [credentialId] in one save. A record under the
+     * padded spelling of the ID moves to the canonical ID.
+     *
+     * @throws CredentialException.NotFound if no record is stored
+     */
+    internal suspend fun rewriteRecord(credentialId: String, change: (StoredCredential) -> StoredCredential) {
+        val found = readRecord(SmartAccountUtils.canonicalCredentialId(credentialId))
             ?: throw CredentialException.notFound(credentialId)
+        currentCoroutineContext().ensureActive()
+        writeRecord(change(found.credential), found.paddedId)
+    }
 
-        // First, unset any existing primary credentials for the same contract
-        val contractId = credential.contractId
-        val allCredentials = if (contractId != null) {
-            storage.getByContract(contractId)
-        } else {
-            storage.getAll()
-        }
-        for (cred in allCredentials) {
-            // A record under the padded spelling of the target is the target itself.
-            if (cred.isPrimary && cred.credentialId.trimEnd('=') != canonicalId) {
-                currentCoroutineContext().ensureActive()
-                try {
-                    storage.update(
-                        cred.credentialId,
-                        StoredCredentialUpdate(isPrimary = false)
-                    )
-                } catch (_: Exception) {
-                    // Non-fatal: the new primary is set regardless. Having two
-                    // credentials briefly marked as primary only affects which
-                    // one is picked during auto-connect (first match wins).
-                }
-            }
-        }
-
-        updateCredential(canonicalId, StoredCredentialUpdate(isPrimary = true))
+    /**
+     * Saves the record of a verified primary connect: approved with [birthWasmHash], the birth
+     * signer's [publicKey], [contractId] and primary, without rule ID, error or transaction hash.
+     * The app's metadata of an existing record is kept; without one the record is created.
+     */
+    internal suspend fun saveVerifiedPrimary(
+        credentialId: String,
+        contractId: String,
+        publicKey: ByteArray,
+        birthWasmHash: String
+    ) {
+        val canonicalId = SmartAccountUtils.canonicalCredentialId(credentialId)
+        val found = readRecord(canonicalId)
+        val base = found?.credential ?: StoredCredential(credentialId = canonicalId, publicKey = publicKey)
+        currentCoroutineContext().ensureActive()
+        writeRecord(
+            base.copy(
+                publicKey = publicKey,
+                contractId = contractId,
+                deploymentStatus = CredentialDeploymentStatus.DEPLOYED,
+                deploymentError = null,
+                deploymentTransactionHash = null,
+                isPrimary = true,
+                contextRuleId = null,
+                birthWasmHash = birthWasmHash
+            ),
+            found?.paddedId
+        )
     }
 
     // MARK: - Records by canonical credential ID
@@ -760,3 +771,32 @@ data class SyncResult(
  */
 internal val StoredCredential.isApproved: Boolean
     get() = deploymentStatus == CredentialDeploymentStatus.DEPLOYED && birthWasmHash != null
+
+/**
+ * Whether this record marks a passkey added to a wallet on this device and not yet approved: a
+ * context rule ID without status [CredentialDeploymentStatus.DEPLOYED].
+ */
+internal val StoredCredential.isAdditionMarker: Boolean
+    get() = contextRuleId != null && deploymentStatus != CredentialDeploymentStatus.DEPLOYED
+
+/** What a passkey's record says about the passkey's place in its wallet. */
+internal enum class RecordKind {
+    /** The passkey created the wallet: no rule ID, and no contract or one at a derived address. */
+    BIRTH_SIGNER,
+
+    /** The passkey was added to or confirmed on the wallet: the record holds its rule ID. */
+    SECONDARY,
+
+    /** No rule ID and a contract off the derived addresses of the passkey. */
+    NEITHER
+}
+
+/**
+ * The kind of this record given the passkey's [derivedAddresses]; the primary flag decides
+ * nothing, and an empty contract ID counts as none.
+ */
+internal fun StoredCredential.kind(derivedAddresses: List<String>): RecordKind = when {
+    contextRuleId != null -> RecordKind.SECONDARY
+    contractId.isNullOrEmpty() || contractId in derivedAddresses -> RecordKind.BIRTH_SIGNER
+    else -> RecordKind.NEITHER
+}

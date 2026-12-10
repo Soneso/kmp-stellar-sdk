@@ -11,6 +11,7 @@ import com.soneso.stellar.sdk.smartaccount.oz.requireStellarAddress
 import com.soneso.stellar.sdk.unitTests.smartaccount.yieldingStorage
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertCancellationBoundaries
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
+import com.soneso.stellar.sdk.unitTests.smartaccount.TEST_ACCOUNT_WASM
 import com.soneso.stellar.sdk.unitTests.smartaccount.KeyPairDeployerSigner
 import com.soneso.stellar.sdk.unitTests.smartaccount.MockWebAuthnProvider
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountEntryXdr
@@ -21,6 +22,11 @@ import com.soneso.stellar.sdk.unitTests.smartaccount.contractInstanceEntriesResp
 import com.soneso.stellar.sdk.unitTests.smartaccount.emptyLedgerEntriesResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.latestLedgerResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.ledgerEntriesResponseJson
+import com.soneso.stellar.sdk.unitTests.smartaccount.ConnectWorld
+import com.soneso.stellar.sdk.unitTests.smartaccount.CreationTx
+import com.soneso.stellar.sdk.unitTests.smartaccount.contextRuleScVal
+import com.soneso.stellar.sdk.unitTests.smartaccount.creationTx
+import com.soneso.stellar.sdk.unitTests.smartaccount.passkeySignerScVal
 import com.soneso.stellar.sdk.unitTests.smartaccount.relayerSuccessWithoutHashJson
 import com.soneso.stellar.sdk.AbstractTransaction
 import com.soneso.stellar.sdk.FeeBumpTransactionBuilder
@@ -115,6 +121,12 @@ class WalletOperationsValidationTest {
     fun testCreateWallet_completedCancelledRegistration_savesPendingBeforeStopping() = runTest {
         var cancel: () -> Unit = {}
         val backing = InMemoryStorageAdapter()
+        val yielding = yieldingStorage(backing)
+        var writes = 0
+        val counting = object : StorageAdapter by yielding {
+            override suspend fun save(credential: StoredCredential) { writes++; yielding.save(credential) }
+            override suspend fun update(credentialId: String, updates: StoredCredentialUpdate) { writes++; yielding.update(credentialId, updates) }
+        }
         val delegate = registeringProvider()
         val provider = object : WebAuthnProvider by delegate {
             override suspend fun register(challenge: ByteArray, userId: ByteArray, userName: String): WebAuthnRegistrationResult {
@@ -124,11 +136,12 @@ class WalletOperationsValidationTest {
             }
         }
         val rpc = MockRpc { index, _ -> unexpected(index, "cancelled registration must not deploy") }
-        val kit = mockKit(rpc.server, provider, KeyPair.random(), yieldingStorage(backing))
+        val kit = mockKit(rpc.server, provider, KeyPair.random(), counting)
         assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.walletOperations.createWallet() }
         val stored = assertNotNull(backing.get(credentialIdB64))
         assertEquals(CredentialDeploymentStatus.PENDING, stored.deploymentStatus)
-        assertFalse(stored.isPrimary)
+        assertTrue(stored.isPrimary, "the record is written primary in its single write")
+        assertEquals(1, writes)
         assertFalse(kit.isConnected)
         assertTrue(rpc.calls.isEmpty())
         rpc.assertNoUnexpectedRequests()
@@ -155,30 +168,32 @@ class WalletOperationsValidationTest {
     }
 
 
+    /** A kit with an approved record and a connected session for the passkey's wallet at the derived address. */
+    private suspend fun approvedConnection(server: SorobanServer, storage: StorageAdapter, provider: WebAuthnProvider? = null): Pair<OZSmartAccountKit, StoredSession> {
+        val deployer = KeyPair.random()
+        val kit = mockKit(server, provider, deployer, storage)
+        val contract = derivedContractId(deployer)
+        kit.getStorage().save(approvedRecord(contract))
+        kit.setConnectedState(credentialIdB64, contract)
+        return kit to saveSessionFor(kit, contract)
+    }
+
+    private suspend fun assertConnectionKept(kit: OZSmartAccountKit, session: StoredSession) {
+        assertEquals(session.contractId, kit.contractId)
+        assertEquals(session, kit.getStorage().getSession())
+    }
+
     @Test
-    fun testConnectWallet_cancelledSessionReread_keepsSessionAndConnection() = runTest {
+    fun testConnectWallet_cancelledRecordRead_keepsSessionAndConnection() = runTest {
         var cancel: () -> Unit = {}
-        var reads = 0
-        var clears = 0
         val backing = InMemoryStorageAdapter()
         val storage = object : StorageAdapter by backing {
-            override suspend fun getSession(): StoredSession? {
-                if (++reads == 2) cancel()
-                return backing.getSession()
-            }
-            override suspend fun clearSession() { clears++; backing.clearSession() }
+            override suspend fun get(credentialId: String): StoredCredential? = backing.get(credentialId).also { cancel() }
         }
-        val kit = mockKit(buildConstantResponseMockServer(emptyLedgerEntriesResponseJson()), storage = storage)
-        val previous = seedPreviousConnection(kit)
-        val connected = recordConnections(kit)
-        try {
-            assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.walletOperations.connectWallet() }
-            assertEquals(2, reads)
-            assertEquals(0, clears)
-            assertPreviousConnection(kit, previous, connected)
-        } finally {
-            kit.close()
-        }
+        val (kit, session) = approvedConnection(buildNoRpcMockServer(), storage)
+        assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.walletOperations.connectWallet() }
+        assertConnectionKept(kit, session)
+        kit.close()
     }
 
     @Test
@@ -193,9 +208,6 @@ class WalletOperationsValidationTest {
 
     private suspend fun assertCancelledLookupKeepsConnection(refused: Boolean) {
         var cancel: () -> Unit = {}
-        val response = if (refused) contractInstanceEntriesResponseJson(
-            otherContractAddress, ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes("f".repeat(64))))
-        ) else emptyLedgerEntriesResponseJson()
         var reads = 0
         val backing = InMemoryStorageAdapter()
         val storage = object : StorageAdapter by backing {
@@ -204,13 +216,16 @@ class WalletOperationsValidationTest {
                 return backing.getSession()
             }
         }
-        val kit = mockKit(buildConstantResponseMockServer(response) { cancel() }, storage = storage)
-        val previous = seedPreviousConnection(kit)
-        val connected = recordConnections(kit)
+        val server = buildConstantResponseMockServer(
+            if (refused) contractInstanceEntriesResponseJson(
+                otherContractAddress, ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes("f".repeat(64))))
+            ) else emptyLedgerEntriesResponseJson()
+        ) { cancel() }
+        val (kit, session) = approvedConnection(server, storage)
         reads = 0
         assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.walletOperations.connectWallet() }
         assertEquals(1, reads, "cancelled lookup must stop before cleanup rereads the session")
-        assertPreviousConnection(kit, previous, connected)
+        assertConnectionKept(kit, session)
         kit.close()
     }
 
@@ -226,16 +241,17 @@ class WalletOperationsValidationTest {
 
     private suspend fun assertCancelledVerificationKeepsConnection(prompt: Boolean) {
         var cancel: () -> Unit = {}
-        val kit = mockKit(buildConstantResponseMockServer(
-            contractInstanceEntriesResponseJson(validContractAddress)
-        ) { cancel() }, authenticatingProvider())
-        kit.getStorage().save(StoredCredential(credentialIdB64, registrationPublicKey(), validContractAddress))
+        val deployer = KeyPair.random()
+        val contract = derivedContractId(deployer)
+        val kit = mockKit(buildConstantResponseMockServer(contractInstanceEntriesResponseJson(contract)) { cancel() },
+            authenticatingProvider(), deployer)
+        kit.getStorage().save(approvedRecord(contract))
         val previous = seedPreviousConnection(kit)
         val connected = recordConnections(kit)
         assertCallerCancellation { cancelCall ->
             cancel = cancelCall
             kit.walletOperations.connectWallet(if (prompt) OZWalletOperations.ConnectWalletOptions(fresh = true)
-            else OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64, contractId = validContractAddress))
+            else OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64, contractId = contract))
         }
         assertPreviousConnection(kit, previous, connected)
         kit.close()
@@ -244,16 +260,16 @@ class WalletOperationsValidationTest {
     @Test
     fun testConnectWallet_cancelledConnectedEvent_doesNotSaveSession() = runTest {
         var cancel: () -> Unit = {}
-        val kit = mockKit(buildConstantResponseMockServer(contractInstanceEntriesResponseJson(validContractAddress)))
+        val (world, creation) = connectWorld()
+        val kit = connectKit(world)
+        kit.getStorage().save(approvedRecord(creation.contractId))
         kit.events.on<SmartAccountEvent.WalletConnected> { cancel() }
         assertCallerCancellation { cancelCall ->
             cancel = cancelCall
-            kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(
-                credentialId = credentialIdB64, contractId = validContractAddress
-            ))
+            kit.walletOperations.connectWallet(explicit(creation.contractId))
         }
         assertTrue(kit.isConnected)
-        assertEquals(validContractAddress, kit.contractId)
+        assertEquals(creation.contractId, kit.contractId)
         assertNull(kit.getStorage().getSession())
         kit.close()
     }
@@ -674,7 +690,7 @@ class WalletOperationsValidationTest {
         kit.getStorage().save(
             StoredCredential(
                 credentialId = credentialIdB64,
-                publicKey = testPublicKey(),
+                publicKey = registrationPublicKey(),
                 contractId = contractId,
                 deploymentStatus = CredentialDeploymentStatus.FAILED,
                 deploymentError = PREVIOUS_DEPLOYMENT_ERROR
@@ -692,27 +708,15 @@ class WalletOperationsValidationTest {
         assertNoConnection(kit, connected)
     }
 
-    private suspend fun assertFailedCredentialConnected(
-        kit: OZSmartAccountKit,
-        result: ConnectWalletResult?,
-        connectedEvents: List<SmartAccountEvent.WalletConnected>,
-        contractId: String = otherContractAddress
-    ) {
-        val connected = assertIs<ConnectWalletResult.Connected>(result)
-        assertEquals(contractId, connected.contractId)
-        assertEquals(credentialIdB64, connected.credentialId)
-        assertFalse(connected.restoredFromSession)
-        assertTrue(kit.isConnected)
-        assertEquals(contractId, kit.contractId)
-        assertEquals(credentialIdB64, kit.credentialId)
-        assertNull(kit.getStorage().get(credentialIdB64))
-        val session = assertNotNull(kit.getStorage().getSession())
-        assertEquals(contractId, session.contractId)
-        assertEquals(credentialIdB64, session.credentialId)
-        assertEquals(contractId, connectedEvents.single().contractId)
-        assertEquals(credentialIdB64, connectedEvents.single().credentialId)
+    /** Asserts that the credential's record approves [contractId] with the test build, after the confirmed creation [hash]. */
+    private suspend fun assertApprovedRecord(kit: OZSmartAccountKit, contractId: String, hash: String? = null, case: String = "") {
+        val stored = assertNotNull(kit.getStorage().get(credentialIdB64), case)
+        assertEquals(CredentialDeploymentStatus.DEPLOYED, stored.deploymentStatus, case)
+        assertEquals(TEST_ACCOUNT_WASM, stored.birthWasmHash, case)
+        assertEquals(contractId, stored.contractId, case)
+        assertNull(stored.deploymentError, case)
+        hash?.let { assertEquals(it, stored.deploymentTransactionHash, case) }
     }
-
 
     /** Storage adapter whose credential reads fail, modelling a broken persistence backend. */
     private class FailingReadStorage : StorageAdapter by InMemoryStorageAdapter() {
@@ -963,8 +967,11 @@ class WalletOperationsValidationTest {
         val signer = KeyPairDeployerSigner(KeyPair.random())
         for (defect in listOf("zero", "two", "ledger", "function", "deployer", "salt", "wasm", "child")) for (withSigner in listOf(false, true)) {
             val rpc = MockRpc { index, method ->
-                if (method == "simulateTransaction") RpcReply(sharedSimulation(requestBodies.last(), defect))
-                else unexpected(index, "shared build must not fetch an account")
+                when (method) {
+                    "simulateTransaction" -> RpcReply(sharedSimulation(requestBodies.last(), defect))
+                    "getLedgerEntries" -> RpcReply(emptyLedgerEntriesResponseJson())
+                    else -> unexpected(index, "shared build must not fetch an account")
+                }
             }
             val kit = mockKit(rpc.server, registeringProvider(), deployerSigner = signer.takeIf { withSigner })
             val exception = assertFailsWith<TransactionException.SubmissionFailed>(defect) {
@@ -975,10 +982,30 @@ class WalletOperationsValidationTest {
             else "Shared deploy simulation returned authorization for the wrong deployer"
             assertSubmissionFailed(exception, reason)
             assertEquals(CredentialDeploymentStatus.FAILED, kit.getStorage().get(credentialIdB64)?.deploymentStatus)
-            assertEquals(listOf("simulateTransaction"), rpc.calls)
+            // The address read before the marking finds no contract.
+            assertEquals(listOf("simulateTransaction", "getLedgerEntries"), rpc.calls)
             assertTrue(signer.calls.isEmpty(), "$defect: no signer call")
             kit.close()
         }
+    }
+
+    @Test
+    fun testSharedDeployment_undecodableAuthorization_isSubmissionFailedAndMarksFailed() = runTest {
+        val rpc = MockRpc { index, method ->
+            when (method) {
+                "simulateTransaction" -> RpcReply(deploySimulationJson().replace("\"auth\": []", "\"auth\": [\"AAAA\"]"))
+                "getLedgerEntries" -> RpcReply(emptyLedgerEntriesResponseJson())
+                else -> unexpected(index, "an undecodable authorization must end the build")
+            }
+        }
+        val kit = mockKit(rpc.server, registeringProvider())
+
+        val error = assertFailsWith<TransactionException.SubmissionFailed> { kit.walletOperations.createWallet() }
+
+        assertTrue(error.message.startsWith("Transaction submission failed: Failed to build deploy transaction: "), error.message)
+        assertEquals(CredentialDeploymentStatus.FAILED, kit.getStorage().get(credentialIdB64)?.deploymentStatus)
+        rpc.assertNoUnexpectedRequests()
+        kit.close()
     }
 
     /** A relayer that wraps the sent creation in its own envelope, and an RPC that simulates and confirms it. */
@@ -1027,7 +1054,7 @@ class WalletOperationsValidationTest {
             assertEquals(payload.func, request.getValue("func").jsonPrimitive.content)
             assertEquals(payload.auth.single(), request.getValue("auth").jsonArray.single().jsonPrimitive.content)
             assertEquals(0, rpc.callCount("sendTransaction"))
-            assertNull(kit.getStorage().get(credentialIdB64))
+            assertApprovedRecord(kit, derivedContractId(kit.getDeployer()), envelopeHash(deployment.envelope))
             assertTrue(kit.isConnected)
             assertEquals(derivedContractId(kit.getDeployer()), kit.contractId)
             kit.close()
@@ -1079,7 +1106,7 @@ class WalletOperationsValidationTest {
             kit.walletOperations.deployPendingCredential(credentialIdB64)
             assertEquals(if (retry) 0 else 1, provider.registerCallCount, case)
             assertEquals(derivedContractId(kit.getDeployer()), kit.contractId, case)
-            assertNull(kit.getStorage().get(credentialIdB64), case)
+            assertApprovedRecord(kit, derivedContractId(kit.getDeployer()), case = case)
             assertEquals(setOf("func", "auth"), deployment.relayer.singleRequestJson().keys, case)
             kit.close()
         }
@@ -1134,15 +1161,18 @@ class WalletOperationsValidationTest {
             val signer = KeyPairDeployerSigner(KeyPair.random())
             val relayer = MockRelayer(relayerErrorJson("Deploy preimage address is not allowlisted", "FORBIDDEN"))
             val rpc = MockRpc { index, method ->
-                if (method == "simulateTransaction") RpcReply(sharedSimulation(requestBodies.last()))
-                else unexpected(index, "a relayer error must not fall back to the RPC")
+                when (method) {
+                    "simulateTransaction" -> RpcReply(sharedSimulation(requestBodies.last()))
+                    "getLedgerEntries" -> RpcReply(emptyLedgerEntriesResponseJson())
+                    else -> unexpected(index, "a relayer error must not fall back to the RPC")
+                }
             }
             val kit = mockKit(rpc.server, registeringProvider(), relayerClient = relayer.client, deployerSigner = signer)
             if (retry) seedPendingCredential(kit, kit.getDeployer())
 
             val ex = assertFailsWith<TransactionException.SubmissionFailed> { deploy(kit, retry, autoSubmit = true) }
             assertSubmissionFailed(ex, "Deployment relayer error: Deploy preimage address is not allowlisted")
-            assertEquals(listOf("simulateTransaction"), rpc.calls)
+            assertEquals(listOf("simulateTransaction", "getLedgerEntries"), rpc.calls)
             assertEquals(setOf("func", "auth"), relayer.singleRequestJson().keys)
             assertEquals(CredentialDeploymentStatus.FAILED, kit.getStorage().get(credentialIdB64)?.deploymentStatus)
             assertFalse(kit.isConnected)
@@ -1230,7 +1260,7 @@ class WalletOperationsValidationTest {
     }
 
     @Test
-    fun testCreateWallet_autoSubmitTrue_submitsConfirmsAndDropsCredential() = runTest {
+    fun testCreateWallet_autoSubmitTrue_submitsConfirmsAndApprovesCredential() = runTest {
         val deployer = KeyPair.random()
         val provider = registeringProvider()
         val expectedContractId = derivedContractId(deployer)
@@ -1254,12 +1284,155 @@ class WalletOperationsValidationTest {
         assertEquals(1, rpc.callCount("sendTransaction"))
         assertEquals(1, rpc.callCount("getTransaction"), "a SUCCESS on the first poll ends the loop")
 
-        assertNull(
-            kit.credentialManager.getCredential(credentialIdB64),
-            "a confirmed deployment removes the transitional credential from storage"
-        )
+        assertApprovedRecord(kit, expectedContractId, result.transactionHash)
         assertTrue(kit.isConnected)
         assertEquals(expectedContractId, kit.contractId)
+    }
+
+    @Test
+    fun testCreateWallet_rpcSubmission_storesTheHashBeforeSending() = runTest {
+        val deployer = KeyPair.random()
+        val storage = InMemoryStorageAdapter()
+        val hashAtSend = mutableListOf<String?>()
+        val rpc = MockRpc { index, method ->
+            when {
+                index == 0 -> RpcReply(deployerAccountJson(deployer))
+                method == "simulateTransaction" -> RpcReply(deploySimulationJson())
+                method == "sendTransaction" -> {
+                    hashAtSend.add(storage.get(credentialIdB64)?.deploymentTransactionHash)
+                    RpcReply(sendPendingJson(envelopeHash(submittedEnvelope())))
+                }
+                else -> RpcReply(transactionSuccessJson(submittedEnvelope()))
+            }
+        }
+        val kit = mockKit(rpc.server, registeringProvider(), deployer, storage)
+
+        val result = kit.walletOperations.createWallet(autoSubmit = true)
+
+        assertEquals(listOf(result.transactionHash), hashAtSend)
+        kit.close()
+    }
+
+    @Test
+    fun testCreateWallet_buildOnly_storesTheHashOfTheReturnedTransaction() = runTest {
+        val deployer = KeyPair.random()
+        val rpc = MockRpc { index, _ ->
+            when (index) {
+                0 -> RpcReply(deployerAccountJson(deployer))
+                1 -> RpcReply(deploySimulationJson())
+                else -> unexpected(index, "autoSubmit = false must stop after simulation")
+            }
+        }
+        val kit = mockKit(rpc.server, registeringProvider(), deployer)
+
+        val result = kit.walletOperations.createWallet(autoSubmit = false)
+
+        val stored = assertNotNull(kit.getStorage().get(credentialIdB64))
+        assertEquals(envelopeHash(assertNotNull(result.signedTransactionXdr)), stored.deploymentTransactionHash)
+        assertEquals(CredentialDeploymentStatus.PENDING, stored.deploymentStatus)
+        rpc.assertNoUnexpectedRequests()
+        kit.close()
+    }
+
+    @Test
+    fun testCreateWallet_confirmationLedger_zeroStaysPendingAndOneApproves() = runTest {
+        for (ledger in listOf(0, 1)) {
+            val deployer = KeyPair.random()
+            val rpc = MockRpc { index, method ->
+                when {
+                    index == 0 -> RpcReply(deployerAccountJson(deployer))
+                    method == "simulateTransaction" -> RpcReply(deploySimulationJson())
+                    method == "sendTransaction" -> RpcReply(sendPendingJson(envelopeHash(submittedEnvelope())))
+                    else -> RpcReply(transactionSuccessJson(submittedEnvelope()).replace("\"ledger\":1001", "\"ledger\":$ledger"))
+                }
+            }
+            val kit = mockKit(rpc.server, registeringProvider(), deployer)
+            if (ledger == 0) {
+                val error = assertFailsWith<TransactionException.SubmissionFailed> { kit.walletOperations.createWallet(autoSubmit = true) }
+                assertTrue(error.message.contains("names no ledger"), error.message)
+                assertEquals(CredentialDeploymentStatus.PENDING, kit.getStorage().get(credentialIdB64)?.deploymentStatus)
+                assertNull(kit.getStorage().get(credentialIdB64)?.birthWasmHash)
+                assertFalse(kit.isConnected)
+            } else {
+                kit.walletOperations.createWallet(autoSubmit = true)
+                assertApprovedRecord(kit, derivedContractId(deployer))
+            }
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testCreateWallet_failureAtAnOccupiedAddress_leavesTheRecordUnchanged() = runTest {
+        for (stage in listOf("relayer refusal", "on-chain failure")) {
+            val deployer = KeyPair.random()
+            val contract = derivedContractId(deployer)
+            val rpc = MockRpc { index, method ->
+                when {
+                    index == 0 -> RpcReply(deployerAccountJson(deployer))
+                    method == "simulateTransaction" -> RpcReply(deploySimulationJson())
+                    method == "getTransaction" -> RpcReply(transactionFailedJson("AAAAAAAAAGT////9AAAAAA=="))
+                    method == "getLedgerEntries" -> RpcReply(contractInstanceEntriesResponseJson(contract))
+                    else -> unexpected(index, "$stage must end the deployment")
+                }
+            }
+            var relayed = ""
+            val relayer = MockRelayer { body ->
+                relayed = Json.parseToJsonElement(body).jsonObject.getValue("xdr").jsonPrimitive.content
+                if (stage == "relayer refusal") relayerErrorJson("rejected", "SUBMISSION_FAILED") else relayerSuccessJson(envelopeHash(relayed))
+            }
+            val kit = mockKit(rpc.server, registeringProvider(), deployer, relayerClient = relayer.client)
+
+            assertFailsWith<TransactionException.SubmissionFailed>(stage) { kit.walletOperations.createWallet(autoSubmit = true) }
+
+            val stored = assertNotNull(kit.getStorage().get(credentialIdB64))
+            assertEquals(CredentialDeploymentStatus.PENDING, stored.deploymentStatus, stage)
+            assertNull(stored.deploymentError, stage)
+            assertEquals("getLedgerEntries", rpc.calls.last(), "$stage: the address was read")
+            rpc.assertNoUnexpectedRequests()
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testCreateWallet_relayerUnanswered_marksFailedAtAnEmptyAddress() = runTest {
+        val deployer = KeyPair.random()
+        val rpc = MockRpc { index, method ->
+            when {
+                index == 0 -> RpcReply(deployerAccountJson(deployer))
+                method == "simulateTransaction" -> RpcReply(deploySimulationJson())
+                method == "getLedgerEntries" -> RpcReply(emptyLedgerEntriesResponseJson())
+                else -> unexpected(index, "an unanswered relayer request must end the deployment")
+            }
+        }
+        val relayer = MockRelayer { throw IllegalStateException("connection reset") }
+        val kit = mockKit(rpc.server, registeringProvider(), deployer, relayerClient = relayer.client)
+
+        val error = assertFailsWith<TransactionException.SubmissionFailed> { kit.walletOperations.createWallet(autoSubmit = true) }
+
+        val stored = assertNotNull(kit.getStorage().get(credentialIdB64))
+        assertEquals(CredentialDeploymentStatus.FAILED, stored.deploymentStatus)
+        assertEquals(error.message, stored.deploymentError)
+        assertNull(stored.deploymentTransactionHash)
+        rpc.assertNoUnexpectedRequests()
+        kit.close()
+    }
+
+    @Test
+    fun testCreateWallet_signerKeyData_256BytesPassAnd257AreRefusedBeforeStorage() = runTest {
+        for (credentialSize in listOf(191, 192)) {
+            val provider = registeringProvider(ByteArray(credentialSize) { 1 })
+            val kit = mockKit(buildNoRpcMockServer(), provider, KeyPair.random())
+            if (credentialSize == 192) {
+                val error = assertFailsWith<ValidationException.InvalidInput> { kit.walletOperations.createWallet() }
+                assertTrue(error.message!!.contains("257 bytes"), error.message)
+                assertTrue(kit.getStorage().getAll().isEmpty())
+            } else {
+                assertFailsWith<TransactionException> { kit.walletOperations.createWallet() }
+                assertEquals(1, kit.getStorage().getAll().size, "a 256-byte key data passes to the build")
+            }
+            assertEquals(1, provider.registerCallCount)
+            kit.close()
+        }
     }
 
     @Test
@@ -1463,6 +1636,7 @@ class WalletOperationsValidationTest {
             when (index) {
                 0 -> RpcReply(deployerAccountJson(deployer))
                 1 -> RpcReply(deploySimulationJson())
+                2 -> RpcReply(emptyLedgerEntriesResponseJson())
                 else -> unexpected(index, "submission must not reach the RPC when the relayer is selected")
             }
         }
@@ -1479,10 +1653,12 @@ class WalletOperationsValidationTest {
             "forcing the relayer without one configured must say so; got: ${exception.message}"
         )
         assertEquals(
-            CredentialDeploymentStatus.PENDING,
+            CredentialDeploymentStatus.FAILED,
             assertNotNull(kit.credentialManager.getCredential(credentialIdB64)).deploymentStatus,
-            "a submission that never started must leave the credential retryable rather than FAILED"
+            "a deployment that never left the device marks the credential FAILED"
         )
+        assertEquals("getLedgerEntries", rpc.calls.last(), "the marking first reads the wallet address")
+        rpc.assertNoUnexpectedRequests()
     }
 
     @Test
@@ -1571,10 +1747,7 @@ class WalletOperationsValidationTest {
         )
         assertEquals(1, submitted.signatures.size, "the relayer fee-bumps an already deployer-signed envelope")
 
-        assertNull(
-            kit.credentialManager.getCredential(credentialIdB64),
-            "a relayed deployment confirmed on-chain removes the transitional credential"
-        )
+        assertApprovedRecord(kit, expectedContractId, result.transactionHash)
         assertTrue(kit.isConnected)
     }
 
@@ -1623,6 +1796,7 @@ class WalletOperationsValidationTest {
             when (index) {
                 0 -> RpcReply(deployerAccountJson(deployer))
                 1 -> RpcReply(deploySimulationJson())
+                2 -> RpcReply(emptyLedgerEntriesResponseJson())
                 else -> unexpected(index, "confirmation must not start without a transaction hash")
             }
         }
@@ -1633,16 +1807,16 @@ class WalletOperationsValidationTest {
         val exception = assertFailsWith<TransactionException.SubmissionFailed> {
             kit.walletOperations.createWallet(autoSubmit = true)
         }
-        val reason = "No transaction hash returned from relayer"
-        assertSubmissionFailed(exception, reason)
+        assertSubmissionFailed(exception, "No transaction hash returned from relayer")
         val stored = assertNotNull(kit.getStorage().get(credentialIdB64))
         assertEquals(
             CredentialDeploymentStatus.FAILED, stored.deploymentStatus,
             "a reply without a hash marks the credential FAILED"
         )
-        assertEquals(reason, stored.deploymentError)
+        assertEquals(exception.message, stored.deploymentError)
         assertEquals(0, rpc.callCount("getTransaction"))
         assertNoConnection(kit, connected)
+        rpc.assertNoUnexpectedRequests()
     }
 
     @Test
@@ -1683,7 +1857,7 @@ class WalletOperationsValidationTest {
     // ========================================================================
 
     @Test
-    fun testCreateWallet_sendTransactionTransportFailure_marksCredentialFailed() = runTest {
+    fun testCreateWallet_sendTransactionTransportFailure_keepsCredentialPendingWithHash() = runTest {
         val deployer = KeyPair.random()
         val provider = registeringProvider()
         val rpc = MockRpc { index, _ ->
@@ -1702,12 +1876,11 @@ class WalletOperationsValidationTest {
             exception.message.contains("Failed to send deployment transaction"),
             "got: ${exception.message}"
         )
+        // The network may have received the transaction, so its hash stays for a later check.
         val stored = assertNotNull(kit.credentialManager.getCredential(credentialIdB64))
-        assertEquals(CredentialDeploymentStatus.FAILED, stored.deploymentStatus)
-        assertTrue(
-            assertNotNull(stored.deploymentError).contains("Failed to send transaction"),
-            "the recorded reason must identify the send step; got: ${stored.deploymentError}"
-        )
+        assertEquals(CredentialDeploymentStatus.PENDING, stored.deploymentStatus)
+        assertEquals(envelopeHash(rpc.submittedEnvelope()), stored.deploymentTransactionHash)
+        assertNull(stored.deploymentError)
     }
 
     @Test
@@ -1737,32 +1910,6 @@ class WalletOperationsValidationTest {
     }
 
     @Test
-    fun testCreateWallet_submissionWithoutHash_marksCredentialFailedWithoutPolling() = runTest {
-        val deployer = KeyPair.random()
-        val provider = registeringProvider()
-        val rpc = MockRpc { index, _ ->
-            when (index) {
-                0 -> RpcReply(deployerAccountJson(deployer))
-                1 -> RpcReply(deploySimulationJson())
-                else -> RpcReply(sendWithoutHashJson())
-            }
-        }
-        val kit = mockKit(rpc.server, provider, deployer)
-        val connected = recordConnections(kit)
-
-        val exception = assertFailsWith<TransactionException.SubmissionFailed> {
-            kit.walletOperations.createWallet(autoSubmit = true)
-        }
-        val reason = "No transaction hash returned from submission"
-        assertSubmissionFailed(exception, reason)
-        val stored = assertNotNull(kit.getStorage().get(credentialIdB64))
-        assertEquals(CredentialDeploymentStatus.FAILED, stored.deploymentStatus)
-        assertEquals(reason, stored.deploymentError)
-        assertEquals(0, rpc.callCount("getTransaction"))
-        assertNoConnection(kit, connected)
-    }
-
-    @Test
     fun testCreateWallet_confirmationReportsFailed_marksCredentialFailed() = runTest {
         val deployer = KeyPair.random()
         val provider = registeringProvider()
@@ -1785,10 +1932,11 @@ class WalletOperationsValidationTest {
             "an on-chain failure must surface its result XDR; got: ${exception.message}"
         )
         assertEquals(1, rpc.callCount("getTransaction"), "FAILED ends the poll immediately")
+        val hash = envelopeHash(rpc.submittedEnvelope())
         val stored = assertNotNull(kit.credentialManager.getCredential(credentialIdB64))
         assertEquals(CredentialDeploymentStatus.FAILED, stored.deploymentStatus)
-        assertEquals("$resultXdr (transaction $deployTxHash)", stored.deploymentError)
-        assertEquals(deployTxHash, stored.deploymentTransactionHash)
+        assertEquals("Deployment failed: $resultXdr (transaction $hash)", stored.deploymentError)
+        assertEquals(hash, stored.deploymentTransactionHash)
     }
 
     @Test
@@ -1800,6 +1948,7 @@ class WalletOperationsValidationTest {
                 method == "simulateTransaction" -> RpcReply(deploySimulationJson())
                 method == "sendTransaction" -> RpcReply(sendPendingJson())
                 method == "getTransaction" -> RpcReply(transactionFailedJson())
+                method == "getLedgerEntries" -> RpcReply(emptyLedgerEntriesResponseJson())
                 else -> unexpected(index, "a FAILED transaction must end the deployment")
             }
         }
@@ -1810,11 +1959,12 @@ class WalletOperationsValidationTest {
             kit.walletOperations.createWallet(autoSubmit = true)
         }
 
-        assertSubmissionFailed(exception, "Deployment failed: unknown (transaction $deployTxHash)")
+        val hash = envelopeHash(rpc.submittedEnvelope())
+        assertSubmissionFailed(exception, "Deployment failed: unknown (transaction $hash)")
         val stored = assertNotNull(kit.getStorage().get(credentialIdB64))
         assertEquals(CredentialDeploymentStatus.FAILED, stored.deploymentStatus)
-        assertEquals("Deployment failed on-chain (transaction $deployTxHash)", stored.deploymentError)
-        assertEquals(deployTxHash, stored.deploymentTransactionHash)
+        assertEquals("Deployment failed: unknown (transaction $hash)", stored.deploymentError)
+        assertEquals(hash, stored.deploymentTransactionHash)
         assertEquals(1, rpc.callCount("getTransaction"), "FAILED ends the poll immediately")
         assertNoConnection(kit, connected)
         rpc.assertNoUnexpectedRequests()
@@ -1843,12 +1993,13 @@ class WalletOperationsValidationTest {
             "got: ${exception.message}"
         )
         assertEquals(10, rpc.callCount("getTransaction"), "the confirmation loop makes exactly 10 attempts")
+        val hash = envelopeHash(rpc.submittedEnvelope())
         val stored = assertNotNull(kit.credentialManager.getCredential(credentialIdB64))
         assertEquals(CredentialDeploymentStatus.PENDING, stored.deploymentStatus)
-        assertEquals(deployTxHash, stored.deploymentTransactionHash)
+        assertEquals(hash, stored.deploymentTransactionHash)
         assertEquals(5004, exception.code.code)
-        assertEquals("Deployment confirmation timed out (transaction $deployTxHash)", exception.message)
-        assertEquals("Deployment confirmation timed out (transaction $deployTxHash)", stored.deploymentError)
+        assertEquals("Deployment confirmation timed out (transaction $hash)", exception.message)
+        assertNull(stored.deploymentError)
         assertNoConnection(kit, connected)
     }
 
@@ -1876,9 +2027,8 @@ class WalletOperationsValidationTest {
             rpc.callCount("getTransaction"),
             "each transport failure is retried until the attempt budget is exhausted"
         )
-        assertEquals(deployTxHash, kit.getStorage().get(credentialIdB64)?.deploymentTransactionHash)
-        assertEquals("Deployment confirmation timed out (transaction $deployTxHash)",
-            kit.getStorage().get(credentialIdB64)?.deploymentError)
+        assertEquals(envelopeHash(rpc.submittedEnvelope()), kit.getStorage().get(credentialIdB64)?.deploymentTransactionHash)
+        assertNull(kit.getStorage().get(credentialIdB64)?.deploymentError)
         assertEquals(
             CredentialDeploymentStatus.PENDING,
             assertNotNull(kit.credentialManager.getCredential(credentialIdB64)).deploymentStatus
@@ -1913,7 +2063,7 @@ class WalletOperationsValidationTest {
                     assertNull(funding.transactionHash)
                     assertNotNull(funding.error)
                     assertEquals(1, rpc.callCount("sendTransaction"), "No funding transaction is submitted")
-                    assertNull(kit.getStorage().get(credentialIdB64))
+                    assertApprovedRecord(kit, derivedContractId(deployer))
                     assertTrue(kit.isConnected)
                     assertEquals(derivedContractId(deployer), kit.getStorage().getSession()?.contractId)
                 } finally {
@@ -1924,7 +2074,7 @@ class WalletOperationsValidationTest {
     }
 
     @Test
-    fun testAutoFund_outcomes_returnWalletAndFundingHashAndDeleteCredential() = runTest {
+    fun testAutoFund_outcomes_returnWalletAndFundingHashAndKeepApproval() = runTest {
         for (retry in listOf(false, true)) {
             for (outcome in listOf("success", "failed", "transport", "cancel")) {
                 val deployer = KeyPair.random()
@@ -1976,7 +2126,7 @@ class WalletOperationsValidationTest {
                     }
                     if (outcome == "cancel") {
                         assertSame(cancellation, assertFailsWith<CancellationException> { deploy() })
-                        assertNotNull(kit.getStorage().get(credentialIdB64))
+                        assertApprovedRecord(kit, contract)
                     } else {
                         val result = assertNotNull(deploy())
                         assertEquals(if (outcome == "transport") null else fundingHash, result.transactionHash)
@@ -1992,7 +2142,7 @@ class WalletOperationsValidationTest {
                                 assertEquals(fundingFailure.message, assertIs<IllegalStateException>(error.cause).message)
                             }
                         }
-                        assertNull(kit.getStorage().get(credentialIdB64))
+                        assertApprovedRecord(kit, contract)
                     }
                     assertTrue(kit.isConnected)
                     assertEquals(contract, kit.getStorage().getSession()?.contractId)
@@ -2162,7 +2312,7 @@ class WalletOperationsValidationTest {
         val session = assertNotNull(kit.getStorage().getSession())
         assertEquals(kit.contractId, session.contractId)
         assertEquals(credentialIdB64, session.credentialId)
-        assertNull(kit.getStorage().get(credentialIdB64))
+        assertApprovedRecord(kit, derivedContractId(deployer))
     }
 
     @Test
@@ -2174,22 +2324,29 @@ class WalletOperationsValidationTest {
         val deployer = KeyPair.random()
         val provider = registeringProvider()
         val expectedContractId = derivedContractId(deployer)
+        val storage = InMemoryStorageAdapter()
+        val statusAtFunding = mutableListOf<CredentialDeploymentStatus?>()
         val rpc = MockRpc(unconfinedDispatch = true) { index, _ ->
             when (index) {
                 0 -> RpcReply(deployerAccountJson(deployer))
                 1 -> RpcReply(deploySimulationJson())
                 2 -> RpcReply(sendPendingJson(envelopeHash(submittedEnvelope())))
                 3 -> RpcReply(transactionSuccessJson(submittedEnvelope()))
-                else -> RpcReply(contractInstanceEntriesResponseJson(expectedContractId))
+                else -> {
+                    statusAtFunding.add(storage.get(credentialIdB64)?.deploymentStatus)
+                    RpcReply(contractInstanceEntriesResponseJson(expectedContractId))
+                }
             }
         }
-        val kit = mockKit(rpc.server, provider, deployer)
+        val kit = mockKit(rpc.server, provider, deployer, storage)
 
         val result = kit.walletOperations.createWallet(
                 autoSubmit = true,
                 autoFund = true,
                 nativeTokenContract = "not-a-contract-address"
             )
+        assertEquals(listOf<CredentialDeploymentStatus?>(CredentialDeploymentStatus.DEPLOYED), statusAtFunding,
+            "the approval is saved before the funding waits for the wallet")
         val funding = assertNotNull(result.fundResult)
         assertFalse(funding.success)
         val exception = assertIs<ValidationException.InvalidAddress>(funding.error)
@@ -2198,16 +2355,16 @@ class WalletOperationsValidationTest {
             "funding must have started and rejected its own argument; got: ${exception.message}"
         )
         assertEquals(
-            2,
+            1,
             rpc.callCount("getLedgerEntries") - 1,
-            "visibility and cleanup each read the instance"
+            "the visibility wait reads the instance once"
         )
         assertTrue(kit.isConnected)
         assertEquals(derivedContractId(deployer), kit.contractId)
         val session = assertNotNull(kit.getStorage().getSession())
         assertEquals(kit.contractId, session.contractId)
         assertEquals(credentialIdB64, session.credentialId)
-        assertNull(kit.getStorage().get(credentialIdB64))
+        assertApprovedRecord(kit, expectedContractId)
     }
 
     @Test
@@ -2336,75 +2493,563 @@ class WalletOperationsValidationTest {
     }
 
     // ========================================================================
+    // connectWallet() Passkey Connect
+    // ========================================================================
+
+    private val connectDeployer = KeyPair.fromAccountId("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7")
+
+    private val passkeySigner get() = passkeySignerScVal(registrationPublicKey(), credentialIdBytes)
+
+    /** A world in which the test passkey created a wallet with [connectDeployer], indexed and in the history. */
+    private suspend fun connectWorld(deployer: KeyPair = connectDeployer): Pair<ConnectWorld, CreationTx> {
+        val world = ConnectWorld()
+        val creation = creationTx(deployer, credentialIdBytes, registrationPublicKey())
+        world.land(creation, listOf(passkeySigner))
+        world.indexerAnswer = world.indexerJson(credentialIdBytes, listOf(world.candidateJson(creation)))
+        return world to creation
+    }
+
+    private fun connectKit(
+        world: ConnectWorld,
+        provider: WebAuthnProvider? = authenticatingProvider(),
+        storage: StorageAdapter = InMemoryStorageAdapter(),
+        acceptedDeployers: List<String> = emptyList()
+    ): OZSmartAccountKit = world.kit(mockConfig(provider, connectDeployer, storage).copy(acceptedDeployers = acceptedDeployers))
+
+    private fun approvedRecord(contractId: String, ruleId: UInt? = null, birthWasmHash: String = TEST_ACCOUNT_WASM) =
+        StoredCredential(
+            credentialId = credentialIdB64, publicKey = registrationPublicKey(), contractId = contractId,
+            deploymentStatus = CredentialDeploymentStatus.DEPLOYED, contextRuleId = ruleId, birthWasmHash = birthWasmHash
+        )
+
+    private fun explicit(contractId: String? = null, fresh: Boolean = false) =
+        OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64, contractId = contractId, fresh = fresh)
+
+    private suspend fun saveSessionFor(kit: OZSmartAccountKit, contractId: String): StoredSession {
+        val now = currentTimeMillis()
+        return StoredSession(credentialIdB64, contractId, now, now + 3_600_000L).also { kit.getStorage().saveSession(it) }
+    }
+
+    @Test
+    fun testConnectPasskey_promptWithoutRecord_verifiesBirthRuleAndAssertion_thenSavesApproval() = runTest {
+        val (world, creation) = connectWorld()
+        val provider = authenticatingProvider()
+        val kit = connectKit(world, provider)
+
+        val result = assertIs<ConnectWalletResult.Connected>(
+            kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
+        )
+
+        assertEquals(creation.contractId, result.contractId)
+        // The discovery read of the derived address serves as the instance read of the target.
+        assertEquals(
+            listOf("rpc:getLedgerEntries", "indexer", "rpc:getTransaction", "rpc:simulate:get_context_rule", "rpc:simulate:verify"),
+            world.calls
+        )
+        val challenge = assertNotNull(provider.lastAuthenticateChallenge)
+        assertEquals(32, challenge.size)
+        assertContentEquals(challenge, (world.verifyArguments.single()[0] as SCValXdr.Bytes).value.value)
+        assertNull(provider.lastAuthenticateAllowCredentials)
+        val stored = assertNotNull(kit.getStorage().get(credentialIdB64))
+        assertEquals(CredentialDeploymentStatus.DEPLOYED, stored.deploymentStatus)
+        assertEquals(TEST_ACCOUNT_WASM, stored.birthWasmHash)
+        assertEquals(creation.contractId, stored.contractId)
+        assertTrue(stored.isPrimary)
+        assertContentEquals(registrationPublicKey(), stored.publicKey)
+        assertEquals(creation.contractId, kit.getStorage().getSession()?.contractId)
+        kit.close()
+    }
+
+    @Test
+    fun testConnectPasskey_verifiedPrimary_replacesTheWholeRecordAndKeepsMetadata() = runTest {
+        val (world, creation) = connectWorld()
+        val kit = connectKit(world)
+        kit.getStorage().save(StoredCredential(
+            credentialId = credentialIdB64, publicKey = registrationPublicKey(), contractId = creation.contractId,
+            deploymentStatus = CredentialDeploymentStatus.FAILED, deploymentError = "earlier failure",
+            deploymentTransactionHash = "cd".repeat(32), nickname = "Kept", transports = listOf("usb")
+        ))
+
+        kit.walletOperations.connectWallet(explicit())
+
+        val stored = assertNotNull(kit.getStorage().get(credentialIdB64))
+        assertEquals(CredentialDeploymentStatus.DEPLOYED, stored.deploymentStatus)
+        assertEquals(TEST_ACCOUNT_WASM, stored.birthWasmHash)
+        assertNull(stored.deploymentError)
+        assertNull(stored.deploymentTransactionHash)
+        assertNull(stored.contextRuleId)
+        assertTrue(stored.isPrimary)
+        assertEquals("Kept", stored.nickname)
+        assertEquals(listOf("usb"), stored.transports)
+        kit.close()
+    }
+
+    @Test
+    fun testConnectPasskey_namedContractOffTheDerivedAddresses_isProvenanceBeforeAnyRead() = runTest {
+        val (world, _) = connectWorld()
+        val kit = connectKit(world)
+        kit.setConnectedState(credentialIdB64, otherContractAddress)
+
+        val error = assertFailsWith<WalletException.ProvenanceUnverified> {
+            kit.walletOperations.connectWallet(explicit(otherContractAddress))
+        }
+
+        assertEquals(WalletProvenanceReason.NOT_DERIVED_ADDRESS, error.reason)
+        assertTrue(error.message.contains("confirmPasskeySigner") && error.message.contains("acceptedDeployers"), error.message)
+        assertTrue(world.calls.isEmpty())
+        assertFalse(kit.isConnected, "the refusal ends the connection to the named contract")
+        kit.close()
+    }
+
+    @Test
+    fun testConnectPasskey_recordOfNeitherKind_isOwnershipBeforeAnyRead_alsoWhenApproved() = runTest {
+        for (approved in listOf(false, true)) {
+            val (world, _) = connectWorld()
+            val kit = connectKit(world)
+            kit.getStorage().save(
+                if (approved) approvedRecord(otherContractAddress)
+                else StoredCredential(credentialIdB64, registrationPublicKey(), otherContractAddress)
+            )
+
+            val error = assertFailsWith<WalletException.OwnershipUnverified>("approved=$approved") {
+                kit.walletOperations.connectWallet(explicit())
+            }
+
+            assertTrue(error.message.contains("confirmPasskeySigner") && error.message.contains("acceptedDeployers"), error.message)
+            assertTrue(world.calls.isEmpty(), "approved=$approved: ${world.calls}")
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testConnectPasskey_approvedRecord_skipsHistoryAndAssertion() = runTest {
+        val (world, creation) = connectWorld()
+        val provider = authenticatingProvider()
+        val kit = connectKit(world, provider)
+        kit.getStorage().save(approvedRecord(creation.contractId))
+
+        val result = assertIs<ConnectWalletResult.Connected>(kit.walletOperations.connectWallet(explicit()))
+
+        assertEquals(creation.contractId, result.contractId)
+        assertEquals(listOf("rpc:getLedgerEntries", "rpc:simulate:get_context_rule"), world.calls)
+        assertEquals(0, provider.authenticateCallCount)
+        kit.close()
+    }
+
+    @Test
+    fun testConnectPasskey_approvedRecordOrMarkerOfAnUnlistedBirthBuild_isProvenanceWithoutHistory() = runTest {
+        for (ruleId in listOf(null, 1u)) {
+            val (world, creation) = connectWorld()
+            val kit = connectKit(world)
+            val record = approvedRecord(creation.contractId, ruleId, birthWasmHash = "ab".repeat(32))
+            kit.getStorage().save(if (ruleId == null) record else record.copy(deploymentStatus = CredentialDeploymentStatus.PENDING))
+
+            val error = assertFailsWith<WalletException.ProvenanceUnverified> { kit.walletOperations.connectWallet(explicit()) }
+
+            assertEquals(WalletProvenanceReason.BIRTH_BUILD_NOT_ACCEPTED, error.reason)
+            assertTrue(error.message.contains("acceptedBirthWasmHashes"), error.message)
+            assertEquals(listOf("rpc:getLedgerEntries"), world.calls, "ruleId=$ruleId")
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testConnectPasskey_additionMarker_approvedWhenItsRuleHoldsTheSigner() = runTest {
+        for (signerPresent in listOf(true, false)) {
+            val (world, creation) = connectWorld()
+            world.rules[creation.contractId to 1u] = contextRuleScVal(if (signerPresent) listOf(passkeySigner) else emptyList(), id = 1u)
+            val provider = authenticatingProvider()
+            val kit = connectKit(world, provider)
+            val marker = approvedRecord(creation.contractId, ruleId = 1u).copy(deploymentStatus = CredentialDeploymentStatus.PENDING)
+            kit.getStorage().save(marker)
+
+            if (signerPresent) {
+                kit.walletOperations.connectWallet(explicit())
+                val stored = assertNotNull(kit.getStorage().get(credentialIdB64))
+                assertEquals(CredentialDeploymentStatus.DEPLOYED, stored.deploymentStatus)
+                assertEquals(1u, stored.contextRuleId)
+                assertEquals(0, provider.authenticateCallCount)
+            } else {
+                assertFailsWith<WalletException.OwnershipUnverified> { kit.walletOperations.connectWallet(explicit()) }
+                assertEquals(marker, kit.getStorage().get(credentialIdB64))
+            }
+            assertEquals(listOf("rpc:getLedgerEntries", "rpc:simulate:get_context_rule"), world.calls)
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testConnectPasskey_liveRule_existsUnexpiredAndHoldsTheSignerExactlyOnce() = runTest {
+        val otherSigner = passkeySignerScVal(registrationPublicKey(), byteArrayOf(9, 9))
+        val foreignVerifierSigner = passkeySignerScVal(registrationPublicKey(), credentialIdBytes, otherContractAddress)
+        val cases = listOf<Triple<String, Any?, Boolean>>(
+            Triple("rule missing", null, false),
+            Triple("rule not decodable", Scv.toUint32(1u), false),
+            Triple("valid until the latest ledger", contextRuleScVal(listOf(passkeySigner), validUntil = 1000u), true),
+            Triple("expired one ledger before", contextRuleScVal(listOf(passkeySigner), validUntil = 999u), false),
+            Triple("signer twice", contextRuleScVal(listOf(passkeySigner, passkeySigner)), false),
+            Triple("signer of another verifier", contextRuleScVal(listOf(foreignVerifierSigner)), false),
+            Triple("signer beside others", contextRuleScVal(listOf(otherSigner, passkeySigner)), true)
+        )
+        for ((case, rule, connects) in cases) {
+            val (world, creation) = connectWorld()
+            if (rule == null) world.rules.remove(creation.contractId to 0u) else world.rules[creation.contractId to 0u] = rule
+            val kit = connectKit(world)
+            kit.getStorage().save(approvedRecord(creation.contractId))
+
+            if (connects) {
+                assertIs<ConnectWalletResult.Connected>(kit.walletOperations.connectWallet(explicit()), case)
+            } else {
+                assertFailsWith<WalletException.OwnershipUnverified>(case) { kit.walletOperations.connectWallet(explicit()) }
+                assertFalse(kit.isConnected, case)
+            }
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testConnectPasskey_ruleAnswerWithoutLedgerFails_andWithoutValueIsOwnership() = runTest {
+        val cases = listOf(
+            """{"results":[{"auth":[],"xdr":"${contextRuleScVal(listOf(passkeySigner)).toXdrBase64()}"}]}""" to
+                TransactionException.SimulationFailed::class,
+            """{"results":[],"latestLedger":1000}""" to WalletException.OwnershipUnverified::class
+        )
+        for ((result, expected) in cases) {
+            val (world, creation) = connectWorld()
+            world.rules[creation.contractId to 0u] = """{"jsonrpc":"2.0","id":"t","result":$result}"""
+            val kit = connectKit(world)
+            kit.getStorage().save(approvedRecord(creation.contractId))
+            val error = assertFailsWith<Exception>(result) { kit.walletOperations.connectWallet(explicit()) }
+            assertEquals(expected, error::class, "$result: $error")
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testConnectPasskey_recordKeyOtherThanTheBirthSigner_isOwnership() = runTest {
+        val (world, creation) = connectWorld()
+        val kit = connectKit(world)
+        kit.getStorage().save(StoredCredential(credentialIdB64, MockWebAuthnProvider.testPublicKey(7), creation.contractId))
+
+        val error = assertFailsWith<WalletException.OwnershipUnverified> { kit.walletOperations.connectWallet(explicit()) }
+
+        assertTrue(error.message.contains("not the wallet's creating passkey"), error.message)
+        kit.close()
+    }
+
+    @Test
+    fun testConnectPasskey_ruleReadFailingOtherwise_isThrownAndKeepsTheSession() = runTest {
+        val (world, creation) = connectWorld()
+        world.rules[creation.contractId to 0u] = "HostError: Error(Storage, MissingValue)"
+        val kit = connectKit(world)
+        kit.getStorage().save(approvedRecord(creation.contractId))
+        val session = saveSessionFor(kit, creation.contractId)
+
+        assertFailsWith<TransactionException.SimulationFailed> { kit.walletOperations.connectWallet() }
+
+        assertEquals(session, kit.getStorage().getSession())
+        kit.close()
+    }
+
+    @Test
+    fun testConnectPasskey_promptWithAnApprovedRecord_stillVerifiesTheAssertion() = runTest {
+        val (world, creation) = connectWorld()
+        world.verifyAnswer = Scv.toBoolean(false)
+        val kit = connectKit(world)
+        val record = approvedRecord(creation.contractId)
+        kit.getStorage().save(record)
+
+        assertFailsWith<WalletException.OwnershipUnverified> {
+            kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
+        }
+
+        assertEquals(1, world.verifyArguments.size)
+        assertEquals(record, kit.getStorage().get(credentialIdB64))
+        assertFalse(kit.isConnected)
+        kit.close()
+    }
+
+    @Test
+    fun testConnectPasskey_explicitIds_promptOnlyWithoutApprovalOrWithFresh() = runTest {
+        for ((approved, fresh) in listOf(false to false, true to false, true to true)) {
+            val (world, creation) = connectWorld()
+            val provider = authenticatingProvider()
+            val kit = connectKit(world, provider)
+            if (approved) kit.getStorage().save(approvedRecord(creation.contractId))
+
+            kit.walletOperations.connectWallet(explicit(creation.contractId, fresh))
+
+            val prompts = if (approved && !fresh) 0 else 1
+            assertEquals(prompts, provider.authenticateCallCount, "approved=$approved fresh=$fresh")
+            assertEquals(prompts, world.verifyArguments.size)
+            if (prompts == 1) {
+                assertContentEquals(credentialIdBytes, provider.lastAuthenticateAllowCredentials!!.single().id)
+            }
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testConnectPasskey_ceremonyReturningAnotherCredential_isInvalidInput() = runTest {
+        val (world, _) = connectWorld()
+        val kit = connectKit(world, authenticatingProvider(credentialId = ByteArray(16) { 7 }))
+
+        val error = assertFailsWith<ValidationException.InvalidInput> { kit.walletOperations.connectWallet(explicit()) }
+
+        assertTrue(error.message!!.contains(credentialIdB64), error.message)
+        assertTrue(world.verifyArguments.isEmpty())
+        assertNull(kit.getStorage().get(credentialIdB64))
+        kit.close()
+    }
+
+    @Test
+    fun testConnectPasskey_assertionNeededWithoutProvider_isNotSupported() = runTest {
+        val (world, _) = connectWorld()
+        val kit = connectKit(world, provider = null)
+        assertFailsWith<WebAuthnException.NotSupported> { kit.walletOperations.connectWallet(explicit()) }
+        kit.close()
+    }
+
+    @Test
+    fun testConnectPasskey_verifierRefusal_isOwnership_savesNothingAndDropsTheConnection() = runTest {
+        val (world, creation) = connectWorld()
+        world.verifyAnswer = Scv.toBoolean(false)
+        val kit = connectKit(world)
+        kit.setConnectedState(credentialIdB64, creation.contractId)
+        saveSessionFor(kit, creation.contractId)
+
+        assertFailsWith<WalletException.OwnershipUnverified> {
+            kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(fresh = true))
+        }
+
+        assertNull(kit.getStorage().get(credentialIdB64))
+        assertFalse(kit.isConnected)
+        assertNull(kit.getStorage().getSession())
+        kit.close()
+    }
+
+    @Test
+    fun testConnectPasskey_refusalOfAnotherContract_keepsTheCurrentConnection() = runTest {
+        val (world, _) = connectWorld()
+        world.verifyAnswer = Scv.toBoolean(false)
+        val kit = connectKit(world)
+        val previous = seedPreviousConnection(kit)
+        val connected = recordConnections(kit)
+
+        assertFailsWith<WalletException.OwnershipUnverified> { kit.walletOperations.connectWallet(explicit()) }
+
+        assertPreviousConnection(kit, previous, connected)
+        kit.close()
+    }
+
+    @Test
+    fun testConnectPasskey_verifierSimulationFailure_isThrownAndKeepsTheSession() = runTest {
+        val (world, creation) = connectWorld()
+        world.verifyAnswer = "HostError: Error(WasmVm, InvalidAction)"
+        val kit = connectKit(world)
+        val session = saveSessionFor(kit, creation.contractId)
+
+        assertFailsWith<TransactionException.SimulationFailed> {
+            kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(fresh = true))
+        }
+
+        assertEquals(session, kit.getStorage().getSession())
+        assertNull(kit.getStorage().get(credentialIdB64))
+        kit.close()
+    }
+
+    @Test
+    fun testConnectPasskey_approvedRecordOfAnotherWallet_staysAndNoSessionIsSaved() = runTest {
+        val secondDeployer = KeyPair.random()
+        val (world, first) = connectWorld()
+        val second = creationTx(secondDeployer, credentialIdBytes, registrationPublicKey())
+        world.land(second, listOf(passkeySigner))
+        world.indexerAnswer = world.indexerJson(credentialIdBytes, listOf(world.candidateJson(first), world.candidateJson(second)))
+        val kit = connectKit(world, acceptedDeployers = listOf(secondDeployer.getAccountId()))
+        val record = approvedRecord(first.contractId)
+        kit.getStorage().save(record)
+        saveSessionFor(kit, first.contractId)
+
+        val result = assertIs<ConnectWalletResult.Connected>(kit.walletOperations.connectWallet(explicit(second.contractId)))
+
+        assertEquals(second.contractId, result.contractId)
+        assertEquals(second.contractId, kit.contractId)
+        assertEquals(record, kit.getStorage().get(credentialIdB64))
+        assertNull(kit.getStorage().getSession())
+        kit.close()
+    }
+
+    @Test
+    fun testConnectPasskey_derivedAddresses_noneOneOrSeveral() = runTest {
+        val secondDeployer = KeyPair.random()
+        for (holding in 0..2) {
+            val world = ConnectWorld()
+            val first = creationTx(connectDeployer, credentialIdBytes, registrationPublicKey())
+            val second = creationTx(secondDeployer, credentialIdBytes, registrationPublicKey())
+            if (holding >= 1) world.land(first, listOf(passkeySigner))
+            if (holding == 2) world.land(second, listOf(passkeySigner))
+            world.indexerAnswer = world.indexerJson(credentialIdBytes, listOf(world.candidateJson(first)))
+            val kit = connectKit(world, acceptedDeployers = listOf(secondDeployer.getAccountId()))
+
+            when (holding) {
+                0 -> {
+                    val error = assertFailsWith<WalletException.NotFound> { kit.walletOperations.connectWallet(explicit()) }
+                    assertTrue(error.message.contains("confirmPasskeySigner") && error.message.contains("connectToContract"), error.message)
+                }
+                1 -> assertEquals(first.contractId, assertIs<ConnectWalletResult.Connected>(kit.walletOperations.connectWallet(explicit())).contractId)
+                else -> {
+                    val ambiguous = assertIs<ConnectWalletResult.Ambiguous>(kit.walletOperations.connectWallet(explicit()))
+                    assertEquals(listOf(first.contractId, second.contractId), ambiguous.candidates)
+                    assertFalse(kit.isConnected)
+                }
+            }
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testConnectPasskey_failedRecordWithoutWallet_isNotFoundWithRecoveryHint() = runTest {
+        val world = ConnectWorld()
+        val kit = connectKit(world)
+        val contract = creationTx(connectDeployer, credentialIdBytes).contractId
+        seedFailedCredential(kit, contract)
+
+        val error = assertFailsWith<WalletException.NotFound> { kit.walletOperations.connectWallet(explicit()) }
+
+        assertEquals(failedDeploymentMessage, error.message)
+        kit.close()
+    }
+
+    @Test
+    fun testConnectPasskey_indexerBehindWithoutTheTarget_isIndexerBehind() = runTest {
+        val (world, _) = connectWorld()
+        world.indexerAnswer = world.indexerJson(credentialIdBytes, emptyList(), indexedThroughLedger = 990)
+        val kit = connectKit(world)
+
+        val error = assertFailsWith<WalletException.IndexerBehind> { kit.walletOperations.connectWallet(explicit()) }
+
+        assertEquals(990L, error.indexedThroughLedger)
+        assertEquals(1000L, error.latestLedger)
+        kit.close()
+    }
+
+    @Test
+    fun testConnectPasskey_unreadableStorage_isThrownBeforeAnyRead() = runTest {
+        val world = ConnectWorld()
+        for (storage in listOf<StorageAdapter>(FailingReadStorage(), FailingSessionReadStorage())) {
+            val kit = connectKit(world, storage = storage)
+            val sessionRead = storage is FailingSessionReadStorage
+            val error = assertFailsWith<Exception> {
+                kit.walletOperations.connectWallet(if (sessionRead) OZWalletOperations.ConnectWalletOptions() else explicit())
+            }
+            if (sessionRead) assertEquals("session record unreadable", error.message)
+            else assertIs<StorageException.ReadFailed>(error)
+            assertTrue(world.calls.isEmpty())
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testConnectPasskey_malformedIds_areValidationErrorsBeforeAnyRead() = runTest {
+        val world = ConnectWorld()
+        val kit = connectKit(world)
+        assertFailsWith<ValidationException.InvalidAddress> {
+            kit.walletOperations.connectWallet(explicit("C-not-an-address"))
+        }
+        assertFailsWith<ValidationException.InvalidInput> {
+            kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(credentialId = "not base64!"))
+        }
+        assertTrue(world.calls.isEmpty())
+        kit.close()
+    }
+
+    // ========================================================================
     // connectWallet() Session Restore
     // ========================================================================
 
     @Test
-    fun testConnectWallet_validSession_verifiesContractAndRestoresConnection() = runTest {
-        val kit = mockKit(buildConstantResponseMockServer(contractInstanceEntriesResponseJson(validContractAddress)))
-        val now = currentTimeMillis()
-        kit.getStorage().saveSession(
-            StoredSession(
-                credentialId = "saved-credential",
-                contractId = validContractAddress,
-                connectedAt = now,
-                expiresAt = now + 3_600_000L
-            )
-        )
-        val connectedEvents = mutableListOf<SmartAccountEvent.WalletConnected>()
-        kit.events.on<SmartAccountEvent.WalletConnected> { connectedEvents.add(it) }
+    fun testRestore_approvedRecord_reconnectsWithoutPromptOrHistory() = runTest {
+        val (world, creation) = connectWorld()
+        val provider = authenticatingProvider()
+        val kit = connectKit(world, provider)
+        kit.getStorage().save(approvedRecord(creation.contractId))
+        val session = saveSessionFor(kit, creation.contractId)
 
-        val result = kit.walletOperations.connectWallet()
+        val result = assertIs<ConnectWalletResult.Connected>(kit.walletOperations.connectWallet())
 
-        val connected = assertIs<ConnectWalletResult.Connected>(result)
-        assertEquals("saved-credential", connected.credentialId)
-        assertEquals(validContractAddress, connected.contractId)
-        assertTrue(connected.restoredFromSession, "a silent restore must be flagged as session-restored")
-        assertTrue(kit.isConnected)
-        assertEquals(validContractAddress, kit.contractId)
-        assertEquals(1, connectedEvents.size)
-        assertEquals(validContractAddress, connectedEvents.single().contractId)
+        assertTrue(result.restoredFromSession)
+        assertEquals(listOf("rpc:getLedgerEntries", "rpc:simulate:get_context_rule"), world.calls)
+        assertEquals(0, provider.authenticateCallCount)
+        assertTrue(assertNotNull(kit.getStorage().getSession()).expiresAt >= session.expiresAt, "the restore renews the session")
+        kit.close()
     }
 
     @Test
-    fun testConnectWallet_staleSession_contractNotOnChain_clearsSessionAndReturnsNull() = runTest {
-        // The saved contract is no longer on-chain (the deploy never landed). The stale session is
-        // dropped and, with prompt = false, the call reports "no session" rather than failing.
-        val kit = mockKit(buildConstantResponseMockServer(emptyLedgerEntriesResponseJson()))
-        val now = currentTimeMillis()
-        kit.getStorage().saveSession(
-            StoredSession(
-                credentialId = "saved-credential",
-                contractId = validContractAddress,
-                connectedAt = now,
-                expiresAt = now + 3_600_000L
-            )
-        )
+    fun testRestore_withoutApproval_clearsTheSessionBeforeAnyRead_orPrompts() = runTest {
+        for (prompt in listOf(false, true)) {
+            val (world, creation) = connectWorld()
+            val provider = authenticatingProvider()
+            val kit = connectKit(world, provider)
+            kit.getStorage().save(StoredCredential(credentialIdB64, registrationPublicKey(), creation.contractId))
+            saveSessionFor(kit, creation.contractId)
 
-        val result = kit.walletOperations.connectWallet()
+            val result = kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = prompt))
 
-        assertNull(result)
-        assertNull(kit.getStorage().getSession(), "a session pointing at a missing contract must be cleared")
-        assertFalse(kit.isConnected)
+            if (prompt) {
+                assertEquals(1, provider.authenticateCallCount)
+                assertEquals(creation.contractId, assertIs<ConnectWalletResult.Connected>(result).contractId)
+            } else {
+                assertNull(result)
+                assertTrue(world.calls.isEmpty())
+                assertNull(kit.getStorage().getSession())
+            }
+            kit.close()
+        }
     }
 
     @Test
-    fun testConnectWallet_sessionRestore_parseFailure_keepsSession() = runTest {
-        val kit = mockKit(buildConstantResponseMockServer(MALFORMED_LOOKUP_RESPONSE))
-        val now = currentTimeMillis()
-        val session = StoredSession(
-            credentialId = "saved-credential",
-            contractId = validContractAddress,
-            connectedAt = now,
-            expiresAt = now + 3_600_000L
-        )
-        kit.getStorage().saveSession(session)
+    fun testRestore_refusedOrMissingWallet_clearsSessionAndConnection_thenNullOrPrompt() = runTest {
+        val cases = listOf("rule without signer", "code not accepted", "wallet missing", "birth build not listed")
+        for (case in cases) for (prompt in listOf(false, true)) {
+            val (world, creation) = connectWorld()
+            when (case) {
+                "rule without signer" -> world.rules[creation.contractId to 0u] = contextRuleScVal(emptyList())
+                "code not accepted" -> world.instances[creation.contractId] = "ab".repeat(32)
+                "wallet missing" -> world.instances.remove(creation.contractId)
+            }
+            val provider = MockWebAuthnProvider().apply { authenticationException = WebAuthnException.cancelled() }
+            val kit = connectKit(world, provider)
+            val birthWasmHash = if (case == "birth build not listed") "ab".repeat(32) else TEST_ACCOUNT_WASM
+            kit.getStorage().save(approvedRecord(creation.contractId, birthWasmHash = birthWasmHash))
+            kit.setConnectedState(credentialIdB64, creation.contractId)
+            saveSessionFor(kit, creation.contractId)
 
-        val exception = assertFailsWith<IllegalArgumentException> { kit.walletOperations.connectWallet() }
+            if (prompt) {
+                assertFailsWith<WebAuthnException.Cancelled>("$case, prompt") {
+                    kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
+                }
+                assertEquals(1, provider.authenticateCallCount, case)
+            } else {
+                assertNull(kit.walletOperations.connectWallet(), case)
+            }
+            assertNull(kit.getStorage().getSession(), case)
+            assertFalse(kit.isConnected, case)
+            kit.close()
+        }
+    }
 
-        assertTrue(exception.message!!.startsWith("Failed to parse response for method getLedgerEntries:"))
-        assertEquals(session, kit.getStorage().getSession())
-        assertFalse(kit.isConnected)
+    @Test
+    fun testRestore_transportParseOrDecodeFailure_isThrownAndKeepsTheSession() = runTest {
+        for (case in listOf("parse", "decode")) {
+            val reply = if (case == "parse") MALFORMED_LOOKUP_RESPONSE else ledgerEntriesResponseJson("AAAA")
+            val (kit, session) = approvedConnection(buildConstantResponseMockServer(reply), InMemoryStorageAdapter())
+
+            val error = assertFailsWith<Exception>(case) { kit.walletOperations.connectWallet() }
+
+            if (case == "parse") assertIs<IllegalArgumentException>(error) else assertIs<TransactionException.SubmissionFailed>(error)
+            assertEquals(session, kit.getStorage().getSession(), case)
+            kit.close()
+        }
     }
 
     @Test
@@ -2420,124 +3065,30 @@ class WalletOperationsValidationTest {
     }
 
     @Test
-    fun testConnectWallet_secretSeedContractId_notFoundDoesNotExposeSeed() = runTest {
+    fun testConnectWallet_secretSeedContractId_invalidAddressDoesNotExposeSeed() = runTest {
         val kit = mockKit(buildNoRpcMockServer())
         val validSeed = KeyPair.random().getSecretSeed()!!.concatToString()
         val seed = validSeed.dropLast(1) + if (validSeed.last() == 'A') 'B' else 'A'
         assertFalse(StrKey.isValidEd25519SecretSeed(seed.toCharArray()))
-        val cases: List<Pair<kotlin.reflect.KClass<out Throwable>, suspend () -> Unit>> = listOf(
-            WalletException.NotFound::class to {
+        val cases: List<Triple<kotlin.reflect.KClass<out Throwable>, Boolean, suspend () -> Unit>> = listOf(
+            Triple(ValidationException.InvalidAddress::class, true) {
                 kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64, contractId = seed))
             },
-            CredentialException.Invalid::class to {
+            Triple(CredentialException.Invalid::class, false) {
                 kit.getStorage().save(StoredCredential(credentialIdB64, registrationPublicKey(), contractId = seed))
                 kit.walletOperations.deployPendingCredential(credentialIdB64)
             },
-            ValidationException.InvalidAddress::class to { kit.walletOperations.connectToContract(seed) },
-            ValidationException.InvalidAddress::class to { requireStellarAddress(seed, "recipient") }
+            Triple(ValidationException.InvalidAddress::class, true) { kit.walletOperations.connectToContract(seed) },
+            Triple(ValidationException.InvalidAddress::class, true) { requireStellarAddress(seed, "recipient") }
         )
-        for ((type, action) in cases) {
+        for ((type, namesTheValue, action) in cases) {
             val error = runCatching { action() }.exceptionOrNull()
-            assertTrue(error != null && error::class == type)
+            assertTrue(error != null && error::class == type, "got $error")
             assertTrue(error.message?.contains(seed) == false)
-            assertTrue(error.message?.contains("a value starting with S (not shown, it may be a secret seed)") == true)
+            if (namesTheValue) {
+                assertTrue(error.message?.contains("a value starting with S (not shown, it may be a secret seed)") == true, error.message)
+            }
         }
-    }
-
-    @Test
-    fun testConnectWallet_sessionRestore_malformedContractId_clearsSession_guard() = runTest {
-        // Guard: a malformed saved address cannot identify an on-chain contract.
-        val kit = mockKit(buildNoRpcMockServer())
-        val now = currentTimeMillis()
-        kit.getStorage().saveSession(
-            StoredSession(
-                credentialId = "saved-credential",
-                contractId = "malformed-contract",
-                connectedAt = now,
-                expiresAt = now + 3_600_000L
-            )
-        )
-
-        assertNull(kit.walletOperations.connectWallet())
-        assertNull(kit.getStorage().getSession())
-        assertFalse(kit.isConnected)
-    }
-
-    @Test
-    fun testConnectWallet_sessionRestore_unacceptedCode_clearsSessionAndContinues() = runTest {
-        val unacceptedExecutable = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes("f".repeat(64))))
-        val now = currentTimeMillis()
-
-        val freshKit = mockKit(
-            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(validContractAddress, unacceptedExecutable))
-        )
-        freshKit.getStorage().saveSession(
-            StoredSession(
-                credentialId = "saved-credential",
-                contractId = validContractAddress,
-                connectedAt = now,
-                expiresAt = now + 3_600_000L
-            )
-        )
-
-        assertNull(freshKit.walletOperations.connectWallet())
-        assertNull(freshKit.getStorage().getSession())
-        assertFalse(freshKit.isConnected)
-
-        val connectedKit = mockKit(
-            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(validContractAddress, unacceptedExecutable))
-        )
-        connectedKit.setConnectedState("other-credential", otherContractAddress)
-        connectedKit.getStorage().saveSession(
-            StoredSession(
-                credentialId = "saved-credential",
-                contractId = validContractAddress,
-                connectedAt = now,
-                expiresAt = now + 3_600_000L
-            )
-        )
-
-        assertNull(connectedKit.walletOperations.connectWallet())
-        assertNull(connectedKit.getStorage().getSession())
-        assertTrue(connectedKit.isConnected)
-        assertEquals(otherContractAddress, connectedKit.contractId)
-        assertEquals("other-credential", connectedKit.credentialId)
-    }
-
-    @Test
-    fun testConnectWallet_sessionRestore_undecodableInstanceEntry_throwsSubmissionFailedAndKeepsSession() = runTest {
-        val kit = mockKit(buildConstantResponseMockServer(ledgerEntriesResponseJson("AAAAYw==")))
-        val now = currentTimeMillis()
-        kit.getStorage().saveSession(
-            StoredSession(
-                credentialId = "saved-credential",
-                contractId = validContractAddress,
-                connectedAt = now,
-                expiresAt = now + 3_600_000L
-            )
-        )
-        val disconnected = mutableListOf<SmartAccountEvent.WalletDisconnected>()
-        val connectedEvents = mutableListOf<SmartAccountEvent.WalletConnected>()
-        kit.events.on<SmartAccountEvent.WalletDisconnected> { disconnected.add(it) }
-        kit.events.on<SmartAccountEvent.WalletConnected> { connectedEvents.add(it) }
-
-        val ex = assertFailsWith<TransactionException.SubmissionFailed> {
-            kit.walletOperations.connectWallet()
-        }
-        assertEquals(SmartAccountErrorCode.TRANSACTION_SUBMISSION_FAILED, ex.code)
-        assertEquals(
-            "Transaction submission failed: Contract lookup failed for $validContractAddress: failed to decode the instance entry",
-            ex.message
-        )
-        assertIs<IllegalArgumentException>(ex.cause)
-        val session = assertNotNull(kit.getStorage().getSession())
-        assertEquals(validContractAddress, session.contractId)
-        assertEquals("saved-credential", session.credentialId)
-        assertFalse(kit.isConnected)
-        assertNull(kit.contractId)
-        assertNull(kit.credentialId)
-        assertEquals(0, disconnected.size)
-        assertEquals(0, connectedEvents.size)
     }
 
     @Test
@@ -2568,40 +3119,6 @@ class WalletOperationsValidationTest {
     }
 
     @Test
-    fun testConnectWallet_sessionReadFailure_treatedAsNoSession() = runTest {
-        // An unreadable session record must degrade to "no session" rather than failing the
-        // connect, so a corrupted store never locks the user out of the login flow.
-        val kit = mockKit(buildNoRpcMockServer(), storage = FailingSessionReadStorage())
-
-        assertNull(kit.walletOperations.connectWallet())
-        assertFalse(kit.isConnected)
-    }
-
-    // ========================================================================
-    // connectWallet() WebAuthn Prompt and Resolution Cascade
-    // ========================================================================
-
-    @Test
-    fun testConnectWallet_promptTrue_credentialReadFailure_fallsThroughToDerivation() = runTest {
-        // A failing credential store must not abort the cascade: resolution continues with the
-        // deterministic address derived under the configured deployer.
-        val deployer = KeyPair.random()
-        val provider = authenticatingProvider()
-        val kit = mockKit(
-            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(validContractAddress)),
-            provider,
-            deployer,
-            storage = FailingReadStorage()
-        )
-
-        val result = kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
-
-        val connected = assertIs<ConnectWalletResult.Connected>(result)
-        assertEquals(derivedContractId(deployer), connected.contractId)
-        assertTrue(kit.isConnected)
-    }
-
-    @Test
     fun testConnectWallet_promptTrue_providerCancellation_preservesInstance() = runTest {
         val cancelled = WebAuthnException.cancelled()
         val provider = MockWebAuthnProvider().apply {
@@ -2617,712 +3134,6 @@ class WalletOperationsValidationTest {
         assertFalse(kit.isConnected)
     }
 
-    @Test
-    fun testConnectWallet_promptTrue_storedCredentialFailed_walletNotOnChain_throwsWithRecoveryHint() = runTest {
-        val kit = mockKit(buildConstantResponseMockServer(emptyLedgerEntriesResponseJson()), authenticatingProvider())
-        seedFailedCredential(kit)
-        val connected = recordConnections(kit)
-
-        val exception = assertFailsWith<WalletException.NotFound> {
-            kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
-        }
-
-        assertEquals(failedDeploymentMessage, exception.message)
-        assertFailedCredentialUnchanged(kit, connected)
-    }
-
-    @Test
-    fun testConnectWallet_promptTrue_storedCredentialFailed_walletOnChain_connects() = runTest {
-        val kit = mockKit(
-            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(otherContractAddress)), authenticatingProvider()
-        )
-        seedFailedCredential(kit)
-        val connectedEvents = recordConnections(kit)
-
-        val result = kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
-
-        assertFailedCredentialConnected(kit, result, connectedEvents)
-    }
-
-    @Test
-    fun testConnectWallet_promptTrue_storedCredentialFailed_rpcError_propagates() = runTest {
-        val kit = mockKit(buildConstantResponseMockServer(instanceReadErrorJson), authenticatingProvider())
-        seedFailedCredential(kit)
-        val connected = recordConnections(kit)
-
-        val exception = assertFailsWith<SorobanRpcException> {
-            kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
-        }
-
-        assertTrue(exception.message!!.contains("instance read failed"))
-        assertFailedCredentialUnchanged(kit, connected)
-    }
-
-    @Test
-    fun testConnectWallet_promptTrue_storedCredentialFailedWithoutContractId_throwsWithRecoveryHint() = runTest {
-        for (contractId in listOf(null, "")) {
-            val kit = mockKit(buildNoRpcMockServer(), authenticatingProvider())
-            seedFailedCredential(kit, contractId)
-            val connected = recordConnections(kit)
-
-            val exception = assertFailsWith<WalletException.NotFound> {
-                kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
-            }
-
-            assertEquals(failedDeploymentMessage, exception.message)
-            assertFailedCredentialUnchanged(kit, connected)
-        }
-    }
-
-    @Test
-    fun testConnectWallet_promptTrue_storedCredentialPending_verifiesOnChainAndConnects() = runTest {
-        val provider = authenticatingProvider()
-        val kit = mockKit(
-            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(otherContractAddress)),
-            provider
-        )
-        kit.getStorage().save(
-            StoredCredential(
-                credentialId = credentialIdB64,
-                publicKey = testPublicKey(),
-                contractId = otherContractAddress,
-                deploymentStatus = CredentialDeploymentStatus.PENDING
-            )
-        )
-
-        val result = kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
-
-        val connected = assertIs<ConnectWalletResult.Connected>(result)
-        assertEquals(credentialIdB64, connected.credentialId)
-        assertEquals(otherContractAddress, connected.contractId, "the stored contract wins the cascade")
-        assertFalse(connected.restoredFromSession)
-        assertNull(
-            kit.credentialManager.getCredential(credentialIdB64),
-            "the transitional credential is dropped once the contract is confirmed on-chain"
-        )
-        val session = assertNotNull(kit.getStorage().getSession())
-        assertEquals(otherContractAddress, session.contractId)
-        assertEquals(credentialIdB64, session.credentialId)
-        assertEquals(1, provider.authenticateCallCount)
-        assertNull(
-            provider.lastAuthenticateAllowCredentials,
-            "the connect ceremony must not filter credentials"
-        )
-    }
-
-    @Test
-    fun testConnectWallet_promptTrue_derivedContractOnChain_connects() = runTest {
-        val deployer = KeyPair.random()
-        val provider = authenticatingProvider()
-        val kit = mockKit(
-            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(validContractAddress)),
-            provider,
-            deployer
-        )
-
-        val result = kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
-
-        val connected = assertIs<ConnectWalletResult.Connected>(result)
-        assertEquals(
-            derivedContractId(deployer),
-            connected.contractId,
-            "with no stored credential the address derived under the configured deployer is used"
-        )
-        assertEquals(credentialIdB64, connected.credentialId)
-        assertTrue(kit.isConnected)
-    }
-
-    @Test
-    fun testConnectWallet_promptTrue_derivedContractMissing_withoutIndexer_throwsNotFound() = runTest {
-        val deployer = KeyPair.random()
-        val provider = authenticatingProvider()
-        val kit = mockKit(buildConstantResponseMockServer(emptyLedgerEntriesResponseJson()), provider, deployer)
-
-        val exception = assertFailsWith<WalletException.NotFound> {
-            kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
-        }
-        assertTrue(exception.message.contains(credentialIdB64), "got: ${exception.message}")
-        assertTrue(
-            exception.message.contains("no indexer is configured"),
-            "falling off the end of the cascade must explain the missing discovery source; got: ${exception.message}"
-        )
-        assertFalse(kit.isConnected)
-    }
-
-    // ========================================================================
-    // connectWallet() Indexer Discovery (prompt path)
-    //
-    // The indexer is consulted only when the address derived under the configured deployer holds
-    // no contract, which is the shape of a passkey added as a signer to an existing wallet.
-    // ========================================================================
-
-    @Test
-    fun testConnectWallet_promptTrue_indexerReturnsSingleContract_connects() = runTest {
-        val deployer = KeyPair.random()
-        val provider = authenticatingProvider()
-        // The derived address is empty on-chain, so the cascade falls through to the indexer; the
-        // contract it names is then verified on-chain before the connection is established.
-        val rpc = MockRpc { index, _ ->
-            when (index) {
-                0 -> RpcReply(emptyLedgerEntriesResponseJson())
-                else -> RpcReply(contractInstanceEntriesResponseJson(otherContractAddress))
-            }
-        }
-        val indexer = MockIndexer(indexerLookupJson(credentialIdB64, listOf(otherContractAddress)))
-        val kit = mockKit(rpc.server, provider, deployer, indexerClient = indexer.client)
-
-        val result = kit.walletOperations.connectWallet(
-            OZWalletOperations.ConnectWalletOptions(prompt = true)
-        )
-
-        val connected = assertIs<ConnectWalletResult.Connected>(result)
-        assertEquals(
-            otherContractAddress,
-            connected.contractId,
-            "the single indexed contract wins over the derived address that holds no contract"
-        )
-        assertEquals(credentialIdB64, connected.credentialId)
-        assertFalse(connected.restoredFromSession)
-        assertTrue(kit.isConnected)
-        assertEquals(otherContractAddress, kit.contractId)
-
-        // The indexer API keys lookups by the hex form of the credential ID.
-        assertTrue(
-            indexer.requestedUrls.single().endsWith("/api/lookup/${Util.bytesToHex(credentialIdBytes)}"),
-            "the credential ID must be hex-encoded for the indexer; got: ${indexer.requestedUrls.single()}"
-        )
-
-        val session = assertNotNull(kit.getStorage().getSession())
-        assertEquals(otherContractAddress, session.contractId)
-    }
-
-    @Test
-    fun testConnectWallet_promptTrue_indexerReturnsNoContracts_throwsNotFound() = runTest {
-        val deployer = KeyPair.random()
-        val provider = authenticatingProvider()
-        val rpc = MockRpc { _, _ -> RpcReply(emptyLedgerEntriesResponseJson()) }
-        val indexer = MockIndexer(indexerLookupJson(credentialIdB64, emptyList()))
-        val kit = mockKit(rpc.server, provider, deployer, indexerClient = indexer.client)
-
-        val exception = assertFailsWith<WalletException.NotFound> {
-            kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
-        }
-        assertTrue(
-            exception.message.contains("No contract found for credential $credentialIdB64"),
-            "an empty indexer result ends the cascade; got: ${exception.message}"
-        )
-        assertFalse(kit.isConnected)
-    }
-
-    @Test
-    fun testConnectWallet_promptTrue_indexerReturnsMultipleContracts_returnsAmbiguous() = runTest {
-        // Several wallets list the same passkey as a signer. The SDK does not choose for the
-        // user: it reports the candidates and leaves the connection state untouched.
-        val deployer = KeyPair.random()
-        val provider = authenticatingProvider()
-        val rpc = MockRpc { index, _ ->
-            when (index) {
-                0 -> RpcReply(emptyLedgerEntriesResponseJson())
-                else -> unexpected(index, "an ambiguous result must not verify any candidate on-chain")
-            }
-        }
-        val indexer = MockIndexer(
-            indexerLookupJson(credentialIdB64, listOf(otherContractAddress, validContractAddress))
-        )
-        val kit = mockKit(rpc.server, provider, deployer, indexerClient = indexer.client)
-
-        val result = kit.walletOperations.connectWallet(
-            OZWalletOperations.ConnectWalletOptions(prompt = true)
-        )
-
-        val ambiguous = assertIs<ConnectWalletResult.Ambiguous>(result)
-        assertEquals(credentialIdB64, ambiguous.credentialId)
-        assertEquals(listOf(otherContractAddress, validContractAddress), ambiguous.candidates)
-        assertFalse(kit.isConnected, "an ambiguous result must not establish a connection")
-        assertNull(kit.getStorage().getSession(), "no session is saved for an unresolved connection")
-    }
-
-    @Test
-    fun testConnectWallet_freshTrue_ignoresValidSessionAndReauthenticates() = runTest {
-        // A valid session points at one contract while the cascade resolves a different one, so the
-        // resulting contract shows whether the session was consulted.
-        val deployer = KeyPair.random()
-        val provider = authenticatingProvider()
-        val kit = mockKit(
-            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(validContractAddress)),
-            provider,
-            deployer
-        )
-        val now = currentTimeMillis()
-        kit.getStorage().saveSession(
-            StoredSession(
-                credentialId = "saved-credential",
-                contractId = otherContractAddress,
-                connectedAt = now,
-                expiresAt = now + 3_600_000L
-            )
-        )
-
-        val result = kit.walletOperations.connectWallet(
-            OZWalletOperations.ConnectWalletOptions(fresh = true)
-        )
-
-        val connected = assertIs<ConnectWalletResult.Connected>(result)
-        assertEquals(1, provider.authenticateCallCount, "fresh = true always runs the passkey ceremony")
-        assertEquals(
-            derivedContractId(deployer),
-            connected.contractId,
-            "fresh = true must resolve through the cascade rather than restoring the saved session"
-        )
-        assertFalse(connected.restoredFromSession)
-    }
-
-    // ========================================================================
-    // connectWallet() Direct Credential Connect
-    // ========================================================================
-
-    @Test
-    fun testConnectWallet_credentialIdOnly_storedCredentialFailed_walletNotOnChain_throwsWithRecoveryHint() = runTest {
-        val kit = mockKit(buildConstantResponseMockServer(emptyLedgerEntriesResponseJson()))
-        seedFailedCredential(kit)
-        val connected = recordConnections(kit)
-
-        val exception = assertFailsWith<WalletException.NotFound> {
-            kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64))
-        }
-
-        assertEquals(failedDeploymentMessage, exception.message)
-        assertFailedCredentialUnchanged(kit, connected)
-    }
-
-    @Test
-    fun testConnectWallet_credentialIdOnly_storedCredentialFailed_walletOnChain_connects() = runTest {
-        val kit = mockKit(
-            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(otherContractAddress))
-        )
-        seedFailedCredential(kit)
-        val connectedEvents = recordConnections(kit)
-
-        val result = kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64))
-
-        assertFailedCredentialConnected(kit, result, connectedEvents)
-    }
-
-    @Test
-    fun testConnectWallet_credentialIdOnly_storedCredentialFailed_rpcError_propagates() = runTest {
-        val kit = mockKit(buildConstantResponseMockServer(instanceReadErrorJson))
-        seedFailedCredential(kit)
-        val connected = recordConnections(kit)
-
-        val exception = assertFailsWith<SorobanRpcException> {
-            kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64))
-        }
-
-        assertTrue(exception.message!!.contains("instance read failed"))
-        assertFailedCredentialUnchanged(kit, connected)
-    }
-
-    @Test
-    fun testConnectWallet_credentialIdOnly_storedCredentialFailedWithoutContractId_throwsWithRecoveryHint() = runTest {
-        for (contractId in listOf(null, "")) {
-            val kit = mockKit(buildNoRpcMockServer())
-            seedFailedCredential(kit, contractId)
-            val connected = recordConnections(kit)
-
-            val exception = assertFailsWith<WalletException.NotFound> {
-                kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64))
-            }
-
-            assertEquals(failedDeploymentMessage, exception.message)
-            assertFailedCredentialUnchanged(kit, connected)
-        }
-    }
-
-    @Test
-    fun testConnectWallet_credentialIdOnly_storedCredentialFailed_unacceptedCode_throwsCodeNotAccepted() = runTest {
-        val unacceptedHash = "f".repeat(64)
-        val unacceptedExecutable = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes(unacceptedHash)))
-        val kit = mockKit(
-            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(otherContractAddress, unacceptedExecutable))
-        )
-        seedFailedCredential(kit)
-        val connected = recordConnections(kit)
-
-        val exception = assertFailsWith<WalletException.CodeNotAccepted> {
-            kit.walletOperations.connectWallet(
-                OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64)
-            )
-        }
-
-        assertEquals(otherContractAddress, exception.contractId)
-        assertEquals(unacceptedHash, exception.actualWasmHash)
-        assertFailedCredentialUnchanged(kit, connected)
-    }
-
-    @Test
-    fun testConnectWallet_credentialIdOnly_storedCredentialPending_connects() = runTest {
-        val kit = mockKit(buildConstantResponseMockServer(contractInstanceEntriesResponseJson(otherContractAddress)))
-        kit.getStorage().save(
-            StoredCredential(
-                credentialId = credentialIdB64,
-                publicKey = testPublicKey(),
-                contractId = otherContractAddress,
-                deploymentStatus = CredentialDeploymentStatus.PENDING
-            )
-        )
-
-        val result = kit.walletOperations.connectWallet(
-            OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64)
-        )
-
-        val connected = assertIs<ConnectWalletResult.Connected>(result)
-        assertEquals(otherContractAddress, connected.contractId)
-        assertEquals(credentialIdB64, connected.credentialId)
-        assertNull(kit.credentialManager.getCredential(credentialIdB64))
-        assertEquals(otherContractAddress, kit.contractId)
-    }
-
-    @Test
-    fun testConnectWallet_credentialIdOnly_derivedContractOnChain_connects() = runTest {
-        val deployer = KeyPair.random()
-        val kit = mockKit(
-            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(validContractAddress)),
-            deployer = deployer
-        )
-
-        val result = kit.walletOperations.connectWallet(
-            OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64)
-        )
-
-        val connected = assertIs<ConnectWalletResult.Connected>(result)
-        assertEquals(derivedContractId(deployer), connected.contractId)
-    }
-
-    @Test
-    fun testConnectWallet_credentialIdOnly_credentialReadFailure_fallsThroughToDerivation() = runTest {
-        val deployer = KeyPair.random()
-        val kit = mockKit(
-            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(validContractAddress)),
-            deployer = deployer,
-            storage = FailingReadStorage()
-        )
-
-        val result = kit.walletOperations.connectWallet(
-            OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64)
-        )
-
-        val connected = assertIs<ConnectWalletResult.Connected>(result)
-        assertEquals(
-            derivedContractId(deployer),
-            connected.contractId,
-            "an unreadable credential store must not stop the direct-connect cascade"
-        )
-    }
-
-    @Test
-    fun testConnectWallet_credentialIdOnly_malformedBase64Url_throwsValidation() = runTest {
-        // Derivation needs the raw credential bytes; an undecodable credential ID is a caller
-        // error, reported as such rather than as "wallet not found".
-        val kit = mockKit(buildNoRpcMockServer())
-
-        val exception = assertFailsWith<ValidationException.InvalidInput> {
-            kit.walletOperations.connectWallet(
-                OZWalletOperations.ConnectWalletOptions(credentialId = "not base64url!!")
-            )
-        }
-        assertTrue(
-            exception.message.contains("Base64URL"),
-            "the failure must name the malformed encoding; got: ${exception.message}"
-        )
-    }
-
-    @Test
-    fun testConnectWallet_credentialIdOnly_derivedContractMissing_withoutIndexer_throwsNotFound() = runTest {
-        val deployer = KeyPair.random()
-        val kit = mockKit(buildConstantResponseMockServer(emptyLedgerEntriesResponseJson()), deployer = deployer)
-
-        val exception = assertFailsWith<WalletException.NotFound> {
-            kit.walletOperations.connectWallet(
-                OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64)
-            )
-        }
-        assertTrue(exception.message.contains("no indexer is configured"), "got: ${exception.message}")
-    }
-
-    @Test
-    fun testConnectWallet_credentialIdOnly_indexerReturnsSingleContract_connects() = runTest {
-        val deployer = KeyPair.random()
-        val rpc = MockRpc { index, _ ->
-            when (index) {
-                0 -> RpcReply(emptyLedgerEntriesResponseJson())
-                else -> RpcReply(contractInstanceEntriesResponseJson(otherContractAddress))
-            }
-        }
-        val indexer = MockIndexer(indexerLookupJson(credentialIdB64, listOf(otherContractAddress)))
-        val kit = mockKit(rpc.server, deployer = deployer, indexerClient = indexer.client)
-
-        val result = kit.walletOperations.connectWallet(
-            OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64)
-        )
-
-        val connected = assertIs<ConnectWalletResult.Connected>(result)
-        assertEquals(otherContractAddress, connected.contractId)
-        assertEquals(credentialIdB64, connected.credentialId)
-        assertEquals(otherContractAddress, kit.contractId)
-        assertEquals(
-            1,
-            indexer.requestedUrls.size,
-            "the direct-connect cascade consults the indexer exactly once"
-        )
-    }
-
-    @Test
-    fun testConnectWallet_credentialIdOnly_indexerReturnsNoContracts_throwsNotFound() = runTest {
-        val deployer = KeyPair.random()
-        val rpc = MockRpc { _, _ -> RpcReply(emptyLedgerEntriesResponseJson()) }
-        val indexer = MockIndexer(indexerLookupJson(credentialIdB64, emptyList()))
-        val kit = mockKit(rpc.server, deployer = deployer, indexerClient = indexer.client)
-
-        val exception = assertFailsWith<WalletException.NotFound> {
-            kit.walletOperations.connectWallet(
-                OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64)
-            )
-        }
-        assertTrue(
-            exception.message.contains("No contract found for credential $credentialIdB64"),
-            "got: ${exception.message}"
-        )
-        assertFalse(kit.isConnected)
-    }
-
-    @Test
-    fun testConnectWallet_credentialIdOnly_indexerReturnsMultipleContracts_returnsAmbiguous() = runTest {
-        val deployer = KeyPair.random()
-        val rpc = MockRpc { index, _ ->
-            when (index) {
-                0 -> RpcReply(emptyLedgerEntriesResponseJson())
-                else -> unexpected(index, "an ambiguous result must not verify any candidate on-chain")
-            }
-        }
-        val indexer = MockIndexer(
-            indexerLookupJson(credentialIdB64, listOf(validContractAddress, otherContractAddress))
-        )
-        val kit = mockKit(rpc.server, deployer = deployer, indexerClient = indexer.client)
-        kit.getStorage().save(
-            StoredCredential(
-                credentialId = "another-credential",
-                publicKey = testPublicKey(),
-                contractId = validContractAddress
-            )
-        )
-
-        val result = kit.walletOperations.connectWallet(
-            OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64)
-        )
-
-        val ambiguous = assertIs<ConnectWalletResult.Ambiguous>(result)
-        assertEquals(credentialIdB64, ambiguous.credentialId)
-        assertEquals(listOf(validContractAddress, otherContractAddress), ambiguous.candidates)
-        assertFalse(kit.isConnected)
-        // The deletion the Ambiguous arm must skip targets the looked-up credential, so an
-        // unrelated key proves nothing; the observable effect is that no session is written.
-        assertNull(
-            kit.getStorage().getSession(),
-            "an ambiguous result must not save a session"
-        )
-        assertNotNull(
-            kit.getStorage().get("another-credential"),
-            "an ambiguous result must not touch stored credentials"
-        )
-    }
-
-    @Test
-    fun testConnectWallet_credentialIdOnly_indexerRequestFails_propagatesIndexerException() = runTest {
-        // An indexer that is unreachable makes the lookup inconclusive, which is reported as an
-        // indexer failure rather than laundered into "no wallet found".
-        val deployer = KeyPair.random()
-        val rpc = MockRpc { _, _ -> RpcReply(emptyLedgerEntriesResponseJson()) }
-        val indexer = MockIndexer("""{"error":"upstream unavailable"}""", HttpStatusCode.BadGateway)
-        val kit = mockKit(rpc.server, deployer = deployer, indexerClient = indexer.client)
-
-        val exception = assertFailsWith<IndexerException.RequestFailed> {
-            kit.walletOperations.connectWallet(
-                OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64)
-            )
-        }
-        assertTrue(exception.message.contains("502"), "got: ${exception.message}")
-        assertFalse(kit.isConnected)
-    }
-
-    @Test
-    fun testConnectWallet_explicitContractId_notOnChain_throwsNotFound() = runTest {
-        // Guard: an empty ledger answer authoritatively reports a missing contract.
-        // An explicit contractId bypasses the cascade, so the end-of-flow on-chain check is the
-        // only thing standing between the caller and a connection to a non-existent contract.
-        val kit = mockKit(buildConstantResponseMockServer(emptyLedgerEntriesResponseJson()))
-
-        val exception = assertFailsWith<WalletException.NotFound> {
-            kit.walletOperations.connectWallet(
-                OZWalletOperations.ConnectWalletOptions(
-                    credentialId = credentialIdB64,
-                    contractId = otherContractAddress
-                )
-            )
-        }
-        assertEquals("Wallet not found: Contract not found at address: $otherContractAddress", exception.message)
-        assertFalse(kit.isConnected)
-    }
-
-    @Test
-    fun testConnectWallet_byCredential_unacceptedCode_throwsCodeNotAccepted() = runTest {
-        val unacceptedHash = "f".repeat(64)
-        val unacceptedExecutable = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes(unacceptedHash)))
-        val kit = mockKit(
-            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(otherContractAddress, unacceptedExecutable))
-        )
-
-        val ex = assertFailsWith<WalletException.CodeNotAccepted> {
-            kit.walletOperations.connectWallet(
-                OZWalletOperations.ConnectWalletOptions(
-                    credentialId = credentialIdB64,
-                    contractId = otherContractAddress
-                )
-            )
-        }
-        assertEquals(SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED, ex.code)
-        assertEquals(otherContractAddress, ex.contractId)
-        assertEquals(unacceptedHash, ex.actualWasmHash)
-        assertEquals(listOf(kit.config.accountWasmHash), ex.acceptedWasmHashes)
-        assertFalse(kit.isConnected)
-        assertNull(kit.getStorage().getSession())
-    }
-
-    @Test
-    fun testConnectWallet_byCredential_unacceptedCode_doesNotDeleteStoredCredential() = runTest {
-        val unacceptedHash = "f".repeat(64)
-        val unacceptedExecutable = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes(unacceptedHash)))
-
-        val directKit = mockKit(
-            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(otherContractAddress, unacceptedExecutable))
-        )
-        directKit.getStorage().save(
-            StoredCredential(
-                credentialId = credentialIdB64,
-                publicKey = testPublicKey(),
-                contractId = otherContractAddress,
-                deploymentStatus = CredentialDeploymentStatus.PENDING
-            )
-        )
-        assertFailsWith<WalletException.CodeNotAccepted> {
-            directKit.walletOperations.connectWallet(
-                OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64)
-            )
-        }
-        assertFalse(directKit.isConnected)
-        assertNull(directKit.getStorage().getSession())
-        assertNotNull(directKit.credentialManager.getCredential(credentialIdB64))
-
-        val promptKit = mockKit(
-            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(otherContractAddress, unacceptedExecutable)),
-            authenticatingProvider()
-        )
-        promptKit.getStorage().save(
-            StoredCredential(
-                credentialId = credentialIdB64,
-                publicKey = testPublicKey(),
-                contractId = otherContractAddress,
-                deploymentStatus = CredentialDeploymentStatus.PENDING
-            )
-        )
-        assertFailsWith<WalletException.CodeNotAccepted> {
-            promptKit.walletOperations.connectWallet(
-                OZWalletOperations.ConnectWalletOptions(prompt = true)
-            )
-        }
-        assertFalse(promptKit.isConnected)
-        assertNull(promptKit.getStorage().getSession())
-        assertNotNull(promptKit.credentialManager.getCredential(credentialIdB64))
-    }
-
-    @Test
-    fun testConnectWallet_storedCredential_undecodableInstanceEntry_throwsSubmissionFailedAndStaysDisconnected() = runTest {
-        val now = currentTimeMillis()
-        val expectedMessage =
-            "Transaction submission failed: Contract lookup failed for $otherContractAddress: failed to decode the instance entry"
-
-        val directKit = mockKit(buildConstantResponseMockServer(ledgerEntriesResponseJson("AAAAYw==")))
-        directKit.getStorage().save(
-            StoredCredential(
-                credentialId = credentialIdB64,
-                publicKey = testPublicKey(),
-                contractId = otherContractAddress,
-                deploymentStatus = CredentialDeploymentStatus.PENDING
-            )
-        )
-        directKit.getStorage().saveSession(
-            StoredSession(
-                credentialId = credentialIdB64,
-                contractId = otherContractAddress,
-                connectedAt = now,
-                expiresAt = now + 3_600_000L
-            )
-        )
-        val directDisconnected = mutableListOf<SmartAccountEvent.WalletDisconnected>()
-        val directConnected = mutableListOf<SmartAccountEvent.WalletConnected>()
-        directKit.events.on<SmartAccountEvent.WalletDisconnected> { directDisconnected.add(it) }
-        directKit.events.on<SmartAccountEvent.WalletConnected> { directConnected.add(it) }
-
-        val directEx = assertFailsWith<TransactionException.SubmissionFailed> {
-            directKit.walletOperations.connectWallet(
-                OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64)
-            )
-        }
-        assertEquals(SmartAccountErrorCode.TRANSACTION_SUBMISSION_FAILED, directEx.code)
-        assertEquals(expectedMessage, directEx.message)
-        assertIs<IllegalArgumentException>(directEx.cause)
-        assertFalse(directKit.isConnected)
-        assertNull(directKit.contractId)
-        assertNull(directKit.credentialId)
-        val directSession = assertNotNull(directKit.getStorage().getSession())
-        assertEquals(otherContractAddress, directSession.contractId)
-        assertEquals(credentialIdB64, directSession.credentialId)
-        assertNotNull(directKit.credentialManager.getCredential(credentialIdB64))
-        assertEquals(0, directDisconnected.size)
-        assertEquals(0, directConnected.size)
-
-        val promptKit = mockKit(
-            buildConstantResponseMockServer(ledgerEntriesResponseJson("AAAAYw==")),
-            authenticatingProvider()
-        )
-        promptKit.getStorage().save(
-            StoredCredential(
-                credentialId = credentialIdB64,
-                publicKey = testPublicKey(),
-                contractId = otherContractAddress,
-                deploymentStatus = CredentialDeploymentStatus.PENDING
-            )
-        )
-        val promptDisconnected = mutableListOf<SmartAccountEvent.WalletDisconnected>()
-        val promptConnected = mutableListOf<SmartAccountEvent.WalletConnected>()
-        promptKit.events.on<SmartAccountEvent.WalletDisconnected> { promptDisconnected.add(it) }
-        promptKit.events.on<SmartAccountEvent.WalletConnected> { promptConnected.add(it) }
-
-        val promptEx = assertFailsWith<TransactionException.SubmissionFailed> {
-            promptKit.walletOperations.connectWallet(
-                OZWalletOperations.ConnectWalletOptions(prompt = true)
-            )
-        }
-        assertEquals(SmartAccountErrorCode.TRANSACTION_SUBMISSION_FAILED, promptEx.code)
-        assertEquals(expectedMessage, promptEx.message)
-        assertIs<IllegalArgumentException>(promptEx.cause)
-        assertFalse(promptKit.isConnected)
-        assertNull(promptKit.contractId)
-        assertNull(promptKit.credentialId)
-        assertNull(promptKit.getStorage().getSession())
-        assertNotNull(promptKit.credentialManager.getCredential(credentialIdB64))
-        assertEquals(0, promptDisconnected.size)
-        assertEquals(0, promptConnected.size)
-    }
 
     // ========================================================================
     // authenticatePasskey() Ceremony
@@ -3404,6 +3215,19 @@ class WalletOperationsValidationTest {
             allowCredentials[1].transports,
             "a credential absent from local storage falls back to the platform defaults"
         )
+    }
+
+    @Test
+    fun testAuthenticatePasskey_unreadableStorage_throwsForHintsAndPublicKey() = runTest {
+        for (withIds in listOf(true, false)) {
+            val provider = authenticatingProvider()
+            val kit = mockKit(buildNoRpcMockServer(), provider, storage = FailingReadStorage())
+            assertFailsWith<StorageException.ReadFailed> {
+                kit.walletOperations.authenticatePasskey(credentialIds = if (withIds) listOf(credentialIdB64) else null)
+            }
+            assertEquals(if (withIds) 0 else 1, provider.authenticateCallCount, "withIds=$withIds")
+            kit.close()
+        }
     }
 
     @Test
@@ -4285,14 +4109,14 @@ class WalletOperationsValidationTest {
         assertEquals(0, rpc.callCount("sendTransaction"))
 
         assertNoConnection(kit, connected)
-        assertNotNull(
-            kit.credentialManager.getCredential(credentialIdB64),
-            "an unsubmitted deploy leaves the credential in storage for a later retry"
-        )
+        val stored = assertNotNull(kit.credentialManager.getCredential(credentialIdB64))
+        assertEquals(CredentialDeploymentStatus.PENDING, stored.deploymentStatus)
+        assertEquals(envelopeHash(assertNotNull(result.signedTransactionXdr)), stored.deploymentTransactionHash,
+            "the record holds the hash of the returned transaction")
     }
 
     @Test
-    fun testDeployPendingCredential_autoSubmitTrue_submitsAndDropsCredential() = runTest {
+    fun testDeployPendingCredential_autoSubmitTrue_submitsAndApprovesCredential() = runTest {
         val deployer = KeyPair.random()
         val contractInstance = contractInstanceEntriesResponseJson(derivedContractId(deployer))
         val rpc = MockRpc { index, _ ->
@@ -4318,10 +4142,7 @@ class WalletOperationsValidationTest {
         val session = assertNotNull(kit.getStorage().getSession())
         assertEquals(contractId, session.contractId)
         assertEquals(credentialIdB64, session.credentialId)
-        assertNull(
-            kit.credentialManager.getCredential(credentialIdB64),
-            "a confirmed retry removes the transitional credential"
-        )
+        assertApprovedRecord(kit, contractId, result.transactionHash)
     }
 
     @Test
@@ -4376,7 +4197,7 @@ class WalletOperationsValidationTest {
         val session = assertNotNull(kit.getStorage().getSession())
         assertEquals(kit.contractId, session.contractId)
         assertEquals(credentialIdB64, session.credentialId)
-        assertNull(kit.getStorage().get(credentialIdB64))
+        assertApprovedRecord(kit, contractId)
     }
 
     @Test
@@ -4409,7 +4230,7 @@ class WalletOperationsValidationTest {
             exception.message.contains("nativeTokenContract"),
             "funding must have started and rejected its own argument; got: ${exception.message}"
         )
-        assertNull(kit.credentialManager.getCredential(credentialIdB64))
+        assertApprovedRecord(kit, derivedContractId(deployer))
         assertTrue(kit.isConnected)
         assertEquals(derivedContractId(deployer), kit.contractId)
         val session = assertNotNull(kit.getStorage().getSession())
@@ -4457,18 +4278,14 @@ class WalletOperationsValidationTest {
     }
 
     @Test
-    fun testDeployPendingCredential_relayerConfigured_submitsSignedEnvelopeAndDropsCredential() = runTest {
+    fun testDeployPendingCredential_relayerConfigured_submitsSignedEnvelopeAndApprovesCredential() = runTest {
         val deployer = KeyPair.random()
-        val contractInstance = contractInstanceEntriesResponseJson(derivedContractId(deployer))
         var relayerEnvelope = ""
         val rpc = MockRpc { index, _ ->
             when (index) {
                 0 -> RpcReply(deployerAccountJson(deployer))
                 1 -> RpcReply(deploySimulationJson())
                 2 -> RpcReply(transactionSuccessJson(relayerEnvelope))
-                // A confirmed deploy drops the pending credential, and that cleanup re-checks
-                // the contract on-chain before removing it.
-                3 -> RpcReply(contractInstance)
                 else -> unexpected(index, "a relayed deploy must not reach the RPC submit endpoint")
             }
         }
@@ -4483,10 +4300,9 @@ class WalletOperationsValidationTest {
 
         rpc.assertNoUnexpectedRequests()
         assertEquals(
-            listOf("getLedgerEntries", "simulateTransaction", "getTransaction", "getLedgerEntries"),
+            listOf("getLedgerEntries", "simulateTransaction", "getTransaction"),
             rpc.calls,
-            "a relayed deploy is submitted to the relayer, confirmed via getTransaction, then " +
-                "cleans up the pending credential"
+            "a relayed deploy is submitted to the relayer and confirmed via getTransaction"
         )
         assertEquals(contractId, result.contractId)
         assertEquals(envelopeHash(assertNotNull(result.signedTransactionXdr)), result.transactionHash)
@@ -4499,10 +4315,7 @@ class WalletOperationsValidationTest {
             Transaction.fromEnvelopeXdr(submittedXdr, Network.TESTNET).fee,
             "a retried deploy also carries the resource-fee-only shape the relayer fee bump expects"
         )
-        assertNull(
-            kit.credentialManager.getCredential(credentialIdB64),
-            "a confirmed retry removes the pending credential"
-        )
+        assertApprovedRecord(kit, contractId, result.transactionHash)
     }
 
     private fun recordConnections(kit: OZSmartAccountKit): List<SmartAccountEvent.WalletConnected> {
@@ -4582,12 +4395,6 @@ class WalletOperationsValidationTest {
             .toEnvelopeXdrBase64()
     }
 
-    private class FailingUpdateStorage : StorageAdapter by InMemoryStorageAdapter() {
-        override suspend fun update(credentialId: String, updates: StoredCredentialUpdate) {
-            throw IllegalStateException("credential update unavailable")
-        }
-    }
-
     private suspend fun seedPreviousConnection(kit: OZSmartAccountKit): StoredSession {
         val now = currentTimeMillis()
         val session = StoredSession("previous-credential", otherContractAddress, now, now + 60_000)
@@ -4608,39 +4415,42 @@ class WalletOperationsValidationTest {
         assertTrue(connected.isEmpty())
     }
 
+    /**
+     * Runs a deployment whose confirmation returns [confirmedEnvelope] and asserts the refusal: the
+     * record stays PENDING with the hash the SDK polled, the relayer's [reportedHash] when [relayed],
+     * otherwise the submitted transaction's hash.
+     */
     private suspend fun assertRejectedConfirmation(
         reasonText: String,
         retry: Boolean = false,
         relayed: Boolean = false,
-        storage: StorageAdapter = InMemoryStorageAdapter(),
-        markingFails: Boolean = false,
         previousConnection: Boolean = false,
         reportedHash: (suspend (submitted: String, confirmed: String?) -> String)? = null,
         confirmedEnvelope: (String) -> String?
     ) {
         val deployer = KeyPair.random()
         var envelope: String? = null
-        var hash = ""
-        suspend fun submit(submitted: String): String {
-            envelope = confirmedEnvelope(submitted)
-            hash = reportedHash?.invoke(submitted, envelope)
-                ?: envelopeHash(envelope ?: submitted)
-            return hash
-        }
+        var polledHash = ""
         val relayer = if (relayed) MockRelayer { body ->
             val submitted = Json.parseToJsonElement(body).jsonObject.getValue("xdr").jsonPrimitive.content
-            relayerSuccessJson(submit(submitted))
+            envelope = confirmedEnvelope(submitted)
+            polledHash = reportedHash?.invoke(submitted, envelope) ?: envelopeHash(envelope ?: submitted)
+            relayerSuccessJson(polledHash)
         } else null
         val rpc = MockRpc { index, method ->
             when {
                 index == 0 -> RpcReply(deployerAccountJson(deployer))
                 method == "simulateTransaction" -> RpcReply(deploySimulationJson())
-                method == "sendTransaction" -> RpcReply(sendPendingJson(submit(submittedEnvelope())))
+                method == "sendTransaction" -> {
+                    envelope = confirmedEnvelope(submittedEnvelope())
+                    polledHash = envelopeHash(submittedEnvelope())
+                    RpcReply(sendPendingJson(polledHash))
+                }
                 method == "getTransaction" -> RpcReply(transactionSuccessJson(envelope))
-                else -> RpcReply(emptyLedgerEntriesResponseJson())
+                else -> unexpected(index, "a refused confirmation must end the deployment")
             }
         }
-        val kit = mockKit(rpc.server, registeringProvider(), deployer, storage, relayer?.client)
+        val kit = mockKit(rpc.server, registeringProvider(), deployer, relayerClient = relayer?.client)
         if (retry) seedPendingCredential(kit, deployer)
         val previous = if (previousConnection) seedPreviousConnection(kit) else null
         val connected = recordConnections(kit)
@@ -4650,18 +4460,13 @@ class WalletOperationsValidationTest {
             else kit.walletOperations.createWallet(autoSubmit = true)
         }
 
-        val reason = "$reasonText (transaction $hash)"
-        assertSubmissionFailed(exception, reason)
-        val stored = assertNotNull(storage.get(credentialIdB64))
-        if (markingFails) {
-            assertEquals(CredentialDeploymentStatus.PENDING, stored.deploymentStatus)
-            assertNull(stored.deploymentError)
-        } else {
-            assertEquals(CredentialDeploymentStatus.PENDING, stored.deploymentStatus)
-            assertEquals(hash, stored.deploymentTransactionHash)
-            assertEquals(reason, stored.deploymentError)
-        }
+        assertSubmissionFailed(exception, "$reasonText (transaction $polledHash)")
+        val stored = assertNotNull(kit.getStorage().get(credentialIdB64))
+        assertEquals(CredentialDeploymentStatus.PENDING, stored.deploymentStatus)
+        assertEquals(polledHash, stored.deploymentTransactionHash)
+        assertNull(stored.deploymentError)
         assertEquals(1, rpc.callCount("getTransaction"))
+        rpc.assertNoUnexpectedRequests()
         if (previous == null) assertNoConnection(kit, connected)
         else assertPreviousConnection(kit, previous, connected)
     }
@@ -4670,13 +4475,14 @@ class WalletOperationsValidationTest {
     fun testCreateWallet_confirmedOtherSalt_refusesCreation() = runTest {
         assertRejectedConfirmation(
             "The confirmed transaction does not contain the expected wallet deployment",
+            relayed = true,
             confirmedEnvelope = ::anotherSaltCreation
         )
     }
 
     @Test
     fun testCreateWallet_confirmedOtherWasm_refusesCreation() = runTest {
-        assertRejectedConfirmation("The confirmed transaction does not contain the expected wallet deployment") { envelope ->
+        assertRejectedConfirmation("The confirmed transaction does not contain the expected wallet deployment", relayed = true) { envelope ->
             val args = creationArguments(envelope)
             anotherCreation(envelope, args.contractIdPreimage,
                 ContractExecutableXdr.WasmHash(HashXdr(ByteArray(32) { 0x7f })), args.constructorArgs)
@@ -4685,7 +4491,7 @@ class WalletOperationsValidationTest {
 
     @Test
     fun testCreateWallet_confirmedOtherConstructor_refusesCreation() = runTest {
-        assertRejectedConfirmation("The confirmed transaction does not contain the expected wallet deployment") { envelope ->
+        assertRejectedConfirmation("The confirmed transaction does not contain the expected wallet deployment", relayed = true) { envelope ->
             val args = creationArguments(envelope)
             anotherCreation(envelope, args.contractIdPreimage, args.executable, emptyList())
         }
@@ -4702,42 +4508,21 @@ class WalletOperationsValidationTest {
 
     @Test
     fun testCreateWallet_confirmationInvalidXdr_refusesCreation() = runTest {
-        assertRejectedConfirmation(
-            "The confirmed deployment transaction is unavailable",
-            reportedHash = { submitted, _ -> envelopeHash(submitted).uppercase() }
-        ) { "not-valid-xdr" }
+        assertRejectedConfirmation("The confirmed deployment transaction is unavailable") { "not-valid-xdr" }
     }
 
     @Test
     fun testCreateWallet_confirmationWrongHash_refusesCreation() = runTest {
         assertRejectedConfirmation(
             "The confirmed deployment envelope has the wrong transaction hash",
+            relayed = true,
             reportedHash = { _, _ -> deployTxHash.uppercase() }
         ) { it }
     }
 
     @Test
-    fun testCreateWallet_rpcFeeBumpWithInnerHash_refusesCreation() = runTest {
-        assertRejectedConfirmation(
-            "The confirmed deployment envelope has the wrong transaction hash",
-            reportedHash = { submitted, _ -> envelopeHash(submitted) },
-            confirmedEnvelope = ::feeBumpEnvelope
-        )
-    }
-
-    @Test
-    fun testCreateWallet_relayerFeeBumpWithInnerHash_refusesCreation() = runTest {
-        assertRejectedConfirmation(
-            "The confirmed deployment envelope has the wrong transaction hash",
-            relayed = true,
-            reportedHash = { submitted, _ -> envelopeHash(submitted) },
-            confirmedEnvelope = ::feeBumpEnvelope
-        )
-    }
-
-    @Test
     fun testCreateWallet_twoMatchingCreations_refusesCreation() = runTest {
-        assertRejectedConfirmation("The confirmed transaction does not contain the expected wallet deployment") { envelope ->
+        assertRejectedConfirmation("The confirmed transaction does not contain the expected wallet deployment", relayed = true) { envelope ->
             val submitted = TransactionEnvelopeXdr.fromXdrBase64(envelope) as TransactionEnvelopeXdr.V1
             TransactionEnvelopeXdr.V1(submitted.value.copy(
                 tx = submitted.value.tx.copy(operations = submitted.value.tx.operations + submitted.value.tx.operations)
@@ -4747,10 +4532,7 @@ class WalletOperationsValidationTest {
 
     @Test
     fun testCreateWallet_v0Confirmation_refusesCreationBeforeHashCheck() = runTest {
-        assertRejectedConfirmation(
-            "The confirmed transaction does not contain the expected wallet deployment",
-            reportedHash = { _, _ -> deployTxHash.uppercase() }
-        ) { envelope ->
+        assertRejectedConfirmation("The confirmed transaction does not contain the expected wallet deployment") { envelope ->
             val submitted = AbstractTransaction.fromEnvelopeXdr(
                 TransactionEnvelopeXdr.fromXdrBase64(envelope), Network.TESTNET
             ) as Transaction
@@ -4776,13 +4558,57 @@ class WalletOperationsValidationTest {
 
         assertEquals(3003, exception.code.code)
         assertEquals(
-            "Invalid credential: Stored credential '$credentialIdB64' contractId ($otherContractAddress) " +
-                "does not match deterministically derived contractId ($derived); refusing to deploy against a divergent address.",
+            "Invalid credential: Credential '$credentialIdB64' is not deployable: deployPendingCredential deploys only " +
+                "an unapproved record without context rule ID whose contractId is empty or the derived address $derived",
             exception.message
         )
         assertEquals(stored, kit.getStorage().get(credentialIdB64))
         assertTrue(rpc.calls.isEmpty())
         assertNoConnection(kit, connected)
+    }
+
+    @Test
+    fun testDeployPendingCredential_approvedOrAddedPasskeyRecord_isRefusedBeforeRpc() = runTest {
+        val deployer = KeyPair.random()
+        val derived = derivedContractId(deployer)
+        val records = mapOf(
+            "approved" to approvedRecord(derived),
+            "added passkey" to StoredCredential(credentialIdB64, registrationPublicKey(), derived, contextRuleId = 1u),
+            "invalid key" to StoredCredential(credentialIdB64, byteArrayOf(4) + ByteArray(64) { 1 }, derived)
+        )
+        for ((case, record) in records) {
+            val rpc = MockRpc { index, _ -> unexpected(index, "$case must not reach RPC") }
+            val kit = mockKit(rpc.server, deployer = deployer)
+            kit.getStorage().save(record)
+
+            val exception = assertFailsWith<CredentialException.Invalid>(case) { kit.walletOperations.deployPendingCredential(credentialIdB64) }
+
+            assertTrue(exception.message.contains(if (case == "invalid key") "invalid publicKey" else "not deployable"), exception.message)
+            assertEquals(record, kit.getStorage().get(credentialIdB64), case)
+            assertTrue(rpc.calls.isEmpty(), case)
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testDeployPendingCredential_recordWithoutContract_deploysAtTheDerivedAddress() = runTest {
+        val deployer = KeyPair.random()
+        val rpc = MockRpc { index, _ ->
+            when (index) {
+                0 -> RpcReply(deployerAccountJson(deployer))
+                1 -> RpcReply(deploySimulationJson())
+                else -> unexpected(index, "autoSubmit = false must stop after simulation")
+            }
+        }
+        val kit = mockKit(rpc.server, deployer = deployer)
+        kit.getStorage().save(StoredCredential(credentialIdB64, registrationPublicKey(), contractId = ""))
+
+        val result = kit.walletOperations.deployPendingCredential(credentialIdB64, autoSubmit = false)
+
+        assertEquals(derivedContractId(deployer), result.contractId)
+        assertEquals(derivedContractId(deployer), kit.getStorage().get(credentialIdB64)?.contractId)
+        rpc.assertNoUnexpectedRequests()
+        kit.close()
     }
 
     @Test
@@ -4805,11 +4631,12 @@ class WalletOperationsValidationTest {
             kit.walletOperations.createWallet(autoSubmit = true)
         }
 
-        assertSubmissionFailed(exception, "Deployment failed: $resultXdr (transaction $deployTxHash)")
+        val hash = envelopeHash(rpc.submittedEnvelope())
+        assertSubmissionFailed(exception, "Deployment failed: $resultXdr (transaction $hash)")
         val stored = assertNotNull(kit.getStorage().get(credentialIdB64))
         assertEquals(CredentialDeploymentStatus.FAILED, stored.deploymentStatus)
-        assertEquals("$resultXdr (transaction $deployTxHash)", stored.deploymentError)
-        assertEquals(deployTxHash, stored.deploymentTransactionHash)
+        assertEquals("Deployment failed: $resultXdr (transaction $hash)", stored.deploymentError)
+        assertEquals(hash, stored.deploymentTransactionHash)
         assertPreviousConnection(kit, previous, connected)
     }
 
@@ -4818,17 +4645,8 @@ class WalletOperationsValidationTest {
         assertRejectedConfirmation(
             "The confirmed transaction does not contain the expected wallet deployment",
             retry = true,
+            relayed = true,
             previousConnection = true,
-            confirmedEnvelope = ::anotherSaltCreation
-        )
-    }
-
-    @Test
-    fun testCreateWallet_wrongCreationWithFailedStorageUpdate_preservesOriginalError() = runTest {
-        assertRejectedConfirmation(
-            "The confirmed transaction does not contain the expected wallet deployment",
-            storage = FailingUpdateStorage(),
-            markingFails = true,
             confirmedEnvelope = ::anotherSaltCreation
         )
     }
@@ -4877,7 +4695,8 @@ class WalletOperationsValidationTest {
         assertEquals(credentialIdB64, kit.credentialId)
         assertEquals(1, connected.size)
         assertNull(storage.getSession())
-        assertEquals(CredentialDeploymentStatus.PENDING, assertNotNull(storage.get(credentialIdB64)).deploymentStatus)
+        assertEquals(CredentialDeploymentStatus.DEPLOYED, assertNotNull(storage.get(credentialIdB64)).deploymentStatus,
+            "the approval is saved before the session")
         rpc.assertNoUnexpectedRequests()
     }
 
@@ -4922,8 +4741,13 @@ class WalletOperationsValidationTest {
         )
     }
 
-    private suspend fun assertCredentialBeforeCancellation(kit: OZSmartAccountKit, retry: Boolean) {
+    /**
+     * Asserts the record a cancelled deployment leaves: status and error as seeded or created,
+     * with [attemptHash] once the call stored the hash of the transaction it sent.
+     */
+    private suspend fun assertCredentialBeforeCancellation(kit: OZSmartAccountKit, retry: Boolean, attemptHash: String? = null) {
         val stored = assertNotNull(kit.getStorage().get(credentialIdB64))
+        attemptHash?.let { assertEquals(it, stored.deploymentTransactionHash) }
         assertEquals(if (retry) CredentialDeploymentStatus.FAILED else CredentialDeploymentStatus.PENDING,
             stored.deploymentStatus)
         assertEquals(if (retry) PREVIOUS_DEPLOYMENT_ERROR else null, stored.deploymentError)
@@ -5021,7 +4845,8 @@ class WalletOperationsValidationTest {
         if (retry) seedFailedCredential(kit, derivedContractId(deployer))
         val connected = recordConnections(kit)
         assertSame(cancelled, assertFailsWith<CancellationException> { callDeployment(kit, retry) })
-        assertCredentialBeforeCancellation(kit, retry)
+        val sent = stage == "sendTransaction" || stage == "getTransaction"
+        assertCredentialBeforeCancellation(kit, retry, if (sent) envelopeHash(rpc.submittedEnvelope()) else null)
         assertNoConnection(kit, connected)
         if (stage == "getTransaction") assertEquals(1, rpc.callCount(stage), "cancellation must not retry")
         if (stage == "sendXdr") assertEquals(1, relayer!!.requestBodies.size)
@@ -5092,32 +4917,14 @@ class WalletOperationsValidationTest {
         assertNoConnection(kit, connected)
     }
 
-    @Test
-    fun testCreateWallet_primaryReadCancellation_stopsBeforeBuild() = runTest {
-        val cancelled = CancellationException("primary read cancelled")
-        val storage = object : StorageAdapter by InMemoryStorageAdapter() {
-            override suspend fun getByContract(contractId: String): List<StoredCredential> = throw cancelled
-        }
-        val rpc = MockRpc { index, _ -> unexpected(index, "primary cancellation must precede building") }
-        val kit = mockKit(rpc.server, registeringProvider(), KeyPair.random(), storage)
-        val connected = recordConnections(kit)
-        assertSame(cancelled, assertFailsWith<CancellationException> { kit.walletOperations.createWallet() })
-        assertCredentialBeforeCancellation(kit, false)
-        assertNoConnection(kit, connected)
-        assertTrue(rpc.calls.isEmpty())
-        rpc.assertNoUnexpectedRequests()
-    }
-
     private enum class MarkingStage {
         BUILD_FAILURE,
         RELAYER_FAILURE,
-        SEND_PARSE_FAILURE,
         SEND_ERROR,
-        TRANSACTION_FAILED,
-        POLL_ERRORS,
-        NOT_FOUND
+        TRANSACTION_FAILED
     }
 
+    /** Cancels the storage read of the failure marking at [stage] and asserts the record as it was before the failure. */
     private suspend fun assertMarkingCancellation(retry: Boolean, stage: MarkingStage) {
         val cancelled = CancellationException("marking read cancelled")
         val backing = InMemoryStorageAdapter()
@@ -5132,48 +4939,38 @@ class WalletOperationsValidationTest {
                 return backing.get(credentialId)
             }
         }
+        suspend fun failNext() {
+            credentialBeforeFailure = backing.get(credentialIdB64)
+            marking = true
+        }
         val deployer = KeyPair.random()
         val relayer = if (stage == MarkingStage.RELAYER_FAILURE) MockRelayer {
-            marking = true
+            failNext()
             relayerErrorJson("submission rejected", "SUBMISSION_FAILED")
         } else null
         val rpc = MockRpc { index, method ->
             when {
-                index == 0 -> {
-                    credentialBeforeFailure = backing.get(credentialIdB64)
-                    RpcReply(deployerAccountJson(deployer))
-                }
+                index == 0 -> RpcReply(deployerAccountJson(deployer))
                 method == "simulateTransaction" -> {
                     if (stage == MarkingStage.BUILD_FAILURE) {
-                        marking = true
+                        failNext()
                         RpcReply(simulationErrorJson("HostError: contract wasm not found"))
                     } else RpcReply(deploySimulationJson())
                 }
                 method == "sendTransaction" -> when (stage) {
-                    MarkingStage.SEND_PARSE_FAILURE -> {
-                        marking = true
-                        RpcReply("not-json")
-                    }
                     MarkingStage.SEND_ERROR -> {
-                        marking = true
+                        failNext()
                         RpcReply(sendErrorResultJson("AAAAAAAAAGT////9AAAAAA=="))
                     }
-                    MarkingStage.TRANSACTION_FAILED, MarkingStage.POLL_ERRORS, MarkingStage.NOT_FOUND ->
-                        RpcReply(sendPendingJson())
+                    MarkingStage.TRANSACTION_FAILED -> RpcReply(sendPendingJson())
                     else -> unexpected(index, "failure must precede RPC submission")
                 }
-                method == "getTransaction" -> when (stage) {
-                    MarkingStage.TRANSACTION_FAILED -> {
-                        marking = true
-                        RpcReply(transactionFailedJson("AAAAAAAAAGT////9AAAAAA=="))
-                    }
-                    MarkingStage.POLL_ERRORS, MarkingStage.NOT_FOUND -> {
-                        marking = callCount("getTransaction") == 10
-                        if (stage == MarkingStage.POLL_ERRORS) transportFailure
-                        else RpcReply(transactionNotFoundJson())
-                    }
-                    else -> unexpected(index, "submission failure must not poll")
+                method == "getTransaction" && stage == MarkingStage.TRANSACTION_FAILED -> {
+                    failNext()
+                    RpcReply(transactionFailedJson("AAAAAAAAAGT////9AAAAAA=="))
                 }
+                // The marking reads the wallet address first.
+                method == "getLedgerEntries" -> RpcReply(emptyLedgerEntriesResponseJson())
                 else -> unexpected(index, "marking cancellation must end the deployment")
             }
         }
@@ -5182,14 +4979,10 @@ class WalletOperationsValidationTest {
         val connected = recordConnections(kit)
         assertSame(cancelled, assertFailsWith<CancellationException> { callDeployment(kit, retry) })
         assertEquals(assertNotNull(credentialBeforeFailure), backing.get(credentialIdB64))
-        assertCredentialBeforeCancellation(kit, retry)
+        val sent = stage == MarkingStage.SEND_ERROR || stage == MarkingStage.TRANSACTION_FAILED
+        assertCredentialBeforeCancellation(kit, retry, if (sent) envelopeHash(rpc.submittedEnvelope()) else null)
         assertNoConnection(kit, connected)
-        val expectedPolls = when (stage) {
-            MarkingStage.TRANSACTION_FAILED -> 1
-            MarkingStage.POLL_ERRORS, MarkingStage.NOT_FOUND -> 10
-            else -> 0
-        }
-        assertEquals(expectedPolls, rpc.callCount("getTransaction"))
+        assertEquals(if (stage == MarkingStage.TRANSACTION_FAILED) 1 else 0, rpc.callCount("getTransaction"))
         if (relayer != null) assertEquals(1, relayer.requestBodies.size)
         rpc.assertNoUnexpectedRequests()
     }
@@ -5215,23 +5008,8 @@ class WalletOperationsValidationTest {
     }
 
     @Test
-    fun testCreateWallet_sendParseFailureMarkingCancellation_preservesInstance() = runTest {
-        assertMarkingCancellation(false, MarkingStage.SEND_PARSE_FAILURE)
-    }
-
-    @Test
     fun testCreateWallet_transactionFailedMarkingCancellation_preservesInstance() = runTest {
         assertMarkingCancellation(false, MarkingStage.TRANSACTION_FAILED)
-    }
-
-    @Test
-    fun testCreateWallet_pollErrorsMarkingCancellation_preservesInstance() = runTest {
-        assertMarkingCancellation(false, MarkingStage.POLL_ERRORS)
-    }
-
-    @Test
-    fun testCreateWallet_notFoundMarkingCancellation_preservesInstance() = runTest {
-        assertMarkingCancellation(false, MarkingStage.NOT_FOUND)
     }
 
     private suspend fun assertStorageCancelsAndThrows(retry: Boolean) {
@@ -5328,7 +5106,9 @@ class WalletOperationsValidationTest {
                 else -> unexpected(index, "policy cancellation must end the deployment")
             }
         }
-        val kit = mockKit(rpc.server, registeringProvider(), deployer)
+        val kit = OZSmartAccountKit.createWithServer(
+            mockConfig(registeringProvider(), deployer).copy(acceptedPolicySets = listOf(traversal.policies)), rpc.server
+        )
         if (retry) seedFailedCredential(kit, derivedContractId(deployer))
         val previous = if (confirming) seedPreviousConnection(kit) else null
         val connected = recordConnections(kit)
@@ -5343,7 +5123,7 @@ class WalletOperationsValidationTest {
             }
         }
         assertTrue(traversed, "the policy encoding hook must run")
-        assertCredentialBeforeCancellation(kit, retry)
+        assertCredentialBeforeCancellation(kit, retry, if (confirming) envelopeHash(rpc.submittedEnvelope()) else null)
         if (previous != null) assertPreviousConnection(kit, previous, connected)
         else assertNoConnection(kit, connected)
         rpc.assertNoUnexpectedRequests()
@@ -5430,7 +5210,7 @@ class WalletOperationsValidationTest {
             cancel = cancelCall
             callDeployment(kit, retry, autoFund = duringVisibility)
         }
-        assertCredentialBeforeCancellation(kit, retry)
+        assertApprovedRecord(kit, contractId)
         assertTrue(kit.isConnected)
         assertEquals(contractId, kit.contractId)
         assertEquals(credentialIdB64, kit.credentialId)
@@ -5487,7 +5267,7 @@ class WalletOperationsValidationTest {
         assertSubmissionFailed(exception, reason)
         val stored = assertNotNull(kit.getStorage().get(credentialIdB64))
         assertEquals(CredentialDeploymentStatus.FAILED, stored.deploymentStatus)
-        assertEquals(reason, stored.deploymentError)
+        assertEquals(exception.message, stored.deploymentError)
         assertEquals(0, rpc.callCount("getTransaction"))
         assertNoConnection(kit, connected)
     }
@@ -5514,39 +5294,38 @@ class WalletOperationsValidationTest {
         assertRejectedSend("No transaction hash returned from relayer", relayerBody = relayerSuccessJson(""))
     }
 
-    @Test
-    fun testCreateWallet_rpcEmptyHash_marksFailedWithoutPolling() = runTest {
-        assertRejectedSend("No transaction hash returned from submission", rpcBody = sendPendingJson(""))
-    }
-
     private suspend fun assertConfirmedCreation(
         relayedFeeBump: Boolean = false,
+        reportInnerHash: Boolean = false,
+        rpcFeeBump: Boolean = false,
         uppercaseHash: Boolean = false,
         sendStatus: String = "PENDING",
-        notFoundFirst: Boolean = false,
-        storage: StorageAdapter = InMemoryStorageAdapter(),
-        credentialKept: Boolean = false
+        notFoundFirst: Boolean = false
     ) {
+        val storage = InMemoryStorageAdapter()
         val deployer = KeyPair.random()
+        val relayed = relayedFeeBump || uppercaseHash
         var relayerEnvelope = ""
-        val relayer = if (relayedFeeBump) MockRelayer { body ->
+        val relayer = if (relayed) MockRelayer { body ->
             val submitted = Json.parseToJsonElement(body).jsonObject.getValue("xdr").jsonPrimitive.content
-            relayerEnvelope = feeBumpEnvelope(submitted)
-            relayerSuccessJson(envelopeHash(relayerEnvelope))
+            relayerEnvelope = if (relayedFeeBump) feeBumpEnvelope(submitted) else submitted
+            val reported = envelopeHash(if (reportInnerHash) submitted else relayerEnvelope)
+            relayerSuccessJson(if (uppercaseHash) reported.uppercase() else reported)
         } else null
         val contractId = derivedContractId(deployer)
         val rpc = MockRpc { index, method ->
             when {
                 index == 0 -> RpcReply(deployerAccountJson(deployer))
                 method == "simulateTransaction" -> RpcReply(deploySimulationJson())
-                method == "sendTransaction" -> {
-                    val hash = envelopeHash(submittedEnvelope())
-                    RpcReply(sendPendingJson(if (uppercaseHash) hash.uppercase() else hash)
-                        .replace("PENDING", sendStatus))
-                }
+                method == "sendTransaction" ->
+                    RpcReply(sendPendingJson(envelopeHash(submittedEnvelope())).replace("PENDING", sendStatus))
                 method == "getTransaction" -> {
                     if (notFoundFirst && callCount("getTransaction") == 1) RpcReply(transactionNotFoundJson())
-                    else RpcReply(transactionSuccessJson(if (relayedFeeBump) relayerEnvelope else submittedEnvelope()))
+                    else RpcReply(transactionSuccessJson(when {
+                        relayed -> relayerEnvelope
+                        rpcFeeBump -> feeBumpEnvelope(submittedEnvelope())
+                        else -> submittedEnvelope()
+                    }))
                 }
                 else -> RpcReply(contractInstanceEntriesResponseJson(contractId))
             }
@@ -5561,7 +5340,9 @@ class WalletOperationsValidationTest {
 
         val result = kit.walletOperations.createWallet(autoSubmit = true)
 
-        val expectedHash = envelopeHash(if (relayedFeeBump) relayerEnvelope else assertNotNull(result.signedTransactionXdr))
+        val expectedHash = envelopeHash(
+            if (relayed && !reportInnerHash) relayerEnvelope else assertNotNull(result.signedTransactionXdr)
+        )
         assertEquals(if (uppercaseHash) expectedHash.uppercase() else expectedHash, result.transactionHash)
         assertEquals(listOf(if (notFoundFirst) 2 else 1), connectedAtPoll)
         assertEquals(listOf(true), connectedAtEmission)
@@ -5571,13 +5352,8 @@ class WalletOperationsValidationTest {
         val session = assertNotNull(storage.getSession())
         assertEquals(contractId, session.contractId)
         assertEquals(credentialIdB64, session.credentialId)
-        assertEquals(if (relayedFeeBump) 0 else 1, rpc.callCount("sendTransaction"))
-        if (credentialKept) {
-            assertEquals(CredentialDeploymentStatus.PENDING,
-                assertNotNull(storage.get(credentialIdB64)).deploymentStatus)
-        } else {
-            assertNull(storage.get(credentialIdB64))
-        }
+        assertEquals(if (relayed) 0 else 1, rpc.callCount("sendTransaction"))
+        assertApprovedRecord(kit, contractId, result.transactionHash)
     }
 
     @Test
@@ -5591,6 +5367,16 @@ class WalletOperationsValidationTest {
     }
 
     @Test
+    fun testCreateWallet_relayerFeeBumpWithInnerHash_connects() = runTest {
+        assertConfirmedCreation(relayedFeeBump = true, reportInnerHash = true)
+    }
+
+    @Test
+    fun testCreateWallet_rpcConfirmationAsFeeBumpOfTheSentHash_connects() = runTest {
+        assertConfirmedCreation(rpcFeeBump = true)
+    }
+
+    @Test
     fun testCreateWallet_uppercaseReportedHash_connects() = runTest {
         assertConfirmedCreation(uppercaseHash = true)
     }
@@ -5598,16 +5384,6 @@ class WalletOperationsValidationTest {
     @Test
     fun testCreateWallet_duplicateSend_confirmsAndConnects() = runTest {
         assertConfirmedCreation(sendStatus = "DUPLICATE")
-    }
-
-    @Test
-    fun testCreateWallet_confirmedCleanupDeleteFails_keepsConnectionSessionAndCredential() = runTest {
-        val storage = object : StorageAdapter by InMemoryStorageAdapter() {
-            override suspend fun delete(credentialId: String) {
-                throw IllegalStateException("credential deletion unavailable")
-            }
-        }
-        assertConfirmedCreation(storage = storage, credentialKept = true)
     }
 
     @Test
@@ -5628,18 +5404,18 @@ class WalletOperationsValidationTest {
     }
 
     @Test
-    fun testDeployPendingCredential_failedCredentialWithoutSubmission_thenConnectByCredentialId_connects() = runTest {
+    fun testDeployPendingCredential_failedCredentialWithoutSubmission_thenConnectByCredentialId_verifiesAndConnects() = runTest {
         val deployer = KeyPair.random()
         val contractId = derivedContractId(deployer)
         val rpc = MockRpc { index, method ->
             when {
                 index == 0 -> RpcReply(deployerAccountJson(deployer))
                 method == "simulateTransaction" -> RpcReply(deploySimulationJson())
-                method == "getLedgerEntries" -> RpcReply(contractInstanceEntriesResponseJson(contractId))
-                else -> unexpected(index, "build-only retry and connect must not submit")
+                else -> unexpected(index, "a build-only retry must not submit")
             }
         }
-        val kit = mockKit(rpc.server, deployer = deployer)
+        val storage = InMemoryStorageAdapter()
+        val kit = mockKit(rpc.server, deployer = deployer, storage = storage)
         assertEquals(contractId, seedPendingCredential(kit, deployer))
         kit.getStorage().update(credentialIdB64, StoredCredentialUpdate(
             deploymentStatus = CredentialDeploymentStatus.FAILED,
@@ -5649,18 +5425,27 @@ class WalletOperationsValidationTest {
 
         val deployment = kit.walletOperations.deployPendingCredential(credentialIdB64, autoSubmit = false)
 
+        val envelope = assertNotNull(deployment.signedTransactionXdr)
         assertEquals(contractId, deployment.contractId)
         assertNull(deployment.transactionHash)
-        assertTrue(assertNotNull(deployment.signedTransactionXdr).isNotEmpty())
         assertFailedCredentialUnchanged(kit, connectedEvents)
-
-        val result = kit.walletOperations.connectWallet(
-            OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64)
-        )
-
-        assertFailedCredentialConnected(kit, result, connectedEvents, contractId)
+        assertEquals(envelopeHash(envelope), storage.get(credentialIdB64)?.deploymentTransactionHash)
         assertEquals(0, rpc.callCount("sendTransaction"))
         rpc.assertNoUnexpectedRequests()
+
+        // The app submits the envelope itself; after its confirmation a connect verifies the creation by the stored hash.
+        val world = ConnectWorld()
+        world.land(CreationTx(envelope, envelopeHash(envelope), contractId), listOf(passkeySigner))
+        val connectKit = world.kit(mockConfig(authenticatingProvider(), deployer, storage))
+        val result = connectKit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64))
+
+        assertEquals(contractId, assertIs<ConnectWalletResult.Connected>(result).contractId)
+        assertEquals(
+            listOf("rpc:getLedgerEntries", "rpc:getTransaction", "rpc:simulate:get_context_rule", "rpc:simulate:verify"),
+            world.calls
+        )
+        assertApprovedRecord(connectKit, contractId)
+        assertEquals(contractId, storage.getSession()?.contractId)
     }
 
     @Test

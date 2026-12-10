@@ -73,6 +73,27 @@ data class RelayerResponse(
 )
 
 /**
+ * A relayer response and how far the request got, which tells a refusal apart from a request
+ * whose outcome is unknown.
+ *
+ * @property response The response as [OZRelayerClient.send] returns it
+ * @property reach Whether the request left the device and whether the relayer answered it
+ */
+internal class RelayerReply(val response: RelayerResponse, val reach: RelayerReach)
+
+/** How far a relayer request got. */
+internal enum class RelayerReach {
+    /** The request could not be built, so nothing was sent. */
+    NOT_SENT,
+
+    /** The request was sent but timed out or failed in transport; the relayer may have acted on it. */
+    UNANSWERED,
+
+    /** The relayer answered, with a success or a refusal. */
+    ANSWERED
+}
+
+/**
  * Client for submitting transactions to an OpenZeppelin Smart Account relayer.
  *
  * A public suspend call whose coroutine is cancelled ends with
@@ -181,32 +202,26 @@ class OZRelayerClient(
         authEntries: List<SorobanAuthorizationEntryXdr>,
         perRequestTimeoutMs: Long? = null
     ): RelayerResponse = preserveCallerCancellation {
-        sendInternal(hostFunction, authEntries, perRequestTimeoutMs)
+        sendInternal(hostFunction, authEntries, perRequestTimeoutMs).response
     }
 
     internal suspend fun sendInternal(
         hostFunction: HostFunctionXdr,
         authEntries: List<SorobanAuthorizationEntryXdr>,
         perRequestTimeoutMs: Long?
-    ): RelayerResponse {
+    ): RelayerReply {
         // Encode host function to base64
         val funcBase64 = try {
             hostFunction.toXdrBase64()
         } catch (e: Exception) {
-            return RelayerResponse(
-                success = false,
-                error = "Failed to encode host function to XDR: ${e.message}"
-            )
+            return notSent("Failed to encode host function to XDR: ${e.message}")
         }
 
         // Encode auth entries to base64
         val authBase64Array = try {
             authEntries.map { it.toXdrBase64() }
         } catch (e: Exception) {
-            return RelayerResponse(
-                success = false,
-                error = "Failed to encode auth entry to XDR: ${e.message}"
-            )
+            return notSent("Failed to encode auth entry to XDR: ${e.message}")
         }
 
         // Build request payload as JsonObject to avoid kotlinx-serialization
@@ -239,21 +254,18 @@ class OZRelayerClient(
         transactionEnvelope: TransactionEnvelopeXdr,
         perRequestTimeoutMs: Long? = null
     ): RelayerResponse = preserveCallerCancellation {
-        sendXdrInternal(transactionEnvelope, perRequestTimeoutMs)
+        sendXdrInternal(transactionEnvelope, perRequestTimeoutMs).response
     }
 
     internal suspend fun sendXdrInternal(
         transactionEnvelope: TransactionEnvelopeXdr,
         perRequestTimeoutMs: Long?
-    ): RelayerResponse {
+    ): RelayerReply {
         // Encode transaction envelope to base64
         val xdrBase64 = try {
             transactionEnvelope.toXdrBase64()
         } catch (e: Exception) {
-            return RelayerResponse(
-                success = false,
-                error = "Failed to encode transaction envelope to XDR: ${e.message}"
-            )
+            return notSent("Failed to encode transaction envelope to XDR: ${e.message}")
         }
 
         // Build request payload as JsonObject for consistent serialization
@@ -271,21 +283,21 @@ class OZRelayerClient(
      *
      * - On success: extracts fields from nested `data` wrapper if present
      * - On error (including non-2xx): parses error code from multiple locations
-     * - On timeout: returns a response with TIMEOUT error code
-     * - On network failure: returns a response with the error message
+     * - On timeout: returns a reply with TIMEOUT error code
+     * - On network failure: returns a reply with the error message
      * - On coroutine cancellation or fatal platform error: propagates
      *
-     * Returns a RelayerResponse for all cases. Only XDR encoding failures
-     * (before the request) return early responses.
+     * Returns a [RelayerReply] for all cases: a timeout or a transport or body-read failure as
+     * [RelayerReach.UNANSWERED], any answer of the relayer as [RelayerReach.ANSWERED].
      *
      * @param payload The JSON payload to send
      * @param perRequestTimeoutMs Optional per-request timeout override
-     * @return The parsed relayer response; all expected errors are captured in the response
+     * @return The parsed reply and how far the request got
      */
     private suspend fun performRequest(
         payload: JsonObject,
         perRequestTimeoutMs: Long? = null
-    ): RelayerResponse {
+    ): RelayerReply {
         val response = try {
             effectiveClient.post(normalizedUrl) {
                 contentType(ContentType.Application.Json)
@@ -299,19 +311,18 @@ class OZRelayerClient(
                 }
             }
         } catch (_: HttpRequestTimeoutException) {
-            return RelayerResponse(
-                success = false,
-                error = "Relayer request timed out",
-                errorCode = RelayerErrorCodes.TIMEOUT
+            return RelayerReply(
+                RelayerResponse(success = false, error = "Relayer request timed out", errorCode = RelayerErrorCodes.TIMEOUT),
+                RelayerReach.UNANSWERED
             )
         } catch (e: Throwable) {
             // Throwable rather than Exception: on Kotlin/JS the HTTP engine reports
             // connectivity failures as kotlin.Error, which would otherwise escape and
             // break this method's no-throw contract.
             if (isFatal(e)) throw e
-            return RelayerResponse(
-                success = false,
-                error = e.message ?: "Relayer request failed"
+            return RelayerReply(
+                RelayerResponse(success = false, error = e.message ?: "Relayer request failed"),
+                RelayerReach.UNANSWERED
             )
         }
 
@@ -320,9 +331,9 @@ class OZRelayerClient(
             response.bodyAsText()
         } catch (e: Throwable) {
             if (isFatal(e)) throw e
-            return RelayerResponse(
-                success = false,
-                error = "Failed to read relayer response body"
+            return RelayerReply(
+                RelayerResponse(success = false, error = "Failed to read relayer response body"),
+                RelayerReach.UNANSWERED
             )
         }
 
@@ -330,9 +341,9 @@ class OZRelayerClient(
             json.parseToJsonElement(responseBody).jsonObject
         } catch (_: Exception) {
             val truncated = if (responseBody.length > 200) responseBody.take(200) + "..." else responseBody
-            return RelayerResponse(
-                success = false,
-                error = "Failed to parse relayer response as JSON: $truncated"
+            return RelayerReply(
+                RelayerResponse(success = false, error = "Failed to parse relayer response as JSON: $truncated"),
+                RelayerReach.ANSWERED
             )
         }
 
@@ -343,11 +354,14 @@ class OZRelayerClient(
         if (response.status.isSuccess() && bodySuccess) {
             // Extract from nested "data" wrapper if present, otherwise use top-level
             val data = (responseJson["data"] as? JsonObject) ?: responseJson
-            return RelayerResponse(
-                success = true,
-                transactionId = (data["transactionId"] as? JsonPrimitive)?.contentOrNull,
-                hash = (data["hash"] as? JsonPrimitive)?.contentOrNull,
-                status = (data["status"] as? JsonPrimitive)?.contentOrNull
+            return RelayerReply(
+                RelayerResponse(
+                    success = true,
+                    transactionId = (data["transactionId"] as? JsonPrimitive)?.contentOrNull,
+                    hash = (data["hash"] as? JsonPrimitive)?.contentOrNull,
+                    status = (data["status"] as? JsonPrimitive)?.contentOrNull
+                ),
+                RelayerReach.ANSWERED
             )
         }
 
@@ -358,13 +372,13 @@ class OZRelayerClient(
         val errorCode = extractErrorCode(responseJson)
         val details = responseJson["data"] ?: responseJson
 
-        return RelayerResponse(
-            success = false,
-            error = errorMessage,
-            errorCode = errorCode,
-            details = details
+        return RelayerReply(
+            RelayerResponse(success = false, error = errorMessage, errorCode = errorCode, details = details),
+            RelayerReach.ANSWERED
         )
     }
+
+    private fun notSent(error: String) = RelayerReply(RelayerResponse(success = false, error = error), RelayerReach.NOT_SENT)
 
     /**
      * Extracts the error code from a relayer error response.

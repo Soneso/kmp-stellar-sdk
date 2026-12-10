@@ -168,7 +168,8 @@ class SimulationFailureDataTest {
                 OZContractError(3201, "SimpleThresholdError", "InvalidThreshold"),
                 ContractErrorCodes.decodeFromSimulationFailure(failure)
             )
-            assertEquals(listOf("getLedgerEntries", "simulateTransaction"), rpc.methods)
+            // The last read checks the wallet address before the credential is marked failed.
+            assertEquals(listOf("getLedgerEntries", "simulateTransaction", "getLedgerEntries"), rpc.methods)
         }
     }
 
@@ -241,7 +242,8 @@ class SimulationFailureDataTest {
             simulation.events!!,
             ReportedContractError(3201u, DIAGNOSTIC_EVENTS, CASE_A_CONTRACT)
         )
-        assertEquals(listOf("getLedgerEntries", "simulateTransaction"), rpc.methods)
+        // The last read checks the wallet address before the credential is marked failed.
+        assertEquals(listOf("getLedgerEntries", "simulateTransaction", "getLedgerEntries"), rpc.methods)
     }
 
     // ========== submit ==========

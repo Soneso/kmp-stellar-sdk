@@ -83,6 +83,21 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import com.soneso.stellar.sdk.Account
+import com.soneso.stellar.sdk.FeeBumpTransactionBuilder
+import com.soneso.stellar.sdk.TransactionBuilder
+import com.soneso.stellar.sdk.horizon.HorizonServer
+import com.soneso.stellar.sdk.smartaccount.core.SmartAccountUtils
+import com.soneso.stellar.sdk.smartaccount.oz.OZIndexerClient
+import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
+import com.soneso.stellar.sdk.xdr.ContractIDPreimageFromAddressXdr
+import com.soneso.stellar.sdk.xdr.ContractIDPreimageXdr
+import com.soneso.stellar.sdk.xdr.CreateContractArgsV2Xdr
+import com.soneso.stellar.sdk.xdr.CreateContractArgsXdr
+import com.soneso.stellar.sdk.xdr.OperationBodyXdr
+import com.soneso.stellar.sdk.xdr.SCMapXdr
+import com.soneso.stellar.sdk.xdr.TransactionEnvelopeXdr
+import kotlinx.serialization.builtins.serializer
 
 // ---------------------------------------------------------------------------
 // RPC mock response builders
@@ -887,4 +902,257 @@ internal class KeyPairDeployerSigner(
 
     suspend fun sign(preimageXdr: String, by: KeyPair = keyPair) =
         SignAuthEntryResult(Base64.encode(by.sign(Util.hash(Base64.decode(preimageXdr)))))
+}
+
+// ---------------------------------------------------------------------------
+// Passkey connect world
+// ---------------------------------------------------------------------------
+
+/** The account build of the test configs, in hex. */
+internal const val TEST_ACCOUNT_WASM = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"
+
+/** The WebAuthn verifier of the test configs. */
+internal const val TEST_VERIFIER = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+
+/** An uncompressed P-256 key on the curve: the generator point. */
+internal val TEST_PASSKEY_PUBLIC_KEY: ByteArray = Util.hexToBytes(
+    "04" + "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296" +
+        "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+)
+
+/** The External signer of [verifier] with [publicKey] followed by [credentialId], as the contract encodes it. */
+internal fun passkeySignerScVal(publicKey: ByteArray, credentialId: ByteArray, verifier: String = TEST_VERIFIER): SCValXdr =
+    Scv.toVec(listOf(Scv.toSymbol("External"), Scv.toAddress(Address(verifier).toSCAddress()), Scv.toBytes(publicKey + credentialId)))
+
+/** A Default context rule with every field of the contract's struct, as `get_context_rule` returns it. */
+internal fun contextRuleScVal(signers: List<SCValXdr>, validUntil: UInt? = null, id: UInt = 0u): SCValXdr =
+    SCValXdr.Map(SCMapXdr(listOf(
+        "context_type" to Scv.toVec(listOf(Scv.toSymbol("Default"))),
+        "id" to Scv.toUint32(id),
+        "name" to Scv.toString("default"),
+        "policies" to Scv.toVec(emptyList()),
+        "policy_ids" to Scv.toVec(emptyList()),
+        "signer_ids" to Scv.toVec(signers.indices.map { Scv.toUint32(it.toUInt()) }),
+        "signers" to Scv.toVec(signers),
+        "valid_until" to (validUntil?.let { Scv.toUint32(it) } ?: Scv.toVoid())
+    ).map { (key, value) -> SCMapEntryXdr(Scv.toSymbol(key), value) }))
+
+/**
+ * A wallet creation transaction: its envelope, its hash, the hash of the envelope (a fee bump's
+ * own hash, otherwise [hash]) and the contract it creates.
+ */
+internal class CreationTx(val envelopeXdr: String, val hash: String, val contractId: String, val outerHash: String = hash)
+
+/**
+ * Builds a transaction of [deployer] whose single operation creates a wallet with CreateContractV2:
+ * the salt of [saltCredentialId], [wasm], and the constructor arguments [signers] and [policies].
+ * The operation is repeated [copies] times. With [feeBump] the transaction is wrapped in a fee
+ * bump: [CreationTx.hash] is the inner hash and [CreationTx.outerHash] the fee bump's.
+ */
+internal suspend fun creationTx(
+    deployer: KeyPair,
+    credentialId: ByteArray,
+    publicKey: ByteArray = TEST_PASSKEY_PUBLIC_KEY,
+    wasm: String = TEST_ACCOUNT_WASM,
+    signers: List<SCValXdr> = listOf(passkeySignerScVal(publicKey, credentialId)),
+    policies: SCValXdr = SCValXdr.Map(SCMapXdr(emptyList())),
+    saltCredentialId: ByteArray = credentialId,
+    constructorArgs: List<SCValXdr> = listOf(Scv.toVec(signers), policies),
+    feeBump: Boolean = false,
+    asCreateContractV1: Boolean = false,
+    copies: Int = 1
+): CreationTx {
+    val preimage = ContractIDPreimageXdr.FromAddress(
+        ContractIDPreimageFromAddressXdr(
+            Address(deployer.getAccountId()).toSCAddress(),
+            Uint256Xdr(SmartAccountUtils.getContractSalt(saltCredentialId))
+        )
+    )
+    val executable = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes(wasm)))
+    val hostFunction = if (asCreateContractV1) {
+        HostFunctionXdr.CreateContract(CreateContractArgsXdr(preimage, executable))
+    } else {
+        HostFunctionXdr.CreateContractV2(CreateContractArgsV2Xdr(preimage, executable, constructorArgs))
+    }
+    val transaction = TransactionBuilder(Account(deployer.getAccountId(), 1L), Network.TESTNET)
+        .setBaseFee(100L)
+        .addOperations(List(copies) { InvokeHostFunctionOperation(hostFunction, emptyList()) })
+        .setTimeout(300L)
+        .build()
+    val contractId = SmartAccountUtils.deriveContractAddress(
+        saltCredentialId, deployer.getAccountId(), Network.TESTNET.networkPassphrase
+    )
+    if (!feeBump) return CreationTx(transaction.toEnvelopeXdrBase64(), transaction.hashHex(), contractId)
+    val bump = FeeBumpTransactionBuilder(transaction).setFeeSource(deployer.getAccountId()).setFee(1_000_000L).build()
+    return CreationTx(bump.toEnvelopeXdrBase64(), transaction.hashHex(), contractId, bump.hashHex())
+}
+
+/**
+ * A testnet of one passkey's wallets for the connect path: a Soroban RPC, a Horizon server and an
+ * indexer over Ktor MockEngines, answering from the maps below. Every request is recorded in
+ * [calls] as `rpc:<method>`, `rpc:simulate:<function>`, `horizon` or `indexer`.
+ */
+internal class ConnectWorld(val latestLedger: Long = 1000) {
+    /** Contracts on chain and the WASM hash each runs. */
+    val instances = mutableMapOf<String, String>()
+
+    /** Answers of `get_context_rule` by contract and rule ID: a rule ScVal, a host error text, or a whole JSON-RPC body starting with `{`. */
+    val rules = mutableMapOf<Pair<String, UInt>, Any>()
+
+    /** The `verify` simulation answer: a result ScVal, or a host error text. */
+    var verifyAnswer: Any = Scv.toBoolean(true)
+
+    /** A restore preamble the `verify` simulation reports with its result. */
+    var verifyRestorePreamble = false
+
+    /** `getTransaction` results by hash; a missing hash is NOT_FOUND. */
+    val rpcTransactions = mutableMapOf<String, String>()
+
+    /** Horizon answers by hash: status and body; a missing hash is 404. */
+    val horizonTransactions = mutableMapOf<String, Pair<Int, String>>()
+
+    /** A failure the Horizon client raises instead of answering. */
+    var horizonFailure: Throwable? = null
+
+    /** The indexer's answer body, or null for HTTP 500. */
+    var indexerAnswer: String? = null
+
+    val calls = mutableListOf<String>()
+
+    /** The `verify` simulations' arguments: signature payload, key data, signature data. */
+    val verifyArguments = mutableListOf<List<SCValXdr>>()
+
+    val sorobanServer = SorobanServer("https://soroban-testnet.stellar.org", buildMockHttpClient(MockEngine { request ->
+        val body = request.body.toByteArray().decodeToString()
+        respond(ByteReadChannel(rpcAnswer(body)), HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+    }))
+
+    val horizonServer = HorizonServer("https://horizon-testnet.stellar.org", buildMockHttpClient(MockEngine { request ->
+        calls.add("horizon")
+        horizonFailure?.let { throw it }
+        val (status, body) = horizonTransactions[request.url.encodedPath.substringAfterLast('/')]
+            ?: (404 to """{"status":404,"title":"Resource Missing"}""")
+        respond(ByteReadChannel(body), HttpStatusCode.fromValue(status), headersOf(HttpHeaders.ContentType, "application/json"))
+    }))
+
+    val indexerClient = OZIndexerClient("https://indexer.example.com", injectedClient = buildMockHttpClient(MockEngine { _ ->
+        calls.add("indexer")
+        val answer = indexerAnswer
+        respond(
+            ByteReadChannel(answer ?: "unavailable"),
+            if (answer == null) HttpStatusCode.InternalServerError else HttpStatusCode.OK,
+            headersOf(HttpHeaders.ContentType, "application/json")
+        )
+    }))
+
+    /** A kit over this world; [indexer] and [horizon] false leave the client out. */
+    fun kit(config: OZSmartAccountConfig, indexer: Boolean = true, horizon: Boolean = true): OZSmartAccountKit =
+        OZSmartAccountKit.createWithServer(
+            config, sorobanServer, indexerClient = indexerClient.takeIf { indexer },
+            horizonServer = horizonServer.takeIf { horizon }
+        )
+
+    /**
+     * Puts the creation of [creation] on chain: the instance, its RPC transaction in [ledger] under
+     * both its hashes, and rule 0 holding [signers].
+     */
+    fun land(creation: CreationTx, signers: List<SCValXdr>, ledger: Long = 900, wasm: String = TEST_ACCOUNT_WASM) {
+        instances[creation.contractId] = wasm
+        rpcTransactions[creation.hash] = rpcTransactionJson(creation.envelopeXdr, ledger)
+        rpcTransactions[creation.outerHash] = rpcTransactionJson(creation.envelopeXdr, ledger)
+        rules[creation.contractId to 0u] = contextRuleScVal(signers)
+    }
+
+    fun rpcTransactionJson(envelopeXdr: String, ledger: Long, status: String = "SUCCESS"): String =
+        """{"jsonrpc":"2.0","id":"t","result":{"status":"$status","envelopeXdr":"$envelopeXdr","ledger":$ledger,""" +
+            """"latestLedger":$latestLedger,"latestLedgerCloseTime":1700000010,"oldestLedger":1,""" +
+            """"oldestLedgerCloseTime":1699990000,"createdAt":1700000000}}"""
+
+    fun horizonTransactionJson(hash: String, envelopeXdr: String, ledger: Long, successful: Boolean = true): String =
+        """{"id":"$hash","paging_token":"1","successful":$successful,"hash":"$hash","ledger":$ledger,""" +
+            """"created_at":"2026-01-01T00:00:00Z","source_account":"GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7",""" +
+            """"source_account_sequence":"1","fee_account":"GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7",""" +
+            """"fee_charged":"100","max_fee":"100","operation_count":1,"envelope_xdr":"$envelopeXdr",""" +
+            """"result_xdr":"AAAAAAAAAGQAAAAAAAAAAA==","result_meta_xdr":"","fee_meta_xdr":"","memo_type":"none",""" +
+            """"signatures":[],"_links":{"self":{"href":""},"account":{"href":""},"ledger":{"href":""},""" +
+            """"operations":{"href":""},"effects":{"href":""},"precedes":{"href":""},"succeeds":{"href":""},""" +
+            """"transaction":{"href":""}}}"""
+
+    /** A schema-2 indexer answer for [credentialId] listing [contracts] (JSON objects). */
+    fun indexerJson(
+        credentialId: ByteArray,
+        contracts: List<String>,
+        complete: Boolean = true,
+        indexedThroughLedger: Long = latestLedger,
+        reasons: String? = null
+    ): String = """{"schema":2,"complete":$complete,"indexed_through_ledger":$indexedThroughLedger,""" +
+        """"credentialId":"${Util.bytesToHex(credentialId)}","count":${contracts.size},"contracts":[${contracts.joinToString(",")}]""" +
+        (reasons?.let { ""","incompleteReasons":$it""" } ?: "") + "}"
+
+    /** A complete candidate claiming [creation] in [ledger]. */
+    fun candidateJson(
+        creation: CreationTx,
+        ledger: Long = 900,
+        wasm: String = TEST_ACCOUNT_WASM,
+        extra: String = "",
+        hash: String = creation.hash
+    ): String =
+        """{"contract_id":"${creation.contractId}","context_rule_count":1,"external_signer_count":1,""" +
+            """"delegated_signer_count":0,"native_signer_count":0,"first_seen_ledger":$ledger,"last_seen_ledger":$ledger,""" +
+            """"context_rule_ids":[0],"birth_wasm_hash":"$wasm","creation_transaction_hash":"$hash",""" +
+            """"creation_ledger":$ledger,"current_wasm_hash":"$wasm","derived_address":true,"collision":false,""" +
+            """"incomplete":false$extra}"""
+
+    private fun rpcAnswer(body: String): String {
+        val request = Json.parseToJsonElement(body).jsonObject
+        val method = request["method"]!!.jsonPrimitive.content
+        val params = request["params"]?.jsonObject
+        return when (method) {
+            "getLedgerEntries" -> {
+                calls.add("rpc:getLedgerEntries")
+                val key = LedgerKeyXdr.fromXdrBase64(params!!["keys"]!!.jsonArray[0].jsonPrimitive.content) as LedgerKeyXdr.ContractData
+                val contract = Address.fromSCAddress(key.value.contract).toString()
+                instances[contract]?.let {
+                    contractInstanceEntriesResponseJson(contract, ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes(it))), latestLedger)
+                } ?: """{"jsonrpc":"2.0","id":"t","result":{"entries":[],"latestLedger":$latestLedger}}"""
+            }
+            "getTransaction" -> {
+                calls.add("rpc:getTransaction")
+                rpcTransactions[params!!["hash"]!!.jsonPrimitive.content]
+                    ?: """{"jsonrpc":"2.0","id":"t","result":{"status":"NOT_FOUND","latestLedger":$latestLedger,""" +
+                    """"latestLedgerCloseTime":1700000010,"oldestLedger":1,"oldestLedgerCloseTime":1699990000}}"""
+            }
+            "simulateTransaction" -> {
+                val envelope = TransactionEnvelopeXdr.fromXdrBase64(params!!["transaction"]!!.jsonPrimitive.content) as TransactionEnvelopeXdr.V1
+                val invoke = ((envelope.value.tx.operations.single().body as OperationBodyXdr.InvokeHostFunctionOp)
+                    .value.hostFunction as HostFunctionXdr.InvokeContract).value
+                val function = invoke.functionName.value
+                calls.add("rpc:simulate:$function")
+                val answer = when (function) {
+                    "get_context_rule" -> rules[Address.fromSCAddress(invoke.contractAddress).toString() to
+                        (invoke.args.single() as SCValXdr.U32).value.value] ?: "HostError: Error(Contract, #3000)"
+                    "verify" -> { verifyArguments.add(invoke.args); verifyAnswer }
+                    else -> error("unexpected simulation of $function")
+                }
+                simulationJson(answer, restorePreamble = function == "verify" && verifyRestorePreamble)
+            }
+            else -> error("unexpected RPC method $method")
+        }
+    }
+
+    private fun simulationJson(answer: Any, restorePreamble: Boolean): String = when {
+        answer is String && answer.startsWith("{") -> answer
+        else -> scValOrErrorJson(answer, restorePreamble)
+    }
+
+    private fun scValOrErrorJson(answer: Any, restorePreamble: Boolean): String = when (answer) {
+        is SCValXdr -> {
+            val preamble = if (restorePreamble) {
+                ""","restorePreamble":{"transactionData":"${buildMinimalSorobanData().toXdrBase64()}","minResourceFee":"1"}"""
+            } else ""
+            """{"jsonrpc":"2.0","id":"t","result":{"transactionData":"${buildMinimalSorobanData().toXdrBase64()}",""" +
+                """"minResourceFee":"100","results":[{"auth":[],"xdr":"${answer.toXdrBase64()}"}],"latestLedger":$latestLedger$preamble}}"""
+        }
+        else -> """{"jsonrpc":"2.0","id":"t","result":{"error":${Json.encodeToString(String.serializer(), answer.toString())},"latestLedger":$latestLedger}}"""
+    }
 }

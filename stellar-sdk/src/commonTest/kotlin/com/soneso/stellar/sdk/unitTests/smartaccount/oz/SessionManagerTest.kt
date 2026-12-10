@@ -37,19 +37,42 @@ import kotlin.test.assertTrue
  */
 class SessionManagerTest {
     @Test
-    fun testExpiredSession_cancelledEvent_keepsSession() = runTest {
-        val (kit, storage) = createKit()
-        val session = StoredSession("credential", testContractId, 0, 0)
-        storage.saveSession(session)
-        var cancel: () -> Unit = {}
-        kit.events.on<SmartAccountEvent.SessionExpired> { cancel() }
-        assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.walletOperations.connectWallet() }
-        assertEquals(session, storage.getSession())
+    fun testExpiredSession_isClearedBeforeSessionExpiredIsEmitted() = runTest {
+        val steps = mutableListOf<String>()
+        val backing = InMemoryStorageAdapter()
+        val storage = object : StorageAdapter by backing {
+            override suspend fun clearSession() { steps.add("clear"); backing.clearSession() }
+        }
+        val (kit, _) = createKit(storage = storage)
+        backing.saveSession(StoredSession("AQID", testContractId, 0, 0))
+        kit.events.on<SmartAccountEvent.SessionExpired> { event ->
+            assertEquals(testContractId, event.contractId)
+            steps.add("event")
+        }
+        assertNull(kit.walletOperations.connectWallet())
+        assertEquals(listOf("clear", "event"), steps)
+        assertNull(backing.getSession())
         assertFalse(kit.isConnected)
         kit.close()
     }
 
-
+    @Test
+    fun testExpiredSession_cancelledBeforeTheClear_keepsSessionAndEmitsNothing() = runTest {
+        var cancel: () -> Unit = {}
+        val backing = InMemoryStorageAdapter()
+        val storage = object : StorageAdapter by backing {
+            override suspend fun getSession(): StoredSession? = backing.getSession().also { cancel() }
+        }
+        val (kit, _) = createKit(storage = storage)
+        val session = StoredSession("AQID", testContractId, 0, 0)
+        backing.saveSession(session)
+        var events = 0
+        kit.events.on<SmartAccountEvent.SessionExpired> { events++ }
+        assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.walletOperations.connectWallet() }
+        assertEquals(session, backing.getSession())
+        assertEquals(0, events)
+        kit.close()
+    }
 
     // MARK: - Test Fixtures
 

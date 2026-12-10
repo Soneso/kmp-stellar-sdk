@@ -82,6 +82,24 @@ import kotlin.test.assertNull
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
+import com.soneso.stellar.sdk.horizon.HorizonServer
+import com.soneso.stellar.sdk.horizon.exceptions.BadRequestException
+import com.soneso.stellar.sdk.smartaccount.core.WalletProvenanceReason
+import com.soneso.stellar.sdk.smartaccount.oz.ConnectWalletResult
+import com.soneso.stellar.sdk.smartaccount.oz.CreateWalletResult
+import com.soneso.stellar.sdk.smartaccount.oz.CredentialDeploymentStatus
+import com.soneso.stellar.sdk.smartaccount.oz.CredentialLookupResponse
+import com.soneso.stellar.sdk.smartaccount.oz.InMemoryStorageAdapter
+import com.soneso.stellar.sdk.smartaccount.oz.OZWalletOperations
+import com.soneso.stellar.sdk.smartaccount.oz.StorageAdapter
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
+import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.http.HttpHeaders
+import io.ktor.http.headersOf
+import io.ktor.serialization.kotlinx.json.json
+import kotlinx.serialization.json.Json
 
 /**
  * Live gate for signing on OpenZeppelin stellar-accounts wallets on testnet.
@@ -122,6 +140,9 @@ class OZAuthDigestLiveIntegrationTest {
     private val webauthnVerifier = "CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY"
     private val ed25519Verifier = "CAW2Z46INPO5VIJEILMYSSEOLBVJIIII5GOE3TN5EUURSRM2FJCF7AJ6"
     private val relayerUrl = "https://smart-account-relayer-proxy-next.soneso.workers.dev"
+
+    /** SimpleThreshold policy contract deployed on testnet, for the 0.7.0 build. */
+    private val thresholdPolicy = "CAZJ3UVRY3R3S5C5BH32GMYBRSN23N75ZEEXEOLXOUUAHDFIMVP4AXUC"
 
     private val v080 = AccountBuild(
         label = "0.8.0",
@@ -395,6 +416,216 @@ class OZAuthDigestLiveIntegrationTest {
     }
 
     // ========================================================================
+    // Verified passkey connect
+    // ========================================================================
+
+    @Test
+    fun testPasskeyConnect_emptyStorage_verifiesAndApproves_thenRestoresWithoutAssertion() = live {
+        val deployer = fundedAccount()
+        val provider = SoftwareP256WebAuthnProvider()
+        val created = createWalletAndAwaitIndexing(v080, deployer, provider)
+
+        // A tampered assertion signs another challenge; the verifier refuses it.
+        val tamperedKit = kit(v080, deployer, webauthnProvider = ChallengeTamperingProvider(provider))
+        try {
+            val refusal = assertFailsWith<WalletException.OwnershipUnverified> {
+                tamperedKit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
+            }
+            println("RESULT case=connect-tampered build=${v080.label} wallet=${created.contractId} error=${refusal.message}")
+            assertNull(tamperedKit.credentialManager.getCredential(created.credentialId))
+        } finally {
+            tamperedKit.close()
+        }
+
+        val storage = InMemoryStorageAdapter()
+        val connectKit = kit(v080, deployer, webauthnProvider = provider, storage = storage)
+        try {
+            val connected = assertIs<ConnectWalletResult.Connected>(
+                connectKit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
+            )
+            assertEquals(created.contractId, connected.contractId)
+            val record = assertNotNull(storage.get(created.credentialId))
+            assertEquals(CredentialDeploymentStatus.DEPLOYED, record.deploymentStatus)
+            assertEquals(v080.wasmHash, record.birthWasmHash)
+            println("RESULT case=connect-empty-storage build=${v080.label} wallet=${connected.contractId} approved=true")
+        } finally {
+            connectKit.close()
+        }
+
+        // The approved record restores the session without a prompt or a history read.
+        val restoreKit = kit(v080, deployer, webauthnProvider = NoPromptProvider, storage = storage)
+        try {
+            val restored = assertIs<ConnectWalletResult.Connected>(restoreKit.walletOperations.connectWallet())
+            assertTrue(restored.restoredFromSession)
+            assertEquals(created.contractId, restored.contractId)
+            println("RESULT case=connect-restore build=${v080.label} wallet=${restored.contractId} restoredFromSession=true")
+        } finally {
+            restoreKit.close()
+        }
+    }
+
+    @Test
+    fun testBirthVerification_fromRpcAndHorizon_unknownHashIsUnavailable() = live {
+        val deployer = fundedAccount()
+        val provider = SoftwareP256WebAuthnProvider()
+        val kit = kit(v080, deployer, webauthnProvider = provider)
+        val created = try {
+            kit.walletOperations.createWallet(userName = "Birth", autoSubmit = true)
+        } finally {
+            kit.close()
+        }
+        val hash = assertNotNull(created.transactionHash)
+        val config = kit.config
+
+        val rpcKit = OZSmartAccountKit.create(config)
+        try {
+            val birth = rpcKit.walletProvenance.verifyBirth(created.contractId, created.credentialId, hash, 0)
+            assertEquals(v080.wasmHash, birth.birthWasmHash)
+            println("RESULT case=birth-rpc build=${v080.label} wallet=${created.contractId} tx=$hash")
+        } finally {
+            rpcKit.close()
+        }
+
+        // An RPC that holds no transaction sends the lookup to SDF testnet Horizon.
+        val horizon = HorizonServer("https://horizon-testnet.stellar.org")
+        awaitHorizonTransaction(horizon, hash)
+        val horizonKit = OZSmartAccountKit.createWithServer(config, rpcWithoutTransactions(), horizonServer = horizon)
+        try {
+            val birth = horizonKit.walletProvenance.verifyBirth(created.contractId, created.credentialId, hash, 0)
+            assertEquals(v080.wasmHash, birth.birthWasmHash)
+            println("RESULT case=birth-horizon build=${v080.label} wallet=${created.contractId} tx=$hash")
+
+            val unknownHash = Util.bytesToHex(secureRandomBytes(32))
+            val error = assertFailsWith<WalletException.ProvenanceUnverified> {
+                horizonKit.walletProvenance.verifyBirth(created.contractId, created.credentialId, unknownHash, 0)
+            }
+            assertEquals(WalletProvenanceReason.CREATION_HISTORY_UNAVAILABLE, error.reason)
+            println("RESULT case=birth-horizon-unknown wallet=${created.contractId} reason=${error.reason}")
+        } finally {
+            horizonKit.close()
+        }
+    }
+
+    @Test
+    fun testPasskeyConnect_walletOfAnAcceptedPolicySet_connectsOnEmptyStorage() = live {
+        val deployer = fundedAccount()
+        val provider = SoftwareP256WebAuthnProvider()
+        val policySet = mapOf(thresholdPolicy to PolicyInstallParams.SimpleThreshold(threshold = 1u).toScVal())
+        val created = createWalletAndAwaitIndexing(v070, deployer, provider, policySet)
+
+        val storage = InMemoryStorageAdapter()
+        val connectKit = kit(
+            v070, deployer, webauthnProvider = provider, storage = storage, acceptedPolicySets = listOf(policySet)
+        )
+        try {
+            val connected = assertIs<ConnectWalletResult.Connected>(
+                connectKit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
+            )
+            assertEquals(created.contractId, connected.contractId)
+            val record = assertNotNull(storage.get(created.credentialId))
+            assertEquals(CredentialDeploymentStatus.DEPLOYED, record.deploymentStatus)
+            assertEquals(v070.wasmHash, record.birthWasmHash)
+            println("RESULT case=connect-policy-set build=${v070.label} wallet=${connected.contractId} approved=true")
+        } finally {
+            connectKit.close()
+        }
+    }
+
+    /**
+     * Creates a passkey wallet of [build] from [deployer] through the RPC with [policies] and waits
+     * until the indexer lists it as a complete candidate at or after its creation ledger. The own
+     * funded deployer is used because the relayer proxy allowlists no 0.7.0 creation by the shared
+     * deployer.
+     */
+    private suspend fun createWalletAndAwaitIndexing(
+        build: AccountBuild,
+        deployer: KeyPair,
+        provider: WebAuthnProvider,
+        policies: Map<String, SCValXdr>? = null
+    ): CreateWalletResult {
+        assumeIndexerReachable(assertNotNull(OZIndexerClient.getDefaultUrl(network.networkPassphrase)))
+        val kit = kit(build, deployer, webauthnProvider = provider, acceptedPolicySets = listOfNotNull(policies))
+        val created = try {
+            kit.walletOperations.createWallet(userName = "Connect", autoSubmit = true, policies = policies)
+        } finally {
+            kit.close()
+        }
+        val hash = assertNotNull(created.transactionHash)
+        result("create", build, created.contractId, hash)
+        val ledger = SorobanServer(rpcUrl).use { assertNotNull(it.getTransaction(hash).ledger) }
+        awaitCandidate(created.credentialId, created.contractId, ledger)
+        return created
+    }
+
+    /**
+     * Polls the indexer every 15 seconds until its answer for [credentialId] lists [contractId] as
+     * a complete candidate and has indexed through [creationLedger], for at most 60 minutes;
+     * otherwise fails with the candidate's incomplete reasons.
+     */
+    private suspend fun awaitCandidate(credentialId: String, contractId: String, creationLedger: Long) {
+        val indexer = assertNotNull(OZIndexerClient.forNetwork(network.networkPassphrase))
+        try {
+            var last: CredentialLookupResponse? = null
+            // The testnet indexer has needed from under two minutes to over 30 minutes to complete
+            // a birth; the SDK never retries.
+            repeat(INDEXING_ATTEMPTS) { attempt ->
+                val answer = indexer.lookupByCredentialId(credentialId)
+                last = answer
+                val candidate = answer.contracts.singleOrNull { it.contractId == contractId }
+                if (candidate?.incomplete == false && answer.indexedThroughLedger >= creationLedger) {
+                    println("RESULT case=indexed wallet=$contractId attempts=${attempt + 1} indexedThrough=${answer.indexedThroughLedger}")
+                    return
+                }
+                realDelay(INDEXING_INTERVAL_MS)
+            }
+            val reasons = last?.contracts?.singleOrNull { it.contractId == contractId }?.incompleteReasons
+            throw AssertionError(
+                "the indexer must list $contractId as complete within 60 minutes, incomplete reasons: $reasons, last answer: $last"
+            )
+        } finally {
+            indexer.close()
+        }
+    }
+
+    /** Waits until SDF testnet Horizon serves transaction [hash], for at most 60 seconds. */
+    private suspend fun awaitHorizonTransaction(horizon: HorizonServer, hash: String) {
+        repeat(HORIZON_ATTEMPTS) {
+            try {
+                horizon.transactions().transaction(hash)
+                return
+            } catch (e: BadRequestException) {
+                if (e.code != 404) throw e
+            }
+            realDelay(HORIZON_INTERVAL_MS)
+        }
+        throw AssertionError("Horizon must serve transaction $hash within 60 s")
+    }
+
+    /** A Soroban RPC that holds no transaction. */
+    private fun rpcWithoutTransactions(): SorobanServer = SorobanServer(rpcUrl, HttpClient(MockEngine {
+        respond(
+            """{"jsonrpc":"2.0","id":"1","result":{"status":"NOT_FOUND","latestLedger":1,"latestLedgerCloseTime":"1",""" +
+                """"oldestLedger":1,"oldestLedgerCloseTime":"1"}}""",
+            headers = headersOf(HttpHeaders.ContentType, "application/json")
+        )
+    }) { install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) } })
+
+    /** A passkey that signs another challenge than the one it is given. */
+    private class ChallengeTamperingProvider(private val delegate: WebAuthnProvider) : WebAuthnProvider by delegate {
+        override suspend fun authenticate(challenge: ByteArray, allowCredentials: List<AllowCredential>?): WebAuthnAuthenticationResult =
+            delegate.authenticate(challenge.copyOf().also { it[0] = (it[0] + 1).toByte() }, allowCredentials)
+    }
+
+    /** A provider that fails the test when the SDK asks for a passkey. */
+    private object NoPromptProvider : WebAuthnProvider {
+        override suspend fun register(challenge: ByteArray, userId: ByteArray, userName: String): WebAuthnRegistrationResult =
+            throw AssertionError("no registration expected")
+
+        override suspend fun authenticate(challenge: ByteArray, allowCredentials: List<AllowCredential>?): WebAuthnAuthenticationResult =
+            throw AssertionError("a restore with an approved record must not prompt")
+    }
+
+    // ========================================================================
     // Cases
     // ========================================================================
 
@@ -660,7 +891,7 @@ class OZAuthDigestLiveIntegrationTest {
         val ed25519PublicKey: ByteArray
     )
 
-    private fun live(block: suspend () -> Unit): TestResult = runTest(timeout = 900.seconds) {
+    private fun live(block: suspend () -> Unit): TestResult = runTest(timeout = 4200.seconds) {
         // Off the test dispatcher, so confirmation polling waits wall-clock time.
         withContext(Dispatchers.Default) { block() }
     }
@@ -681,7 +912,9 @@ class OZAuthDigestLiveIntegrationTest {
         relayerUrl: String? = null,
         authDigestSchemes: Map<String, AuthDigestScheme> =
             if (build.wasmHash == v070.wasmHash) mapOf(v070.wasmHash to AuthDigestScheme.LEGACY_CONCAT) else emptyMap(),
-        acceptedWasmHashes: List<String>? = null
+        acceptedWasmHashes: List<String>? = null,
+        storage: StorageAdapter = InMemoryStorageAdapter(),
+        acceptedPolicySets: List<Map<String, SCValXdr>> = emptyList()
     ): OZSmartAccountKit = OZSmartAccountKit.create(
         OZSmartAccountConfig(
             rpcUrl = rpcUrl,
@@ -693,7 +926,9 @@ class OZAuthDigestLiveIntegrationTest {
             externalWallet = externalWallet,
             relayerUrl = relayerUrl,
             authDigestSchemes = authDigestSchemes,
-            acceptedWasmHashes = acceptedWasmHashes
+            acceptedWasmHashes = acceptedWasmHashes,
+            storage = storage,
+            acceptedPolicySets = acceptedPolicySets
         )
     )
 
@@ -862,5 +1097,12 @@ class OZAuthDigestLiveIntegrationTest {
         override fun getConnectedWallets(): List<ConnectedWallet> = listOf(wallet)
 
         override fun canSignFor(address: String): Boolean = address == keyPair.getAccountId()
+    }
+
+    private companion object {
+        const val INDEXING_ATTEMPTS = 240
+        const val INDEXING_INTERVAL_MS = 15_000L
+        const val HORIZON_ATTEMPTS = 12
+        const val HORIZON_INTERVAL_MS = 5_000L
     }
 }

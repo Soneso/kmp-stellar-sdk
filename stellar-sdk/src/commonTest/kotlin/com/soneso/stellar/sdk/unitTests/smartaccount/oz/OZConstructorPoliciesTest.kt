@@ -25,6 +25,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 /**
  * Constructor-time policy installation: the config-level [OZSmartAccountConfig.defaultPolicies]
@@ -54,14 +55,16 @@ class OZConstructorPoliciesTest {
 
     private fun config(
         provider: MockWebAuthnProvider? = null,
-        defaultPolicies: Map<String, SCValXdr> = emptyMap()
+        defaultPolicies: Map<String, SCValXdr> = emptyMap(),
+        acceptedPolicySets: List<Map<String, SCValXdr>> = emptyList()
     ) = OZSmartAccountConfig(
         rpcUrl = rpcUrl,
         networkPassphrase = Network.TESTNET.networkPassphrase,
         accountWasmHash = wasmHash,
         webauthnVerifierAddress = verifier,
         webauthnProvider = provider,
-        defaultPolicies = defaultPolicies
+        defaultPolicies = defaultPolicies,
+        acceptedPolicySets = acceptedPolicySets
     )
 
     // MARK: - requireValidPolicies
@@ -151,6 +154,28 @@ class OZConstructorPoliciesTest {
     }
 
     @Test
+    fun testCreateWallet_policiesOutsideTheBirthProfile_throwBeforeCeremony() = runTest {
+        val provider = MockWebAuthnProvider()
+        val kit = OZSmartAccountKit.createWithServer(
+            config(provider, defaultPolicies = policies(1), acceptedPolicySets = listOf(policies(2))), buildNoRpcMockServer()
+        )
+        for (perCall in listOf(policies(3), emptyMap())) {
+            val error = assertFailsWith<ValidationException.InvalidInput> { kit.walletOperations.createWallet(policies = perCall) }
+            assertTrue(error.message!!.contains("defaultPolicies") && error.message!!.contains("acceptedPolicySets"), error.message)
+        }
+        assertEquals(0, provider.registerCallCount)
+    }
+
+    @Test
+    fun testDeployPendingCredential_policiesOutsideTheBirthProfile_throwBeforeCredentialLookup() = runTest {
+        val kit = OZSmartAccountKit.createWithServer(config(), buildNoRpcMockServer())
+        val error = assertFailsWith<ValidationException.InvalidInput> {
+            kit.walletOperations.deployPendingCredential(credentialId = "AQID", policies = policies(1))
+        }
+        assertTrue(error.message!!.contains("acceptedPolicySets"), error.message)
+    }
+
+    @Test
     fun testCreateWallet_validPolicies_encodedIntoDeployBuildThenRpcFails() = runTest {
         // A valid per-call policies map passes validation, the passkey ceremony runs, and the
         // deploy transaction is built (encoding the constructor policies) up to simulation.
@@ -167,7 +192,7 @@ class OZConstructorPoliciesTest {
                 backedUp = false
             )
         }
-        val kit = OZSmartAccountKit.createWithServer(config(provider), buildNoRpcMockServer())
+        val kit = OZSmartAccountKit.createWithServer(config(provider, acceptedPolicySets = listOf(policies(2))), buildNoRpcMockServer())
         assertFailsWith<TransactionException> {
             kit.walletOperations.createWallet(policies = policies(2), autoSubmit = false)
         }
@@ -190,7 +215,7 @@ class OZConstructorPoliciesTest {
                 backedUp = false
             )
         }
-        val kit = OZSmartAccountKit.createWithServer(config(provider), buildNoRpcMockServer())
+        val kit = OZSmartAccountKit.createWithServer(config(provider, acceptedPolicySets = listOf(policies(2))), buildNoRpcMockServer())
         assertFailsWith<TransactionException> {
             kit.walletOperations.createWallet(autoSubmit = false)
         }

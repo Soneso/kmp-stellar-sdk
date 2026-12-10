@@ -681,30 +681,19 @@ class SmartAccountKitTest {
 
     @Test
     fun testWalletOperations_connectWallet_withValidSession_noNetwork() = runTest {
-        // Session restore verifies the stored contractId on-chain. The session
-        // contractId here is malformed (it would also fail address parsing on
-        // the way to the RPC), and there is no real network in this test
-        // environment. The session-restore catch only handles
-        // WalletException.NotFound (genuine "contract is not on-chain"); other
-        // failures propagate so the calling app can show a real error and the
-        // saved session is preserved for retry once the network is healthy.
+        // A session whose credential has no approved record ends before any network read.
         val config = createTestConfig()
         val storage = InMemoryStorageAdapter()
         val kit = OZSmartAccountKit.create(config.copy(storage = storage))
 
         val session = StoredSession(
-            credentialId = "test-credential-1",
+            credentialId = "AQID",
             contractId = "CBCD1234" + "A".repeat(48),
             connectedAt = Clock.System.now().toEpochMilliseconds(),
             expiresAt = Clock.System.now().toEpochMilliseconds() + 60000
         )
         storage.saveSession(session)
 
-        // The malformed-address case actually does throw WalletException.NotFound
-        // (verifyContractExists wraps IllegalArgumentException). It is therefore
-        // caught and clears the session. For a transient RPC error path we'd
-        // expect propagation; that path requires a fake RPC and is covered
-        // separately by future test infrastructure.
         val result = kit.walletOperations.connectWallet()
         assertNull(result)
         assertNull(storage.getSession())
@@ -2249,25 +2238,25 @@ class SmartAccountKitTest {
     @Test
     fun testConnectWallet_withOptionsAcceptsParameter() = runTest {
         // ConnectWalletOptions() with defaults (prompt=false, fresh=false) should work.
-        // Without network access, session verification fails and returns null.
+        // A session without an approved record is cleared and the call returns null.
         val mockProvider = CancellableWebAuthnProvider()
         val config = createTestConfig(webauthnProvider = mockProvider)
         val storage = InMemoryStorageAdapter()
         val kit = OZSmartAccountKit.create(config.copy(storage = storage))
 
         val session = StoredSession(
-            credentialId = "test-credential-1",
+            credentialId = "AQID",
             contractId = "CBCD1234" + "A".repeat(48),
             connectedAt = kotlin.time.Clock.System.now().toEpochMilliseconds(),
             expiresAt = kotlin.time.Clock.System.now().toEpochMilliseconds() + 60000
         )
         storage.saveSession(session)
 
-        // On-chain verification fails -> session cleared -> returns null (prompt=false)
         val result = kit.walletOperations.connectWallet(
             options = OZWalletOperations.ConnectWalletOptions()
         )
         assertNull(result)
+        assertNull(storage.getSession())
     }
 
     @Test

@@ -20,9 +20,7 @@ import com.soneso.stellar.sdk.MemoNone
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.Transaction
 import com.soneso.stellar.sdk.TransactionBuilder
-import com.soneso.stellar.sdk.requireContractStrKey
 import com.soneso.stellar.sdk.secureRandomBytes
-import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.rpc.assembleTransaction
 import com.soneso.stellar.sdk.rpc.responses.GetLedgerEntriesResponse
 import com.soneso.stellar.sdk.rpc.responses.GetTransactionStatus
@@ -43,10 +41,8 @@ import com.soneso.stellar.sdk.xdr.LedgerEntryDataXdr
 import com.soneso.stellar.sdk.xdr.SCValXdr
 import com.soneso.stellar.sdk.xdr.HostFunctionXdr
 import com.soneso.stellar.sdk.xdr.Uint256Xdr
-import com.soneso.stellar.sdk.xdr.FeeBumpTransactionInnerTxXdr
 import com.soneso.stellar.sdk.xdr.OperationBodyXdr
 import com.soneso.stellar.sdk.xdr.TransactionEnvelopeXdr
-import com.soneso.stellar.sdk.xdr.TransactionSignaturePayloadTaggedTransactionXdr
 import com.soneso.stellar.sdk.xdr.XdrWriter
 import com.soneso.stellar.sdk.xdr.toXdrBase64
 import com.soneso.stellar.sdk.xdr.fromXdrBase64
@@ -175,19 +171,18 @@ data class DeployPendingResult(
 /**
  * Result of a wallet connection operation.
  *
- * `connectWallet` and `connectWithCredentials` return one of two arms:
+ * `connectWallet` returns one of two arms:
  *
- * - [Connected]: a single contract was resolved for the credential. The
- *   connection state has been set on the kit and the session has been saved.
- * - [Ambiguous]: the indexer reported multiple contracts for the credential
- *   (the passkey is registered as a signer on more than one contract). The
- *   connection state has NOT been set; the caller must let the user pick a
- *   contract and re-call `connectWallet` (or `connectWithAddress` in the demo)
- *   with the chosen contractId.
+ * - [Connected]: a single contract was resolved and verified for the credential.
+ *   The connection state has been set on the kit and a session has been saved, unless
+ *   the passkey's approved record belongs to another wallet.
+ * - [Ambiguous]: several derived addresses of the passkey (one per accepted
+ *   deployer) hold a contract. The connection state has NOT been set; the caller
+ *   must let the user pick a contract and re-call `connectWallet` with the chosen
+ *   contractId, which verifies it.
  *
- * `Ambiguous` is by-construction unreachable when an explicit `contractId` is
- * supplied (the cascade is bypassed). The session-restore path inside
- * `connectWallet` therefore always sees `Connected`.
+ * `Ambiguous` is unreachable when a `contractId` is supplied or the credential's
+ * record names a contract.
  */
 sealed class ConnectWalletResult {
 
@@ -199,7 +194,8 @@ sealed class ConnectWalletResult {
     /**
      * A single contract was resolved for the credential.
      *
-     * The kit's connection state is set and the session has been saved.
+     * The kit's connection state is set and a session has been saved, unless the passkey's
+     * approved record belongs to another wallet.
      *
      * @property credentialId The credential ID (Base64URL-encoded, no padding)
      * @property contractId The smart account contract address (C-address)
@@ -212,14 +208,15 @@ sealed class ConnectWalletResult {
     ) : ConnectWalletResult()
 
     /**
-     * The indexer returned more than one contract for the credential.
+     * More than one derived address of the credential holds a contract.
      *
      * The kit's connection state is NOT set. The caller is expected to let
      * the user select a contract from [candidates] and re-connect with the
      * chosen `contractId`.
      *
      * @property credentialId The credential ID (Base64URL-encoded, no padding)
-     * @property candidates Contract addresses (C-addresses) returned by the indexer
+     * @property candidates The derived addresses (C-addresses) that hold a contract; unverified
+     *   until the connect with the chosen one
      */
     data class Ambiguous(
         override val credentialId: String,
@@ -233,10 +230,8 @@ sealed class ConnectWalletResult {
  * Contains the credential ID, normalized signature, and public key from a WebAuthn
  * authentication ceremony without connecting to a specific wallet contract.
  *
- * Use this result with:
- * - Indexer lookups to discover contracts for the credential
- * - Manual contract connection via connectWallet({ contractId, credentialId })
- * - Multi-signer operations that need pre-authenticated signatures
+ * Use this result for multi-signer operations that need pre-authenticated signatures. It is not
+ * a proof for [OZWalletOperations.connectWallet], which verifies its own assertion.
  *
  * @property credentialId The credential ID (Base64URL-encoded, no padding)
  * @property signature The WebAuthn signature with normalized compact format
@@ -276,8 +271,8 @@ data class AuthenticatePasskeyResult(
  *
  * - Wallet creation with WebAuthn passkey generation
  * - Contract deployment with deterministic address derivation
- * - Wallet connection via session restoration or credential lookup
- * - Integration with indexer for credential-to-contract discovery
+ * - Wallet connection via session restoration or a passkey prompt
+ * - Wallet creation verification against the indexer and transaction history
  *
  * This class requires a WebAuthnProvider to be set on the kit before use.
  * The provider handles platform-specific WebAuthn operations.
@@ -328,12 +323,18 @@ class OZWalletOperations internal constructor(
      * 2. Call WebAuthn registration (user authenticates with biometric/security key)
      * 3. Extract and normalize secp256r1 public key from attestation
      * 4. Derive deterministic contract address from credential ID
-     * 5. Save credential as pending in storage
-     * 6. Build the signed envelope or relayer authorization payload, regardless of autoSubmit
-     * 7. If autoSubmit: submit the transaction, confirm that the network holds exactly this
-     *    wallet creation, set the connected state, emit [SmartAccountEvent.WalletConnected],
-     *    save the session, fund the wallet if autoFund, attempt to delete the credential
+     * 5. Save credential as pending and primary in storage
+     * 6. Build the signed envelope or relayer authorization payload, regardless of autoSubmit;
+     *    the record stores the hash of a signed envelope
+     * 7. If autoSubmit: submit the transaction, store its hash, confirm that the network holds
+     *    exactly this wallet creation, approve the credential record, set the connected state,
+     *    emit [SmartAccountEvent.WalletConnected], save the session, fund the wallet if autoFund
      * 8. Return result
+     *
+     * The credential record stays in storage: an approved record lets later connects on this
+     * device skip the creation history. A deployment that did not reach the network, or failed on
+     * chain, marks the record FAILED while no contract exists at its address; a deployment with an
+     * unknown outcome leaves it PENDING with the transaction hash.
      *
      * ## Auto-Fund Feature
      *
@@ -354,7 +355,7 @@ class OZWalletOperations internal constructor(
      * become visible. When testnet propagation is slow, the worst-case added latency is the sum
      * of both budgets, up to roughly 90s. Funding errors, including visibility failures,
      * are returned in [CreateWalletResult.fundResult] after confirmed deployment.
-     * The connection and session remain available, and the credential is deleted.
+     * The connection and session remain available.
      *
      * IMPORTANT: Requires a WebAuthnProvider to be configured in the kit config.
      * Throws WEBAUTHN_NOT_SUPPORTED if no provider is configured.
@@ -366,14 +367,17 @@ class OZWalletOperations internal constructor(
      * @param forceMethod Optional override to force relayer or RPC submission (default: auto-detect)
      * @param policies Policies to install on the new wallet's Default context rule at deploy time,
      *   keyed by policy contract address with the install-param ScVal as the value. Null (default)
-     *   uses [OZSmartAccountConfig.defaultPolicies]; a non-null map overrides it. Validated before
-     *   the passkey ceremony. Maximum 5.
+     *   uses [OZSmartAccountConfig.defaultPolicies]; a non-null map overrides it and must equal
+     *   `defaultPolicies` or one of [OZSmartAccountConfig.acceptedPolicySets], since every device
+     *   verifies a wallet's creation against them. Validated before the passkey ceremony. Maximum 5.
      * @return CreateWalletResult containing credential ID, contract address, a signed transaction XDR
      *   or relayer payload, and optional transaction hash
      * @throws WebAuthnException if WebAuthn registration fails or no provider configured; a provider's own
      *   [WebAuthnException], such as [WebAuthnException.Cancelled] for a dismissed prompt, arrives unchanged
      * @throws CancellationException if the calling coroutine is cancelled, in place of any other exception
-     * @throws ValidationException if public key extraction fails or nativeTokenContract is missing when autoFund is true
+     * @throws ValidationException if public key extraction fails, nativeTokenContract is missing when autoFund
+     *   is true, the policies lie outside the accepted policy sets, or the passkey's signer key data exceeds
+     *   [OZConstants.MAX_EXTERNAL_KEY_SIZE] bytes
      * @throws TransactionException if deployment fails
      * @throws CredentialException if credential storage fails
      * @throws StorageException if storage write fails
@@ -433,10 +437,7 @@ class OZWalletOperations internal constructor(
         policies: Map<String, SCValXdr>?
     ): CreateWalletResult {
         // STEP 1: Check for WebAuthn provider
-        val webauthnProvider = kit.config.webauthnProvider
-            ?: throw WebAuthnException.notSupported(
-                "No WebAuthnProvider configured. Set webauthnProvider in config before calling createWallet()."
-            )
+        val webauthnProvider = requireWebAuthnProvider("createWallet")
 
         // STEP 1b: Validate autoFund requirements early (before WebAuthn/network)
         if (autoFund && nativeTokenContract == null) {
@@ -448,7 +449,7 @@ class OZWalletOperations internal constructor(
         // STEP 1c: Resolve and validate constructor policies before the passkey ceremony,
         // so an invalid policy config never orphans a freshly created credential.
         val effectivePolicies = policies ?: kit.config.defaultPolicies
-        requireValidPolicies(effectivePolicies)
+        requireBirthProfilePolicies(effectivePolicies)
         requireDeployerCanSign()
         if (autoSubmit) requireDeploySubmissionRoute(forceMethod)
 
@@ -480,6 +481,7 @@ class OZWalletOperations internal constructor(
             publicKey = registrationResult.publicKey,
             attestationObject = registrationResult.attestationObject
         )
+        requireCreatableKeyData(registrationResult.credentialId)
 
         // Save the completed ceremony even when the caller cancelled during the prompt.
         val (contractId, credentialIdBase64url, credential) = withContext(NonCancellable) {
@@ -489,16 +491,17 @@ class OZWalletOperations internal constructor(
             // STEP 6: Base64URL-encode credential ID
             val credentialIdBase64url = Util.base64urlEncode(registrationResult.credentialId)
 
-            // STEP 7: Save credential as pending (with metadata from registration)
+            // STEP 7: Save credential as pending and primary (with metadata from registration)
             val credential = try {
-                credentialManager.createPendingCredential(
+                credentialManager.createPendingCredentialInternal(
                     credentialId = credentialIdBase64url,
                     publicKey = publicKey,
                     contractId = contractId,
                     nickname = userName,
                     transports = registrationResult.transports,
                     deviceType = registrationResult.deviceType,
-                    backedUp = registrationResult.backedUp
+                    backedUp = registrationResult.backedUp,
+                    isPrimary = true
                 )
             } catch (e: CredentialException) {
                 throw e
@@ -515,38 +518,13 @@ class OZWalletOperations internal constructor(
             Triple(contractId, credentialIdBase64url, credential)
         }
 
-        // Mark as primary — this is the wallet creation passkey
-        try {
-            credentialManager.setPrimary(credentialIdBase64url)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // Non-critical — isPrimary is metadata only
-        }
-
         // Emit credential created event
         kit.events.emit(SmartAccountEvent.CredentialCreated(credential = credential))
 
-        // STEP 8: Always build the deploy transaction (side-effect-free)
-        val deployTransaction = try {
-            buildDeployTransaction(
-                publicKey = publicKey,
-                credentialId = registrationResult.credentialId,
-                policies = effectivePolicies,
-                forceMethod = forceMethod
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            recordDeploymentOutcome(
-                credentialId = credentialIdBase64url,
-                error = e.message ?: "Build failed"
-            )
-            throw (e as? SmartAccountException) ?: TransactionException.submissionFailed(
-                "Failed to build deploy transaction: ${e.message}",
-                e
-            )
-        }
+        // STEP 8: Always build the deploy transaction
+        val deployTransaction = buildDeployment(
+            credentialIdBase64url, contractId, publicKey, registrationResult.credentialId, effectivePolicies, forceMethod
+        )
         val signedTxXdr = deployTransaction.transaction?.toEnvelopeXdrBase64()
 
         // STEP 9: Optionally submit
@@ -554,27 +532,14 @@ class OZWalletOperations internal constructor(
         var fundResult: FundWalletResult? = null
 
         if (autoSubmit) {
-            transactionHash = submitDeployTransaction(
-                deployment = deployTransaction,
-                credentialIdBase64url = credentialIdBase64url,
-                forceMethod = forceMethod
-            )
+            transactionHash = submitDeployTransaction(deployTransaction, credentialIdBase64url, contractId, forceMethod)
             connectAndSaveSession(credentialIdBase64url, contractId)
 
             if (autoFund) {
                 fundResult = fundConfirmedWallet(contractId, nativeTokenContract!!, forceMethod)
             }
-
-            // Delete credential on successful deployment
-            // Cancellation keeps the transitional credential available for recovery.
-            currentCoroutineContext().ensureActive()
-            try {
-                credentialManager.deleteCredential(credentialId = credentialIdBase64url)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // Non-critical - credential is transitional
-            }
+        } else {
+            deployTransaction.transaction?.let { recordAttempt(credentialIdBase64url, contractId, it.hashHex()) }
         }
 
         // STEP 10: Return result
@@ -603,7 +568,7 @@ class OZWalletOperations internal constructor(
      * | Options | Behavior |
      * |---------|----------|
      * | (default) | Session restore, return null if no session |
-     * | credentialId and/or contractId | Direct connect, skip session check |
+     * | credentialId and/or contractId | Direct connect, skip session check; WebAuthn unless the record is approved |
      * | fresh = true | Skip session, always WebAuthn |
      * | prompt = true | Session restore, WebAuthn if no session |
      * | fresh = true, prompt = true | fresh takes priority, always WebAuthn |
@@ -642,21 +607,24 @@ class OZWalletOperations internal constructor(
      *
      * **Credential-Only Connection**
      * ```kotlin
-     * // Provide credential ID, look up contract from storage/indexer
+     * // Provide credential ID; the contract comes from the stored record or the passkey's derived addresses
      * connectWallet(ConnectWalletOptions(credentialId = "abc123..."))
      * ```
      *
      * @property credentialId Connect directly using this credential ID (Base64URL-encoded).
-     *                        When provided alone, contract address is looked up from storage,
-     *                        indexer, or derived from deployer. Skips WebAuthn authentication.
+     *                        When provided alone, the contract is the one the stored record
+     *                        names, or the contract at the passkey's derived addresses. Prompts
+     *                        for the passkey unless the record is approved or marks an added
+     *                        passkey that the wallet's context rule holds.
      *
      * @property contractId Connect directly to this contract address (C-address).
-     *                      Must be used with credentialId. Cannot be used alone.
-     *                      Useful when you already know both the credential and contract.
+     *                      Must be used with credentialId. Cannot be used alone. Must be a
+     *                      derived address of the passkey or the contract its record names.
      *
      * @property fresh Force fresh WebAuthn authentication, skipping session restore.
-     *                 Use this to require re-authentication even if a valid session exists.
-     *                 Useful for sensitive operations or after session timeout warnings.
+     *                 Use this to require re-authentication even if a valid session exists,
+     *                 also with [credentialId]. Useful for sensitive operations or after
+     *                 session timeout warnings.
      *
      * @property prompt When true, triggers WebAuthn authentication if no valid session exists.
      *                  When false (default), returns null if no session is found.
@@ -678,34 +646,49 @@ class OZWalletOperations internal constructor(
      * [ConnectWalletOptions.fresh] is set.
      *
      * The non-null result is one of two sealed arms:
-     * - [ConnectWalletResult.Connected]: a single contract was resolved, the
-     *   kit's connected state has been set, and a session has been saved.
-     * - [ConnectWalletResult.Ambiguous]: the indexer reported multiple
-     *   contracts where the passkey is registered as a signer. The connected
-     *   state has NOT been set; the caller must let the user pick a contract
-     *   and re-call `connectWallet(ConnectWalletOptions(credentialId,
-     *   contractId = chosen))` to finalize.
+     * - [ConnectWalletResult.Connected]: a single contract was resolved and verified, the
+     *   kit's connected state has been set, and a session has been saved unless the passkey's
+     *   approved record belongs to another wallet.
+     * - [ConnectWalletResult.Ambiguous]: several derived addresses of the passkey hold a
+     *   contract. These are unverified candidates. The connected state has NOT been set; the
+     *   caller must let the user pick a contract and re-call
+     *   `connectWallet(ConnectWalletOptions(credentialId, contractId = chosen))` to finalize.
      *
      * Connection flow:
-     * 1. If credentialId/contractId provided: direct connect via [connectWithCredentials].
+     * 1. If credentialId/contractId provided: validate both, then connect with that passkey.
      * 2. If fresh = true: skip session, trigger WebAuthn authentication.
-     * 3. Otherwise, check storage for a valid (non-expired) session. If a
-     *    valid session is found, verify the contract on-chain and reconnect.
-     *    If verification returns NotFound (contract is not on-chain) or CodeNotAccepted
-     *    (its code is not in [OZSmartAccountConfig.acceptedWasmHashes]), clear the stale
-     *    session and continue. Other exceptions during session verification propagate (the
-     *    saved session is preserved so the user can retry once their network is healthy).
-     * 4. If no valid session and prompt = false: return null.
-     * 5. If no valid session and prompt = true: trigger WebAuthn authentication.
-     * 6. Resolve the contract via the cascade: storage → derivation → indexer.
-     *    A stored credential with FAILED deployment status connects like a PENDING one when its
-     *    contract is on chain; otherwise the call throws [WalletException.NotFound] with a recovery hint.
-     *    Derivation under the configured deployer is checked on-chain; if
-     *    the address has no contract, falls through to the indexer. Indexer
-     *    returns 0 / 1 / N>1 contracts mapping to NotFound / Connected /
-     *    Ambiguous respectively.
-     * 7. On Connected: save session, set kit connected state, return.
-     *    On Ambiguous: return early without saving a session.
+     * 3. Otherwise, read the stored session. An expired session is cleared, then
+     *    [SmartAccountEvent.SessionExpired] is emitted. A valid session reconnects without a
+     *    prompt when the passkey's record is approved or marks an added passkey; without such a
+     *    record the session is cleared before any network read. A reconnect refused with
+     *    [WalletException.ProvenanceUnverified], [WalletException.OwnershipUnverified],
+     *    [WalletException.CodeNotAccepted] or [WalletException.NotFound] clears the session and
+     *    ends the connection to that contract. Other errors propagate and keep the session.
+     * 4. If no session was restored and prompt = false: return null.
+     * 5. If no session was restored and prompt = true: trigger WebAuthn authentication.
+     *
+     * Every passkey connect then verifies the wallet:
+     * 1. The target is the named contract, the contract the passkey's record names, or the
+     *    single contract at the passkey's derived addresses (one per accepted deployer). A named
+     *    contract that is neither a derived address nor the record's contract is refused before
+     *    any network read, as is a record that names a contract off the derived addresses
+     *    without a context rule ID.
+     * 2. The target's current code must be in [OZSmartAccountConfig.acceptedWasmHashes].
+     * 3. An approved record, or the record of a passkey added on this device, needs its
+     *    `birthWasmHash` in [OZSmartAccountConfig.acceptedBirthWasmHashes]. Without one, the
+     *    wallet's creation transaction is read (by the record's transaction hash or the indexer's
+     *    claim, from the RPC, then from Horizon) and must fit the birth profile, with this passkey
+     *    as its single constructor signer.
+     * 4. The passkey's context rule (rule 0 for the wallet's creating passkey) must be unexpired
+     *    and hold the passkey's signer exactly once.
+     * 5. Without an approved record or an added passkey's record, or with fresh = true, a passkey
+     *    assertion over a fresh challenge must pass the configured WebAuthn verifier. Every
+     *    assertion obtained during the connect is verified.
+     * 6. The record is saved as approved, then the session.
+     *
+     * A connect that ends with [WalletException.ProvenanceUnverified],
+     * [WalletException.OwnershipUnverified] or [WalletException.CodeNotAccepted] ends the
+     * connection to that contract.
      *
      * ## Connection Options
      *
@@ -739,8 +722,7 @@ class OZWalletOperations internal constructor(
      *         contractId = "CABC..."
      *     )
      * )
-     * // Explicit contractId bypasses the cascade. The non-null result is
-     * // always Connected; Ambiguous is by-construction unreachable.
+     * // Prompts for the passkey unless its record is approved.
      * ```
      *
      * **Force Fresh Authentication**
@@ -752,34 +734,36 @@ class OZWalletOperations internal constructor(
      * ```
      *
      * IMPORTANT: Requires a WebAuthnProvider to be configured in the kit config
-     * when WebAuthn authentication is needed (prompt = true or fresh = true).
+     * when WebAuthn authentication is needed.
      *
      * @param options Connection options controlling the flow behavior.
      * @return [ConnectWalletResult] on success, or null if no session and
      *   prompt is false.
      * @throws WebAuthnException if WebAuthn authentication fails or no
      *   provider is configured.
-     * @throws WalletException.NotFound if no contract can be resolved for
-     *   the credential (e.g. a FAILED storage entry whose contract is not on chain, no on-chain
-     *   contract at the derived address, or the indexer reports zero contracts).
+     * @throws WalletException.NotFound if no contract exists at the target or at any derived
+     *   address of the passkey.
+     * @throws WalletException.ProvenanceUnverified if the wallet's creation cannot be verified.
+     * @throws WalletException.OwnershipUnverified if the passkey is not the wallet's creating
+     *   passkey or an approved added passkey, its context rule does not hold it, or the WebAuthn
+     *   verifier refuses its assertion.
+     * @throws WalletException.IndexerBehind if the indexer has not yet indexed the wallet.
      * @throws ValidationException if options are invalid (e.g. contractId
-     *   without credentialId), or if the configured deployer's public key
-     *   is malformed.
-     * @throws TransactionException if XDR encoding of the contract-id
-     *   preimage fails (an internal SDK bug).
+     *   without credentialId, a malformed contractId or credentialId), or the passkey ceremony
+     *   returned another credential than the requested one.
+     * @throws StorageException.ReadFailed if the session or the credential record cannot be read.
      * @throws com.soneso.stellar.sdk.rpc.exception.SorobanRpcException if a Soroban
-     *   RPC call (e.g. the on-chain `verifyContractExists` check) fails
-     *   for transport / server reasons. RPC errors propagate as their
+     *   RPC call fails for transport / server reasons. RPC errors propagate as their
      *   original type rather than being laundered to NotFound, so callers
      *   can distinguish "contract is not on-chain" from "lookup was
      *   inconclusive."
-     * @throws IllegalArgumentException if the wallet lookup response cannot be parsed.
-     *   The lookup has failed and a session restore preserves the stored session.
      * @throws com.soneso.stellar.sdk.smartaccount.core.IndexerException
      *   if the indexer call fails for transport / server reasons.
      * @throws WalletException.CodeNotAccepted if the smart account runs
      *   code that is not in [OZSmartAccountConfig.acceptedWasmHashes], or
      *   no WASM code.
+     * @throws TransactionException.SimulationFailed if the context rule read or the assertion
+     *   check fails for another reason than a refusal.
      * @throws TransactionException.SubmissionFailed if the contract
      *   instance entry cannot be decoded.
      *
@@ -792,255 +776,268 @@ class OZWalletOperations internal constructor(
     }
 
     private suspend fun connectWalletInternal(options: ConnectWalletOptions): ConnectWalletResult? {
-        // STEP 1: If credentialId or contractId provided, connect directly
-        if (options.credentialId != null || options.contractId != null) {
-            return connectWithCredentials(
-                credentialId = options.credentialId,
-                contractId = options.contractId
+        val explicitCredentialId = options.credentialId
+        val namedContract = options.contractId
+        if (explicitCredentialId != null || namedContract != null) {
+            if (explicitCredentialId == null) {
+                throw ValidationException.invalidInput("contractId", "contractId option requires credentialId to be provided")
+            }
+            namedContract?.let { requireContractAddress(it, "contractId") }
+            return connectPasskey(
+                SmartAccountUtils.canonicalCredentialId(explicitCredentialId), namedContract, options.fresh, assertion = null
             )
         }
 
-        // STEP 2: If fresh = false, check for valid session
         if (!options.fresh) {
-            val session = try {
-                kit.getStorage().getSession()
-            } catch (_: Exception) {
-                null
-            }
-
-            if (session != null && !session.isExpired) {
-                // Valid session exists - verify contract still exists on-chain
-                try {
-                    val result = connectWithCredentials(
-                        credentialId = session.credentialId,
-                        contractId = session.contractId
-                    )
-                    // The session-restore path supplies an explicit contractId,
-                    // which bypasses the cascade in connectWithCredentials. The
-                    // result is therefore always Connected; Ambiguous is by
-                    // construction unreachable here.
-                    return when (result) {
-                        is ConnectWalletResult.Connected -> result.copy(restoredFromSession = true)
-                        is ConnectWalletResult.Ambiguous -> error(
-                            "Unreachable: connectWithCredentials with explicit contractId never returns Ambiguous"
-                        )
-                    }
-                } catch (e: WalletException) {
-                    if (e !is WalletException.NotFound && e !is WalletException.CodeNotAccepted) {
-                        throw e
-                    }
-                    // The stored contract is not on-chain (it was never
-                    // deployed, or the saved contractId is malformed). Clear
-                    // the stale session and fall through. Archived contracts
-                    // do not trigger this branch -- the RPC's
-                    // getLedgerEntries returns archived entries as real
-                    // entries, so verifyContractExists passes for them.
-                    //
-                    // A wallet whose code is not accepted is treated like a
-                    // missing one. The session is cleared and the caller sees
-                    // the error on the next explicit connect.
-                    //
-                    // Other exceptions (network/RPC errors) propagate to the
-                    // caller; the saved session is preserved so the user can
-                    // retry once their network is healthy.
-                    currentCoroutineContext().ensureActive()
-                    try {
-                        kit.removeSessionIfFor(session.contractId, checkActive = true)
-                    } catch (_: Exception) {
-                        // Non-critical
-                    }
-                    // Fall through to prompt or return null
-                }
-            }
-
-            // If expired session, delete silently
-            if (session != null && session.isExpired) {
-                // Emit session expired event
-                kit.events.emit(
-                    SmartAccountEvent.SessionExpired(
-                        contractId = session.contractId,
-                        credentialId = session.credentialId
-                    )
-                )
-
-                currentCoroutineContext().ensureActive()
-                try {
-                    kit.getStorage().clearSession()
-                } catch (_: Exception) {
-                    // Non-critical - continue
-                }
-            }
-
-            // No valid session found - check if we should prompt for WebAuthn
-            if (!options.prompt) {
-                return null
-            }
+            restoreSession()?.let { return it }
+            if (!options.prompt) return null
         }
 
-        // STEP 3: No valid session with prompt = true, or fresh = true - require WebAuthn authentication
-        val webauthnProvider = kit.config.webauthnProvider
-            ?: throw WebAuthnException.notSupported(
-                "No WebAuthnProvider configured. Set webauthnProvider in config before calling connectWallet()."
+        val provider = requireWebAuthnProvider("connectWallet")
+        val challenge = secureRandomBytes(ASSERTION_CHALLENGE_SIZE)
+        val result = authenticateWith(provider, challenge, allowCredentials = null)
+        return connectPasskey(
+            Util.base64urlEncode(result.credentialId), namedContract = null, fresh = false, ObtainedAssertion(challenge, result)
+        )
+    }
+
+    /**
+     * Reconnects the stored session without a prompt, or returns null after clearing a session
+     * that cannot reconnect so.
+     */
+    private suspend fun restoreSession(): ConnectWalletResult.Connected? {
+        val storage = kit.getStorage()
+        val session = storage.getSession() ?: return null
+        if (session.isExpired) {
+            currentCoroutineContext().ensureActive()
+            storage.clearSession()
+            kit.events.emit(SmartAccountEvent.SessionExpired(contractId = session.contractId, credentialId = session.credentialId))
+            return null
+        }
+        val credentialId = SmartAccountUtils.canonicalCredentialId(session.credentialId)
+        val record = credentialManager.getCredential(credentialId)?.takeIf { it.contractId == session.contractId }
+        if (record == null || !(record.isApproved || record.isAdditionMarker)) {
+            // Without an approval the connect needs a passkey assertion, which a restore never prompts for.
+            currentCoroutineContext().ensureActive()
+            storage.clearSession()
+            return null
+        }
+        val result = try {
+            connectPasskey(credentialId, session.contractId, fresh = false, assertion = null)
+        } catch (e: WalletException) {
+            when (e) {
+                is WalletException.NotFound -> {
+                    currentCoroutineContext().ensureActive()
+                    kit.dropRefusedWallet(session.contractId)
+                }
+                // connectPasskey has already ended the connection to the refused wallet.
+                is WalletException.ProvenanceUnverified, is WalletException.OwnershipUnverified,
+                is WalletException.CodeNotAccepted -> Unit
+                else -> throw e
+            }
+            return null
+        }
+        // A named contract never yields the Ambiguous result.
+        return (result as ConnectWalletResult.Connected).copy(restoredFromSession = true)
+    }
+
+    /** A passkey assertion obtained during a connect, with the challenge it signs. */
+    private class ObtainedAssertion(val challenge: ByteArray, val result: WebAuthnAuthenticationResult)
+
+    /**
+     * The connecting passkey's key and context rule, and the wallet's birth build.
+     *
+     * @property approved Whether a stored approval or addition marker lets the connect skip the
+     *   assertion
+     */
+    private class ConnectingPasskey(
+        val publicKey: ByteArray,
+        val ruleId: UInt,
+        val birthWasmHash: String,
+        val approved: Boolean
+    )
+
+    /**
+     * Connects the passkey [credentialId] (canonical) to [namedContract], or to the contract its
+     * record names or its derived addresses hold, after verifying the wallet and, when needed, a
+     * fresh assertion. A refusal for a contract ends the connection to it.
+     */
+    private suspend fun connectPasskey(
+        credentialId: String,
+        namedContract: String?,
+        fresh: Boolean,
+        assertion: ObtainedAssertion?
+    ): ConnectWalletResult {
+        val credentialIdBytes = Util.base64urlDecode(credentialId)
+        val record = credentialManager.getCredential(credentialId)
+        val derivedAddresses = credentialManager.derivedAddresses(credentialIdBytes)
+        if (namedContract != null && namedContract !in derivedAddresses && namedContract != record?.contractId) {
+            dropAndThrow(
+                namedContract,
+                WalletException.provenanceUnverified(
+                    namedContract, WalletProvenanceReason.NOT_DERIVED_ADDRESS,
+                    "it is not a derived address of passkey $credentialId. A passkey added to this wallet connects after " +
+                        "confirmPasskeySigner(); a wallet of another deployer needs it in acceptedDeployers"
+                )
             )
+        }
+        var discovered: InstanceRead? = null
+        val target = namedContract ?: record?.contractId?.takeIf { it.isNotEmpty() } ?: run {
+            val holding = discoverTarget(credentialId, derivedAddresses)
+            val single = holding.entries.singleOrNull()
+                ?: return ConnectWalletResult.Ambiguous(credentialId = credentialId, candidates = holding.keys.toList())
+            discovered = single.value
+            single.key
+        }
+        // A record counts only for its own contract; one without a contract stands for its derived addresses.
+        val counted = record?.takeIf { it.contractId == target || (it.contractId.isNullOrEmpty() && target in derivedAddresses) }
 
-        // Generate random challenge (32 bytes)
-        val challengeData = secureRandomBytes(32)
+        val passkey = try {
+            if (counted?.kind(derivedAddresses) == RecordKind.NEITHER) throw WalletException.ownershipUnverified(
+                target, credentialId,
+                "the record names a contract off the passkey's derived addresses without a context rule ID. " +
+                    "Confirm the passkey with confirmPasskeySigner(), or add the wallet's deployer to acceptedDeployers"
+            )
+            val instance = discovered ?: kit.readInstance(target)
+            val entry = instance.entry ?: throw if (counted?.deploymentStatus == CredentialDeploymentStatus.FAILED) {
+                failedDeploymentNotFound(credentialId)
+            } else {
+                contractNotFound(target)
+            }
+            kit.requireAcceptedCode(target, extractExecutable(target, entry))
+            val passkey = connectingPasskey(target, credentialId, credentialIdBytes, counted, instance.latestLedger)
+            kit.contextRuleManager.requireLiveSigner(target, passkey.ruleId, credentialId, passkey.publicKey, credentialIdBytes)
+            if (assertion != null || fresh || !passkey.approved) {
+                val obtained = assertion ?: acquireAssertion(credentialId, credentialIdBytes, record?.transports)
+                kit.walletProvenance.verifyAssertion(
+                    target, credentialId, passkey.publicKey, credentialIdBytes, obtained.challenge, obtained.result
+                )
+            }
+            passkey
+        } catch (e: WalletException) {
+            if (e is WalletException.ProvenanceUnverified || e is WalletException.OwnershipUnverified ||
+                e is WalletException.CodeNotAccepted
+            ) dropAndThrow(target, e)
+            throw e
+        }
 
-        // STEP 4: Call WebAuthn authentication (no credential filter - allow all)
+        currentCoroutineContext().ensureActive()
+        if (record != null && record.isApproved && counted == null) {
+            // An approved record of another wallet stays; this wallet connects without a session.
+            kit.getStorage().clearSession()
+            connectAndSaveSession(credentialId, target, saveSession = false)
+        } else {
+            saveConnectedRecord(credentialId, target, counted, passkey)
+            connectAndSaveSession(credentialId, target)
+        }
+        return ConnectWalletResult.Connected(credentialId = credentialId, contractId = target, restoredFromSession = false)
+    }
+
+    /**
+     * The derived addresses of the passkey that hold a contract, in the order of
+     * [derivedAddresses], with the instance read of each.
+     *
+     * @throws WalletException.NotFound when none does
+     */
+    private suspend fun discoverTarget(credentialId: String, derivedAddresses: List<String>): Map<String, InstanceRead> {
+        val holding = derivedAddresses.associateWith { kit.readInstance(it) }.filterValues { it.entry != null }
+        if (holding.isEmpty()) throw WalletException.notFound(
+            "No wallet of passkey $credentialId exists at its derived addresses. A passkey added to a wallet " +
+                "connects after confirmPasskeySigner() on this device; connectToContract() connects a wallet by its address."
+        )
+        return holding
+    }
+
+    /**
+     * The connecting passkey from an approved record or addition marker, after the local birth
+     * build check, or from the verified birth of [target], whose single constructor signer must be
+     * this passkey.
+     */
+    private suspend fun connectingPasskey(
+        target: String,
+        credentialId: String,
+        credentialIdBytes: ByteArray,
+        counted: StoredCredential?,
+        latestLedger: Long
+    ): ConnectingPasskey {
+        if (counted != null && (counted.isApproved || counted.isAdditionMarker)) {
+            val birthWasmHash = kit.walletProvenance.requireAcceptedBirthBuild(target, counted.birthWasmHash)
+            return ConnectingPasskey(counted.publicKey, counted.contextRuleId ?: BIRTH_RULE_ID, birthWasmHash, approved = true)
+        }
+        val birth = kit.walletProvenance.verifyBirth(target, credentialId, counted?.deploymentTransactionHash, latestLedger)
+        if (!birth.signer.credentialIdBytes.contentEquals(credentialIdBytes) ||
+            (counted != null && !counted.publicKey.contentEquals(birth.signer.publicKey))
+        ) {
+            throw WalletException.ownershipUnverified(target, credentialId, "the passkey is not the wallet's creating passkey")
+        }
+        return ConnectingPasskey(birth.signer.publicKey, BIRTH_RULE_ID, birth.birthWasmHash, approved = false)
+    }
+
+    /**
+     * Saves the record of a verified connect before the session: the full approved record of the
+     * wallet's creating passkey, the approval of an added passkey's marker, and nothing for an
+     * approved added passkey.
+     */
+    private suspend fun saveConnectedRecord(
+        credentialId: String,
+        target: String,
+        counted: StoredCredential?,
+        passkey: ConnectingPasskey
+    ) {
+        when {
+            counted?.contextRuleId == null ->
+                credentialManager.saveVerifiedPrimary(credentialId, target, passkey.publicKey, passkey.birthWasmHash)
+            counted.isAdditionMarker -> credentialManager.rewriteRecord(credentialId) {
+                it.copy(deploymentStatus = CredentialDeploymentStatus.DEPLOYED, deploymentError = null)
+            }
+        }
+    }
+
+    /**
+     * Runs a passkey ceremony for [credentialId] over a fresh challenge.
+     *
+     * @throws ValidationException.InvalidInput if the ceremony returns another credential
+     */
+    private suspend fun acquireAssertion(
+        credentialId: String,
+        credentialIdBytes: ByteArray,
+        transports: List<String>?
+    ): ObtainedAssertion {
+        val provider = requireWebAuthnProvider("connectWallet")
+        val challenge = secureRandomBytes(ASSERTION_CHALLENGE_SIZE)
+        val result = authenticateWith(provider, challenge, listOf(AllowCredential(credentialIdBytes, transports)))
+        if (!result.credentialId.contentEquals(credentialIdBytes)) throw ValidationException.invalidInput(
+            "credentialId", "The passkey ceremony returned another credential than the requested $credentialId"
+        )
+        return ObtainedAssertion(challenge, result)
+    }
+
+    private fun requireWebAuthnProvider(method: String): WebAuthnProvider = kit.config.webauthnProvider
+        ?: throw WebAuthnException.notSupported(
+            "No WebAuthnProvider configured. Set webauthnProvider in config before calling $method()."
+        )
+
+    private suspend fun authenticateWith(
+        provider: WebAuthnProvider,
+        challenge: ByteArray,
+        allowCredentials: List<AllowCredential>?
+    ): WebAuthnAuthenticationResult {
         // A cancelled lookup must not open a passkey prompt.
         currentCoroutineContext().ensureActive()
-        val authenticationResult = try {
-            webauthnProvider.authenticate(
-                challenge = challengeData
-            )
+        return try {
+            provider.authenticate(challenge = challenge, allowCredentials = allowCredentials)
         } catch (e: WebAuthnException) {
             throw e
         } catch (e: Exception) {
-            throw WebAuthnException.authenticationFailed(
-                "WebAuthn authentication failed: ${e.message}",
-                e
-            )
+            throw WebAuthnException.authenticationFailed("WebAuthn authentication failed: ${e.message}", e)
         }
+    }
 
-        // STEP 5: Base64URL-encode credential ID
-        val credentialIdBase64url = Util.base64urlEncode(authenticationResult.credentialId)
-
-        // STEP 6: Look up contract ID via cascade: storage -> derivation -> indexer.
-        //
-        // Storage hit means deployment is PENDING or FAILED (successful deploys
-        // delete the credential). Both are trusted here and checked on chain by the
-        // end-of-cascade verify. A FAILED entry without a contract ID, or whose contract
-        // is not on chain, throws with a recovery hint.
-        //
-        // Derivation finds "the contract this passkey deployed under our
-        // configured deployer." Exceptions from deriveContractAddress
-        // (ValidationException.InvalidAddress for a malformed deployer
-        // config, TransactionException.SigningFailed for an internal
-        // encoding bug) propagate as their original types so the developer
-        // sees the actual cause rather than a misleading "not found."
-        //
-        // If derivation succeeds and the address has no on-chain contract,
-        // the WalletException.NotFound thrown by verifyContractExists is
-        // caught and we fall through to the indexer. Other RPC / network
-        // errors during verification propagate as their original types so
-        // the caller knows the lookup was inconclusive.
-        //
-        // Indexer fallback: returns contracts where the passkey is registered
-        // as a signer, sourced from on-chain signer_registered events
-        // (emitted both at deploy time and on add_signer). It is reached
-        // when derivation produces no on-chain contract -- typically because
-        // the passkey was added as a signer to an existing wallet, or the
-        // wallet was originally deployed under a different deployer than the
-        // one configured here. N=0 means not found; N=1 is verified on-chain
-        // for symmetry with the derivation arm; N>1 returns
-        // ConnectWalletResult.Ambiguous so the caller can let the user pick.
-        var contractId: String? = null
-
-        // 6a. Storage
-        val storedCredential = try {
-            credentialManager.getCredential(credentialId = credentialIdBase64url)
-        } catch (_: Exception) {
-            null
-        }
-        val storedDeploymentFailed = storedCredential?.deploymentStatus == CredentialDeploymentStatus.FAILED
-        if (storedCredential != null) {
-            // A failed deployment needs its recorded address; it cannot fall through to discovery.
-            if (storedDeploymentFailed && storedCredential.contractId.isNullOrEmpty()) {
-                throw failedDeploymentNotFound(credentialIdBase64url)
-            }
-            contractId = storedCredential.contractId
-        }
-
-        // 6b. Derivation: derive the deterministic address and check it on-chain.
-        if (contractId == null) {
-            val deployer = kit.getDeployer()
-            val derivedContractId = SmartAccountUtils.deriveContractAddress(
-                credentialId = authenticationResult.credentialId,
-                deployerPublicKey = deployer.getAccountId(),
-                networkPassphrase = kit.config.networkPassphrase
-            )
-
-            try {
-                verifyContractExists(derivedContractId)
-                contractId = derivedContractId
-            } catch (_: WalletException.NotFound) {
-                // Address is well-formed but no contract is deployed there.
-                // Typically this means the passkey was added as a signer to
-                // an existing wallet (rather than deploying its own under our
-                // configured deployer). Fall through to the indexer for
-                // discovery.
-            }
-            // Any other exception from verifyContractExists (network/RPC) propagates.
-        }
-
-        // 6c. Indexer fallback: discover contracts where the passkey is registered.
-        if (contractId == null) {
-            val indexer = kit.indexerClient
-                ?: throw WalletException.notFound(
-                    "Could not resolve contract for credential $credentialIdBase64url. " +
-                    "No contract was found at the derived address and no indexer is configured."
-                )
-
-            val candidates = indexer.lookupByCredentialId(credentialIdBase64url).contracts
-            when (candidates.size) {
-                0 -> throw WalletException.notFound(
-                    "No contract found for credential $credentialIdBase64url."
-                )
-                1 -> {
-                    val candidate = candidates.first().contractId
-                    verifyContractExists(candidate)
-                    contractId = candidate
-                }
-                else -> {
-                    // Multiple contracts list this passkey as a signer. We do
-                    // not pick one for the user -- return Ambiguous and let
-                    // the caller render a picker. Connection state is NOT set.
-                    return ConnectWalletResult.Ambiguous(
-                        credentialId = credentialIdBase64url,
-                        candidates = candidates.map { it.contractId }
-                    )
-                }
-            }
-        }
-
-        // The cascade above either set contractId to a non-null value or
-        // exited via throw / early return; the compiler smart-casts contractId
-        // to String here.
-        val finalContractId: String = contractId
-
-        // End-of-cascade on-chain verify. For the Stage B derivation arm and
-        // the Stage C N=1 arm this is a redundant repeat of the per-stage
-        // verify. For the Stage A storage-hit arm (PENDING credential, or FAILED with a
-        // stored contract ID) it is the only verification, and catches the "credential is in storage
-        // but the deploy never landed on-chain" case (otherwise the user
-        // would silently connect to a non-existent contract and the next
-        // operation would fail confusingly). Mirrors connectWithCredentials.
-        // The address alone does not identify the code. An upgrade or a
-        // deployment by another party can put other code at it.
-        val instanceEntry = try {
-            verifyContractExists(finalContractId)
-        } catch (e: WalletException.NotFound) {
-            // Only not-found carries the deployment recovery hint; lookup errors propagate.
-            throw if (storedDeploymentFailed) failedDeploymentNotFound(credentialIdBase64url) else e
-        }
-        requireAcceptedWalletCode(finalContractId, instanceEntry)
-
-        // Delete transitional credential from storage after on-chain
-        // verification. No-ops cleanly when storage didn't have an entry
-        // (Stage B / Stage C paths).
-        try {
-            credentialManager.deleteCredential(credentialId = credentialIdBase64url)
-        } catch (_: Exception) {
-            // Non-critical - credential is transitional
-        }
-
-        connectAndSaveSession(credentialId = credentialIdBase64url, contractId = finalContractId)
-
-        return ConnectWalletResult.Connected(
-            credentialId = credentialIdBase64url,
-            contractId = finalContractId,
-            restoredFromSession = false
-        )
+    /** Ends the connection to [contractId] and throws [error]. */
+    private suspend fun dropAndThrow(contractId: String, error: WalletException): Nothing {
+        currentCoroutineContext().ensureActive()
+        kit.dropRefusedWallet(contractId)
+        throw error
     }
 
     // MARK: - Authenticate Passkey
@@ -1048,28 +1045,25 @@ class OZWalletOperations internal constructor(
     /**
      * Authenticates with a passkey without connecting to a wallet.
      *
-     * Use this when you need to authenticate the user before deciding
-     * which contract to connect to, or for signing operations that
-     * don't require a connected wallet state.
+     * Use this for signing operations that do not require a connected wallet state, such as
+     * multi-signer flows.
      *
      * This method performs a WebAuthn authentication ceremony and returns
      * the credential ID, signature, and public key without modifying the
      * kit's connection state.
      *
-     * Typical usage patterns:
-     * 1. Authenticate first, then discover contracts via indexer
-     * 2. Authenticate for multi-signer operations
-     * 3. Pre-authenticate before contract selection
-     *
      * Flow:
      * 1. Check for WebAuthn provider
      * 2. Generate random challenge (32 bytes)
-     * 3. Call WebAuthn authentication (no credential filter - allow all)
+     * 3. Call WebAuthn authentication, with the stored transport hints of [credentialIds]
      * 4. Extract signature from authentication result
      * 5. Normalize signature (DER to compact, low-S)
      * 6. Build WebAuthnSignature from normalized signature
-     * 7. Look up stored credential for public key (best effort)
+     * 7. Look up the stored credential for the public key; empty when none is stored
      * 8. Return result without modifying kit state
+     *
+     * The result is not a proof for a connect: [connectWallet] verifies its own assertion over a
+     * challenge it generates.
      *
      * IMPORTANT: Requires a WebAuthnProvider to be configured in the kit config.
      * Throws WEBAUTHN_NOT_SUPPORTED if no provider is configured.
@@ -1081,26 +1075,16 @@ class OZWalletOperations internal constructor(
      * @return AuthenticatePasskeyResult with credential ID, signature, and public key
      * @throws WebAuthnException if authentication fails or no provider configured
      * @throws ValidationException if signature normalization fails
+     * @throws StorageException.ReadFailed if a stored credential cannot be read
      *
      * Example:
      * ```kotlin
-     * // Step 1: Authenticate to get credential ID
-     * val authResult = walletOps.authenticatePasskey()
+     * // Sign a challenge of your own with the user's passkey
+     * val authResult = walletOps.authenticatePasskey(challenge = serverChallenge)
      * println("Authenticated with credential: ${authResult.credentialId}")
      *
-     * // Step 2: Discover contracts via indexer
-     * val response = kit.indexerClient?.lookupByCredentialId(authResult.credentialId)
-     *
-     * // Step 3: Connect to the first contract found
-     * val firstContract = response?.contracts?.firstOrNull()
-     * if (firstContract != null) {
-     *     val connected = walletOps.connectWallet(
-     *         ConnectWalletOptions(
-     *             credentialId = authResult.credentialId,
-     *             contractId = firstContract.contractId
-     *         )
-     *     )
-     * }
+     * // To connect a wallet, prompt once: connectWallet verifies the wallet and the passkey itself
+     * val connected = walletOps.connectWallet(ConnectWalletOptions(prompt = true))
      * ```
      */
     suspend fun authenticatePasskey(
@@ -1115,40 +1099,23 @@ class OZWalletOperations internal constructor(
         credentialIds: List<String>?
     ): AuthenticatePasskeyResult {
         // STEP 1: Check for WebAuthn provider
-        val webauthnProvider = kit.config.webauthnProvider
-            ?: throw WebAuthnException.notSupported(
-                "No WebAuthnProvider configured. Set webauthnProvider in config before calling authenticatePasskey()."
-            )
+        val webauthnProvider = requireWebAuthnProvider("authenticatePasskey")
 
         // STEP 2: Generate or use provided challenge
-        val challengeData = challenge ?: secureRandomBytes(32)
+        val challengeData = challenge ?: secureRandomBytes(ASSERTION_CHALLENGE_SIZE)
 
         // STEP 3: Call WebAuthn authentication
         // Decode base64url credential IDs and enrich with stored transport hints so the
         // OS/browser can route to the correct authenticator without an extra round-trip.
-        // `stored` may be null for cross-device credentials not yet in local storage — in
-        // that case null transports is the correct fallback (browser uses its defaults).
+        // A credential without a record (a cross-device credential not yet in local storage)
+        // gets null transports, so the browser uses its defaults.
         val allowCredentials = credentialIds?.map { credIdStr ->
-            val idBytes = Util.base64urlDecode(credIdStr)
-            val stored = try { kit.getStorage().get(credIdStr) } catch (_: Exception) { null }
-            AllowCredential(id = idBytes, transports = stored?.transports)
-        }
-
-        // A cancelled lookup must not open a passkey prompt.
-        currentCoroutineContext().ensureActive()
-        val authenticationResult = try {
-            webauthnProvider.authenticate(
-                challenge = challengeData,
-                allowCredentials = allowCredentials
-            )
-        } catch (e: WebAuthnException) {
-            throw e
-        } catch (e: Exception) {
-            throw WebAuthnException.authenticationFailed(
-                "WebAuthn authentication failed: ${e.message}",
-                e
+            AllowCredential(
+                id = Util.base64urlDecode(credIdStr),
+                transports = credentialManager.getCredential(credIdStr)?.transports
             )
         }
+        val authenticationResult = authenticateWith(webauthnProvider, challengeData, allowCredentials)
 
         // STEP 4: Base64URL-encode credential ID
         val credentialIdBase64url = Util.base64urlEncode(authenticationResult.credentialId)
@@ -1181,19 +1148,8 @@ class OZWalletOperations internal constructor(
             )
         }
 
-        // STEP 7: Look up stored credential for public key (best effort)
-        // If not found, we'll return an empty byte array - the caller can look it up
-        // from the indexer or on-chain contract state if needed
-        var publicKey = ByteArray(0)
-        try {
-            val storedCredential = credentialManager.getCredential(credentialId = credentialIdBase64url)
-            if (storedCredential != null) {
-                publicKey = storedCredential.publicKey
-            }
-        } catch (_: Exception) {
-            // Storage lookup failed - continue with empty public key
-            // Caller can retrieve it from other sources if needed
-        }
+        // STEP 7: Look up the stored credential for the public key; empty when none is stored
+        val publicKey = credentialManager.getCredential(credentialId = credentialIdBase64url)?.publicKey ?: ByteArray(0)
 
         // STEP 8: Return result without modifying kit state
         return AuthenticatePasskeyResult(
@@ -1203,223 +1159,6 @@ class OZWalletOperations internal constructor(
         )
     }
 
-
-    /**
-     * Connects to a wallet using an explicit credential ID and / or contract ID.
-     *
-     * Helper used by [connectWallet] when [ConnectWalletOptions.credentialId]
-     * or [ConnectWalletOptions.contractId] is provided, and by the
-     * session-restore path inside [connectWallet] STEP 2. Skips WebAuthn
-     * authentication and session restore (those are the caller's
-     * responsibility).
-     *
-     * Behavior depends on which arguments are non-null:
-     * - **Both provided** (`credentialId` and `contractId`): the cascade is
-     *   bypassed entirely. The supplied `contractId` is used directly. The
-     *   on-chain verification at the end of the function catches the case
-     *   where the explicit contract address does not exist on-chain. The
-     *   result is always [ConnectWalletResult.Connected];
-     *   [ConnectWalletResult.Ambiguous] is by construction unreachable.
-     * - **`credentialId` only** (no `contractId`): runs the
-     *   storage → derivation → indexer cascade.
-     *   - Stage A (storage): a PENDING credential, or a FAILED one with a stored contract ID,
-     *     is trusted here and checked on chain at the end. A FAILED credential without a contract
-     *     ID, or whose contract is not on chain, throws with a recovery hint pointing at
-     *     [deployPendingCredential] or [OZCredentialManager.deleteCredential].
-     *   - Stage B (derivation): derives the deterministic address under the
-     *     configured deployer and verifies it on-chain. NotFound from
-     *     verification falls through to the indexer; other RPC errors
-     *     propagate.
-     *   - Stage C (indexer): looks up contracts where the passkey is
-     *     registered. Returns [ConnectWalletResult.Connected] for N=1 (with
-     *     on-chain verify) and [ConnectWalletResult.Ambiguous] for N>1.
-     *
-     * After a successful resolution, the function:
-     * 1. Verifies the contract on-chain (catches the explicit-contractId case
-     *    where the caller passed an address that does not exist on-chain).
-     * 2. Deletes any transitional credential from storage (PENDING and FAILED entries
-     *    are removed once the contract is confirmed live).
-     * 3. Sets the kit's connected state and saves a session.
-     *
-     * @param credentialId The credential ID (Base64URL-encoded), optional.
-     * @param contractId The contract ID (C-address), optional. Must be
-     *   accompanied by `credentialId` if provided.
-     * @return [ConnectWalletResult.Connected] when a single contract is
-     *   resolved, or [ConnectWalletResult.Ambiguous] when the indexer
-     *   reports multiple contracts (cascade path only).
-     * @throws ValidationException if `contractId` is provided without
-     *   `credentialId`, or if the configured deployer's public key is
-     *   malformed (the latter is from `deriveContractAddress`).
-     * @throws WalletException.NotFound if the contract can't be resolved
-     *   (FAILED storage entry whose contract is not on chain, no on-chain contract at the
-     *   derived address, indexer returns zero results, or the explicit `contractId` is not on-chain).
-     * @throws TransactionException if XDR encoding of the contract-id
-     *   preimage fails (an internal SDK bug).
-     * @throws com.soneso.stellar.sdk.rpc.exception.SorobanRpcException if a Soroban
-     *   RPC call (e.g. the on-chain `verifyContractExists` check) fails
-     *   for transport / server reasons. RPC errors propagate as their
-     *   original type rather than being laundered to NotFound, so callers
-     *   can distinguish "contract is not on-chain" from "lookup was
-     *   inconclusive."
-     * @throws IllegalArgumentException if the wallet lookup response cannot be parsed.
-     * @throws com.soneso.stellar.sdk.smartaccount.core.IndexerException
-     *   if the indexer call fails for transport / server reasons.
-     * @throws WalletException.CodeNotAccepted if the smart account runs
-     *   code that is not in [OZSmartAccountConfig.acceptedWasmHashes], or
-     *   no WASM code.
-     * @throws TransactionException.SubmissionFailed if the contract
-     *   instance entry cannot be decoded.
-     */
-    private suspend fun connectWithCredentials(
-        credentialId: String?,
-        contractId: String?
-    ): ConnectWalletResult {
-        // Validate: contractId requires credentialId
-        if (contractId != null && credentialId == null) {
-            throw ValidationException.invalidInput(
-                "contractId",
-                "contractId option requires credentialId to be provided"
-            )
-        }
-
-        // contractId is reassigned during the cascade so it needs a local var;
-        // credentialId is read-only and used as the function parameter directly.
-        var finalContractId = contractId
-        var storedDeploymentFailed = false
-
-        // When credentialId is provided without contractId, run the cascade:
-        // storage -> derivation -> indexer. When contractId is provided, the
-        // cascade is bypassed entirely (caller-supplied contractId wins) and
-        // Ambiguous is by-construction unreachable.
-        if (credentialId != null && finalContractId == null) {
-
-            // Stage A: Storage. A storage hit means deployment is PENDING or
-            // FAILED (successful deploy deletes the credential). Both are trusted here
-            // and checked on chain by the end-of-cascade verify. A FAILED entry without
-            // a contract ID, or whose contract is not on chain, throws with a recovery hint.
-            val storedCredential = try {
-                credentialManager.getCredential(credentialId = credentialId)
-            } catch (_: Exception) {
-                null
-            }
-            storedDeploymentFailed = storedCredential?.deploymentStatus == CredentialDeploymentStatus.FAILED
-            if (storedCredential != null) {
-                // A failed deployment needs its recorded address; it cannot fall through to discovery.
-                if (storedDeploymentFailed && storedCredential.contractId.isNullOrEmpty()) {
-                    throw failedDeploymentNotFound(credentialId)
-                }
-                finalContractId = storedCredential.contractId
-            }
-
-            // Stage B: Derivation. Derive the deterministic address and check
-            // it on-chain. Exceptions from deriveContractAddress
-            // (ValidationException.InvalidAddress for a malformed deployer
-            // config, TransactionException.SigningFailed for an internal
-            // encoding bug) propagate as their original types.
-            //
-            // NotFound from verifyContractExists falls through to the indexer
-            // (the passkey was added as a signer to an existing wallet rather
-            // than deploying its own under our configured deployer). Other
-            // RPC errors during verification propagate as their original types
-            // so the caller knows the lookup was inconclusive.
-            if (finalContractId == null) {
-                val deployer = kit.getDeployer()
-
-                // Decode Base64URL credential ID to raw bytes
-                val credentialIdBytes = try {
-                    Util.base64urlDecode(credentialId)
-                } catch (_: IllegalArgumentException) {
-                    throw ValidationException.invalidInput(
-                        "credentialId",
-                        "Invalid Base64URL-encoded credential ID"
-                    )
-                }
-
-                val derivedContractId = SmartAccountUtils.deriveContractAddress(
-                    credentialId = credentialIdBytes,
-                    deployerPublicKey = deployer.getAccountId(),
-                    networkPassphrase = kit.config.networkPassphrase
-                )
-
-                try {
-                    verifyContractExists(derivedContractId)
-                    finalContractId = derivedContractId
-                } catch (_: WalletException.NotFound) {
-                    // Address is well-formed but no contract is deployed there.
-                    // Typically the passkey was added as a signer to an
-                    // existing wallet rather than deploying its own under our
-                    // configured deployer. Fall through to the indexer.
-                }
-                // Any other exception from verifyContractExists propagates.
-            }
-
-            // Stage C: Indexer fallback.
-            if (finalContractId == null) {
-                val indexer = kit.indexerClient
-                    ?: throw WalletException.notFound(
-                        "Could not resolve contract for credential $credentialId. " +
-                        "No contract was found at the derived address and no indexer is configured."
-                    )
-
-                val candidates = indexer.lookupByCredentialId(credentialId).contracts
-                when (candidates.size) {
-                    0 -> throw WalletException.notFound(
-                        "No contract found for credential $credentialId."
-                    )
-                    1 -> {
-                        val candidate = candidates.first().contractId
-                        verifyContractExists(candidate)
-                        finalContractId = candidate
-                    }
-                    else -> {
-                        // Multiple contracts list this passkey as a signer.
-                        // Return Ambiguous; do NOT set connected state, do
-                        // NOT delete the transitional credential.
-                        return ConnectWalletResult.Ambiguous(
-                            credentialId = credentialId,
-                            candidates = candidates.map { it.contractId }
-                        )
-                    }
-                }
-            }
-        }
-
-        // At this point, we must have both credentialId and contractId
-        if (credentialId == null || finalContractId == null) {
-            throw WalletException.notFound(
-                "Could not determine credential ID or contract ID"
-            )
-        }
-
-        // Verify contract exists on-chain by checking for its instance ledger entry.
-        // For the storage-hit and explicit-contractId paths this is the only
-        // verification; for the derivation and indexer-N=1 paths it is a no-op
-        // repeat (already verified during the cascade) but kept for symmetry
-        // and to catch the explicit-contractId case where the caller passes a
-        // contract address that does not exist on-chain.
-        val instanceEntry = try {
-            verifyContractExists(finalContractId)
-        } catch (e: WalletException.NotFound) {
-            // Only not-found carries the deployment recovery hint; lookup errors propagate.
-            throw if (storedDeploymentFailed) failedDeploymentNotFound(credentialId) else e
-        }
-        requireAcceptedWalletCode(finalContractId, instanceEntry)
-
-        // Delete transitional credential from storage after on-chain verification
-        try {
-            credentialManager.deleteCredential(credentialId = credentialId)
-        } catch (_: Exception) {
-            // Non-critical - credential is transitional
-        }
-
-        connectAndSaveSession(credentialId = credentialId, contractId = finalContractId)
-
-        return ConnectWalletResult.Connected(
-            credentialId = credentialId,
-            contractId = finalContractId,
-            restoredFromSession = false
-        )
-    }
 
     private fun failedDeploymentNotFound(credentialId: String): WalletException.NotFound =
         WalletException.notFound(
@@ -1524,50 +1263,16 @@ class OZWalletOperations internal constructor(
     // MARK: - Shared Helpers
 
     /**
-     * Verifies a smart account contract exists on-chain by checking its instance ledger entry.
+     * Reads the instance entry of the contract [contractId]. The RPC returns archived entries like
+     * live ones, so a state-archived contract passes; the next operation against it restores the
+     * entry. RPC errors propagate as their original type.
      *
-     * Distinguishes three outcomes so callers can react correctly:
-     * - **Entry returned (live or archived)**: The Soroban RPC's `getLedgerEntries`
-     *   returns archived entries as real entries (with a TTL marker indicating
-     *   archived state); a state-archived contract therefore passes this check.
-     *   The next operation against the contract auto-restores the entry on
-     *   Protocol 23+.
-     * - **Malformed address** ([IllegalArgumentException] from [requireContractStrKey])
-     *   or **no entry on-chain** (`getContractData` returns `null` because
-     *   the RPC reports the key as `NotFound`): throws [WalletException.NotFound].
-     *   Both mean "no contract exists at this address" -- a malformed
-     *   address by definition cannot have one.
-     * - **Lookup failed** (network failure, [com.soneso.stellar.sdk.rpc.exception.SorobanRpcException],
-     *   or [IllegalArgumentException] for a response [SorobanServer.getContractData] cannot parse):
-     *   the original exception propagates as its original type. The caller
-     *   knows the lookup was inconclusive rather than authoritatively "not found."
-     *
-     * @param contractId The contract address to verify
-     * @return The instance entry
      * @throws WalletException.NotFound if the contract does not exist on-chain
      */
-    private suspend fun verifyContractExists(contractId: String): GetLedgerEntriesResponse.LedgerEntryResult {
-        try {
-            SecretSeedRedaction.seedKind(contractId)?.let { kind ->
-                throw IllegalArgumentException("The contract data owner must be a contract (C...) address, got $kind instead of an address")
-            }
-            requireContractStrKey(contractId, "The contract data owner")
-        } catch (e: IllegalArgumentException) {
-            // Malformed C-address. By definition no contract exists at it.
-            throw WalletException.notFound(
-                "Invalid contract address: ${e.message}"
-            )
-        }
+    private suspend fun verifyContractExists(contractId: String): GetLedgerEntriesResponse.LedgerEntryResult =
+        kit.readInstance(contractId).entry ?: throw contractNotFound(contractId)
 
-        val instanceEntry = getContractInstanceEntry(contractId)
-        if (instanceEntry == null) {
-            throw WalletException.notFound(
-                "Contract not found at address: $contractId"
-            )
-        }
-
-        return instanceEntry
-    }
+    private fun contractNotFound(contractId: String) = WalletException.notFound("Contract not found at address: $contractId")
 
     /**
      * Returns the executable of the instance entry, or null when the entry holds no contract
@@ -1599,36 +1304,15 @@ class OZWalletOperations internal constructor(
         try {
             kit.requireAcceptedCode(contractId, extractExecutable(contractId, instanceEntry))
         } catch (e: WalletException.CodeNotAccepted) {
-            currentCoroutineContext().ensureActive()
-            kit.dropRefusedWallet(contractId)
-            throw e
+            dropAndThrow(contractId, e)
         }
     }
-
-    /**
-     * Reads the persistent contract-instance ledger entry for [contractId] from the Soroban RPC.
-     *
-     * The single point that issues the contract-instance `getContractData` lookup shared by
-     * [verifyContractExists] (existence check) and [waitForContractVisibleToRpc] (post-deploy
-     * visibility poll), so both observe the exact same structural signal: a non-null result means
-     * the instance entry is present (live or archived); null means the RPC reports the key as
-     * NotFound.
-     *
-     * @param contractId The smart-account contract address (C-address) to look up.
-     * @return The contract-instance ledger entry, or null when no entry exists on-chain.
-     */
-    private suspend fun getContractInstanceEntry(contractId: String) =
-        kit.sorobanServer.getContractData(
-            contractId = contractId,
-            key = Scv.toLedgerKeyContractInstance(),
-            durability = SorobanServer.Durability.PERSISTENT
-        )
 
     /**
      * Waits until the freshly deployed smart-account contract instance is visible to the
      * Soroban RPC before funding.
      *
-     * Polls the contract-instance ledger entry via [SorobanServer.getContractData] for
+     * Polls the contract-instance ledger entry via [OZSmartAccountKit.readInstance] for
      * [contractId] on the [OZConstants.RPC_VISIBILITY_POLL_INTERVAL_MS] interval, up to an
      * overall [OZConstants.RPC_VISIBILITY_TIMEOUT_SECONDS] budget, and returns once the
      * instance entry is observed. A null result means the contract is not yet visible (the
@@ -1650,7 +1334,7 @@ class OZWalletOperations internal constructor(
             // A null contract-instance entry is the not-yet-visible signal; map it to "not
             // visible" so the poll keeps waiting. This observes the same structural signal the
             // funding simulation depends on.
-            val entry = getContractInstanceEntry(contractId)
+            val entry = kit.readInstance(contractId).entry
             observed = entry
             entry != null
         }
@@ -1681,24 +1365,26 @@ class OZWalletOperations internal constructor(
      *
      * Use this method to retry a failed deployment or to submit a wallet that was
      * created with [createWallet] using `autoSubmit = false`. The credential must
-     * exist in local storage with a valid `publicKey` and `contractId`.
+     * exist in local storage with a valid `publicKey`.
      *
-     * The stored contractId must equal the address derived from the credential ID and the
-     * configured deployer. The kit connects only after the network confirms the wallet creation;
-     * with autoSubmit = false it does not connect.
+     * Only an unapproved record without a context rule ID deploys, and its contractId must be
+     * empty or equal the address derived from the credential ID and the configured deployer: the
+     * record of an added passkey would create a second wallet. The kit connects only after the
+     * network confirms the wallet creation; with autoSubmit = false it does not connect.
      *
      * Flow:
      * 1. Look up credential from storage (throws [CredentialException] if not found or invalid)
-     * 2. Check the stored contractId against the derived address
+     * 2. Check the record and its contractId against the derived address
      * 3. Build the signed envelope or relayer authorization payload
-     * 4. If autoSubmit is false: return the envelope or relayer payload
-     * 5. Otherwise submit via relayer or RPC, confirm that the network holds exactly this
-     *    wallet creation, set the connected state, emit [SmartAccountEvent.WalletConnected],
-     *    save the session, fund the wallet if autoFund, attempt to delete the credential
+     * 4. If autoSubmit is false: store the hash of a signed envelope, return the envelope or
+     *    relayer payload
+     * 5. Otherwise submit via relayer or RPC, store the hash, confirm that the network holds
+     *    exactly this wallet creation, approve the credential record, set the connected state,
+     *    emit [SmartAccountEvent.WalletConnected], save the session, fund the wallet if autoFund
      * 6. Return [DeployPendingResult] with deployment artifacts, hash, and optional funding outcome
      *
-     * Funding failures are returned in [DeployPendingResult.fundResult]; the credential is
-     * deleted and the connection and session remain available. Cancellation propagates.
+     * Funding failures are returned in [DeployPendingResult.fundResult]; the record stays
+     * approved and the connection and session remain available. Cancellation propagates.
      *
      * @param credentialId The credential ID (Base64URL-encoded, no padding) to deploy
      * @param autoSubmit Whether to automatically submit the deploy transaction (default: true)
@@ -1707,10 +1393,14 @@ class OZWalletOperations internal constructor(
      * @param forceMethod Optional override to force relayer or RPC submission (default: auto-detect)
      * @param policies Policies to install on the Default context rule at deploy time, keyed by
      *   policy contract address with the install-param ScVal as the value. Null (default) uses
-     *   [OZSmartAccountConfig.defaultPolicies]; a non-null map overrides it. Maximum 5.
+     *   [OZSmartAccountConfig.defaultPolicies]; a non-null map overrides it and must equal
+     *   `defaultPolicies` or one of [OZSmartAccountConfig.acceptedPolicySets]. Maximum 5.
      * @return DeployPendingResult with deployment artifacts, transaction hash, and funding outcome
-     * @throws CredentialException if the credential is not found or missing required fields
-     * @throws ValidationException if autoFund is true but nativeTokenContract is null
+     * @throws CredentialException if the credential is not found, holds an invalid publicKey, or
+     *   is not a record this method deploys
+     * @throws ValidationException if autoFund is true but nativeTokenContract is null, the policies
+     *   lie outside the accepted policy sets, or the signer key data exceeds
+     *   [OZConstants.MAX_EXTERNAL_KEY_SIZE] bytes
      * @throws TransactionException if building, simulating, or submitting the deploy transaction fails
      * @throws CancellationException if the calling coroutine is cancelled, in place of any other exception
      * @throws WalletException.CodeNotAccepted if the deployed account runs code that is not in
@@ -1774,73 +1464,45 @@ class OZWalletOperations internal constructor(
 
         // Resolve and validate constructor policies early (before any network calls).
         val effectivePolicies = policies ?: kit.config.defaultPolicies
-        requireValidPolicies(effectivePolicies)
+        requireBirthProfilePolicies(effectivePolicies)
 
         // Look up credential from storage
         currentCoroutineContext().ensureActive()
         val credential = credentialManager.getCredential(credentialId = credentialId)
             ?: throw CredentialException.notFound(credentialId)
+        val canonicalId = SmartAccountUtils.canonicalCredentialId(credentialId)
+        val credentialIdBytes = Util.base64urlDecode(canonicalId)
+        val contractId = deriveDeploymentAddress(credentialIdBytes)
 
-        // Validate credential has required fields
+        // The rebuilt creation uses the configured deployer, so a record of another wallet, an
+        // added passkey's record or an approved one would create a second wallet.
+        val storedContract = credential.contractId
+        if (credential.isApproved || credential.contextRuleId != null ||
+            !(storedContract.isNullOrEmpty() || storedContract == contractId)
+        ) {
+            throw CredentialException.invalid(
+                "Credential '$credentialId' is not deployable: deployPendingCredential deploys only an unapproved " +
+                    "record without context rule ID whose contractId is empty or the derived address $contractId"
+            )
+        }
         val publicKey = credential.publicKey
-        if (publicKey.isEmpty()) {
-            throw CredentialException.invalid(
-                "Credential '$credentialId' is missing publicKey"
-            )
+        try {
+            SmartAccountUtils.requireValidPublicKey(publicKey)
+        } catch (e: ValidationException) {
+            throw CredentialException.invalid("Credential '$credentialId' holds an invalid publicKey: ${e.message}")
         }
-
-        val contractId = credential.contractId
-        if (contractId.isNullOrEmpty()) {
-            throw CredentialException.invalid(
-                "Credential '$credentialId' is missing contractId"
-            )
-        }
-
-        // Decode credentialId bytes from base64url
-        val credentialIdBytes = try {
-            Util.base64urlDecode(credentialId)
-        } catch (_: IllegalArgumentException) {
-            throw CredentialException.invalid(
-                "Invalid Base64URL-encoded credential ID: $credentialId"
-            )
-        }
-
-        val derivedContractId = deriveDeploymentAddress(credentialIdBytes)
-        // The rebuilt creation uses the configured deployer;
-        // a stored address from another deployer names another contract.
-        if (contractId != derivedContractId) {
-            throw CredentialException.invalid(
-                "Stored credential '$credentialId' contractId (${SecretSeedRedaction.keyPositionText(contractId)}) does not match deterministically " +
-                    "derived contractId ($derivedContractId); refusing to deploy against a divergent address."
-            )
-        }
+        requireCreatableKeyData(credentialIdBytes)
 
         requireDeployerCanSign()
         if (autoSubmit) requireDeploySubmissionRoute(forceMethod)
 
-        // Build the deploy transaction (side-effect-free)
-        val deployTransaction = try {
-            buildDeployTransaction(
-                publicKey = publicKey,
-                credentialId = credentialIdBytes,
-                policies = effectivePolicies,
-                forceMethod = forceMethod
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            recordDeploymentOutcome(
-                credentialId = credentialId,
-                error = e.message ?: "Build failed"
-            )
-            throw (e as? SmartAccountException) ?: TransactionException.submissionFailed(
-                "Failed to build deploy transaction: ${e.message}",
-                e
-            )
-        }
+        val deployTransaction = buildDeployment(
+            canonicalId, contractId, publicKey, credentialIdBytes, effectivePolicies, forceMethod
+        )
         val signedTxXdr = deployTransaction.transaction?.toEnvelopeXdrBase64()
 
         if (!autoSubmit) {
+            deployTransaction.transaction?.let { recordAttempt(canonicalId, contractId, it.hashHex()) }
             return DeployPendingResult(
                 contractId = contractId,
                 signedTransactionXdr = signedTxXdr,
@@ -1848,28 +1510,12 @@ class OZWalletOperations internal constructor(
             )
         }
 
-        // Submit the transaction
-        val hash = submitDeployTransaction(
-            deployment = deployTransaction,
-            credentialIdBase64url = credentialId,
-            forceMethod = forceMethod
-        )
-        connectAndSaveSession(credentialId, contractId)
+        val hash = submitDeployTransaction(deployTransaction, canonicalId, contractId, forceMethod)
+        connectAndSaveSession(canonicalId, contractId)
 
         val fundResult = if (autoFund) {
             fundConfirmedWallet(contractId, nativeTokenContract!!, forceMethod)
         } else null
-
-        // Delete credential on successful deployment
-        // Cancellation keeps the transitional credential available for recovery.
-        currentCoroutineContext().ensureActive()
-        try {
-            credentialManager.deleteCredential(credentialId = credentialId)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // Non-critical - credential is transitional
-        }
 
         return DeployPendingResult(
             contractId = contractId,
@@ -1926,18 +1572,120 @@ class OZWalletOperations internal constructor(
         }
     }
 
-    private suspend fun connectAndSaveSession(credentialId: String, contractId: String) {
+    private suspend fun connectAndSaveSession(credentialId: String, contractId: String, saveSession: Boolean = true) {
         // A cancelled call keeps the previous connection and session.
         currentCoroutineContext().ensureActive()
         kit.setConnectedState(credentialId = credentialId, contractId = contractId)
         kit.events.emit(
             SmartAccountEvent.WalletConnected(contractId = contractId, credentialId = credentialId)
         )
+        if (!saveSession) return
         // Event listeners may cancel the caller without throwing to the emitter.
         currentCoroutineContext().ensureActive()
         saveSession(credentialId = credentialId, contractId = contractId)
     }
 
+    /**
+     * Refuses constructor [policies] outside the birth profile, since every device verifies a
+     * wallet's creation against `defaultPolicies` and `acceptedPolicySets`.
+     */
+    private fun requireBirthProfilePolicies(policies: Map<String, SCValXdr>) {
+        requireValidPolicies(policies)
+        if (!kit.walletProvenance.isAcceptedBirthPolicyMap(OZPolicyManager.policiesToScVal(policies))) {
+            throw ValidationException.invalidInput(
+                "policies",
+                "The constructor policies are neither defaultPolicies nor one of acceptedPolicySets, so the wallet " +
+                    "would fail verification. Add them to acceptedPolicySets, or install them after creation."
+            )
+        }
+    }
+
+    /** Refuses a passkey whose signer key data, key and credential ID, exceeds the contract's limit. */
+    private fun requireCreatableKeyData(credentialId: ByteArray) {
+        val size = SmartAccountConstants.SECP256R1_PUBLIC_KEY_SIZE + credentialId.size
+        if (size > OZConstants.MAX_EXTERNAL_KEY_SIZE) throw ValidationException.invalidInput(
+            "credentialId",
+            "The signer key data of $size bytes exceeds the limit of ${OZConstants.MAX_EXTERNAL_KEY_SIZE} bytes"
+        )
+    }
+
+    /** Builds the deployment of [contractId]; a build failure is recorded as [recordFailure] does. */
+    private suspend fun buildDeployment(
+        credentialId: String,
+        contractId: String,
+        publicKey: ByteArray,
+        credentialIdBytes: ByteArray,
+        policies: Map<String, SCValXdr>,
+        forceMethod: SubmissionMethod?
+    ): BuiltDeployment = try {
+        buildDeployTransaction(publicKey, credentialIdBytes, policies, forceMethod)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        recordFailure(credentialId, contractId, e.message ?: "Build failed")
+        // Decoding the authorization entries of a simulation fails with a non-SDK exception.
+        throw (e as? SmartAccountException) ?: TransactionException.submissionFailed(
+            "Failed to build deploy transaction: ${e.message}",
+            e
+        )
+    }
+
+    /** Stores the hash of a creation attempt as soon as it is known; a retry overwrites it. */
+    private suspend fun recordAttempt(credentialId: String, contractId: String, transactionHash: String) {
+        currentCoroutineContext().ensureActive()
+        credentialManager.rewriteRecord(credentialId) {
+            it.copy(contractId = contractId, deploymentTransactionHash = transactionHash)
+        }
+    }
+
+    /**
+     * Marks the credential PENDING after a sent creation whose outcome is unknown, since the
+     * network may still create the wallet. Storage errors are dropped so the deployment error
+     * reaches the caller.
+     */
+    private suspend fun recordPending(credentialId: String) {
+        currentCoroutineContext().ensureActive()
+        try {
+            credentialManager.rewriteRecord(credentialId) {
+                it.copy(deploymentStatus = CredentialDeploymentStatus.PENDING, deploymentError = null)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Marks the credential FAILED with [reason] unless a contract exists at [contractId]: that
+     * contract may be this wallet from an earlier attempt, so the record then stays for sync or a
+     * connect to verify. Storage errors are dropped so the deployment error reaches the caller.
+     */
+    private suspend fun recordFailure(credentialId: String, contractId: String, reason: String) {
+        // Cancellation must not replace the credential's last deployment outcome.
+        currentCoroutineContext().ensureActive()
+        if (addressHoldsContract(contractId)) return
+        try {
+            credentialManager.rewriteRecord(credentialId) {
+                it.copy(
+                    contractId = contractId,
+                    deploymentStatus = CredentialDeploymentStatus.FAILED,
+                    deploymentError = reason
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Whether a contract exists at [contractId]; an address that cannot be read counts as empty. */
+    private suspend fun addressHoldsContract(contractId: String): Boolean = try {
+        kit.readInstance(contractId).entry != null
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        false
+    }
     private class BuiltDeployment(
         val transaction: Transaction?,
         val hostFunction: HostFunctionXdr.CreateContractV2,
@@ -2190,73 +1938,105 @@ class OZWalletOperations internal constructor(
     }
 
     /**
-     * Submits a built deployment via relayer or direct RPC.
+     * Submits a built deployment via relayer or direct RPC and records each outcome on the
+     * credential: the hash as soon as it is known, [recordFailure] for a deployment that did not
+     * reach the network or failed on chain, PENDING for an unknown or unconfirmed outcome with a
+     * hash, and the approval once the network holds exactly the built wallet creation in a ledger.
      *
      * Respects [forceMethod]: when null, auto-detects (relayer if configured, otherwise RPC).
-     * Records failures while the caller is active. A known hash with an uncertain outcome
-     * keeps the credential pending; a rejected or on-chain failed deployment marks it failed.
-     * Polls for on-chain confirmation and returns the transaction hash.
-     * Returns only after the confirmed transaction holds exactly the built wallet creation.
      *
-     * @param deployment The envelope or relayer payload and wallet creation arguments
-     * @param credentialIdBase64url The Base64URL-encoded credential ID (for failure marking)
-     * @param forceMethod Optional override to force relayer or RPC submission
      * @return The confirmed transaction hash
      * @throws TransactionException if submission or confirmation fails
      */
     private suspend fun submitDeployTransaction(
         deployment: BuiltDeployment,
-        credentialIdBase64url: String,
-        forceMethod: SubmissionMethod? = null
+        credentialId: String,
+        contractId: String,
+        forceMethod: SubmissionMethod?
     ): String {
         requireDeploySubmissionRoute(forceMethod)
-        val useRelayer = resolveDeploySubmissionMethod(forceMethod) == SubmissionMethod.RELAYER
+        return when (val outcome = sendDeployment(deployment, credentialId, contractId, forceMethod)) {
+            is SubmissionOutcome.NotSent -> {
+                recordFailure(credentialId, contractId, outcome.error.message ?: "Deployment not sent")
+                throw outcome.error
+            }
+            is SubmissionOutcome.Uncertain -> {
+                // Without a hash nothing finds the attempt again, so it counts as not sent.
+                if (outcome.hash == null) recordFailure(credentialId, contractId, outcome.error.message ?: "Deployment not sent")
+                else recordPending(credentialId)
+                throw outcome.error
+            }
+            is SubmissionOutcome.Known -> {
+                if (!outcome.success) {
+                    val reason = "Deployment failed: ${outcome.resultXdr ?: "unknown"} (transaction ${outcome.hash})"
+                    recordFailure(credentialId, contractId, reason)
+                    throw TransactionException.submissionFailed(reason)
+                }
+                val birthWasmHash = try {
+                    confirmDeployment(outcome, deployment.hostFunction.value)
+                } catch (e: TransactionException) {
+                    recordPending(credentialId)
+                    throw e
+                }
+                currentCoroutineContext().ensureActive()
+                credentialManager.rewriteRecord(credentialId) {
+                    it.copy(
+                        contractId = contractId,
+                        deploymentStatus = CredentialDeploymentStatus.DEPLOYED,
+                        deploymentError = null,
+                        birthWasmHash = birthWasmHash
+                    )
+                }
+                outcome.hash
+            }
+        }
+    }
 
-        val expectedCreation = deployment.hostFunction.value
-
-        // Submit transaction via relayer or directly to Soroban RPC
+    /** Sends [deployment] and polls the RPC for its outcome, storing the hash before polling. */
+    private suspend fun sendDeployment(
+        deployment: BuiltDeployment,
+        credentialId: String,
+        contractId: String,
+        forceMethod: SubmissionMethod?
+    ): SubmissionOutcome {
         val transactionHash: String
-
-        if (useRelayer) {
-            val relayer = kit.relayerClient
-                ?: throw TransactionException.submissionFailed(
-                    "Relayer was selected but no relayer is configured"
-                )
+        if (resolveDeploySubmissionMethod(forceMethod) == SubmissionMethod.RELAYER) {
+            val relayer = kit.relayerClient ?: return SubmissionOutcome.NotSent(
+                TransactionException.submissionFailed("Relayer was selected but no relayer is configured")
+            )
             val signedAuthEntry = deployment.signedAuthEntry
-            val relayerResponse = if (signedAuthEntry != null) {
-                relayer.send(deployment.hostFunction, listOf(signedAuthEntry))
+            val reply = if (signedAuthEntry != null) {
+                relayer.sendInternal(deployment.hostFunction, listOf(signedAuthEntry), null)
             } else {
-                relayer.sendXdr(deployment.transaction!!.toEnvelopeXdr())
+                relayer.sendXdrInternal(deployment.transaction!!.toEnvelopeXdr(), null)
             }
-
-            if (!relayerResponse.success) {
-                val errorMsg = relayerResponse.error ?: "Relayer submission failed"
-                recordDeploymentOutcome(
-                    credentialId = credentialIdBase64url,
-                    error = "Relayer error: $errorMsg"
+            if (!reply.response.success) {
+                val error = TransactionException.submissionFailed(
+                    "Deployment relayer error: ${reply.response.error ?: "Relayer submission failed"}"
                 )
-                throw TransactionException.submissionFailed(
-                    "Deployment relayer error: $errorMsg"
-                )
+                return if (reply.reach == RelayerReach.UNANSWERED) {
+                    SubmissionOutcome.Uncertain(null, error)
+                } else {
+                    SubmissionOutcome.NotSent(error)
+                }
             }
-
-            transactionHash = relayerResponse.hash?.takeIf { it.isNotEmpty() }
-                ?: failDeployment(credentialIdBase64url, "No transaction hash returned from relayer")
+            transactionHash = reply.response.hash?.takeIf { it.isNotEmpty() } ?: return SubmissionOutcome.Uncertain(
+                null, TransactionException.submissionFailed("No transaction hash returned from relayer")
+            )
+            recordAttempt(credentialId, contractId, transactionHash)
         } else {
             // No relayer configured (or forced RPC): submit directly to Soroban RPC.
             // The custom deployer account must be funded with XLM to pay fees.
+            val transaction = deployment.transaction!!
+            transactionHash = transaction.hashHex()
+            recordAttempt(credentialId, contractId, transactionHash)
             val sendResult = try {
-                kit.sorobanServer.sendTransaction(transaction = deployment.transaction!!)
+                kit.sorobanServer.sendTransaction(transaction = transaction)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                recordDeploymentOutcome(
-                    credentialId = credentialIdBase64url,
-                    error = "Failed to send transaction: ${e.message}"
-                )
-                throw TransactionException.submissionFailed(
-                    "Failed to send deployment transaction: ${e.message}",
-                    e
+                return SubmissionOutcome.Uncertain(
+                    transactionHash, TransactionException.submissionFailed("Failed to send deployment transaction: ${e.message}", e)
                 )
             }
 
@@ -2267,98 +2047,38 @@ class OZWalletOperations internal constructor(
             if (sendResult.status != SendTransactionStatus.PENDING &&
                 sendResult.status != SendTransactionStatus.DUPLICATE
             ) {
-                val reason = "Deployment transaction failed with status: ${sendResult.status}" +
-                    (sendResult.errorResultXdr?.let { ", error transaction result xdr: $it" } ?: "")
-                failDeployment(credentialIdBase64url, reason)
+                return SubmissionOutcome.NotSent(
+                    TransactionException.submissionFailed(
+                        "Deployment transaction failed with status: ${sendResult.status}" +
+                            (sendResult.errorResultXdr?.let { ", error transaction result xdr: $it" } ?: "")
+                    )
+                )
             }
-
-            transactionHash = sendResult.hash?.takeIf { it.isNotEmpty() }
-                ?: failDeployment(credentialIdBase64url, "No transaction hash returned from submission")
         }
+        return pollDeployment(transactionHash)
+    }
 
-        // Poll for confirmation
-        var confirmed = false
-        for (attempt in 1..10) {
-            delay(2000) // Wait 2 seconds between polls
-
-            val txStatus = try {
+    private suspend fun pollDeployment(transactionHash: String): SubmissionOutcome {
+        repeat(DEPLOY_POLL_ATTEMPTS) {
+            delay(DEPLOY_POLL_INTERVAL_MS)
+            val response = try {
                 kit.sorobanServer.getTransaction(hash = transactionHash)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                // Network error, retry
-                if (attempt < 10) {
-                    continue
-                }
-                recordDeploymentOutcome(
-                    credentialId = credentialIdBase64url,
-                    error = "Deployment confirmation timed out (transaction $transactionHash)",
-                    transactionHash = transactionHash,
-                    status = CredentialDeploymentStatus.PENDING
-                )
-                throw TransactionException.timeout(
-                    "Deployment confirmation timed out (transaction $transactionHash)"
+                // A failed poll says nothing about the transaction; the next attempt asks again.
+                return@repeat
+            }
+            if (response.status == GetTransactionStatus.SUCCESS || response.status == GetTransactionStatus.FAILED) {
+                return SubmissionOutcome.Known(
+                    transactionHash, response.ledger ?: 0, response.status == GetTransactionStatus.SUCCESS,
+                    response.envelopeXdr, response.resultXdr
                 )
             }
-
-            when (txStatus.status) {
-                GetTransactionStatus.SUCCESS -> {
-                    confirmDeployment(
-                        txStatus.envelopeXdr, transactionHash, expectedCreation, credentialIdBase64url
-                    )
-                    confirmed = true
-                }
-                GetTransactionStatus.FAILED -> {
-                    recordDeploymentOutcome(
-                        credentialId = credentialIdBase64url,
-                        error = "${txStatus.resultXdr ?: "Deployment failed on-chain"} (transaction $transactionHash)",
-                        transactionHash = transactionHash,
-                        status = CredentialDeploymentStatus.FAILED
-                    )
-                    throw TransactionException.submissionFailed(
-                        "Deployment failed: ${txStatus.resultXdr ?: "unknown"} (transaction $transactionHash)"
-                    )
-                }
-                else -> {
-                    // NOT_FOUND or unknown - continue polling
-                    continue
-                }
-            }
-
-            if (confirmed) break
         }
-
-        if (!confirmed) {
-            recordDeploymentOutcome(
-                credentialId = credentialIdBase64url,
-                error = "Deployment confirmation timed out (transaction $transactionHash)",
-                transactionHash = transactionHash,
-                status = CredentialDeploymentStatus.PENDING
-            )
-            throw TransactionException.timeout(
-                "Deployment confirmation timed out (transaction $transactionHash)"
-            )
-        }
-
-        return transactionHash
-    }
-
-    private suspend fun recordDeploymentOutcome(
-        credentialId: String,
-        error: String,
-        transactionHash: String? = null,
-        status: CredentialDeploymentStatus = CredentialDeploymentStatus.FAILED
-    ) {
-        // Cancellation must not replace the credential's last deployment outcome.
-        currentCoroutineContext().ensureActive()
-        try {
-            credentialManager.updateCredential(credentialId, StoredCredentialUpdate(
-                deploymentStatus = status, deploymentError = error,
-                deploymentTransactionHash = transactionHash
-            ))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {}
+        return SubmissionOutcome.Uncertain(
+            transactionHash, TransactionException.timeout("Deployment confirmation timed out (transaction $transactionHash)")
+        )
     }
 
     private suspend fun requireDeploySubmissionRoute(forceMethod: SubmissionMethod?) {
@@ -2440,58 +2160,37 @@ class OZWalletOperations internal constructor(
         return signature
     }
 
-    private suspend fun failDeployment(credentialId: String, reason: String, transactionHash: String? = null): Nothing {
-        if (transactionHash == null) recordDeploymentOutcome(credentialId, reason)
-        else recordDeploymentOutcome(credentialId, reason, transactionHash, CredentialDeploymentStatus.PENDING)
-        throw TransactionException.submissionFailed(reason)
-    }
-
+    /**
+     * Checks that the successful transaction [outcome] is in a ledger of at least 1, carries its
+     * hash (for a fee bump, its own or its inner hash), and holds exactly the [expectedCreation].
+     *
+     * @return The WASM hash the creation installed, in lowercase hex
+     * @throws TransactionException.SubmissionFailed if a check fails
+     */
     private suspend fun confirmDeployment(
-        envelopeXdr: String?,
-        transactionHash: String,
-        expectedCreation: CreateContractArgsV2Xdr,
-        credentialId: String
-    ) {
+        outcome: SubmissionOutcome.Known,
+        expectedCreation: CreateContractArgsV2Xdr
+    ): String {
+        val transactionHash = outcome.hash
+        fun unconfirmed(reason: String): Nothing =
+            throw TransactionException.submissionFailed("$reason (transaction $transactionHash)")
+
+        if (outcome.ledger < 1) unconfirmed("The confirmed deployment names no ledger")
         val envelope = try {
-            envelopeXdr?.let { TransactionEnvelopeXdr.fromXdrBase64(it) }
+            outcome.envelopeXdr?.let { TransactionEnvelopeXdr.fromXdrBase64(it) }
         } catch (_: Exception) {
             null
-        }
-        if (envelope == null) {
-            failDeployment(
-                credentialId,
-                "The confirmed deployment transaction is unavailable (transaction $transactionHash)", transactionHash
-            )
-        }
+        } ?: unconfirmed("The confirmed deployment transaction is unavailable")
 
-        val unexpectedDeploymentReason =
-            "The confirmed transaction does not contain the expected wallet deployment (transaction $transactionHash)"
-        val (tagged, operations) = when (envelope) {
-            // V0 has no Soroban data and cannot contain a wallet creation.
-            is TransactionEnvelopeXdr.V0 -> failDeployment(
-                credentialId,
-                unexpectedDeploymentReason, transactionHash
-            )
-            is TransactionEnvelopeXdr.V1 ->
-                TransactionSignaturePayloadTaggedTransactionXdr.Tx(envelope.value.tx) to envelope.value.tx.operations
-            is TransactionEnvelopeXdr.FeeBump -> {
-                val innerOperations = when (val inner = envelope.value.tx.innerTx) {
-                    is FeeBumpTransactionInnerTxXdr.V1 -> inner.value.tx.operations
-                }
-                TransactionSignaturePayloadTaggedTransactionXdr.FeeBump(envelope.value.tx) to innerOperations
-            }
+        val unexpectedDeploymentReason = "The confirmed transaction does not contain the expected wallet deployment"
+        // V0 has no Soroban data and cannot contain a wallet creation.
+        if (envelope is TransactionEnvelopeXdr.V0) unconfirmed(unexpectedDeploymentReason)
+        // A relayer may report a fee bump by its own or by its inner transaction's hash.
+        val identity = transactionIdentity(envelope, Network(kit.config.networkPassphrase))
+        if (transactionHash.lowercase() !in identity.hashes) {
+            unconfirmed("The confirmed deployment envelope has the wrong transaction hash")
         }
-
-        // The decoded XDR encodes to the bytes the network hashed; a parsed Transaction re-encodes its own objects.
-        val hash = Util.hash(
-            AbstractTransaction.getTransactionSignatureBase(tagged, Network(kit.config.networkPassphrase))
-        )
-        if (Util.bytesToHex(hash).lowercase() != transactionHash.lowercase()) {
-            failDeployment(
-                credentialId,
-                "The confirmed deployment envelope has the wrong transaction hash (transaction $transactionHash)", transactionHash
-            )
-        }
+        val operations = identity.operations
 
         val expectedBytes = XdrWriter().also { expectedCreation.encode(it) }.toByteArray()
         val matchingCreations = operations.count { operation ->
@@ -2500,12 +2199,8 @@ class OZWalletOperations internal constructor(
             creation != null &&
                 XdrWriter().also { creation.value.encode(it) }.toByteArray().contentEquals(expectedBytes)
         }
-        if (matchingCreations != 1) {
-            failDeployment(
-                credentialId,
-                unexpectedDeploymentReason, transactionHash
-            )
-        }
+        if (matchingCreations != 1) unconfirmed(unexpectedDeploymentReason)
+        return Util.bytesToHex((expectedCreation.executable as ContractExecutableXdr.WasmHash).value.value)
     }
 
     /**
@@ -2544,3 +2239,13 @@ internal fun deployedContractNotVisibleMessage(contractId: String): String =
     "Deployed contract $contractId not visible to the Soroban RPC within " +
         "${OZConstants.RPC_VISIBILITY_TIMEOUT_SECONDS}s after deployment; " +
         "testnet propagation may be delayed. Retry shortly"
+
+/** Size in bytes of the random challenge a passkey assertion signs. */
+private const val ASSERTION_CHALLENGE_SIZE = 32
+
+/** The context rule that holds a wallet's creating passkey. */
+private const val BIRTH_RULE_ID = 0u
+
+/** Polls of the RPC for a deployment's outcome, and the wait before each. */
+private const val DEPLOY_POLL_ATTEMPTS = 10
+private const val DEPLOY_POLL_INTERVAL_MS = 2000L
