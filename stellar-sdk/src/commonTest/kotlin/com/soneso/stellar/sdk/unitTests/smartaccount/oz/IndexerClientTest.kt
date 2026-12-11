@@ -7,17 +7,20 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.unitTests.smartaccount.createMockClient
 import com.soneso.stellar.sdk.unitTests.smartaccount.createThrowingMockClient
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.smartaccount.oz.*
+import io.ktor.client.statement.HttpResponsePipeline
 import io.ktor.client.*
 import io.ktor.client.engine.mock.*
 import io.ktor.client.plugins.*
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -38,6 +41,54 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class IndexerClientTest {
+    @Test
+    fun testCallerCancellationOnEntry_precedesValidation() = runTest {
+        val rows: List<Pair<String, suspend (OZIndexerClient) -> Unit>> = listOf(
+            "lookupByCredentialId entry" to { it.lookupByCredentialId("!") },
+            "lookupByAddress entry" to { it.lookupByAddress("invalid") },
+            "getContract entry" to { it.getContract("invalid") }
+        )
+        for ((name, call) in rows) {
+            var requests = 0
+            val http = createCapturingMockClient("{}") { requests++ }
+            val client = OZIndexerClient("https://indexer.example.com", injectedClient = http)
+            try {
+                assertCallerCancellation { cancel -> cancel(); call(client) }
+                assertEquals(0, requests, name)
+            } finally {
+                client.close()
+                http.close()
+            }
+        }
+    }
+
+    @Test
+    fun testCallerCancellationBoundaries() = runTest {
+        // Guards: valid inputs also encounter the request cancellation boundary.
+        val methods: List<suspend (OZIndexerClient) -> Unit> = listOf(
+            { it.lookupByCredentialId("AQIDBA") }, { it.lookupByAddress(testAccountId) },
+            { it.getContract(testContractId) }, { it.getStats() }, { it.isHealthy() }
+        )
+        for ((index, call) in methods.withIndex()) for (onEntry in listOf(true, false)) {
+            var requests = 0
+            var cancel: () -> Unit = {}
+            val http = createCapturingMockClient(
+                """{"status":"ok"}""",
+                if (index == 4) HttpStatusCode.OK else HttpStatusCode.InternalServerError,
+                unconfined = true
+            ) { requests++ }
+            http.responsePipeline.intercept(HttpResponsePipeline.Receive) { proceed(); cancel() }
+            val client = OZIndexerClient("https://indexer.example.com", injectedClient = http)
+            assertCallerCancellation { cancelCall ->
+                cancel = cancelCall
+                if (onEntry) cancel()
+                call(client)
+            }
+            assertEquals(if (onEntry) 0 else 1, requests)
+            client.close()
+            http.close()
+        }
+    }
 
     // Valid Stellar test addresses (56 characters with valid checksum)
     private val testAccountId = "GCZHXL5HXQX5ABDM26LHYRCQZ5OJFHLOPLZX47WEBP3V2PF5AVFK2A5D"
@@ -60,6 +111,7 @@ class IndexerClientTest {
         private fun createCapturingMockClient(
             responseBody: String,
             statusCode: HttpStatusCode = HttpStatusCode.OK,
+            unconfined: Boolean = false,
             onRequestUrl: (String) -> Unit
         ): HttpClient {
             return HttpClient(MockEngine) {
@@ -67,6 +119,7 @@ class IndexerClientTest {
                     json(Json { ignoreUnknownKeys = true; isLenient = true })
                 }
                 engine {
+                    if (unconfined) dispatcher = Dispatchers.Unconfined
                     addHandler { request ->
                         onRequestUrl(request.url.toString())
                         respond(
@@ -209,7 +262,10 @@ class IndexerClientTest {
             {
                 "credentialId": "aabbccdd",
                 "contracts": [$contractSummaryJson],
-                "count": 1
+                "count": 1,
+                "schema": 2,
+                "complete": true,
+                "indexed_through_ledger": 100
             }
         """.trimIndent()
 
@@ -241,7 +297,10 @@ class IndexerClientTest {
             {
                 "credentialId": "aabbccdd",
                 "contracts": [],
-                "count": 0
+                "count": 0,
+                "schema": 2,
+                "complete": true,
+                "indexed_through_ledger": 100
             }
         """.trimIndent()
 
@@ -360,6 +419,87 @@ class IndexerClientTest {
         } finally {
             mockClient.close()
         }
+    }
+
+    // MARK: - lookupByCredentialId schema 2
+
+    private val incompleteCandidateJson = contractSummaryJson.trimEnd('}').trimEnd() +
+        ""","creation_ledger":null,"incomplete":true,"incompleteReasons":["missing_birth"]}"""
+
+    /** A lookup answer for credential `aabbccdd` with [fields] replacing or adding top-level fields. */
+    private fun schema2Answer(vararg fields: Pair<String, String?>): String {
+        val answer = linkedMapOf<String, String?>(
+            "schema" to "2", "complete" to "true", "indexed_through_ledger" to "100",
+            "credentialId" to "\"aabbccdd\"", "count" to "1", "contracts" to "[$contractSummaryJson]"
+        )
+        fields.forEach { (key, value) -> answer[key] = value }
+        return answer.filterValues { it != null }.entries.joinToString(",", "{", "}") { "\"${it.key}\":${it.value}" }
+    }
+
+    private suspend fun lookup(body: String): CredentialLookupResponse {
+        val client = createMockClient(body)
+        val indexer = OZIndexerClient(indexerUrl = "https://indexer.example.com", injectedClient = client)
+        try {
+            return indexer.lookupByCredentialId("qrvM3Q")
+        } finally {
+            indexer.close()
+            client.close()
+        }
+    }
+
+    @Test
+    fun testLookupByCredentialId_schema2Fields_decode() = runTest {
+        val result = lookup(schema2Answer(
+            "complete" to "false", "indexed_through_ledger" to "\"123\"", "count" to "\"1\"",
+            "incompleteReasons" to "[\"index_behind\"]", "contracts" to "[$incompleteCandidateJson]"
+        ))
+        assertEquals(2, result.schema)
+        assertFalse(result.complete)
+        assertEquals(123L, result.indexedThroughLedger)
+        assertEquals(listOf("index_behind"), result.incompleteReasons)
+        assertEquals(true, result.contracts.single().incomplete)
+        assertNull(result.contracts.single().creationLedger)
+        assertEquals(listOf("missing_birth"), result.contracts.single().incompleteReasons)
+    }
+
+    @Test
+    fun testLookupByCredentialId_answerOutsideSchema2_throwsRequestFailed() = runTest {
+        val invalid = mapOf(
+            "schema 1" to schema2Answer("schema" to "1"),
+            "schema as string" to schema2Answer("schema" to "\"2\""),
+            "schema missing" to schema2Answer("schema" to null),
+            "complete as string" to schema2Answer("complete" to "\"true\""),
+            "indexed_through_ledger 0" to schema2Answer("indexed_through_ledger" to "0"),
+            "indexed_through_ledger missing" to schema2Answer("indexed_through_ledger" to null),
+            "indexed_through_ledger fraction" to schema2Answer("indexed_through_ledger" to "1.5"),
+            "other credential" to schema2Answer("credentialId" to "\"aabbccde\""),
+            "count mismatch" to schema2Answer("count" to "2"),
+            "reasons on a complete answer" to schema2Answer("incompleteReasons" to "[\"index_behind\"]"),
+            "empty reasons" to schema2Answer("complete" to "false", "incompleteReasons" to "[]"),
+            "unknown reason" to schema2Answer("complete" to "false", "incompleteReasons" to "[\"stale\"]"),
+            "incomplete candidate without reasons" to schema2Answer(
+                "contracts" to "[${contractSummaryJson.trimEnd('}').trimEnd()},\"incomplete\":true}]"
+            ),
+            "candidate reasons without incomplete" to schema2Answer(
+                "contracts" to "[${contractSummaryJson.trimEnd('}').trimEnd()},\"incompleteReasons\":[\"missing_birth\"]}]"
+            ),
+            "unknown candidate reason" to schema2Answer(
+                "contracts" to "[${contractSummaryJson.trimEnd('}').trimEnd()},\"incomplete\":true,\"incompleteReasons\":[\"index_behind\"]}]"
+            ),
+            "candidate boolean as string" to schema2Answer(
+                "contracts" to "[${contractSummaryJson.trimEnd('}').trimEnd()},\"derived_address\":\"true\"}]"
+            ),
+            "JSON array" to "[]"
+        )
+        for ((case, body) in invalid) {
+            val error = assertFailsWith<IndexerException.RequestFailed>(case) { lookup(body) }
+            assertTrue(error.message!!.contains("schema-2"), "$case: ${error.message}")
+        }
+    }
+
+    @Test
+    fun testLookupByCredentialId_prefixedUppercaseCredentialId_matches() = runTest {
+        assertEquals("0xAABBCCDD", lookup(schema2Answer("credentialId" to "\"0xAABBCCDD\"")).credentialId)
     }
 
     // MARK: - lookupByAddress
@@ -1265,12 +1405,19 @@ class IndexerClientTest {
         val credentialResponse = CredentialLookupResponse(
             credentialId = "aabbccdd",
             contracts = listOf(summary),
-            count = 1
+            count = 1,
+            schema = 2,
+            complete = false,
+            indexedThroughLedger = 100,
+            incompleteReasons = listOf("index_behind")
         )
         val credentialJson = Json.parseToJsonElement(
             Json.encodeToString(credentialResponse)
         ).jsonObject
-        assertEquals(setOf("credentialId", "contracts", "count"), credentialJson.keys)
+        assertEquals(
+            setOf("credentialId", "contracts", "count", "schema", "complete", "indexed_through_ledger", "incompleteReasons"),
+            credentialJson.keys
+        )
         assertEquals(
             credentialResponse,
             Json.decodeFromString<CredentialLookupResponse>(Json.encodeToString(credentialResponse))

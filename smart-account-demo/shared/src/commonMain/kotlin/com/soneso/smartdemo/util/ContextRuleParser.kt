@@ -11,6 +11,7 @@ import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
 import com.soneso.stellar.sdk.smartaccount.oz.OZExternalSignerManager
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
 import com.soneso.stellar.sdk.smartaccount.oz.ParsedContextRule
+import kotlinx.coroutines.CancellationException
 
 /**
  * Represents a signer extracted from context rules with its signing capability.
@@ -30,6 +31,8 @@ data class SignerInfo(
  * iteration and full SDK-level parsing including [ParsedContextRule.signerIds] and
  * [ParsedContextRule.policyIds].
  *
+ * Coroutine cancellation propagates instead of reporting an empty rule list.
+ *
  * @param kit The initialized [OZSmartAccountKit] instance.
  * @throws IllegalStateException if kit is not initialized.
  */
@@ -37,6 +40,7 @@ suspend fun fetchAllContextRules(kit: OZSmartAccountKit): List<ParsedContextRule
     return try {
         kit.contextRuleManager.listContextRules()
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         ActivityLogState.error("Failed to fetch context rules: ${e.message}")
         emptyList()
     }
@@ -104,7 +108,8 @@ suspend fun extractSignersFromRules(
             is DelegatedSigner -> {
                 try {
                     externalSigners.canSignFor(signer.address)
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
                     false
                 }
             }

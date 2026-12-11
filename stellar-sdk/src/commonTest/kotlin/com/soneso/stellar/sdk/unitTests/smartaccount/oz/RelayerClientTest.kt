@@ -7,11 +7,13 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.unitTests.smartaccount.createMockClient
 import com.soneso.stellar.sdk.unitTests.smartaccount.createThrowingMockClient
 import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.smartaccount.oz.*
 import com.soneso.stellar.sdk.xdr.*
+import io.ktor.client.statement.HttpResponsePipeline
 import io.ktor.client.*
 import io.ktor.client.engine.mock.*
 import io.ktor.client.plugins.*
@@ -19,6 +21,7 @@ import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import io.ktor.utils.io.ByteReadChannel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -34,6 +37,33 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class RelayerClientTest {
+    @Test
+    fun testCallerCancellationBoundaries() = runTest {
+        val methods: List<suspend (OZRelayerClient) -> Unit> = listOf(
+            { it.send(createTestHostFunction(), emptyList()) },
+            { it.sendXdr(createTestTransactionEnvelope()) }
+        )
+        for (call in methods) for (onEntry in listOf(true, false)) {
+            var requests = 0
+            var cancel: () -> Unit = {}
+            val http = HttpClient(MockEngine(MockEngineConfig().apply {
+                dispatcher = Dispatchers.Unconfined
+                addHandler { requests++; respond("{}", HttpStatusCode.InternalServerError) }
+            })) {
+                install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
+            }
+            http.responsePipeline.intercept(HttpResponsePipeline.Receive) { proceed(); cancel() }
+            val client = OZRelayerClient("https://relayer.example.com", injectedClient = http)
+            assertCallerCancellation { cancelCall ->
+                cancel = cancelCall
+                if (onEntry) cancel()
+                call(client)
+            }
+            assertEquals(if (onEntry) 0 else 1, requests)
+            client.close()
+            http.close()
+        }
+    }
 
     // Reusable test XDR fixtures
 

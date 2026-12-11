@@ -116,7 +116,7 @@ class SimulationFailureDataTest {
         config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = VERIFIER_A,
             deployerKeypair = deployer,
             webauthnProvider = provider
@@ -168,7 +168,8 @@ class SimulationFailureDataTest {
                 OZContractError(3201, "SimpleThresholdError", "InvalidThreshold"),
                 ContractErrorCodes.decodeFromSimulationFailure(failure)
             )
-            assertEquals(listOf("getLedgerEntries", "simulateTransaction"), rpc.methods)
+            // The last read checks the wallet address before the credential is marked failed.
+            assertEquals(listOf("getLedgerEntries", "simulateTransaction", "getLedgerEntries"), rpc.methods)
         }
     }
 
@@ -241,7 +242,8 @@ class SimulationFailureDataTest {
             simulation.events!!,
             ReportedContractError(3201u, DIAGNOSTIC_EVENTS, CASE_A_CONTRACT)
         )
-        assertEquals(listOf("getLedgerEntries", "simulateTransaction"), rpc.methods)
+        // The last read checks the wallet address before the credential is marked failed.
+        assertEquals(listOf("getLedgerEntries", "simulateTransaction", "getLedgerEntries"), rpc.methods)
     }
 
     // ========== submit ==========
@@ -249,7 +251,7 @@ class SimulationFailureDataTest {
     @Test
     fun submit_maskedInitialSimulation_carriesTheReportedContractError() = runTest {
         val deployer = KeyPair.random()
-        val rpc = ScriptedRpc(account(deployer), SimulationFixtures.body(CASE_B2))
+        val rpc = ScriptedRpc(SimulationFixtures.body(CASE_B2))
         val kit = connectedKit(rpc, deployer)
 
         val failure = assertFailsWith<TransactionException.SimulationFailed> {
@@ -263,7 +265,7 @@ class SimulationFailureDataTest {
             simulation.events!!,
             ReportedContractError(3016u, DIAGNOSTIC_EVENTS, CASE_B2_CONTRACT)
         )
-        assertEquals(listOf("getLedgerEntries", "simulateTransaction"), rpc.methods)
+        assertEquals(listOf("simulateTransaction"), rpc.methods)
     }
 
     @Test
@@ -276,7 +278,6 @@ class SimulationFailureDataTest {
             for (rpc30_0_0 in listOf(false, true)) {
                 val deployer = KeyPair.random()
                 val rpc = ScriptedRpc(
-                    account(deployer),
                     simulationWithoutAuth,
                     account(deployer),
                     SimulationFixtures.body(case, rpc30_0_0)
@@ -297,7 +298,7 @@ class SimulationFailureDataTest {
                 )
                 assertEquals(name, ContractErrorCodes.decodeFromSimulationFailure(failure)?.name, "$case $rpc30_0_0")
                 assertEquals(
-                    listOf("getLedgerEntries", "simulateTransaction", "getLedgerEntries", "simulateTransaction"),
+                    listOf("simulateTransaction", "getLedgerEntries", "simulateTransaction"),
                     rpc.methods
                 )
             }
@@ -306,7 +307,7 @@ class SimulationFailureDataTest {
 
     private suspend fun reSimulationFailure(error: String, events: List<String>): TransactionException.SimulationFailed {
         val deployer = KeyPair.random()
-        val rpc = ScriptedRpc(account(deployer), simulationWithoutAuth, account(deployer), simulateErrorBody(error, events))
+        val rpc = ScriptedRpc(simulationWithoutAuth, account(deployer), simulateErrorBody(error, events))
         val kit = connectedKit(rpc, deployer)
         val failure = assertFailsWith<TransactionException.SimulationFailed> {
             kit.transactionOperations.submit(hostFunction = stubHostFunction(walletContract), auth = emptyList())
@@ -405,12 +406,12 @@ class SimulationFailureDataTest {
         )
         val failures = cases.map { simulateReply ->
             val deployer = KeyPair.random()
-            val rpc = ScriptedRpc(listOf(RpcReply(account(deployer)), simulateReply))
+            val rpc = ScriptedRpc(listOf(simulateReply))
             val kit = connectedKit(rpc, deployer)
             val failure = failureOf {
                 kit.transactionOperations.submit(hostFunction = stubHostFunction(walletContract), auth = emptyList())
             }
-            assertEquals(listOf("getLedgerEntries", "simulateTransaction"), rpc.methods)
+            assertEquals(listOf("simulateTransaction"), rpc.methods)
             failure
         }
 
@@ -449,7 +450,7 @@ class SimulationFailureDataTest {
         FriendBot.httpClientOverride = friendbotSuccess()
         val deployer = KeyPair.random()
         val temp = account(KeyPair.random())
-        val rpc = ScriptedRpc(temp, temp, account(deployer), fundedBalance, SimulationFixtures.body(CASE_B2))
+        val rpc = ScriptedRpc(temp, temp, fundedBalance, SimulationFixtures.body(CASE_B2))
         val kit = connectedKit(rpc, deployer, unconfined = true)
 
         val failure = assertFailsWith<TransactionException.SimulationFailed> {
@@ -465,7 +466,7 @@ class SimulationFailureDataTest {
             ReportedContractError(3016u, DIAGNOSTIC_EVENTS, CASE_B2_CONTRACT)
         )
         assertEquals(0, rpc.count("sendTransaction"))
-        assertEquals(5, rpc.methods.size)
+        assertEquals(4, rpc.methods.size)
     }
 
     @Test
@@ -476,7 +477,6 @@ class SimulationFailureDataTest {
         val rpc = ScriptedRpc(
             temp,
             temp,
-            account(deployer),
             fundedBalance,
             simulationWithoutAuth,
             latestLedgerResponseJson(),
@@ -497,7 +497,7 @@ class SimulationFailureDataTest {
             ReportedContractError(3016u, DIAGNOSTIC_EVENTS, CASE_B2_CONTRACT)
         )
         assertEquals(0, rpc.count("sendTransaction"))
-        assertEquals(8, rpc.methods.size)
+        assertEquals(7, rpc.methods.size)
     }
 
     // ========== Context rule reads ==========
@@ -511,7 +511,7 @@ class SimulationFailureDataTest {
         val simulation = capture(CASE_B2)
         for (read in reads) {
             val deployer = KeyPair.random()
-            val rpc = ScriptedRpc(account(deployer), SimulationFixtures.body(CASE_B2))
+            val rpc = ScriptedRpc(SimulationFixtures.body(CASE_B2))
             val kit = connectedKit(rpc, deployer)
 
             val failure = assertFailsWith<TransactionException.SimulationFailed> { read(kit) }
@@ -522,7 +522,7 @@ class SimulationFailureDataTest {
                 simulation.events!!,
                 ReportedContractError(3016u, DIAGNOSTIC_EVENTS, CASE_B2_CONTRACT)
             )
-            assertEquals(listOf("getLedgerEntries", "simulateTransaction"), rpc.methods)
+            assertEquals(listOf("simulateTransaction"), rpc.methods)
         }
     }
 
@@ -546,8 +546,8 @@ class SimulationFailureDataTest {
 
     @Test
     fun submitWithMultipleSigners_maskedInitialSimulation_carriesTheReportedContractError() = runTest {
-        val (failure, rpc) = multiSignerFailure { deployer ->
-            listOf(account(deployer), SimulationFixtures.body(CASE_B1))
+        val (failure, rpc) = multiSignerFailure { _ ->
+            listOf(SimulationFixtures.body(CASE_B1))
         }
 
         val simulation = capture(CASE_B1)
@@ -557,7 +557,7 @@ class SimulationFailureDataTest {
             simulation.events!!,
             ReportedContractError(3114u, DIAGNOSTIC_EVENTS, CASE_B1_CONTRACT)
         )
-        assertEquals(listOf("getLedgerEntries", "simulateTransaction"), rpc.methods)
+        assertEquals(listOf("simulateTransaction"), rpc.methods)
     }
 
     @Test
@@ -565,10 +565,8 @@ class SimulationFailureDataTest {
         for (rpc30_0_0 in listOf(false, true)) {
             val (failure, rpc) = multiSignerFailure { deployer ->
                 listOf(
-                    account(deployer),
                     simulateWithAuthResponseJson(buildAuthEntry(VERIFIER_B).toXdrBase64(), sorobanData),
                     contractInstanceEntriesResponseJson(VERIFIER_B),
-                    account(deployer),
                     simulateCountResponseJson(SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64(), sorobanData),
                     account(deployer),
                     SimulationFixtures.body(CASE_B1, rpc30_0_0)
@@ -584,7 +582,7 @@ class SimulationFailureDataTest {
                 ReportedContractError(3114u, DIAGNOSTIC_EVENTS, CASE_B1_CONTRACT)
             )
             assertEquals(0, rpc.count("sendTransaction"))
-            assertEquals(7, rpc.methods.size)
+            assertEquals(5, rpc.methods.size)
         }
     }
 

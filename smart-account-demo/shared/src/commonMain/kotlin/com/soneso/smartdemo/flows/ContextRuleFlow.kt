@@ -31,6 +31,7 @@ import com.soneso.smartdemo.config.KNOWN_POLICIES
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.util.fetchAllContextRules
+import com.soneso.smartdemo.util.withReadableRuleErrors
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.rpc.SorobanServer
@@ -45,6 +46,7 @@ import com.soneso.stellar.sdk.smartaccount.oz.ParsedContextRule
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
 import com.soneso.stellar.sdk.xdr.LedgerEntryDataXdr
 import com.soneso.stellar.sdk.xdr.SCValXdr
+import kotlinx.coroutines.CancellationException
 
 /**
  * Result of a context rule modification (add, remove, update).
@@ -138,7 +140,9 @@ suspend fun removeContextRule(
 
     return try {
         // removeContextRule requires smart account authorization (passkey signature).
-        val result = kit.contextRuleManager.removeContextRule(ruleId, selectedSigners)
+        val result = withReadableRuleErrors {
+            kit.contextRuleManager.removeContextRule(ruleId, selectedSigners)
+        }
 
         if (result.success) {
             ActivityLogState.success("Context rule #$ruleId removed. Hash: ${result.hash ?: "N/A"}")
@@ -153,6 +157,7 @@ suspend fun removeContextRule(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Failed to remove rule: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -212,14 +217,16 @@ suspend fun addContextRule(
 
     return try {
         // addContextRule encodes all parameters as Soroban SCVal, simulates, signs, and submits.
-        val result = kit.contextRuleManager.addContextRule(
-            contextType = contextType,
-            name = name,
-            validUntil = validUntil,
-            signers = signers,
-            policies = policiesMap,
-            selectedSigners = selectedSigners
-        )
+        val result = withReadableRuleErrors {
+            kit.contextRuleManager.addContextRule(
+                contextType = contextType,
+                name = name,
+                validUntil = validUntil,
+                signers = signers,
+                policies = policiesMap,
+                selectedSigners = selectedSigners
+            )
+        }
 
         if (result.success) {
             ActivityLogState.info("Context rule created successfully. Hash: ${result.hash ?: "N/A"}")
@@ -233,6 +240,7 @@ suspend fun addContextRule(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Transaction failed: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -266,11 +274,13 @@ suspend fun updateContextRuleName(
     ActivityLogState.info("Updating rule #$ruleId name...")
 
     return try {
-        val result = kit.contextRuleManager.updateName(
-            id = ruleId,
-            name = name,
-            selectedSigners = selectedSigners
-        )
+        val result = withReadableRuleErrors {
+            kit.contextRuleManager.updateName(
+                id = ruleId,
+                name = name,
+                selectedSigners = selectedSigners
+            )
+        }
 
         if (!result.success) {
             ActivityLogState.error("Failed to update rule name: ${result.error}")
@@ -282,6 +292,7 @@ suspend fun updateContextRuleName(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Transaction failed: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -314,11 +325,13 @@ suspend fun updateContextRuleValidUntil(
     ActivityLogState.info("Updating rule #$ruleId expiry...")
 
     return try {
-        val result = kit.contextRuleManager.updateValidUntil(
-            id = ruleId,
-            validUntil = validUntil,
-            selectedSigners = selectedSigners
-        )
+        val result = withReadableRuleErrors {
+            kit.contextRuleManager.updateValidUntil(
+                id = ruleId,
+                validUntil = validUntil,
+                selectedSigners = selectedSigners
+            )
+        }
 
         if (!result.success) {
             ActivityLogState.error("Failed to update validUntil: ${result.error}")
@@ -330,6 +343,7 @@ suspend fun updateContextRuleValidUntil(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Transaction failed: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -361,11 +375,13 @@ suspend fun addDelegatedSignerToRule(
     ActivityLogState.info("Adding delegated signer to rule #$ruleId...")
 
     return try {
-        val result = kit.signerManager.addDelegated(
-            contextRuleId = ruleId,
-            address = address,
-            selectedSigners = selectedSigners
-        )
+        val result = withReadableRuleErrors {
+            kit.signerManager.addDelegated(
+                contextRuleId = ruleId,
+                address = address,
+                selectedSigners = selectedSigners
+            )
+        }
 
         if (result.success) {
             ActivityLogState.success("Delegated signer added to rule #$ruleId. Hash: ${result.hash ?: "N/A"}")
@@ -379,6 +395,7 @@ suspend fun addDelegatedSignerToRule(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Failed to add delegated signer: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -408,12 +425,14 @@ suspend fun addEd25519SignerToRule(
     ActivityLogState.info("Adding Ed25519 signer to rule #$ruleId...")
 
     return try {
-        val result = kit.signerManager.addEd25519(
-            contextRuleId = ruleId,
-            verifierAddress = DemoConfig.ED25519_VERIFIER_ADDRESS,
-            publicKey = publicKey,
-            selectedSigners = selectedSigners
-        )
+        val result = withReadableRuleErrors {
+            kit.signerManager.addEd25519(
+                contextRuleId = ruleId,
+                verifierAddress = DemoConfig.ED25519_VERIFIER_ADDRESS,
+                publicKey = publicKey,
+                selectedSigners = selectedSigners
+            )
+        }
 
         if (result.success) {
             ActivityLogState.success("Ed25519 signer added to rule #$ruleId. Hash: ${result.hash ?: "N/A"}")
@@ -427,6 +446,7 @@ suspend fun addEd25519SignerToRule(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Failed to add Ed25519 signer: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -458,12 +478,14 @@ suspend fun addPasskeySignerToRule(
     ActivityLogState.info("Adding passkey signer to rule #$ruleId...")
 
     return try {
-        val result = kit.signerManager.addPasskey(
-            contextRuleId = ruleId,
-            publicKey = publicKey,
-            credentialId = credentialId,
-            selectedSigners = selectedSigners
-        )
+        val result = withReadableRuleErrors {
+            kit.signerManager.addPasskey(
+                contextRuleId = ruleId,
+                publicKey = publicKey,
+                credentialId = credentialId,
+                selectedSigners = selectedSigners
+            )
+        }
 
         if (result.success) {
             ActivityLogState.success("Passkey signer added to rule #$ruleId. Hash: ${result.hash ?: "N/A"}")
@@ -477,6 +499,7 @@ suspend fun addPasskeySignerToRule(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Failed to add passkey signer: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -552,11 +575,13 @@ suspend fun removeSignerFromRule(
     ActivityLogState.info("Removing signer #$signerId from rule #$ruleId...")
 
     return try {
-        val result = kit.signerManager.removeSigner(
-            contextRuleId = ruleId,
-            signerId = signerId,
-            selectedSigners = selectedSigners
-        )
+        val result = withReadableRuleErrors {
+            kit.signerManager.removeSigner(
+                contextRuleId = ruleId,
+                signerId = signerId,
+                selectedSigners = selectedSigners
+            )
+        }
 
         if (result.success) {
             ActivityLogState.success("Signer #$signerId removed from rule #$ruleId. Hash: ${result.hash ?: "N/A"}")
@@ -570,6 +595,7 @@ suspend fun removeSignerFromRule(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Failed to remove signer: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -603,12 +629,14 @@ suspend fun addPolicyToRule(
     ActivityLogState.info("Adding policy to rule #$ruleId...")
 
     return try {
-        val result = kit.policyManager.addPolicy(
-            contextRuleId = ruleId,
-            policyAddress = policyAddress,
-            installParams = installParams,
-            selectedSigners = selectedSigners
-        )
+        val result = withReadableRuleErrors {
+            kit.policyManager.addPolicy(
+                contextRuleId = ruleId,
+                policyAddress = policyAddress,
+                installParams = installParams,
+                selectedSigners = selectedSigners
+            )
+        }
 
         if (result.success) {
             ActivityLogState.success("Policy added to rule #$ruleId. Hash: ${result.hash ?: "N/A"}")
@@ -622,6 +650,7 @@ suspend fun addPolicyToRule(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Failed to add policy: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -651,11 +680,13 @@ suspend fun removePolicyFromRule(
     ActivityLogState.info("Removing policy #$policyId from rule #$ruleId...")
 
     return try {
-        val result = kit.policyManager.removePolicy(
-            contextRuleId = ruleId,
-            policyId = policyId,
-            selectedSigners = selectedSigners
-        )
+        val result = withReadableRuleErrors {
+            kit.policyManager.removePolicy(
+                contextRuleId = ruleId,
+                policyId = policyId,
+                selectedSigners = selectedSigners
+            )
+        }
 
         if (result.success) {
             ActivityLogState.success("Policy #$policyId removed from rule #$ruleId. Hash: ${result.hash ?: "N/A"}")
@@ -669,6 +700,7 @@ suspend fun removePolicyFromRule(
             error = result.error
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val msg = e.message ?: "Unknown error"
         ActivityLogState.error("Failed to remove policy: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
@@ -701,6 +733,7 @@ suspend fun readPolicyParams(
             readPolicyParamsWithServer(server, smartAccountContractId, policyAddress, policyType, contextRuleId)
         }
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         ActivityLogState.info("Could not read $policyType policy params: ${e.message}")
         null
     }
@@ -761,6 +794,7 @@ internal suspend fun readPolicyParamsWithServer(
             else -> null
         }
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         ActivityLogState.info("Could not read $policyType policy params from $policyAddress: ${e.message}")
         null
     }

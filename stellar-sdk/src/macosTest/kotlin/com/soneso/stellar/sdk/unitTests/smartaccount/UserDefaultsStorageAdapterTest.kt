@@ -7,6 +7,8 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount
 
+import com.soneso.stellar.sdk.KeyPair
+import com.soneso.stellar.sdk.smartaccount.core.StorageException
 import com.soneso.stellar.sdk.smartaccount.UserDefaultsStorageAdapter
 import com.soneso.stellar.sdk.smartaccount.core.CredentialException
 import com.soneso.stellar.sdk.smartaccount.oz.CredentialDeploymentStatus
@@ -35,6 +37,17 @@ import kotlin.test.assertTrue
  * NSUserDefaults is available in the macOS test environment without additional setup.
  */
 class UserDefaultsStorageAdapterTest {
+    @Test
+    fun keyPositionMessagesHideSeeds() = runTest {
+        val defaults = NSUserDefaults(suiteName = testSuiteName)!!
+        defaults.setObject("invalid-json", forKey = "credential_index")
+        val adapter = newAdapter()
+        val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val error = runCatching { adapter.getByContract(seed) }.exceptionOrNull()
+        assertTrue(error is StorageException.ReadFailed)
+        assertTrue(error.message?.contains(seed) == false)
+        assertTrue(error.message?.contains("a secret seed (S...)") == true)
+    }
 
     // Use a unique suite name per test run to avoid collisions
     private val testSuiteName = "com.soneso.stellar.test.${kotlin.random.Random.nextInt(100000)}"
@@ -72,7 +85,10 @@ class UserDefaultsStorageAdapterTest {
         isPrimary = true,
         transports = listOf("internal", "usb"),
         deviceType = "multiDevice",
-        backedUp = true
+        backedUp = true,
+        deploymentTransactionHash = "a".repeat(64),
+        contextRuleId = 2u,
+        birthWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"
     )
 
     /**
@@ -142,6 +158,7 @@ class UserDefaultsStorageAdapterTest {
         assertEquals(listOf("internal", "usb"), retrieved.transports)
         assertEquals("multiDevice", retrieved.deviceType)
         assertEquals(true, retrieved.backedUp)
+        assertEquals("a".repeat(64), retrieved.deploymentTransactionHash)
     }
 
     @Test
@@ -164,6 +181,7 @@ class UserDefaultsStorageAdapterTest {
         assertNull(retrieved.transports)
         assertNull(retrieved.deviceType)
         assertNull(retrieved.backedUp)
+        assertNull(retrieved.deploymentTransactionHash)
     }
 
     @Test
@@ -521,10 +539,22 @@ class UserDefaultsStorageAdapterTest {
         assertEquals("CONTRACT_2", retrieved.contractId)
     }
 
-    // MARK: - Session: Expiry Auto-Clear
+    // MARK: - Credential: New Statuses
 
     @Test
-    fun testExpiredSessionAutoClearedOnGetSession() = runTest {
+    fun testDeployedAndOccupiedCredentialsRoundTrip() = runTest {
+        val adapter = newAdapter()
+        for (status in listOf(CredentialDeploymentStatus.DEPLOYED, CredentialDeploymentStatus.OCCUPIED)) {
+            val stored = fullCredential().copy(deploymentStatus = status)
+            adapter.save(stored)
+            assertEquals(stored, adapter.get(stored.credentialId), status.name)
+        }
+    }
+
+    // MARK: - Session: Expired
+
+    @Test
+    fun testExpiredSessionIsReturnedAndKept() = runTest {
         val adapter = newAdapter()
         val session = StoredSession(
             credentialId = "cred-expired",
@@ -534,13 +564,31 @@ class UserDefaultsStorageAdapterTest {
         )
         adapter.saveSession(session)
 
-        // getSession should detect expiry and return null
-        val result = adapter.getSession()
-        assertNull(result, "Expired session should be auto-cleared and return null")
+        // The kit clears an expired session itself, so the adapter returns it unchanged
+        assertEquals(session, adapter.getSession())
+        assertEquals(session, adapter.getSession())
+    }
 
-        // Verify the session was actually cleared (second call also returns null)
-        val secondResult = adapter.getSession()
-        assertNull(secondResult, "Session should remain cleared after auto-eviction")
+    // MARK: - Clear: Undecodable Data
+
+    @Test
+    fun testClearRemovesDataItCannotDecode() = runTest {
+        val adapter = newAdapter()
+        adapter.save(fullCredential())
+        adapter.saveSession(StoredSession("cred-full-001", "CONTRACT", 1000L, Long.MAX_VALUE))
+        val defaults = NSUserDefaults(suiteName = testSuiteName)!!
+        defaults.setObject("invalid-json", forKey = "credential_index")
+        defaults.setObject("invalid-json", forKey = "cred_cred-full-001")
+        defaults.setObject("kept", forKey = "other_app_key")
+        assertFailsWith<StorageException.ReadFailed> { adapter.getAll() }
+
+        adapter.clear()
+
+        assertNull(defaults.stringForKey("cred_cred-full-001"))
+        assertNull(defaults.stringForKey("credential_index"))
+        assertNull(adapter.getSession())
+        assertEquals("kept", defaults.stringForKey("other_app_key"))
+        assertTrue(adapter.getAll().isEmpty())
     }
 
     @Test

@@ -13,7 +13,7 @@ package com.soneso.smartdemo.flows
  *    Authenticates with a passkey, then uses the indexer service to look up the
  *    smart account contract associated with that credential.
  *
- * 3. Retry Pending Deploy -- [connectWallet] with both credentialId and contractId.
+ * 3. Retry Pending Deploy -- [OZWalletOperations.deployPendingCredential] with credentialId.
  *    Used when a previous wallet creation registered the passkey but the on-chain
  *    deployment did not complete. The credential is stored as "pending" until the
  *    contract is successfully deployed.
@@ -31,38 +31,34 @@ import com.soneso.stellar.sdk.smartaccount.oz.ConnectWalletResult
 import com.soneso.stellar.sdk.smartaccount.oz.DeployPendingResult
 import com.soneso.stellar.sdk.smartaccount.oz.OZWalletOperations
 import com.soneso.stellar.sdk.smartaccount.oz.StoredCredential
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Result of deploying a pending credential and provisioning it with tokens.
  *
- * @property success True if the deployment succeeded. When true, [xlmBalance] is populated.
+ * @property success True when deployment and XLM funding succeed; [xlmBalance] is populated.
+ * @property deploymentConfirmed True on success or a confirmed deployment with a later failure; false otherwise.
  * @property xlmBalance The XLM balance after deployment, formatted for display (e.g. "100.0").
  * @property demoTokenBalance The DEMO balance after minting, or null if minting failed.
  *   DEMO minting failure is non-fatal -- the wallet is still usable with XLM.
- * @property error Error message if the deployment itself failed. Null on success.
+ * @property error Failure message, including the confirmed-deployment message when a later step fails. Null on success.
  */
 data class DeployAndProvisionResult(
     val success: Boolean,
+    val deploymentConfirmed: Boolean,
     val xlmBalance: String,
     val demoTokenBalance: String?,
     val error: String?
 )
 
-/**
- * Checks whether a smart account contract is actually deployed on-chain.
- *
- * Attempts to read the contract's context rules count. If the contract
- * does not exist on-chain, this returns false (the RPC call fails).
- * Used after session restore to detect undeployed wallets.
- */
-private suspend fun isContractDeployed(): Boolean {
-    val kit = DemoState.kit ?: return false
-    return try {
-        kit.contextRuleManager.getContextRulesCount()
-        true
-    } catch (_: Exception) {
-        false
-    }
+internal suspend fun connectWalletWithConnection(
+    sdkCall: suspend () -> ConnectWalletResult?,
+    readConnection: () -> Pair<String?, String?>
+): ConnectWalletResult? = connectionFlowMutex.withLock {
+    val result = reconcileConnection(readConnection, sdkCall)
+    if (result is ConnectWalletResult.Connected) refreshAllBalances(result.contractId)
+    result
 }
 
 /**
@@ -74,7 +70,7 @@ private suspend fun isContractDeployed(): Boolean {
  *    it triggers a WebAuthn authentication ceremony to identify the wallet.
  * 2. On success, update [DemoState] and refresh XLM + DEMO balances.
  *
- * @return [WalletConnectionResult] on success, or null if no wallet was found.
+ * @return [ConnectWalletResult] on success, or null if no wallet was found.
  * @throws Exception if the WebAuthn ceremony fails or the network is unreachable.
  *   Check [isUserCancellation] to distinguish user cancellations from hard errors.
  */
@@ -84,8 +80,9 @@ suspend fun quickConnect(): ConnectWalletResult? {
 
     // connectWallet with prompt=true: restore from session if available,
     // otherwise trigger a WebAuthn authentication to identify the wallet.
-    val result = kit.walletOperations.connectWallet(
-        OZWalletOperations.ConnectWalletOptions(prompt = true)
+    val result = connectWalletWithConnection(
+        sdkCall = { kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true)) },
+        readConnection = DemoState::readKitConnection
     )
 
     // With prompt=true the SDK always prompts if needed, so null is unexpected.
@@ -102,25 +99,11 @@ suspend fun quickConnect(): ConnectWalletResult? {
             } else {
                 ActivityLogState.success("Connected via passkey authentication")
             }
-
-            // Update DemoState with the connected wallet's contract and credential.
-            DemoState.setConnected(true, result.contractId, result.credentialId)
-
-            // Verify the contract is actually deployed on-chain. Session restore does not
-            // guarantee on-chain existence (e.g., createWallet with autoSubmit=false).
-            val deployed = isContractDeployed()
-            DemoState.updateDeployed(deployed)
-
-            if (deployed) {
-                refreshAllBalances(result.contractId)
-            } else {
-                ActivityLogState.info("Wallet contract not yet deployed on-chain")
-            }
         }
         is ConnectWalletResult.Ambiguous -> {
             // Indexer returned multiple contracts. Surface to the UI so the
-            // user can pick. Connection state has not been set; the picker's
-            // result will route through connectWithAddress.
+            // user can pick. A refused restored session may have been dropped;
+            // the picker's result will route through finalizeConnect.
             ActivityLogState.info(
                 "Multiple wallets found for this passkey. Please pick one."
             )
@@ -143,7 +126,7 @@ suspend fun quickConnect(): ConnectWalletResult? {
  * This flow is used when the user wants to explicitly select their passkey credential
  * before the SDK resolves the associated contract address.
  *
- * @return [WalletConnectionResult] on success, or null if the contract could not be resolved.
+ * @return [ConnectWalletResult] on success, or null if the contract could not be resolved.
  * @throws Exception if the WebAuthn ceremony fails or the indexer lookup fails.
  *   Check [isUserCancellation] to distinguish user cancellations from hard errors.
  */
@@ -160,8 +143,13 @@ suspend fun manualConnect(): ConnectWalletResult? {
     // storage -> derivation -> indexer cascade. May return Ambiguous if the
     // indexer reports multiple contracts for this credential.
     ActivityLogState.info("Looking up contract for credential...")
-    val result = kit.walletOperations.connectWallet(
-        OZWalletOperations.ConnectWalletOptions(credentialId = authResult.credentialId)
+    val result = connectWalletWithConnection(
+        sdkCall = {
+            kit.walletOperations.connectWallet(
+                OZWalletOperations.ConnectWalletOptions(credentialId = authResult.credentialId)
+            )
+        },
+        readConnection = DemoState::readKitConnection
     )
 
     if (result == null) {
@@ -172,11 +160,6 @@ suspend fun manualConnect(): ConnectWalletResult? {
     when (result) {
         is ConnectWalletResult.Connected -> {
             ActivityLogState.success("Connected to contract: ${result.contractId}")
-            DemoState.setConnected(true, result.contractId, result.credentialId)
-            // A successful resolution implies the contract exists on-chain
-            // (the SDK's verifyContractExists has run).
-            DemoState.updateDeployed(true)
-            refreshAllBalances(result.contractId)
         }
         is ConnectWalletResult.Ambiguous -> {
             ActivityLogState.info(
@@ -197,7 +180,7 @@ suspend fun manualConnect(): ConnectWalletResult? {
  * The indexer is not needed -- the contract address is provided directly.
  *
  * @param contractAddress The C-address of the smart account contract.
- * @return [WalletConnectionResult] on success, or null if connection failed.
+ * @return [ConnectWalletResult] on success, or null if connection failed.
  */
 suspend fun connectWithAddress(contractAddress: String): ConnectWalletResult.Connected? {
     val kit = DemoState.kit
@@ -238,11 +221,16 @@ suspend fun finalizeConnect(
     // Supplying contractId bypasses the cascade in the SDK, so the result is
     // always Connected (Ambiguous is by-construction unreachable on this path).
     ActivityLogState.info("Connecting to contract: ${contractAddress.take(8)}...")
-    val result = kit.walletOperations.connectWallet(
-        OZWalletOperations.ConnectWalletOptions(
-            credentialId = credentialId,
-            contractId = contractAddress
-        )
+    val result = connectWalletWithConnection(
+        sdkCall = {
+            kit.walletOperations.connectWallet(
+                OZWalletOperations.ConnectWalletOptions(
+                    credentialId = credentialId,
+                    contractId = contractAddress
+                )
+            )
+        },
+        readConnection = DemoState::readKitConnection
     )
 
     if (result == null) {
@@ -258,9 +246,6 @@ suspend fun finalizeConnect(
     }
 
     ActivityLogState.success("Connected to contract: ${connected.contractId}")
-    DemoState.setConnected(true, connected.contractId, connected.credentialId)
-    DemoState.updateDeployed(true)
-    refreshAllBalances(connected.contractId)
 
     return connected
 }
@@ -268,54 +253,43 @@ suspend fun finalizeConnect(
 /**
  * Retries a pending wallet deployment for a stored credential.
  *
- * A "pending" credential exists when a previous wallet creation registered the passkey
- * on the device but the Stellar deployment transaction did not complete (e.g., network
- * timeout, app crash, or insufficient funds). The SDK stores such credentials locally
- * so the user can retry the deployment later.
+ * A "pending" credential exists when a wallet creation registered the passkey on the
+ * device but the deployment did not complete. Runs [sdkCall], reconciles [DemoState]
+ * with the SDK through [readConnection] whether the call succeeds or throws, and
+ * refreshes the balances only when funding has not failed.
  *
- * SDK workflow:
- * 1. Call [OZWalletOperations.deployPendingCredential] with the credential ID.
- *    The SDK looks up the stored credential (including its contract ID and public key)
- *    and submits the deploy transaction.
- * 2. On success, update [DemoState] and refresh balances.
- *
- * After this call succeeds, the caller should call [loadPendingCredentials] again to
- * refresh the pending list -- the flow does not auto-refresh it.
+ * The caller holds `connectionFlowMutex`; the Mutex is not reentrant.
  *
  * @param credentialId The Base64URL-encoded credential ID of the pending deployment.
- * @return [WalletConnectionResult] on success.
- * @throws Exception if the credential is not found, missing required fields, or the
- *   deploy transaction fails.
+ * @param sdkCall The SDK deployment call for this credential.
+ * @param readConnection Reads the SDK's connected credential ID and contract ID.
+ * @return The deployment result, including its funding outcome for the provisioning flow.
  */
-suspend fun retryPendingDeploy(
+internal suspend fun retryPendingDeploy(
     credentialId: String,
-): ConnectWalletResult.Connected {
-    val kit = DemoState.kit
-        ?: throw IllegalStateException("SDK not initialized")
-
+    sdkCall: suspend () -> DeployPendingResult,
+    readConnection: () -> Pair<String?, String?>
+): DeployPendingResult {
     ActivityLogState.info("Retrying deployment for ${credentialId.take(16)}...")
+    val result = reconcileConnection(readConnection, sdkCall)
 
-    // deployPendingCredential looks up the credential (with its contractId and publicKey)
-    // from storage and submits the deploy transaction. autoFund ensures the wallet gets
-    // funded with XLM after deployment, matching the createWallet flow.
-    val result: DeployPendingResult = kit.walletOperations.deployPendingCredential(
-        credentialId = credentialId,
-        autoFund = true,
-        nativeTokenContract = DemoConfig.NATIVE_TOKEN_CONTRACT
-    )
+    // Funding failure still confirms deployment; return it before success logs or balance I/O.
+    if (result.fundResult?.success == false) return result
 
     ActivityLogState.success("Successfully deployed contract: ${result.contractId}")
-    DemoState.setConnected(true, result.contractId, credentialId)
-    // Deployment succeeded -- the contract now exists on-chain.
-    DemoState.updateDeployed(true)
     refreshAllBalances(result.contractId)
 
-    return ConnectWalletResult.Connected(
-        credentialId = credentialId,
-        contractId = result.contractId,
-        restoredFromSession = false
-    )
+    return result
 }
+
+private suspend fun deployPendingCredential(
+    walletOperations: OZWalletOperations,
+    credentialId: String
+): DeployPendingResult = walletOperations.deployPendingCredential(
+    credentialId = credentialId,
+    autoFund = true,
+    nativeTokenContract = DemoConfig.NATIVE_TOKEN_CONTRACT
+)
 
 /**
  * Deploys a pending wallet and provisions it with XLM and DEMO tokens.
@@ -341,19 +315,50 @@ suspend fun deployPendingAndProvision(
     credentialId: String,
     onProgress: (String) -> Unit = {}
 ): DeployAndProvisionResult {
-    // Step 1: Deploy the pending credential. This handles the on-chain deployment,
-    // sets DemoState.isDeployed=true, and refreshes XLM + DEMO balances via
-    // refreshAllBalances. On failure, the exception propagates to the caller.
-    val connectionResult: ConnectWalletResult.Connected
+    val kit = DemoState.kit ?: throw IllegalStateException("SDK not initialized")
+    return deployPendingAndProvision(
+        credentialId = credentialId,
+        onProgress = onProgress,
+        sdkCall = { deployPendingCredential(kit.walletOperations, credentialId) },
+        readConnection = DemoState::readKitConnection
+    )
+}
+
+internal suspend fun deployPendingAndProvision(
+    credentialId: String,
+    onProgress: (String) -> Unit = {},
+    sdkCall: suspend () -> DeployPendingResult,
+    readConnection: () -> Pair<String?, String?>
+): DeployAndProvisionResult = connectionFlowMutex.withLock {
+    // Reconcile the kit's confirmed connection before balance refresh and provisioning.
+    val (previousContract, _) = readConnection()
+    val connectionResult: DeployPendingResult
     try {
         onProgress("Deploying contract...")
-        connectionResult = retryPendingDeploy(credentialId)
+        connectionResult = retryPendingDeploy(credentialId, sdkCall, readConnection)
     } catch (e: Exception) {
-        return DeployAndProvisionResult(
+        if (e is CancellationException) throw e
+        val contract = DemoState.contractId
+        val connectedCredential = DemoState.credentialId
+        val confirmed = contract != null && contract != previousContract && connectedCredential == credentialId
+        return@withLock DeployAndProvisionResult(
             success = false,
+            deploymentConfirmed = confirmed,
             xlmBalance = "0.0",
             demoTokenBalance = null,
-            error = e.message ?: "Deployment failed"
+            error = if (confirmed) deploymentConfirmedError(e) else e.message ?: "Deployment failed"
+        )
+    }
+
+    // The returned funding outcome proves confirmation even if this wallet was already connected.
+    val funding = connectionResult.fundResult
+    if (funding?.success == false) {
+        return@withLock DeployAndProvisionResult(
+            success = false,
+            deploymentConfirmed = true,
+            xlmBalance = "0.0",
+            demoTokenBalance = null,
+            error = deploymentConfirmedError(funding.error ?: Exception("Funding failed"))
         )
     }
 
@@ -364,7 +369,8 @@ suspend fun deployPendingAndProvision(
     try {
         xlmBalance = fetchXlmBalance(connectionResult.contractId)
         DemoState.updateBalance(xlmBalance)
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
         // Balance fetch failure is non-fatal; DemoState was already updated
         // by refreshAllBalances in retryPendingDeploy.
         xlmBalance = DemoState.balance ?: "0.0"
@@ -389,11 +395,13 @@ suspend fun deployPendingAndProvision(
         DemoState.updateDemoTokenBalance(mintedFormatted)
         ActivityLogState.success("Minted 10,000 DEMO to wallet")
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         ActivityLogState.error("Demo token minting failed: ${e.message}")
     }
 
-    return DeployAndProvisionResult(
+    DeployAndProvisionResult(
         success = true,
+        deploymentConfirmed = true,
         xlmBalance = xlmBalance,
         demoTokenBalance = demoTokenBalance,
         error = null
@@ -433,17 +441,27 @@ suspend fun loadPendingCredentials(): List<StoredCredential> {
  *
  * @param credentialId The Base64URL-encoded credential ID to delete.
  * @return True on success, false if the deletion failed.
+ * @throws CancellationException if the SDK call is cancelled.
  */
 suspend fun deletePendingCredential(credentialId: String): Boolean {
     val kit = DemoState.kit
         ?: throw IllegalStateException("SDK not initialized")
 
+    return deletePendingCredential(credentialId, kit.credentialManager::deleteCredential)
+}
+
+// Inject the SDK boundary to test cancellation without platform storage or network I/O.
+internal suspend fun deletePendingCredential(
+    credentialId: String,
+    sdkCall: suspend (String) -> Unit
+): Boolean {
     return try {
         // deleteCredential removes the credential from the platform's storage adapter.
-        kit.credentialManager.deleteCredential(credentialId)
+        sdkCall(credentialId)
         ActivityLogState.info("Deleted pending credential")
         true
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         ActivityLogState.error("Delete failed: ${e.message}")
         false
     }

@@ -78,9 +78,7 @@ internal sealed class HostErrorHeader {
          * Parses the first line of [text]. Returns null when the line is not a host error header.
          */
         fun parse(text: String): HostErrorHeader? {
-            val end = text.indexOfAny(LINE_BREAKS)
-            val firstLine = if (end < 0) text else text.substring(0, end)
-            val match = HEADER.matchEntire(firstLine) ?: return null
+            val match = headerMatch(text) ?: return null
             val value = match.groupValues[2]
             return when (match.groupValues[1]) {
                 "Contract" -> {
@@ -90,6 +88,18 @@ internal sealed class HostErrorHeader {
                 "Context", "Auth" -> Masked
                 else -> Other
             }
+        }
+
+        /**
+         * Returns the error type the first line of [text] names, such as `Contract`, `Crypto` or
+         * `WasmVm`, or null when the line is not a host error header.
+         */
+        fun errorType(text: String): String? = headerMatch(text)?.groupValues?.get(1)
+
+        private fun headerMatch(text: String): MatchResult? {
+            val end = text.indexOfAny(LINE_BREAKS)
+            val firstLine = if (end < 0) text else text.substring(0, end)
+            return HEADER.matchEntire(firstLine)
         }
     }
 }

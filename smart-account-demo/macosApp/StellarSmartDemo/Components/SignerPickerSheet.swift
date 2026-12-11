@@ -694,6 +694,7 @@ struct SignerPickerSheet: View {
                     secretKeyEntry.error = "Secret key does not derive the expected account ID for this signer."
                 }
             } catch {
+                guard KotlinInterop.operationError(error) != .cancelled else { return }
                 secretKeyEntry.error = "Validation failed: \(error.localizedDescription)"
             }
         }
@@ -735,6 +736,7 @@ struct SignerPickerSheet: View {
                     ed25519SeedEntry.error = "Seed does not match this signer's public key. Verify you entered the correct seed."
                 }
             } catch {
+                guard KotlinInterop.operationError(error) != .cancelled else { return }
                 ed25519SeedEntry.error = "Validation failed: \(error.localizedDescription)"
             }
         }

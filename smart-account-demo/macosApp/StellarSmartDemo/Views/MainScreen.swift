@@ -17,9 +17,7 @@ import shared
 /// credential ID, balances, and navigation buttons). An activity log section is always
 /// visible below the wallet status card.
 ///
-/// When a wallet is connected but not yet deployed on-chain, a warning card is shown
-/// with a "Deploy Now" button. Navigation buttons for features that require an on-chain
-/// contract (Transfer, Approve, Context Rules, Account Signers) are disabled until deployment.
+/// A connected wallet has confirmed deployment and runs an accepted contract build.
 ///
 /// SDK initialization runs once via `.task` on first appear. After every bridge operation
 /// `appState.sync(from:)` is called on the `MainActor` to propagate Kotlin state changes
@@ -41,8 +39,6 @@ struct MainScreen: View {
     @State private var hasInitialized = false
     @State private var isInitializingKit = false
     @State private var initErrorMessage: String? = nil
-    @State private var isDeploying = false
-    @State private var deployErrorMessage: String? = nil
 
     // MARK: - Init
 
@@ -235,61 +231,51 @@ struct MainScreen: View {
             Divider()
                 .background(Material3Colors.onPrimaryContainer.opacity(0.15))
 
-            // Undeployed warning card
-            if !appState.isDeployed {
-                undeployedWarningCard
+            // Balances + Refresh
+            HStack(alignment: .top) {
+                BalanceRows(
+                    label: "Balance",
+                    labelColor: Material3Colors.onPrimaryContainer.opacity(0.7),
+                    values: [
+                        "\(appState.xlmBalance ?? "Loading...") XLM",
+                        "\(appState.demoTokenBalance ?? "0.0") DEMO"
+                    ],
+                    valueFont: .callout.bold(),
+                    valueColor: Material3Colors.onPrimaryContainer
+                )
 
-                Divider()
-                    .background(Material3Colors.onPrimaryContainer.opacity(0.15))
-            }
+                Spacer()
 
-            // Balances + Refresh (only when deployed)
-            if appState.isDeployed {
-                HStack(alignment: .top) {
-                    BalanceRows(
-                        label: "Balance",
-                        labelColor: Material3Colors.onPrimaryContainer.opacity(0.7),
-                        values: [
-                            "\(appState.xlmBalance ?? "Loading...") XLM",
-                            "\(appState.demoTokenBalance ?? "0.0") DEMO"
-                        ],
-                        valueFont: .callout.bold(),
-                        valueColor: Material3Colors.onPrimaryContainer
-                    )
-
-                    Spacer()
-
-                    Button(action: refreshBalance) {
-                        HStack(spacing: 6) {
-                            if isRefreshingBalance {
-                                ProgressView()
-                                    .controlSize(.small)
-                                    .tint(Material3Colors.primary)
-                                Text("Refreshing...")
-                                    .font(.caption)
-                                    .foregroundColor(Material3Colors.primary)
-                            } else {
-                                Text("Refresh")
-                                    .font(.caption)
-                                    .foregroundColor(Material3Colors.primary)
-                            }
+                Button(action: refreshBalance) {
+                    HStack(spacing: 6) {
+                        if isRefreshingBalance {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(Material3Colors.primary)
+                            Text("Refreshing...")
+                                .font(.caption)
+                                .foregroundColor(Material3Colors.primary)
+                        } else {
+                            Text("Refresh")
+                                .font(.caption)
+                                .foregroundColor(Material3Colors.primary)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(Material3Colors.primary, lineWidth: 1)
-                        )
                     }
-                    .buttonStyle(.plain)
-                    .disabled(isRefreshingBalance)
-                    .opacity(isRefreshingBalance ? 0.5 : 1.0)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Material3Colors.primary, lineWidth: 1)
+                    )
                 }
-
-                Divider()
-                    .background(Material3Colors.onPrimaryContainer.opacity(0.15))
-                    .padding(.top, 4)
+                .buttonStyle(.plain)
+                .disabled(isRefreshingBalance)
+                .opacity(isRefreshingBalance ? 0.5 : 1.0)
             }
+
+            Divider()
+                .background(Material3Colors.onPrimaryContainer.opacity(0.15))
+                .padding(.top, 4)
 
             // Navigation buttons
             VStack(spacing: 8) {
@@ -303,11 +289,11 @@ struct MainScreen: View {
                     navButton("Account Signers", destination: KnownSignersScreen())
                 }
 
-                // Disconnect -- outlined with error-ish styling (disabled during deployment)
+                // Disconnect -- outlined with error-ish styling
                 LoadingButton(
                     action: disconnectWallet,
                     isLoading: false,
-                    isEnabled: !isDeploying,
+                    isEnabled: true,
                     text: "Disconnect",
                     loadingText: "Disconnecting...",
                     style: .outlined
@@ -317,19 +303,17 @@ struct MainScreen: View {
     }
 
     /// Filled navigation button for the connected-wallet feature screens.
-    /// Enabled only while the wallet contract is deployed on-chain.
     private func navButton<Destination: View>(_ title: String, destination: Destination) -> some View {
         NavigationLink(destination: destination) {
             PrimaryButtonLabel(
                 text: title,
                 style: .filled(
-                    foreground: appState.isDeployed ? .white : .gray,
-                    background: appState.isDeployed ? Material3Colors.primary : Color.gray.opacity(0.3)
+                    foreground: .white,
+                    background: Material3Colors.primary
                 )
             )
         }
         .buttonStyle(.plain)
-        .disabled(!appState.isDeployed)
     }
 
     /// Labeled row shown when a connected-wallet value is not available.
@@ -344,59 +328,6 @@ struct MainScreen: View {
                 .foregroundColor(Material3Colors.onPrimaryContainer)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    // MARK: - Undeployed Warning Card
-
-    private var undeployedWarningCard: some View {
-        let warningColor = Material3Colors.warningText
-        let warningBg = Material3Colors.warningBackground
-
-        return VStack(alignment: .leading, spacing: 8) {
-            Text("Wallet Not Deployed")
-                .font(.system(size: 14, weight: .bold))
-                .foregroundColor(warningColor)
-
-            Text(
-                "Your passkey is registered but the smart account contract has not been " +
-                "deployed to the network. Deploy it to start using your wallet."
-            )
-            .font(.system(size: 13))
-            .foregroundColor(warningColor)
-
-            if let error = deployErrorMessage {
-                Text(error)
-                    .font(.system(size: 12))
-                    .foregroundColor(Material3Colors.error)
-            }
-
-            if isDeploying {
-                HStack(spacing: 6) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(warningColor)
-                    Text("Deploying contract...")
-                        .font(.system(size: 13))
-                        .foregroundColor(warningColor)
-                }
-            }
-
-            Button(action: deployFromMainScreen) {
-                Text(isDeploying ? "Deploying..." : "Deploy Now")
-                    .font(.system(size: 14, weight: .medium))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 36)
-                    .foregroundColor(.white)
-                    .background(isDeploying ? warningColor.opacity(0.5) : warningColor)
-                    .cornerRadius(6)
-            }
-            .buttonStyle(.plain)
-            .disabled(isDeploying)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(warningBg)
-        .cornerRadius(8)
     }
 
     // MARK: - Activity Log Section
@@ -437,6 +368,7 @@ struct MainScreen: View {
         } catch {
             // The bridge logs the failure to the activity log; the card adds a Retry path.
             await MainActor.run {
+                guard KotlinInterop.operationError(error) != .cancelled else { return }
                 initErrorMessage = "Failed to initialize: \(error.localizedDescription)"
             }
         }
@@ -454,6 +386,7 @@ struct MainScreen: View {
                 try await bridge.refreshBalances()
             } catch {
                 await MainActor.run {
+                    guard KotlinInterop.operationError(error) != .cancelled else { return }
                     ActivityLogState.shared.error(
                         message: "Failed to refresh balance: \(error.localizedDescription)"
                     )
@@ -474,6 +407,7 @@ struct MainScreen: View {
                 try await bridge.disconnect()
             } catch {
                 await MainActor.run {
+                    guard KotlinInterop.operationError(error) != .cancelled else { return }
                     ActivityLogState.shared.error(
                         message: "Disconnect failed: \(error.localizedDescription)"
                     )
@@ -486,35 +420,4 @@ struct MainScreen: View {
         }
     }
 
-    private func deployFromMainScreen() {
-        guard let credentialId = appState.credentialId else { return }
-        let bridge = bridgeWrapper.bridge
-        isDeploying = true
-        deployErrorMessage = nil
-
-        Task {
-            do {
-                let result = try await bridge.deployPendingAndProvision(
-                    credentialId: credentialId,
-                    onProgress: { _ in }
-                )
-                await MainActor.run {
-                    appState.sync(from: bridge)
-                    if !result.success {
-                        deployErrorMessage = "Deployment failed: \(result.error ?? "Unknown error")"
-                    }
-                    isDeploying = false
-                    if result.success {
-                        toastManager.show("Wallet deployed successfully")
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    deployErrorMessage = "Deployment failed: \(error.localizedDescription)"
-                    isDeploying = false
-                    appState.syncActivityLog(from: bridge)
-                }
-            }
-        }
-    }
 }

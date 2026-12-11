@@ -24,6 +24,8 @@ import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
 import com.soneso.stellar.sdk.smartaccount.oz.StorageAdapter
 import com.soneso.stellar.sdk.smartaccount.oz.WebAuthnProvider
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Initializes the OZSmartAccountKit and stores it in DemoState.
@@ -60,31 +62,7 @@ suspend fun initializeKit(
     // Transfer flow uses the in-process path (kit.externalSigners.addEd25519FromRawKey) instead.
     val demoEd25519Adapter = DemoEd25519Adapter()
 
-    // Build the SDK configuration from DemoConfig constants.
-    // takeIf { isNotBlank() } ensures blank strings are treated as absent (no relayer/indexer).
-    val config = OZSmartAccountConfig(
-        rpcUrl = DemoConfig.RPC_URL,
-        networkPassphrase = DemoConfig.NETWORK_PASSPHRASE,
-        accountWasmHash = DemoConfig.ACCOUNT_WASM_HASH,
-        webauthnVerifierAddress = DemoConfig.WEBAUTHN_VERIFIER_ADDRESS,
-        relayerUrl = DemoConfig.DEFAULT_RELAYER_URL.takeIf { it.isNotBlank() },
-        indexerUrl = DemoConfig.DEFAULT_INDEXER_URL.takeIf { it.isNotBlank() },
-        webauthnProvider = webauthnProvider,
-        storage = storage ?: InMemoryStorageAdapter(),
-        externalWallet = walletSignerAdapter,
-        externalEd25519Adapter = demoEd25519Adapter,
-        maxContextRuleScanId = DemoConfig.MAX_CONTEXT_RULE_SCAN_ID.toUInt(),
-        // The external wallet builds the demo connects to are not confirmed to sign the
-        // address-bound preimage (ENVELOPE_TYPE_SOROBAN_AUTHORIZATION_WITH_ADDRESS), so
-        // delegated wallet entries stay on the legacy ADDRESS credential arm. Flip this to
-        // the SDK default (true) once a wallet is confirmed to sign the address-bound form.
-        useUpgradedAuthForWalletSigners = false,
-        // The relayer chain the demo submits through (OpenZeppelin Relayer Channels) parses the
-        // submitted auth XDR with a pre-protocol-27 schema and rejects ADDRESS_V2 entries. Legacy
-        // ADDRESS entries stay valid on-chain, so the kit requests and builds those instead.
-        // Remove this override once the relayer parses protocol-27 XDR.
-        useUpgradedAuth = false
-    )
+    val config = buildDemoKitConfig(webauthnProvider, storage, walletSignerAdapter, demoEd25519Adapter)
 
     // Create the kit instance. This is the main entry point to all SDK operations.
     // The kit constructs its OZExternalSignerManager from the two config adapters and exposes it
@@ -149,9 +127,65 @@ suspend fun refreshBalances() {
  * @throws Exception if the kit is not initialized.
  */
 suspend fun disconnect() {
-    // disconnect() clears the session stored by the kit's StorageAdapter,
-    // so the next launch will not automatically restore the previous wallet.
-    DemoState.kit?.disconnect()
-    DemoState.setConnected(false)
+    disconnectWithConnection(
+        sdkCall = { DemoState.kit?.disconnect() },
+        readConnection = DemoState::readKitConnection
+    )
+}
+
+// One lock protects connection snapshots even when tasks outlive their screens.
+internal val connectionFlowMutex = Mutex()
+
+// Callers hold connectionFlowMutex through reconciliation and any failure classification.
+internal suspend fun <T> reconcileConnection(
+    readConnection: () -> Pair<String?, String?>,
+    block: suspend () -> T
+): T = try {
+    block()
+} finally {
+    val (contract, credential) = readConnection()
+    DemoState.applyConnection(contract, credential)
+}
+
+internal suspend fun disconnectWithConnection(
+    sdkCall: suspend () -> Unit,
+    readConnection: () -> Pair<String?, String?>
+) = connectionFlowMutex.withLock {
+    reconcileConnection(readConnection, sdkCall)
     ActivityLogState.info("Wallet disconnected")
+}
+
+internal fun buildDemoKitConfig(
+    webauthnProvider: WebAuthnProvider? = null,
+    storage: StorageAdapter? = null,
+    walletSignerAdapter: ExternalSignerManagerAdapter = ExternalSignerManagerAdapter(),
+    demoEd25519Adapter: DemoEd25519Adapter = DemoEd25519Adapter()
+): OZSmartAccountConfig {
+    // Build the SDK configuration from DemoConfig constants.
+    // takeIf { isNotBlank() } ensures blank strings are treated as absent (no relayer/indexer).
+    return OZSmartAccountConfig(
+        rpcUrl = DemoConfig.RPC_URL,
+        networkPassphrase = DemoConfig.NETWORK_PASSPHRASE,
+        accountWasmHash = DemoConfig.ACCOUNT_WASM_HASH,
+        acceptedWasmHashes = DemoConfig.ACCEPTED_WASM_HASHES,
+        authDigestSchemes = DemoConfig.AUTH_DIGEST_SCHEMES,
+        webauthnVerifierAddress = DemoConfig.WEBAUTHN_VERIFIER_ADDRESS,
+        relayerUrl = DemoConfig.DEFAULT_RELAYER_URL.takeIf { it.isNotBlank() },
+        indexerUrl = DemoConfig.DEFAULT_INDEXER_URL.takeIf { it.isNotBlank() },
+        webauthnProvider = webauthnProvider,
+        storage = storage ?: InMemoryStorageAdapter(),
+        externalWallet = walletSignerAdapter,
+        externalEd25519Adapter = demoEd25519Adapter,
+        maxContextRuleScanId = DemoConfig.MAX_CONTEXT_RULE_SCAN_ID.toUInt(),
+        // The external wallet builds the demo connects to are not confirmed to sign the
+        // address-bound preimage (ENVELOPE_TYPE_SOROBAN_AUTHORIZATION_WITH_ADDRESS), so
+        // delegated wallet entries stay on the legacy ADDRESS credential arm. Flip this to
+        // the SDK default (true) once a wallet is confirmed to sign the address-bound form.
+        useUpgradedAuthForWalletSigners = false,
+        // The relayer chain the demo submits through (OpenZeppelin Relayer Channels) parses the
+        // submitted auth XDR with a pre-protocol-27 schema and rejects ADDRESS_V2 entries. Legacy
+        // ADDRESS entries stay valid on-chain, so the kit requests and builds those instead.
+        // Remove this override once the relayer parses protocol-27 XDR.
+        useUpgradedAuth = false
+    )
 }

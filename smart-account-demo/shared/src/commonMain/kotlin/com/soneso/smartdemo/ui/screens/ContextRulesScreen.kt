@@ -79,6 +79,7 @@ import com.soneso.smartdemo.util.truncateAddress
 import com.soneso.smartdemo.ui.pushOnce
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
 import com.soneso.stellar.sdk.smartaccount.oz.ParsedContextRule
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 class ContextRulesScreen : Screen {
@@ -114,6 +115,7 @@ class ContextRulesScreen : Screen {
                 try {
                     rules = loadContextRules()
                 } catch (e: Exception) {
+                    if (e is CancellationException) throw e
                     val msg = e.message ?: "Unknown error"
                     errorMessage = "Failed to fetch context rules: $msg"
                     ActivityLogState.error("Failed to fetch context rules: $msg")
@@ -130,7 +132,8 @@ class ContextRulesScreen : Screen {
                     val signerInfos = loadAvailableSigners()
                     availableSigners = signerInfos.map { it.signer }
                     signersLoaded = true
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
                     signersLoaded = true
                 }
             }
@@ -181,6 +184,7 @@ class ContextRulesScreen : Screen {
                                             try {
                                                 rules = loadContextRules()
                                             } catch (e: Throwable) {
+                                                if (e is CancellationException) throw e
                                                 errorMessage = "Failed to refresh rules: ${e.message ?: "Unknown error"}"
                                             } finally {
                                                 isLoading = false
@@ -189,6 +193,7 @@ class ContextRulesScreen : Screen {
                                             errorMessage = "Failed to remove rule: ${result.error ?: "Unknown error"}"
                                         }
                                     } catch (e: Throwable) {
+                                        if (e is CancellationException) throw e
                                         val msg = e.message ?: "Unknown error"
                                         errorMessage = "Failed to remove rule: $msg"
                                         ActivityLogState.error("Failed to remove rule: $msg")
@@ -251,6 +256,7 @@ class ContextRulesScreen : Screen {
                                 try {
                                     rules = loadContextRules()
                                 } catch (e: Throwable) {
+                                    if (e is CancellationException) throw e
                                     errorMessage = "Failed to refresh rules: ${e.message ?: "Unknown error"}"
                                 } finally {
                                     isLoading = false
@@ -259,6 +265,7 @@ class ContextRulesScreen : Screen {
                                 errorMessage = "Failed to remove rule: ${result.error ?: "Unknown error"}"
                             }
                         } catch (e: Throwable) {
+                            if (e is CancellationException) throw e
                             val msg = e.message ?: "Unknown error"
                             if (isUserCancellation(msg)) {
                                 errorMessage = "Passkey authentication cancelled"
@@ -337,6 +344,7 @@ class ContextRulesScreen : Screen {
                                 try {
                                     rules = loadContextRules()
                                 } catch (e: Throwable) {
+                                    if (e is CancellationException) throw e
                                     val msg = e.message ?: "Unknown error"
                                     errorMessage = "Failed to fetch context rules: $msg"
                                     ActivityLogState.error("Failed to fetch context rules: $msg")

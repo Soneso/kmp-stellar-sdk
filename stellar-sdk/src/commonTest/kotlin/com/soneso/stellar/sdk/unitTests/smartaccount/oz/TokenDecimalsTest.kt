@@ -7,13 +7,13 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
-import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountEntryXdr
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildMinimalSorobanData
-import com.soneso.stellar.sdk.unitTests.smartaccount.ledgerEntriesResponseJson
+import com.soneso.stellar.sdk.unitTests.smartaccount.requestTransactionSource
 import com.soneso.stellar.sdk.unitTests.smartaccount.simulateCountResponseJson
 import com.ionspin.kotlin.bignum.integer.BigInteger
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Network
+import com.soneso.stellar.sdk.contract.SACClient
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.core.TransactionException
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
@@ -28,6 +28,7 @@ import com.soneso.stellar.sdk.xdr.Uint32Xdr
 import com.soneso.stellar.sdk.xdr.toXdrBase64
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.toByteArray
 import io.ktor.client.engine.mock.respond
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.http.HttpHeaders
@@ -73,7 +74,7 @@ class TokenDecimalsTest {
         OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = validContractAddress,
             deployerKeypair = deployer
         )
@@ -89,20 +90,22 @@ class TokenDecimalsTest {
     }
 
     /**
-     * Creates a kit whose Soroban server answers the two-request `fetchTokenDecimals`
-     * sequence: getLedgerEntries (deployer account lookup) followed by
-     * simulateTransaction returning [decimalsResultXdrBase64] as the result SCVal.
+     * Creates a kit of [deployer], a random one by default, whose Soroban server answers the
+     * single `fetchTokenDecimals` request: simulateTransaction returning [decimalsResultXdrBase64]
+     * as the result SCVal. [onRequest] sees every request body.
      */
-    private suspend fun createKitWithDecimalsMock(decimalsResultXdrBase64: String): OZSmartAccountKit {
-        val deployer = KeyPair.random()
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
+    private suspend fun createKitWithDecimalsMock(
+        decimalsResultXdrBase64: String,
+        deployer: KeyPair? = null,
+        onRequest: (String) -> Unit = {}
+    ): OZSmartAccountKit {
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
 
         var requestIndex = 0
-        val mockEngine = MockEngine { _ ->
+        val mockEngine = MockEngine { request ->
+            onRequest(request.body.toByteArray().decodeToString())
             val responseBody = when (requestIndex++) {
-                0 -> ledgerEntriesResponseJson(accountXdr)
-                1 -> simulateCountResponseJson(decimalsResultXdrBase64, sorobanDataXdr)
+                0 -> simulateCountResponseJson(decimalsResultXdrBase64, sorobanDataXdr)
                 else -> error("Unexpected RPC request at index ${requestIndex - 1}")
             }
             respond(
@@ -116,7 +119,7 @@ class TokenDecimalsTest {
             buildMockHttpClient(mockEngine)
         )
         return OZSmartAccountKit.createWithServer(
-            config = buildConfig(deployer),
+            config = buildConfig(deployer ?: KeyPair.random()),
             sorobanServer = server
         )
     }
@@ -309,6 +312,22 @@ class TokenDecimalsTest {
         val decimals = kit.transactionOperations.fetchTokenDecimals(validContractAddress)
 
         assertEquals(6, decimals)
+    }
+
+    @Test
+    fun fetchTokenDecimals_simulatesFromThePlaceholderSourceForAnyDeployer() = runTest {
+        // The single scripted reply leaves no room for an account request.
+        for (deployer in listOf(OZSmartAccountConfig.createDefaultDeployer(), KeyPair.random())) {
+            val bodies = mutableListOf<String>()
+            val kit = createKitWithDecimalsMock(Scv.toUint32(6u).toXdrBase64(), deployer) { bodies.add(it) }
+
+            assertEquals(6, kit.transactionOperations.fetchTokenDecimals(validContractAddress))
+            assertEquals(
+                SACClient.READ_ONLY_SOURCE_ACCOUNT_ID to 1L,
+                requestTransactionSource(bodies.single()),
+                "deployer ${deployer.getAccountId()}"
+            )
+        }
     }
 
     @Test

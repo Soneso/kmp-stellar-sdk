@@ -182,7 +182,7 @@ class ContextRuleExternalRefTest {
             parsedRule(2u, ContextRuleType.CreateContractExternalRef(owner, "account-v2")),
             parsedRule(3u, ContextRuleType.CreateContractExternalRef(owner, "account-v1"))
         )
-        val ids = manager().resolveContextRuleIdsForEntry(entry(createV1(externalRefExecutable(owner, "account-v1"))), emptyList(), rules)
+        val ids = manager().resolveContextRuleIdsForEntry(entry(createV1(externalRefExecutable(owner, "account-v1"))), emptyList(), rules, latestLedger = null)
         assertEquals(listOf(3u), ids)
     }
 
@@ -192,7 +192,7 @@ class ContextRuleExternalRefTest {
             parsedRule(4u, ContextRuleType.CreateContractExternalRef(owner, "account-v1")),
             parsedRule(5u, ContextRuleType.CallContract(owner))
         )
-        val ids = manager().resolveContextRuleIdsForEntry(entry(createV2(externalRefExecutable(owner, "account-v1"))), emptyList(), rules)
+        val ids = manager().resolveContextRuleIdsForEntry(entry(createV2(externalRefExecutable(owner, "account-v1"))), emptyList(), rules, latestLedger = null)
         assertEquals(listOf(4u), ids)
     }
 
@@ -206,7 +206,8 @@ class ContextRuleExternalRefTest {
         val ids = manager().resolveContextRuleIdsForEntry(
             entry(call, listOf(SorobanAuthorizedInvocationXdr(createV2(externalRefExecutable(owner, "account-v1")), emptyList()))),
             emptyList(),
-            rules
+            rules,
+            latestLedger = null
         )
         assertEquals(listOf(6u, 7u), ids)
     }
@@ -218,7 +219,7 @@ class ContextRuleExternalRefTest {
             ContractExecutableExternalRefXdr(malformedOwner, "account-v1".encodeToByteArray())
         )
         val ex = assertFailsWith<ValidationException.InvalidInput> {
-            manager().resolveContextRuleIdsForEntry(entry(createV1(executable)), emptyList(), listOf(parsedRule(1u, ContextRuleType.Default)))
+            manager().resolveContextRuleIdsForEntry(entry(createV1(executable)), emptyList(), listOf(parsedRule(1u, ContextRuleType.Default)), latestLedger = null)
         }
         assertTrue(ex.message.contains("Invalid input for executable: Failed to parse the executable reference owner"), ex.message)
         assertTrue(ex.message.contains("got 31"), "Message names the owner's length: ${ex.message}")
@@ -232,10 +233,10 @@ class ContextRuleExternalRefTest {
             parsedRule(3u, ContextRuleType.CreateContract(ByteArray(32)))
         )
         val ex = assertFailsWith<ValidationException.InvalidInput> {
-            manager().resolveContextRuleIdsForEntry(entry(createV1(externalRefExecutable(owner, "account-v1"))), emptyList(), rules)
+            manager().resolveContextRuleIdsForEntry(entry(createV1(externalRefExecutable(owner, "account-v1"))), emptyList(), rules, latestLedger = null)
         }
         assertTrue(
-            ex.message.contains("No context rule matches CreateContractExternalRef(owner=$owner, tag=account-v1)"),
+            ex.message.contains("No context rule matches CreateContractExternalRef:$owner:account-v1"),
             ex.message
         )
     }
@@ -243,7 +244,7 @@ class ContextRuleExternalRefTest {
     @Test
     fun resolve_externalRefWithOnlyADefaultRule_usesTheDefault() = runTest {
         val rules = listOf(parsedRule(9u, ContextRuleType.Default))
-        val ids = manager().resolveContextRuleIdsForEntry(entry(createV1(externalRefExecutable(owner, "account-v1"))), emptyList(), rules)
+        val ids = manager().resolveContextRuleIdsForEntry(entry(createV1(externalRefExecutable(owner, "account-v1"))), emptyList(), rules, latestLedger = null)
         assertEquals(listOf(9u), ids)
     }
 
@@ -254,13 +255,13 @@ class ContextRuleExternalRefTest {
             parsedRule(1u, ContextRuleType.CreateContractExternalRef(owner, "account-v1")),
             parsedRule(2u, ContextRuleType.CreateContract(ByteArray(32) { 7 }))
         )
-        assertEquals(listOf(2u), manager().resolveContextRuleIdsForEntry(entry(wasmCreate), emptyList(), rules))
+        assertEquals(listOf(2u), manager().resolveContextRuleIdsForEntry(entry(wasmCreate), emptyList(), rules, latestLedger = null))
     }
 
     @Test
     fun resolve_stellarAssetCreate_stillThrows() = runTest {
         val ex = assertFailsWith<ValidationException.InvalidInput> {
-            manager().resolveContextRuleIdsForEntry(entry(createV1(ContractExecutableXdr.Void)), emptyList(), listOf(parsedRule(1u, ContextRuleType.Default)))
+            manager().resolveContextRuleIdsForEntry(entry(createV1(ContractExecutableXdr.Void)), emptyList(), listOf(parsedRule(1u, ContextRuleType.Default)), latestLedger = null)
         }
         assertTrue(ex.message.contains("Stellar Asset Contract"), ex.message)
     }

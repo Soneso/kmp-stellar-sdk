@@ -7,6 +7,7 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountEntryXdr
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAuthEntry
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildConstantResponseMockServer
@@ -16,25 +17,47 @@ import com.soneso.stellar.sdk.unitTests.smartaccount.buildMinimalSorobanData
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildNoRpcMockServer
 import com.soneso.stellar.sdk.unitTests.smartaccount.contractInstanceEntriesResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.emptyLedgerEntriesResponseJson
+import com.soneso.stellar.sdk.unitTests.smartaccount.invalidUtf8AccountEntryXdrBase64
+import com.soneso.stellar.sdk.unitTests.smartaccount.ledgerEntriesResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.stubHostFunction
+import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Network
+import com.soneso.stellar.sdk.Util
+import com.soneso.stellar.sdk.smartaccount.core.SmartAccountErrorCode
+import com.soneso.stellar.sdk.smartaccount.core.TransactionException
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
 import com.soneso.stellar.sdk.smartaccount.core.WalletException
+import com.soneso.stellar.sdk.smartaccount.oz.InMemoryStorageAdapter
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
 import com.soneso.stellar.sdk.smartaccount.oz.SmartAccountEvent
+import com.soneso.stellar.sdk.smartaccount.oz.StorageAdapter
 import com.soneso.stellar.sdk.smartaccount.oz.StoredSession
 import com.soneso.stellar.sdk.rpc.SorobanServer
+import com.soneso.stellar.sdk.xdr.ContractExecutableExternalRefXdr
+import com.soneso.stellar.sdk.xdr.ContractExecutableXdr
+import com.soneso.stellar.sdk.xdr.HashXdr
 import com.soneso.stellar.sdk.xdr.SCValXdr
 import com.soneso.stellar.sdk.xdr.Uint32Xdr
 import com.soneso.stellar.sdk.xdr.toXdrBase64
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
+import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.headersOf
+import io.ktor.serialization.kotlinx.json.json
+import io.ktor.utils.io.ByteReadChannel
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -52,6 +75,39 @@ import kotlin.test.assertTrue
  * that fails on the unexpected request.
  */
 class HeadlessConnectTest {
+    @Test
+    fun testConnectToContract_cancelledVerify_keepsSession() = runTest {
+        assertCancelledHeadlessConnect(duringClear = false)
+    }
+
+    @Test
+    fun testConnectToContract_cancelledClear_doesNotConnect() = runTest {
+        assertCancelledHeadlessConnect(duringClear = true)
+    }
+
+    private suspend fun assertCancelledHeadlessConnect(duringClear: Boolean) {
+        var cancel: () -> Unit = {}
+        val backing = InMemoryStorageAdapter()
+        val session = StoredSession("credential", contractId, 0, Long.MAX_VALUE)
+        backing.saveSession(session)
+        var clears = 0
+        val storage = object : StorageAdapter by backing {
+            override suspend fun clearSession() {
+                clears++
+                backing.clearSession()
+                if (duringClear) cancel()
+            }
+        }
+        val kit = buildKit(buildConstantResponseMockServer(contractInstanceEntriesResponseJson(contractId)) {
+            if (!duringClear) cancel()
+        }, storage = storage)
+        assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.walletOperations.connectToContract(contractId) }
+        assertFalse(kit.isConnected)
+        assertEquals(if (duringClear) 1 else 0, clears)
+        assertEquals(if (duringClear) null else session, backing.getSession())
+        kit.close()
+    }
+
 
     // The connected smart account contract address.
     private val contractId = VERIFIER_B
@@ -60,16 +116,60 @@ class HeadlessConnectTest {
     // contract so the self-transfer check does not fire before the guard.
     private val transferRecipient = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ"
 
-    private fun buildConfig(deployer: KeyPair? = null): OZSmartAccountConfig = OZSmartAccountConfig(
+    private val defaultWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"
+
+    private fun buildConfig(
+        deployer: KeyPair? = null,
+        acceptedWasmHashes: List<String>? = null,
+        storage: StorageAdapter = InMemoryStorageAdapter()
+    ): OZSmartAccountConfig = OZSmartAccountConfig(
         rpcUrl = "https://soroban-testnet.stellar.org",
         networkPassphrase = Network.TESTNET.networkPassphrase,
-        accountWasmHash = "a" + "0".repeat(63),
+        accountWasmHash = defaultWasmHash,
         webauthnVerifierAddress = VERIFIER_A,
-        deployerKeypair = deployer
+        deployerKeypair = deployer,
+        storage = storage,
+        acceptedWasmHashes = acceptedWasmHashes
     )
 
-    private fun buildKit(server: SorobanServer, deployer: KeyPair? = null): OZSmartAccountKit =
-        OZSmartAccountKit.createWithServer(config = buildConfig(deployer), sorobanServer = server)
+    private fun buildKit(
+        server: SorobanServer,
+        deployer: KeyPair? = null,
+        acceptedWasmHashes: List<String>? = null,
+        storage: StorageAdapter = InMemoryStorageAdapter()
+    ): OZSmartAccountKit =
+        OZSmartAccountKit.createWithServer(
+            config = buildConfig(deployer, acceptedWasmHashes, storage),
+            sorobanServer = server
+        )
+
+    private class ScriptedRpc(private val responses: List<String>) {
+        var requestCount: Int = 0
+            private set
+
+        val server: SorobanServer = SorobanServer(
+            "https://soroban-testnet.stellar.org",
+            HttpClient(MockEngine { _ ->
+                val index = requestCount++
+                val body = responses.getOrNull(index) ?: error("Unexpected RPC request at index $index")
+                respond(
+                    content = ByteReadChannel(body),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+            }) {
+                install(ContentNegotiation) {
+                    json(Json { ignoreUnknownKeys = true; isLenient = true; encodeDefaults = false })
+                }
+            }
+        )
+    }
+
+    private class FailingSessionClearStorage : StorageAdapter by InMemoryStorageAdapter() {
+        override suspend fun clearSession() {
+            throw IllegalStateException("storage clear failed")
+        }
+    }
 
     // ========================================================================
     // Test 1 — invalid address rejected before any network call
@@ -205,7 +305,7 @@ class HeadlessConnectTest {
         kit.walletOperations.connectToContract(contractId)
 
         assertNull(
-            kit.credentialManager.getCredential(""),
+            kit.getStorage().get(""),
             "Headless connect must not write a credential under any id"
         )
         assertTrue(
@@ -330,5 +430,267 @@ class HeadlessConnectTest {
 
         assertEquals(contractId, returned, "Returned address must equal the input contractId")
         assertEquals(kit.contractId, returned, "Returned address must equal kit.contractId")
+    }
+
+    @Test
+    fun test_connectToContract_listedV073Build_connectsWithOneRequest() = runTest {
+        val v073Hash = "203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f"
+        val executable = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes(v073Hash)))
+        val rpc = ScriptedRpc(listOf(contractInstanceEntriesResponseJson(contractId, executable)))
+        val kit = buildKit(rpc.server, acceptedWasmHashes = listOf(defaultWasmHash, v073Hash))
+
+        val returned = kit.walletOperations.connectToContract(contractId)
+
+        assertEquals(contractId, returned)
+        assertTrue(kit.isConnected)
+        assertEquals(contractId, kit.contractId)
+        assertEquals(1, rpc.requestCount)
+    }
+
+    @Test
+    fun test_connectToContract_unacceptedCode_throwsCodeNotAccepted() = runTest {
+        val unacceptedHash = "f".repeat(64)
+        val executable = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes(unacceptedHash)))
+        val rpc = ScriptedRpc(listOf(contractInstanceEntriesResponseJson(contractId, executable)))
+        val kit = buildKit(rpc.server)
+
+        val ex = assertFailsWith<WalletException.CodeNotAccepted> {
+            kit.walletOperations.connectToContract(contractId)
+        }
+        assertEquals(SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED, ex.code)
+        assertEquals(contractId, ex.contractId)
+        assertEquals(unacceptedHash, ex.actualWasmHash)
+        assertEquals(listOf(defaultWasmHash), ex.acceptedWasmHashes)
+        assertFalse(kit.isConnected)
+        assertEquals(1, rpc.requestCount)
+    }
+
+    @Test
+    fun test_connectToContract_nonWasmExecutables_throwCodeNotAcceptedWithNullHash() = runTest {
+        val externalRef = ContractExecutableXdr.ExternalRef(
+            ContractExecutableExternalRefXdr(Address(VERIFIER_A).toSCAddress(), "account-v1".encodeToByteArray())
+        )
+        for (executable in listOf(ContractExecutableXdr.Void, externalRef)) {
+            val rpc = ScriptedRpc(listOf(contractInstanceEntriesResponseJson(contractId, executable)))
+            val kit = buildKit(rpc.server)
+
+            val ex = assertFailsWith<WalletException.CodeNotAccepted> {
+                kit.walletOperations.connectToContract(contractId)
+            }
+            assertEquals(SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED, ex.code)
+            assertEquals(contractId, ex.contractId)
+            assertNull(ex.actualWasmHash)
+            assertEquals(listOf(defaultWasmHash), ex.acceptedWasmHashes)
+            assertFalse(kit.isConnected)
+            assertEquals(1, rpc.requestCount)
+        }
+    }
+
+    @Test
+    fun test_connectToContract_unacceptedCodeOnOtherWallet_keepsCurrentConnectionAndSession() = runTest {
+        val walletA = contractId
+        val walletB = VERIFIER_A
+        val unaccepted = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes("f".repeat(64))))
+        val storage = InMemoryStorageAdapter()
+        storage.saveSession(
+            StoredSession(
+                credentialId = "cred-a",
+                contractId = walletA,
+                connectedAt = 0L,
+                expiresAt = Long.MAX_VALUE
+            )
+        )
+        val rpc = ScriptedRpc(listOf(contractInstanceEntriesResponseJson(walletB, unaccepted)))
+        val kit = buildKit(rpc.server, storage = storage)
+        kit.setConnectedState("cred-a", walletA)
+
+        val disconnected = mutableListOf<SmartAccountEvent.WalletDisconnected>()
+        kit.events.on<SmartAccountEvent.WalletDisconnected> { disconnected.add(it) }
+
+        assertFailsWith<WalletException.CodeNotAccepted> {
+            kit.walletOperations.connectToContract(walletB)
+        }
+        assertTrue(kit.isConnected)
+        assertEquals(walletA, kit.contractId)
+        assertEquals("cred-a", kit.credentialId)
+        assertEquals(walletA, storage.getSession()?.contractId)
+        assertEquals(0, disconnected.size)
+    }
+
+    @Test
+    fun test_connectToContract_unacceptedCodeOnConnectedWallet_disconnectsAndEmitsOnce() = runTest {
+        val unaccepted = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes("f".repeat(64))))
+        val rpc = ScriptedRpc(
+            listOf(
+                contractInstanceEntriesResponseJson(contractId),
+                contractInstanceEntriesResponseJson(contractId, unaccepted)
+            )
+        )
+        val kit = buildKit(rpc.server)
+        kit.walletOperations.connectToContract(contractId)
+
+        val disconnected = mutableListOf<SmartAccountEvent.WalletDisconnected>()
+        kit.events.on<SmartAccountEvent.WalletDisconnected> { disconnected.add(it) }
+
+        assertFailsWith<WalletException.CodeNotAccepted> {
+            kit.walletOperations.connectToContract(contractId)
+        }
+        assertFalse(kit.isConnected)
+        assertNull(kit.contractId)
+        assertEquals(1, disconnected.size)
+        assertEquals(contractId, disconnected.single().contractId)
+    }
+
+    @Test
+    fun test_connectToContract_sessionClearFailsDuringRefusal_stillThrowsCodeNotAccepted() = runTest {
+        val unacceptedHash = "f".repeat(64)
+        val unaccepted = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes(unacceptedHash)))
+        val storage = FailingSessionClearStorage()
+        storage.saveSession(
+            StoredSession(
+                credentialId = "cred-a",
+                contractId = contractId,
+                connectedAt = 0L,
+                expiresAt = Long.MAX_VALUE
+            )
+        )
+        val rpc = ScriptedRpc(listOf(contractInstanceEntriesResponseJson(contractId, unaccepted)))
+        val kit = buildKit(rpc.server, storage = storage)
+
+        val ex = assertFailsWith<WalletException.CodeNotAccepted> {
+            kit.walletOperations.connectToContract(contractId)
+        }
+        assertEquals(contractId, ex.contractId)
+        assertEquals(unacceptedHash, ex.actualWasmHash)
+    }
+
+    @Test
+    fun test_connectToContract_refusedOnA_keepsStoredSessionOfB() = runTest {
+        val walletA = contractId
+        val walletB = VERIFIER_A
+        val unaccepted = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes("f".repeat(64))))
+        val storage = InMemoryStorageAdapter()
+        storage.saveSession(
+            StoredSession(
+                credentialId = "cred-b",
+                contractId = walletB,
+                connectedAt = 0L,
+                expiresAt = Long.MAX_VALUE
+            )
+        )
+        val rpc = ScriptedRpc(listOf(contractInstanceEntriesResponseJson(walletA, unaccepted)))
+        val kit = buildKit(rpc.server, storage = storage)
+        kit.setConnectedState(null, walletA)
+
+        assertFailsWith<WalletException.CodeNotAccepted> {
+            kit.walletOperations.connectToContract(walletA)
+        }
+        assertFalse(kit.isConnected)
+        assertEquals(walletB, storage.getSession()?.contractId)
+    }
+
+    @Test
+    fun test_connectToContract_freshKitRefusedOnA_removesStoredSessionOfA() = runTest {
+        val unaccepted = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes("f".repeat(64))))
+        val storage = InMemoryStorageAdapter()
+        storage.saveSession(
+            StoredSession(
+                credentialId = "cred-a",
+                contractId = contractId,
+                connectedAt = 0L,
+                expiresAt = Long.MAX_VALUE
+            )
+        )
+        val rpc = ScriptedRpc(listOf(contractInstanceEntriesResponseJson(contractId, unaccepted)))
+        val kit = buildKit(rpc.server, storage = storage)
+
+        assertFailsWith<WalletException.CodeNotAccepted> {
+            kit.walletOperations.connectToContract(contractId)
+        }
+        assertFalse(kit.isConnected)
+        assertNull(storage.getSession())
+    }
+
+    @Test
+    fun test_connectToContract_undecodableInstanceEntry_throwsSubmissionFailedAndKeepsConnectionAndSession() = runTest {
+        val storage = InMemoryStorageAdapter()
+        storage.saveSession(
+            StoredSession(
+                credentialId = "cred-a",
+                contractId = contractId,
+                connectedAt = 0L,
+                expiresAt = Long.MAX_VALUE
+            )
+        )
+        val rpc = ScriptedRpc(listOf(ledgerEntriesResponseJson("AAAAYw==")))
+        val kit = buildKit(rpc.server, storage = storage)
+        kit.setConnectedState("cred-a", contractId)
+
+        val disconnected = mutableListOf<SmartAccountEvent.WalletDisconnected>()
+        val headlessConnected = mutableListOf<SmartAccountEvent.HeadlessConnected>()
+        kit.events.on<SmartAccountEvent.WalletDisconnected> { disconnected.add(it) }
+        kit.events.on<SmartAccountEvent.HeadlessConnected> { headlessConnected.add(it) }
+
+        val ex = assertFailsWith<TransactionException.SubmissionFailed> {
+            kit.walletOperations.connectToContract(contractId)
+        }
+        assertEquals(SmartAccountErrorCode.TRANSACTION_SUBMISSION_FAILED, ex.code)
+        assertEquals(
+            "Transaction submission failed: Contract lookup failed for $contractId: failed to decode the instance entry",
+            ex.message
+        )
+        assertIs<IllegalArgumentException>(ex.cause)
+        assertTrue(kit.isConnected)
+        assertEquals(contractId, kit.contractId)
+        assertEquals("cred-a", kit.credentialId)
+        assertEquals(contractId, storage.getSession()?.contractId)
+        assertEquals("cred-a", storage.getSession()?.credentialId)
+        assertEquals(0, disconnected.size)
+        assertEquals(0, headlessConnected.size)
+    }
+
+    @Test
+    fun test_connectToContract_freshKit_undecodableInstanceEntry_throwsSubmissionFailedAndStaysDisconnected() = runTest {
+        // An entry type the SDK does not know and an account entry with invalid UTF-8 fail with
+        // different decoder exceptions; both reach the caller as the same typed error.
+        val cases = listOf(
+            "AAAAYw==" to IllegalArgumentException::class,
+            invalidUtf8AccountEntryXdrBase64() to CharacterCodingException::class
+        )
+        for ((entryXdr, causeType) in cases) {
+            val storage = InMemoryStorageAdapter()
+            storage.saveSession(
+                StoredSession(
+                    credentialId = "cred-a",
+                    contractId = contractId,
+                    connectedAt = 0L,
+                    expiresAt = Long.MAX_VALUE
+                )
+            )
+            val rpc = ScriptedRpc(listOf(ledgerEntriesResponseJson(entryXdr)))
+            val kit = buildKit(rpc.server, storage = storage)
+
+            val disconnected = mutableListOf<SmartAccountEvent.WalletDisconnected>()
+            val headlessConnected = mutableListOf<SmartAccountEvent.HeadlessConnected>()
+            kit.events.on<SmartAccountEvent.WalletDisconnected> { disconnected.add(it) }
+            kit.events.on<SmartAccountEvent.HeadlessConnected> { headlessConnected.add(it) }
+
+            val ex = assertFailsWith<TransactionException.SubmissionFailed> {
+                kit.walletOperations.connectToContract(contractId)
+            }
+            assertEquals(SmartAccountErrorCode.TRANSACTION_SUBMISSION_FAILED, ex.code)
+            assertEquals(
+                "Transaction submission failed: Contract lookup failed for $contractId: failed to decode the instance entry",
+                ex.message
+            )
+            assertTrue(causeType.isInstance(ex.cause), "Expected a $causeType cause, got ${ex.cause}")
+            assertFalse(kit.isConnected)
+            assertNull(kit.contractId)
+            assertNull(kit.credentialId)
+            assertEquals(contractId, storage.getSession()?.contractId)
+            assertEquals("cred-a", storage.getSession()?.credentialId)
+            assertEquals(0, disconnected.size)
+            assertEquals(0, headlessConnected.size)
+        }
     }
 }

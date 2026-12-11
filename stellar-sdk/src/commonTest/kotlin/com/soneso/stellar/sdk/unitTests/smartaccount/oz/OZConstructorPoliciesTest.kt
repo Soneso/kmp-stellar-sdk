@@ -12,6 +12,7 @@ import com.soneso.stellar.sdk.unitTests.smartaccount.buildNoRpcMockServer
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.StrKey
 import com.soneso.stellar.sdk.Util
+import com.soneso.stellar.sdk.smartaccount.core.ConfigurationException
 import com.soneso.stellar.sdk.smartaccount.core.TransactionException
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
@@ -24,6 +25,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 /**
  * Constructor-time policy installation: the config-level [OZSmartAccountConfig.defaultPolicies]
@@ -34,7 +36,7 @@ import kotlin.test.assertFailsWith
 class OZConstructorPoliciesTest {
 
     private val verifier = "CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY"
-    private val wasmHash = "a".repeat(64)
+    private val wasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"
     private val rpcUrl = "https://soroban-testnet.stellar.org"
 
     private fun policyAddress(seed: Int): String = StrKey.encodeContract(ByteArray(32) { (it + seed).toByte() })
@@ -53,14 +55,16 @@ class OZConstructorPoliciesTest {
 
     private fun config(
         provider: MockWebAuthnProvider? = null,
-        defaultPolicies: Map<String, SCValXdr> = emptyMap()
+        defaultPolicies: Map<String, SCValXdr> = emptyMap(),
+        acceptedPolicySets: List<Map<String, SCValXdr>> = emptyList()
     ) = OZSmartAccountConfig(
         rpcUrl = rpcUrl,
         networkPassphrase = Network.TESTNET.networkPassphrase,
         accountWasmHash = wasmHash,
         webauthnVerifierAddress = verifier,
         webauthnProvider = provider,
-        defaultPolicies = defaultPolicies
+        defaultPolicies = defaultPolicies,
+        acceptedPolicySets = acceptedPolicySets
     )
 
     // MARK: - requireValidPolicies
@@ -129,14 +133,11 @@ class OZConstructorPoliciesTest {
     }
 
     @Test
-    fun testCreateWallet_usesConfigDefaultWhenNoOverride() = runTest {
-        // No per-call policies -> the invalid config default is used -> throws before the ceremony.
-        val provider = MockWebAuthnProvider()
-        val kit = OZSmartAccountKit.create(config(provider, defaultPolicies = policies(6)))
-        assertFailsWith<ValidationException.InvalidInput> {
-            kit.walletOperations.createWallet()
+    fun testConfig_invalidDefaultPolicies_refusedAtConstruction() = runTest {
+        // The config validates its default policies, so no kit and no ceremony can use them.
+        assertFailsWith<ConfigurationException.InvalidConfig> {
+            config(MockWebAuthnProvider(), defaultPolicies = policies(6))
         }
-        assertEquals(0, provider.registerCallCount)
     }
 
     @Test
@@ -153,10 +154,32 @@ class OZConstructorPoliciesTest {
     }
 
     @Test
+    fun testCreateWallet_policiesOutsideTheBirthProfile_throwBeforeCeremony() = runTest {
+        val provider = MockWebAuthnProvider()
+        val kit = OZSmartAccountKit.createWithServer(
+            config(provider, defaultPolicies = policies(1), acceptedPolicySets = listOf(policies(2))), buildNoRpcMockServer()
+        )
+        for (perCall in listOf(policies(3), emptyMap())) {
+            val error = assertFailsWith<ValidationException.InvalidInput> { kit.walletOperations.createWallet(policies = perCall) }
+            assertTrue(error.message!!.contains("defaultPolicies") && error.message!!.contains("acceptedPolicySets"), error.message)
+        }
+        assertEquals(0, provider.registerCallCount)
+    }
+
+    @Test
+    fun testDeployPendingCredential_policiesOutsideTheBirthProfile_throwBeforeCredentialLookup() = runTest {
+        val kit = OZSmartAccountKit.createWithServer(config(), buildNoRpcMockServer())
+        val error = assertFailsWith<ValidationException.InvalidInput> {
+            kit.walletOperations.deployPendingCredential(credentialId = "AQID", policies = policies(1))
+        }
+        assertTrue(error.message!!.contains("acceptedPolicySets"), error.message)
+    }
+
+    @Test
     fun testCreateWallet_validPolicies_encodedIntoDeployBuildThenRpcFails() = runTest {
         // A valid per-call policies map passes validation, the passkey ceremony runs, and the
-        // deploy transaction is built (encoding the constructor policies) up to the deployer
-        // account fetch. The RPC-less mock server fails that fetch, which surfaces as a
+        // deploy transaction is built (encoding the constructor policies) up to simulation.
+        // The RPC-less mock server fails that simulation, which surfaces as a
         // TransactionException — proving the build reaches the network step rather than
         // short-circuiting earlier.
         val provider = MockWebAuthnProvider().apply {
@@ -169,7 +192,7 @@ class OZConstructorPoliciesTest {
                 backedUp = false
             )
         }
-        val kit = OZSmartAccountKit.createWithServer(config(provider), buildNoRpcMockServer())
+        val kit = OZSmartAccountKit.createWithServer(config(provider, acceptedPolicySets = listOf(policies(2))), buildNoRpcMockServer())
         assertFailsWith<TransactionException> {
             kit.walletOperations.createWallet(policies = policies(2), autoSubmit = false)
         }
@@ -179,8 +202,8 @@ class OZConstructorPoliciesTest {
     @Test
     fun testDeployPendingCredential_validPolicies_encodedIntoRetryDeployBuild() = runTest {
         // A createWallet whose deploy build fails at the RPC leaves the credential stored as
-        // pending. deployPendingCredential re-encodes the constructor policies and rebuilds the
-        // deploy up to the same deployer-account fetch, which the RPC-less mock again fails.
+        // failed. deployPendingCredential re-encodes the constructor policies and rebuilds the
+        // deploy up to simulation, which the RPC-less mock again fails.
         val credentialIdBytes = ByteArray(16) { it.toByte() }
         val provider = MockWebAuthnProvider().apply {
             registrationResult = WebAuthnRegistrationResult(
@@ -192,28 +215,14 @@ class OZConstructorPoliciesTest {
                 backedUp = false
             )
         }
-        val kit = OZSmartAccountKit.createWithServer(config(provider), buildNoRpcMockServer())
+        val kit = OZSmartAccountKit.createWithServer(config(provider, acceptedPolicySets = listOf(policies(2))), buildNoRpcMockServer())
         assertFailsWith<TransactionException> {
             kit.walletOperations.createWallet(autoSubmit = false)
         }
 
         val credentialId = Util.base64urlEncode(credentialIdBytes)
         assertFailsWith<TransactionException> {
-            kit.walletOperations.deployPendingCredential(credentialId = credentialId, policies = policies(2))
+            kit.walletOperations.deployPendingCredential(credentialId = credentialId, policies = policies(2), autoSubmit = false)
         }
-    }
-
-    @Test
-    fun testCreateWallet_perCallOverridesInvalidConfigDefault() = runTest {
-        // A valid per-call override supersedes an invalid config default: validation passes and
-        // the ceremony proceeds (a later network step then fails, which is irrelevant here).
-        val provider = MockWebAuthnProvider()
-        val kit = OZSmartAccountKit.create(config(provider, defaultPolicies = policies(6)))
-        try {
-            kit.walletOperations.createWallet(policies = emptyMap())
-        } catch (_: Throwable) {
-            // Expected: a post-ceremony step fails without network access.
-        }
-        assertEquals(1, provider.registerCallCount, "a valid per-call override must supersede the invalid config default")
     }
 }

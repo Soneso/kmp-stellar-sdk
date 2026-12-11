@@ -56,10 +56,10 @@ import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.util.buildSimpleThresholdScVal
 import com.soneso.smartdemo.util.buildSpendingLimitScVal
 import com.soneso.smartdemo.util.buildWeightedThresholdScVal
+import com.soneso.smartdemo.util.classifyWalletOperationError
 import com.soneso.smartdemo.util.describeSignerType
 import com.soneso.smartdemo.util.formatContextType
 import com.soneso.smartdemo.util.hexToByteArray
-import com.soneso.smartdemo.util.isUserCancellation
 import com.soneso.smartdemo.util.toHexString
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.smartaccount.AppleWebAuthnProvider
@@ -74,6 +74,7 @@ import com.soneso.stellar.sdk.smartaccount.oz.OZBuilders
 import com.soneso.stellar.sdk.smartaccount.oz.ParsedContextRule
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
 import com.soneso.stellar.sdk.smartaccount.oz.StoredCredential
+import kotlinx.coroutines.CancellationException
 import platform.AppKit.NSApplication
 import platform.AppKit.NSWindow
 import platform.AuthenticationServices.ASAuthorizationController
@@ -233,6 +234,7 @@ class MacOSBridge {
 
             initializeKit(webauthnProvider, storage)
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             ActivityLogState.error("Failed to initialize: ${e.message}")
             throw e
         }
@@ -245,15 +247,17 @@ class MacOSBridge {
     /**
      * Creates a new smart account wallet with passkey authentication.
      *
-     * Triggers a Touch ID / passkey registration sheet and deploys the smart account
-     * contract to the Stellar testnet. On success the wallet is connected and balances
-     * are refreshed in [DemoState].
+     * Registers a passkey and signs the deployment. With autoSubmit=false the wallet
+     * stays pending without changing the existing connection. It can be deployed from
+     * its creation result or Pending Deployments. The kit connects only after creation
+     * is confirmed and the wallet runs an accepted build; [DemoState] mirrors it.
      *
      * @param username Display name shown in the passkey registration prompt.
      * @param onProgress Callback for incremental progress messages (called on the coroutine dispatcher).
      * @return [WalletCreationResult] with credential ID, contract address, and initial balances.
      * @throws Exception if the passkey ceremony fails, the network is unreachable, or
-     *   deployment fails. Use [isUserCancellation] to distinguish deliberate cancellations.
+     *   deployment fails. Use [classifyWalletOperationError] to distinguish coroutine cancellation,
+     *   passkey dismissal, and failure.
      */
     @Throws(Exception::class)
     suspend fun createWallet(
@@ -812,9 +816,6 @@ class MacOSBridge {
 
     /** Returns whether a wallet is currently connected. */
     fun isConnected(): Boolean = DemoState.isConnected
-
-    /** Returns whether the connected wallet's contract has been deployed on-chain. */
-    fun isWalletDeployed(): Boolean = DemoState.isDeployed
 
     /** Returns the connected wallet's contract address, or null if disconnected. */
     fun getContractId(): String? = DemoState.contractId

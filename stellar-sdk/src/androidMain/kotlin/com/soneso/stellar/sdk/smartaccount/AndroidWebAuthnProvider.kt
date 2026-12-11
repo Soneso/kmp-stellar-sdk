@@ -485,11 +485,9 @@ class AndroidWebAuthnProvider(
     // MARK: - Public Key Extraction
 
     /**
-     * Extracts the uncompressed secp256r1 public key from the registration response.
-     *
-     * Tries two strategies:
-     * 1. Direct public key from the response JSON (`publicKey` field, SPKI/DER encoded)
-     * 2. CBOR parsing of the attestation object to find the COSE key
+     * Extracts the uncompressed secp256r1 public key from the registration response: from its
+     * `publicKey` member, a P-256 SubjectPublicKeyInfo, and when the response has none, from the
+     * COSE key in the attestation object.
      *
      * @param responseObj The response JSON object from the registration
      * @param attestationObject The raw attestation object bytes
@@ -499,109 +497,16 @@ class AndroidWebAuthnProvider(
     private fun extractPublicKey(
         responseObj: JsonObject,
         attestationObject: ByteArray
-    ): ByteArray {
-        // Strategy 1: Try getPublicKey() from response (SPKI/DER encoded)
-        val publicKeyB64 = responseObj["publicKey"]?.jsonPrimitive?.contentOrNull
-        if (publicKeyB64 != null) {
-            try {
-                val spkiKey = base64UrlDecode(publicKeyB64)
-                val extracted = WebAuthnCborParser.extractPublicKeyFromSpki(spkiKey)
-                if (extracted != null) {
-                    return extracted
-                }
-            } catch (_: Exception) {
-                // Fall through to attestation object parsing
-            }
-        }
-
-        // Strategy 2: Parse attestation object for COSE key
-        return extractPublicKeyFromAttestationCbor(attestationObject)
-    }
-
-    /**
-     * Extracts the uncompressed secp256r1 public key from a raw attestation object
-     * using CBOR parsing.
-     *
-     * The attestation object is a CBOR map containing:
-     * - `fmt`: attestation format string
-     * - `attStmt`: attestation statement (map)
-     * - `authData`: authenticator data (byte string)
-     *
-     * The authenticator data contains the COSE public key when the AT (attested
-     * credential data) flag is set. The COSE key structure for ES256 (P-256):
-     * ```
-     * Map {
-     *   1 (kty): 2 (EC2)
-     *   3 (alg): -7 (ES256)
-     *   -1 (crv): 1 (P-256)
-     *   -2 (x): bstr (32 bytes)
-     *   -3 (y): bstr (32 bytes)
-     * }
-     * ```
-     *
-     * @param attestationObject The raw attestation object bytes
-     * @return 65-byte uncompressed secp256r1 public key (0x04 || X || Y)
-     * @throws WebAuthnException.RegistrationFailed if the public key cannot be extracted
-     */
-    private fun extractPublicKeyFromAttestationCbor(attestationObject: ByteArray): ByteArray {
-        // Strategy 2a: Use WebAuthnCborParser to get authData, then extract COSE key
-        val authData = WebAuthnCborParser.extractAuthenticatorDataFromAttestation(attestationObject)
-            ?: throw WebAuthnException.registrationFailed(
-                "Could not extract authenticator data from attestation object"
-            )
-
-        // Parse authenticator data to extract COSE public key
-        // Layout: rpIdHash(32) + flags(1) + signCount(4) + [attestedCredData] + [extensions]
-        if (authData.size < WebAuthnCborParser.AUTH_DATA_MIN_LENGTH) {
-            throw WebAuthnException.registrationFailed(
-                "Authenticator data too short: ${authData.size} bytes (minimum ${WebAuthnCborParser.AUTH_DATA_MIN_LENGTH})"
-            )
-        }
-
-        val authFlags = authData[WebAuthnCborParser.FLAGS_OFFSET].toInt() and 0xFF
-
-        // Check AT (attested credential data) flag (bit 6)
-        if (authFlags and 0x40 == 0) {
-            throw WebAuthnException.registrationFailed(
-                "Authenticator data does not contain attested credential data (AT flag not set)"
-            )
-        }
-
-        // Attested credential data starts at offset 37:
-        // aaguid(16) + credentialIdLength(2) + credentialId(N) + COSE_KEY(variable)
-        if (authData.size < WebAuthnCborParser.ATTESTED_CRED_DATA_HEADER_SIZE) {
-            throw WebAuthnException.registrationFailed(
-                "Authenticator data too short for attested credential data: ${authData.size} bytes"
-            )
-        }
-
-        // Read credential ID length (big-endian uint16 at offset 53)
-        val credIdLen = ((authData[53].toInt() and 0xFF) shl 8) or
-            (authData[54].toInt() and 0xFF)
-
-        val coseKeyStart = WebAuthnCborParser.ATTESTED_CRED_DATA_HEADER_SIZE + credIdLen
-
-        if (coseKeyStart >= authData.size) {
-            throw WebAuthnException.registrationFailed(
-                "COSE key data not found in authenticator data (credentialId length: $credIdLen)"
-            )
-        }
-
-        val coseKeyData = authData.copyOfRange(coseKeyStart, authData.size)
-
-        // Strategy 2b: Use WebAuthnCborParser for COSE key extraction
-        val publicKey = WebAuthnCborParser.extractPublicKeyFromCoseKey(coseKeyData)
-        if (publicKey != null) return publicKey
-
-        // Strategy 3: Pattern-based fallback using SmartAccountUtils (throws on failure)
-        return try {
-            SmartAccountUtils.extractPublicKeyFromAttestationObject(attestationObject)
-        } catch (e: Exception) {
-            throw WebAuthnException.registrationFailed(
-                "Could not find COSE key structure in authenticator data",
-                e
-            )
-        }
+    ): ByteArray = try {
+        SmartAccountUtils.extractPublicKeyFromRegistration(
+            publicKey = responseObj["publicKey"]?.jsonPrimitive?.contentOrNull?.let { base64UrlDecode(it) },
+            attestationObject = attestationObject
+        )
+    } catch (e: Exception) {
+        throw WebAuthnException.registrationFailed(
+            "Could not extract the secp256r1 public key from the registration response: ${e.message}",
+            e
+        )
     }
 
     /**

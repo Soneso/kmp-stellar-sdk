@@ -7,7 +7,9 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.Network
+import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.smartaccount.oz.*
 import kotlinx.coroutines.test.runTest
@@ -34,17 +36,54 @@ import kotlin.test.assertTrue
  * - Kit disconnect clears session
  */
 class SessionManagerTest {
+    @Test
+    fun testExpiredSession_isClearedBeforeSessionExpiredIsEmitted() = runTest {
+        val steps = mutableListOf<String>()
+        val backing = InMemoryStorageAdapter()
+        val storage = object : StorageAdapter by backing {
+            override suspend fun clearSession() { steps.add("clear"); backing.clearSession() }
+        }
+        val (kit, _) = createKit(storage = storage)
+        backing.saveSession(StoredSession("AQID", testContractId, 0, 0))
+        kit.events.on<SmartAccountEvent.SessionExpired> { event ->
+            assertEquals(testContractId, event.contractId)
+            steps.add("event")
+        }
+        assertNull(kit.walletOperations.connectWallet())
+        assertEquals(listOf("clear", "event"), steps)
+        assertNull(backing.getSession())
+        assertFalse(kit.isConnected)
+        kit.close()
+    }
+
+    @Test
+    fun testExpiredSession_cancelledBeforeTheClear_keepsSessionAndEmitsNothing() = runTest {
+        var cancel: () -> Unit = {}
+        val backing = InMemoryStorageAdapter()
+        val storage = object : StorageAdapter by backing {
+            override suspend fun getSession(): StoredSession? = backing.getSession().also { cancel() }
+        }
+        val (kit, _) = createKit(storage = storage)
+        val session = StoredSession("AQID", testContractId, 0, 0)
+        backing.saveSession(session)
+        var events = 0
+        kit.events.on<SmartAccountEvent.SessionExpired> { events++ }
+        assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.walletOperations.connectWallet() }
+        assertEquals(session, backing.getSession())
+        assertEquals(0, events)
+        kit.close()
+    }
 
     // MARK: - Test Fixtures
 
     private suspend fun createKit(
-        sessionExpiryMs: Long = OZConstants.DEFAULT_SESSION_EXPIRY_MS
-    ): Pair<OZSmartAccountKit, InMemoryStorageAdapter> {
-        val storage = InMemoryStorageAdapter()
+        sessionExpiryMs: Long = OZConstants.DEFAULT_SESSION_EXPIRY_MS,
+        storage: StorageAdapter = InMemoryStorageAdapter()
+    ): Pair<OZSmartAccountKit, StorageAdapter> {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
             sessionExpiryMs = sessionExpiryMs,
             storage = storage
@@ -54,6 +93,12 @@ class SessionManagerTest {
     }
 
     private val testContractId = "CBCD1234" + "A".repeat(48)
+
+    /** The P-256 generator point in uncompressed form, a key on the curve. */
+    private val p256GeneratorKey = Util.hexToBytes(
+        "04" + "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296" +
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+    )
 
     // MARK: - StoredSession.isExpired Edge Cases
 
@@ -209,30 +254,6 @@ class SessionManagerTest {
         assertNull(storage.getSession())
     }
 
-    // MARK: - Session Expiry Auto-Clear via Storage
-
-    @Test
-    fun testExpiredSession_autoClearedOnGet() = runTest {
-        val (_, storage) = createKit()
-
-        // Save a session that is already expired
-        val expiredSession = StoredSession(
-            credentialId = "expired-cred",
-            contractId = testContractId,
-            connectedAt = 1000L,
-            expiresAt = 2000L // well in the past
-        )
-        storage.saveSession(expiredSession)
-
-        // getSession should detect expiry and return null
-        val result = storage.getSession()
-        assertNull(result, "Expired session should return null")
-
-        // Verify it was actually removed
-        val secondResult = storage.getSession()
-        assertNull(secondResult, "Expired session should remain cleared")
-    }
-
     // MARK: - Kit Disconnect Clears Session
 
     @Test
@@ -241,7 +262,7 @@ class SessionManagerTest {
 
         // Manually save a session
         storage.saveSession(StoredSession(
-            credentialId = "cred-1",
+            credentialId = "cred-1AA",
             contractId = testContractId,
             connectedAt = 1700000000000L,
             expiresAt = Long.MAX_VALUE
@@ -265,13 +286,13 @@ class SessionManagerTest {
 
         // Save a credential and a session
         kit.credentialManager.createPendingCredential(
-            credentialId = "cred-1",
-            publicKey = ByteArray(65) { if (it == 0) 0x04.toByte() else it.toByte() },
+            credentialId = "cred-1AA",
+            publicKey = p256GeneratorKey,
             contractId = testContractId
         )
 
         storage.saveSession(StoredSession(
-            credentialId = "cred-1",
+            credentialId = "cred-1AA",
             contractId = testContractId,
             connectedAt = 1700000000000L,
             expiresAt = Long.MAX_VALUE
@@ -290,13 +311,13 @@ class SessionManagerTest {
         val (kit, storage) = createKit()
 
         kit.credentialManager.createPendingCredential(
-            credentialId = "cred-1",
-            publicKey = ByteArray(65) { if (it == 0) 0x04.toByte() else it.toByte() },
+            credentialId = "cred-1AA",
+            publicKey = p256GeneratorKey,
             contractId = testContractId
         )
 
         storage.saveSession(StoredSession(
-            credentialId = "cred-1",
+            credentialId = "cred-1AA",
             contractId = testContractId,
             connectedAt = 1700000000000L,
             expiresAt = Long.MAX_VALUE
@@ -305,9 +326,9 @@ class SessionManagerTest {
         storage.clearSession()
 
         // Credentials should remain
-        val cred = kit.credentialManager.getCredential("cred-1")
+        val cred = kit.credentialManager.getCredential("cred-1AA")
         assertNotNull(cred)
-        assertEquals("cred-1", cred.credentialId)
+        assertEquals("cred-1AA", cred.credentialId)
     }
 
     // MARK: - Config SessionExpiryMs
@@ -317,7 +338,7 @@ class SessionManagerTest {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
         )
 
@@ -330,7 +351,7 @@ class SessionManagerTest {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
             sessionExpiryMs = oneDayMs
         )

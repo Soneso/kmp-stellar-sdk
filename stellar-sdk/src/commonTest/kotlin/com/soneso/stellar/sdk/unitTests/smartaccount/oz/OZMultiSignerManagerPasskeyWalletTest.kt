@@ -10,12 +10,12 @@ package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 import com.soneso.stellar.sdk.unitTests.smartaccount.MockWebAuthnProvider
 import com.soneso.stellar.sdk.unitTests.smartaccount.SIMULATION_REACHED_SENTINEL
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountEntryXdr
-import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountThenSimulationErrorMockServer
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAuthEntry
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildMinimalSorobanData
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildNoRpcMockServer
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildSequentialMockServer
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildSequentialMockServerWithSubmission
+import com.soneso.stellar.sdk.unitTests.smartaccount.buildSimulationErrorMockServer
 import com.soneso.stellar.sdk.unitTests.smartaccount.stubHostFunction
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.InvokeHostFunctionOperation
@@ -72,8 +72,8 @@ import kotlin.test.assertTrue
 // ---------------------------------------------------------------------------
 
 private val VALID_DER_SIGNATURE: ByteArray = hexToByteArray(
-    "3044022001020304050607080910111213141516171819202122232425262728293031320220" +
-        "0000000000000000000000000000000000000000000000000000000000000005"
+    "302502200102030405060708091011121314151617181920212223242526272829303132" +
+        "020105"
 )
 
 // ---------------------------------------------------------------------------
@@ -173,7 +173,7 @@ private fun buildPasskeyConfig(
 ): OZSmartAccountConfig = OZSmartAccountConfig(
     rpcUrl = "https://soroban-testnet.stellar.org",
     networkPassphrase = Network.TESTNET.networkPassphrase,
-    accountWasmHash = "a" + "0".repeat(63),
+    accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
     webauthnVerifierAddress = VERIFIER_A,
     deployerKeypair = deployer,
     webauthnProvider = webauthnProvider
@@ -186,7 +186,7 @@ private fun buildWalletConfig(
 ): OZSmartAccountConfig = OZSmartAccountConfig(
     rpcUrl = "https://soroban-testnet.stellar.org",
     networkPassphrase = Network.TESTNET.networkPassphrase,
-    accountWasmHash = "a" + "0".repeat(63),
+    accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
     webauthnVerifierAddress = VERIFIER_A,
     deployerKeypair = deployer,
     externalWallet = walletAdapter,
@@ -200,7 +200,7 @@ private fun buildMixedConfig(
 ): OZSmartAccountConfig = OZSmartAccountConfig(
     rpcUrl = "https://soroban-testnet.stellar.org",
     networkPassphrase = Network.TESTNET.networkPassphrase,
-    accountWasmHash = "a" + "0".repeat(63),
+    accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
     webauthnVerifierAddress = VERIFIER_A,
     deployerKeypair = deployer,
     webauthnProvider = webauthnProvider,
@@ -316,14 +316,12 @@ class OZMultiSignerManagerPasskeyWalletTest {
             signature = INVALID_DER_SIGNATURE
         )
 
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val authEntry = buildAuthEntry(VERIFIER_B)
         val authEntryXdr = authEntry.toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         val countZeroXdr = SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64()
 
         val mockServer = buildSequentialMockServer(
-            accountXdrBase64 = accountXdr,
             authEntryBase64 = authEntryXdr,
             sorobanDataBase64 = sorobanDataXdr,
             countXdrBase64 = countZeroXdr
@@ -360,14 +358,12 @@ class OZMultiSignerManagerPasskeyWalletTest {
                 "Simulated authentication failure"
             )
 
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val authEntry = buildAuthEntry(VERIFIER_B)
         val authEntryXdr = authEntry.toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         val countZeroXdr = SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64()
 
         val mockServer = buildSequentialMockServer(
-            accountXdrBase64 = accountXdr,
             authEntryBase64 = authEntryXdr,
             sorobanDataBase64 = sorobanDataXdr,
             countXdrBase64 = countZeroXdr
@@ -401,19 +397,17 @@ class OZMultiSignerManagerPasskeyWalletTest {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = VERIFIER_A,
             deployerKeypair = deployer
         )
 
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val authEntry = buildAuthEntry(VERIFIER_B)
         val authEntryXdr = authEntry.toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         val countZeroXdr = SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64()
 
         val mockServer = buildSequentialMockServer(
-            accountXdrBase64 = accountXdr,
             authEntryBase64 = authEntryXdr,
             sorobanDataBase64 = sorobanDataXdr,
             countXdrBase64 = countZeroXdr
@@ -549,7 +543,7 @@ class OZMultiSignerManagerPasskeyWalletTest {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = VERIFIER_A,
             deployerKeypair = deployer
         )
@@ -592,19 +586,16 @@ class OZMultiSignerManagerPasskeyWalletTest {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = VERIFIER_A,
             deployerKeypair = deployer
         )
 
-        // The scripted server answers the deployer account lookup and then fails simulation
-        // with a sentinel. Reaching the sentinel proves the wallet signer passed validation,
+        // The scripted server fails the first simulation with a sentinel. Reaching the sentinel proves the wallet signer passed validation,
         // because simulation runs only after validateSelectedSigners.
         val kit = OZSmartAccountKit.createWithServer(
             config = config,
-            sorobanServer = buildAccountThenSimulationErrorMockServer(
-                buildAccountEntryXdr(deployer).toXdrBase64()
-            )
+            sorobanServer = buildSimulationErrorMockServer()
         )
         val walletAddress = kit.externalSigners.addFromSecret(walletKeypair.getSecretSeed()!!.concatToString())
         kit.setConnectedState("test-credential-id", VERIFIER_B)
@@ -645,7 +636,7 @@ class OZMultiSignerManagerPasskeyWalletTest {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = VERIFIER_A,
             deployerKeypair = deployer,
             externalWallet = noSignAdapter
@@ -738,7 +729,7 @@ class OZMultiSignerManagerPasskeyWalletTest {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = VERIFIER_A,
             deployerKeypair = deployer
         )
@@ -826,7 +817,7 @@ class OZMultiSignerManagerPasskeyWalletTest {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = VERIFIER_A,
             externalWallet = countingAdapter
         )
@@ -871,14 +862,12 @@ class OZMultiSignerManagerPasskeyWalletTest {
             signature = VALID_DER_SIGNATURE
         )
 
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val authEntry = buildAuthEntry(VERIFIER_B)
         val authEntryXdr = authEntry.toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         val countZeroXdr = SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64()
 
         val mockServer = buildSequentialMockServer(
-            accountXdrBase64 = accountXdr,
             authEntryBase64 = authEntryXdr,
             sorobanDataBase64 = sorobanDataXdr,
             countXdrBase64 = countZeroXdr
@@ -925,7 +914,7 @@ class OZMultiSignerManagerPasskeyWalletTest {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = VERIFIER_A,
             deployerKeypair = deployer,
             externalWallet = walletAdapter

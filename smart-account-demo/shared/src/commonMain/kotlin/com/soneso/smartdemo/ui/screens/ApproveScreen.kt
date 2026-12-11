@@ -74,6 +74,7 @@ import com.soneso.smartdemo.ui.components.SignerPickerDialog
 import com.soneso.smartdemo.util.SignerInfo
 import com.soneso.smartdemo.util.isUserCancellation
 import com.ionspin.kotlin.bignum.decimal.BigDecimal
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 class ApproveScreen : Screen {
@@ -420,6 +421,7 @@ class ApproveScreen : Screen {
                                             throw Exception(result.error ?: "Approve failed")
                                         }
                                     } catch (e: Throwable) {
+                                        if (e is CancellationException) throw e
                                         handleApproveError(e.message ?: "Unknown error")
                                     } finally {
                                         isLoading = false
@@ -655,6 +657,7 @@ class ApproveScreen : Screen {
                                 }
                             }
                         } catch (e: Throwable) {
+                            if (e is CancellationException) throw e
                             handleApproveError(e.message ?: "Unknown error")
                         } finally {
                             isLoading = false

@@ -293,6 +293,18 @@ class OZExternalSignerManagerEd25519Test {
         assertFailsWith<TransactionException.SigningFailed> {
             manager.signEd25519AuthDigest(VERIFIER_A, publicKey, authDigest)
         }
+
+        val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val cases: List<Pair<kotlin.reflect.KClass<out Throwable>, suspend () -> Unit>> = listOf(
+            TransactionException.SigningFailed::class to { manager.signEd25519AuthDigest(seed, publicKey, authDigest) },
+            ValidationException.InvalidInput::class to { createManager().signEd25519AuthDigest(seed, publicKey, authDigest) }
+        )
+        for ((type, action) in cases) {
+            val error = runCatching { action() }.exceptionOrNull()
+            assertTrue(error != null && error::class == type)
+            assertTrue(error.message?.contains(seed) == false)
+            assertTrue(error.message?.contains("a secret seed (S...)") == true)
+        }
     }
 
     // ========================================================================

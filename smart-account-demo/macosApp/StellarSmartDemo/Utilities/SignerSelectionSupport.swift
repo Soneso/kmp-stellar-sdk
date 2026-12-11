@@ -32,8 +32,9 @@ enum SignerSelectionSupport {
 
     /// Loads the available signers for the connected wallet.
     ///
-    /// Never throws: a fetch failure is reported via `SignerLoadResult.loadFailed`.
-    static func loadAvailableSigners(bridge: MacOSBridge) async -> SignerLoadResult {
+    /// Returns nil for coroutine cancellation so callers preserve their current UI state.
+    /// A fetch failure is reported via `SignerLoadResult.loadFailed`.
+    static func loadAvailableSigners(bridge: MacOSBridge) async -> SignerLoadResult? {
         do {
             let result = try await bridge.loadAvailableSigners()
             return SignerLoadResult(
@@ -41,6 +42,7 @@ enum SignerSelectionSupport {
                 loadFailed: false
             )
         } catch {
+            guard KotlinInterop.operationError(error) != .cancelled else { return nil }
             return SignerLoadResult(signers: [], loadFailed: true)
         }
     }

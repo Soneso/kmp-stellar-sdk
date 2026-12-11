@@ -9,7 +9,6 @@ package com.soneso.stellar.sdk.smartaccount
 
 import android.content.Context
 import android.content.SharedPreferences
-import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.soneso.stellar.sdk.smartaccount.core.CredentialException
@@ -135,18 +134,15 @@ class AndroidStorageAdapter(context: Context) : StorageAdapter {
     /**
      * Retrieves a credential by its ID from encrypted storage.
      *
-     * Returns null if the credential is not found or if the stored data is corrupted.
-     * Corrupted data is logged and treated as absent rather than throwing an exception.
-     *
      * @param credentialId The credential ID to look up
-     * @return The credential, or null if not found or data is corrupted
-     * @throws StorageException.ReadFailed if the read operation fails due to a storage error
+     * @return The credential, or null if not found
+     * @throws StorageException.ReadFailed if the read fails or the stored data cannot be decoded
      */
     override suspend fun get(credentialId: String): StoredCredential? = mutex.withLock {
         return@withLock try {
             val key = credentialKey(credentialId)
             val jsonStr = prefs.getString(key, null) ?: return@withLock null
-            deserializeCredential(jsonStr, credentialId)
+            decodeCredential(jsonStr, credentialId)
         } catch (e: StorageException) {
             throw e
         } catch (e: Exception) {
@@ -171,12 +167,10 @@ class AndroidStorageAdapter(context: Context) : StorageAdapter {
     /**
      * Retrieves all stored credentials from encrypted storage.
      *
-     * Iterates over all keys with the credential prefix and deserializes each value.
-     * Corrupted entries are logged and skipped rather than causing the entire
-     * operation to fail.
+     * Iterates over all keys with the credential prefix and decodes each value.
      *
      * @return List of all stored credentials
-     * @throws StorageException.ReadFailed if the read operation fails due to a storage error
+     * @throws StorageException.ReadFailed if the read fails or a stored credential cannot be decoded
      */
     override suspend fun getAll(): List<StoredCredential> = mutex.withLock {
         return try {
@@ -185,11 +179,7 @@ class AndroidStorageAdapter(context: Context) : StorageAdapter {
             for (key in allKeys) {
                 if (!key.startsWith(CREDENTIAL_KEY_PREFIX)) continue
                 val jsonStr = prefs.getString(key, null) ?: continue
-                val credentialId = key.removePrefix(CREDENTIAL_KEY_PREFIX)
-                val credential = deserializeCredential(jsonStr, credentialId)
-                if (credential != null) {
-                    credentials.add(credential)
-                }
+                credentials.add(decodeCredential(jsonStr, key.removePrefix(CREDENTIAL_KEY_PREFIX)))
             }
             credentials
         } catch (e: StorageException) {
@@ -246,7 +236,7 @@ class AndroidStorageAdapter(context: Context) : StorageAdapter {
             val jsonStr = prefs.getString(key, null)
                 ?: throw CredentialException.notFound(credentialId)
 
-            val existing = deserializeCredentialOrThrow(jsonStr, credentialId)
+            val existing = decodeCredential(jsonStr, credentialId)
             val updated = existing.applyUpdate(updates)
             val updatedJson = json.encodeToString(updated.toSerializable())
             val success = prefs.edit().putString(key, updatedJson).commit()
@@ -325,30 +315,15 @@ class AndroidStorageAdapter(context: Context) : StorageAdapter {
     }
 
     /**
-     * Retrieves the current session from encrypted storage.
+     * Retrieves the current session from encrypted storage, an expired one included.
      *
-     * Returns null if no session exists, if the session data is corrupted, or if the
-     * session has expired. Expired sessions are automatically cleared from storage.
-     *
-     * @return The current session, or null if not found, corrupted, or expired
-     * @throws StorageException.ReadFailed if the read operation fails due to a storage error
+     * @return The current session, or null if none is stored
+     * @throws StorageException.ReadFailed if the read fails or the stored data cannot be decoded
      */
     override suspend fun getSession(): StoredSession? = mutex.withLock {
         return@withLock try {
             val jsonStr = prefs.getString(SESSION_KEY, null) ?: return@withLock null
-            val session = deserializeSession(jsonStr)
-            if (session == null) {
-                return@withLock null
-            }
-            if (session.isExpired) {
-                // Clear expired session from storage
-                val removed = prefs.edit().remove(SESSION_KEY).commit()
-                if (!removed) {
-                    Log.w(TAG, "Failed to remove expired session from storage")
-                }
-                return@withLock null
-            }
-            session
+            json.decodeFromString<SerializableSession>(jsonStr).toStoredSession()
         } catch (e: StorageException) {
             throw e
         } catch (e: Exception) {
@@ -383,28 +358,11 @@ class AndroidStorageAdapter(context: Context) : StorageAdapter {
     // MARK: - Private Helpers
 
     /**
-     * Deserializes a JSON string into a [StoredCredential], returning null on failure.
+     * Decodes a JSON string into a [StoredCredential].
      *
-     * Corrupted or malformed data is logged at warning level and treated as absent.
+     * @throws StorageException.ReadFailed if the data cannot be decoded
      */
-    private fun deserializeCredential(jsonStr: String, credentialId: String): StoredCredential? {
-        return try {
-            json.decodeFromString<SerializableCredential>(jsonStr).toStoredCredential()
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to deserialize stored credential: ${e.message}")
-            null
-        }
-    }
-
-    /**
-     * Deserializes a JSON string into a [StoredCredential], throwing on failure.
-     *
-     * Used in contexts (such as [update]) where corrupted data must be reported as an error.
-     */
-    private fun deserializeCredentialOrThrow(
-        jsonStr: String,
-        credentialId: String
-    ): StoredCredential {
+    private fun decodeCredential(jsonStr: String, credentialId: String): StoredCredential {
         return try {
             json.decodeFromString<SerializableCredential>(jsonStr).toStoredCredential()
         } catch (e: Exception) {
@@ -416,20 +374,6 @@ class AndroidStorageAdapter(context: Context) : StorageAdapter {
     }
 
     /**
-     * Deserializes a JSON string into a [StoredSession], returning null on failure.
-     *
-     * Corrupted or malformed data is logged at warning level and treated as absent.
-     */
-    private fun deserializeSession(jsonStr: String): StoredSession? {
-        return try {
-            json.decodeFromString<SerializableSession>(jsonStr).toStoredSession()
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to deserialize stored session: ${e.message}")
-            null
-        }
-    }
-
-    /**
      * Builds the SharedPreferences key for a credential ID.
      */
     private fun credentialKey(credentialId: String): String {
@@ -437,7 +381,6 @@ class AndroidStorageAdapter(context: Context) : StorageAdapter {
     }
 
     companion object {
-        private const val TAG = "AndroidStorageAdapter"
         private const val PREFS_FILE_NAME = "stellar_smart_account_prefs"
         private const val CREDENTIAL_KEY_PREFIX = "cred_"
         private const val SESSION_KEY_PREFIX = "session_"

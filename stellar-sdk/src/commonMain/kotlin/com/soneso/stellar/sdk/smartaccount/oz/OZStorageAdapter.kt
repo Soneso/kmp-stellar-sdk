@@ -20,15 +20,27 @@ import kotlinx.coroutines.sync.withLock
  */
 enum class CredentialDeploymentStatus {
     /**
-     * The credential has been created but the smart account contract has not been deployed yet.
+     * The credential is awaiting deployment or its deployment outcome is not yet confirmed.
      */
     PENDING,
 
     /**
      * The deployment transaction failed.
      */
-    FAILED
-    // Note: No SUCCESS status - credential is deleted from storage on successful deployment
+    FAILED,
+
+    /**
+     * This device verified the credential's wallet: the record is approved and holds the
+     * wallet's [StoredCredential.birthWasmHash].
+     */
+    DEPLOYED,
+
+    /**
+     * Another creation occupies the credential's wallet address: the contract there was created
+     * outside the birth profile or the accepted lists the configuration sets. Sync and connect
+     * verify the address again, so a corrected configuration recovers the wallet.
+     */
+    OCCUPIED
 }
 
 // MARK: - Stored Credential
@@ -79,9 +91,7 @@ data class StoredCredential(
     val deploymentStatus: CredentialDeploymentStatus = CredentialDeploymentStatus.PENDING,
 
     /**
-     * Error message if deployment failed.
-     *
-     * Contains details about why the deployment transaction failed.
+     * The reason a deployment failed or could not be confirmed.
      */
     val deploymentError: String? = null,
 
@@ -137,7 +147,22 @@ data class StoredCredential(
      * iCloud Keychain, Google Password Manager, or similar sync services.
      * Corresponds to the credentialBackedUp flag in WebAuthn authenticator data.
      */
-    val backedUp: Boolean? = null
+    val backedUp: Boolean? = null,
+
+    /** The last known deployment transaction hash, recorded at its outcome. */
+    val deploymentTransactionHash: String? = null,
+
+    /**
+     * The context rule that holds this passkey's signer, for a passkey added to or confirmed on
+     * an existing wallet; null for the passkey that created the wallet.
+     */
+    val contextRuleId: UInt? = null,
+
+    /**
+     * The WASM hash, in lowercase hex, that the wallet was created with. Set once this device
+     * verified the wallet's creation; null before.
+     */
+    val birthWasmHash: String? = null
 ) {
     /**
      * Custom equals implementation that properly compares ByteArray.
@@ -160,6 +185,7 @@ data class StoredCredential(
         if (contractId != other.contractId) return false
         if (deploymentStatus != other.deploymentStatus) return false
         if (deploymentError != other.deploymentError) return false
+        if (deploymentTransactionHash != other.deploymentTransactionHash) return false
         if (createdAt != other.createdAt) return false
         if (lastUsedAt != other.lastUsedAt) return false
         if (nickname != other.nickname) return false
@@ -167,6 +193,8 @@ data class StoredCredential(
         if (transports != other.transports) return false
         if (deviceType != other.deviceType) return false
         if (backedUp != other.backedUp) return false
+        if (contextRuleId != other.contextRuleId) return false
+        if (birthWasmHash != other.birthWasmHash) return false
 
         return true
     }
@@ -186,6 +214,7 @@ data class StoredCredential(
         result = 31 * result + (contractId?.hashCode() ?: 0)
         result = 31 * result + deploymentStatus.hashCode()
         result = 31 * result + (deploymentError?.hashCode() ?: 0)
+        result = 31 * result + (deploymentTransactionHash?.hashCode() ?: 0)
         result = 31 * result + createdAt.hashCode()
         result = 31 * result + (lastUsedAt?.hashCode() ?: 0)
         result = 31 * result + (nickname?.hashCode() ?: 0)
@@ -193,6 +222,8 @@ data class StoredCredential(
         result = 31 * result + (transports?.hashCode() ?: 0)
         result = 31 * result + (deviceType?.hashCode() ?: 0)
         result = 31 * result + (backedUp?.hashCode() ?: 0)
+        result = 31 * result + (contextRuleId?.hashCode() ?: 0)
+        result = 31 * result + (birthWasmHash?.hashCode() ?: 0)
         return result
     }
 }
@@ -311,7 +342,10 @@ data class StoredCredentialUpdate(
     /**
      * New backed up flag.
      */
-    val backedUp: Boolean? = null
+    val backedUp: Boolean? = null,
+
+    /** The last known deployment transaction hash, recorded at its outcome. */
+    val deploymentTransactionHash: String? = null
 )
 
 // MARK: - StoredCredential Update Helper
@@ -326,6 +360,7 @@ data class StoredCredentialUpdate(
 fun StoredCredential.applyUpdate(updates: StoredCredentialUpdate): StoredCredential = copy(
     deploymentStatus = updates.deploymentStatus ?: deploymentStatus,
     deploymentError = updates.deploymentError ?: deploymentError,
+    deploymentTransactionHash = updates.deploymentTransactionHash ?: deploymentTransactionHash,
     contractId = updates.contractId ?: contractId,
     lastUsedAt = updates.lastUsedAt ?: lastUsedAt,
     nickname = updates.nickname ?: nickname,
@@ -342,6 +377,12 @@ fun StoredCredential.applyUpdate(updates: StoredCredentialUpdate): StoredCredent
  *
  * Storage adapters provide a pluggable persistence layer for credentials and sessions.
  * Implementations must be thread-safe and support concurrent access.
+ *
+ * An implementation stores every field of [StoredCredential] and returns it unchanged, the
+ * deployment status values, [StoredCredential.contextRuleId] and
+ * [StoredCredential.birthWasmHash] included: these fields carry this device's approval of a
+ * wallet, and a record that loses them reads as unapproved. A read that cannot decode stored
+ * data throws [StorageException.ReadFailed] instead of reporting the record or session as absent.
  *
  * The default implementation is InMemoryStorageAdapter, which stores data in memory
  * only. Platform-specific implementations can provide persistent storage.
@@ -419,9 +460,12 @@ interface StorageAdapter {
     suspend fun saveSession(session: StoredSession)
 
     /**
-     * Retrieves the current session.
+     * Retrieves the current session, an expired one included.
      *
-     * @return The session, or null if no session exists or if the session is expired
+     * The kit clears an expired session and emits [SmartAccountEvent.SessionExpired]. An adapter
+     * that returns null for an expired session works, but the kit then emits no such event.
+     *
+     * @return The session, or null if no session is stored
      * @throws StorageException.ReadFailed if reading fails
      */
     suspend fun getSession(): StoredSession?
@@ -440,7 +484,9 @@ interface StorageAdapter {
  * In-memory storage adapter for credentials and sessions.
  *
  * This implementation stores all data in memory and does not persist across application
- * restarts. It is thread-safe using mutex protection.
+ * restarts. It is thread-safe using mutex protection. It stores and returns copies of credential
+ * records, so a change to a record or its `publicKey` or `transports` after a call leaves the
+ * stored record unchanged.
  *
  * Use platform-specific implementations for persistent storage (e.g., SharedPreferences
  * on Android, UserDefaults on iOS, localStorage on Web).
@@ -462,19 +508,19 @@ class InMemoryStorageAdapter : StorageAdapter {
     private val mutex = Mutex()
 
     override suspend fun save(credential: StoredCredential): Unit = mutex.withLock {
-        credentials[credential.credentialId] = credential
+        credentials[credential.credentialId] = credential.copied()
     }
 
     override suspend fun get(credentialId: String): StoredCredential? = mutex.withLock {
-        credentials[credentialId]
+        credentials[credentialId]?.copied()
     }
 
     override suspend fun getByContract(contractId: String): List<StoredCredential> = mutex.withLock {
-        credentials.values.filter { it.contractId == contractId }
+        credentials.values.filter { it.contractId == contractId }.map { it.copied() }
     }
 
     override suspend fun getAll(): List<StoredCredential> = mutex.withLock {
-        credentials.values.toList()
+        credentials.values.map { it.copied() }
     }
 
     override suspend fun delete(credentialId: String): Unit = mutex.withLock {
@@ -486,7 +532,7 @@ class InMemoryStorageAdapter : StorageAdapter {
         val credential = credentials[credentialId]
             ?: throw CredentialException.notFound(credentialId)
 
-        credentials[credentialId] = credential.applyUpdate(updates)
+        credentials[credentialId] = credential.applyUpdate(updates).copied()
     }
 
     override suspend fun clear(): Unit = mutex.withLock {
@@ -498,19 +544,15 @@ class InMemoryStorageAdapter : StorageAdapter {
         this.session = session
     }
 
-    override suspend fun getSession(): StoredSession? = mutex.withLock {
-        val currentSession = session
-        if (currentSession != null && currentSession.isExpired) {
-            // Clear expired session
-            session = null
-            return@withLock null
-        }
-        currentSession
-    }
+    override suspend fun getSession(): StoredSession? = mutex.withLock { session }
 
     override suspend fun clearSession(): Unit = mutex.withLock {
         session = null
     }
+
+    /** A copy that shares no mutable array or list with this record. */
+    private fun StoredCredential.copied(): StoredCredential =
+        copy(publicKey = publicKey.copyOf(), transports = transports?.toList())
 
     /**
      * All [InMemoryStorageAdapter] instances are considered equal.
@@ -717,4 +759,23 @@ interface ExternalWalletAdapter {
     fun getWalletForAddress(address: String): ConnectedWallet? {
         return null
     }
+}
+
+// MARK: - Deployer Signer Interface
+
+/**
+ * Signs the deployment authorization entry of a deployer account whose secret key the app does not
+ * hold, for example through its backend. Set it as [OZSmartAccountConfig.deployerSigner].
+ */
+interface OZDeployerSigner {
+    /** The deployer account (G...). */
+    val address: String
+
+    /**
+     * Receives the base64 `HashIDPreimage` XDR of the deployer's entry and options with the network
+     * passphrase and [address]. Returns the base64 raw 64-byte Ed25519 signature over the SHA-256
+     * hash of the preimage bytes; the SDK checks it against [address], and a `signerAddress` must be
+     * null or [address].
+     */
+    suspend fun signAuthEntry(preimageXdr: String, options: SignAuthEntryOptions): SignAuthEntryResult
 }

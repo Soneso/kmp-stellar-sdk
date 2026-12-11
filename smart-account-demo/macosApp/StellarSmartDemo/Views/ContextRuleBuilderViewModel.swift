@@ -28,7 +28,7 @@ enum ContextTypeOption: String, CaseIterable {
 
     var description: String {
         switch self {
-        case .defaultType:               return "Matches any operation that does not match a more specific rule"
+        case .defaultType:               return "Fallback within a signer-matching tier; a specific rule takes precedence"
         case .callContract:              return "Matches invocations to a specific contract address"
         case .createContract:            return "Matches contract deployments using a specific WASM hash"
         case .createContractExternalRef: return "Matches contract deployments from the code an owner contract stores under a tag"
@@ -320,6 +320,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
     func loadRuleForEdit(bridge: MacOSBridge) async {
         guard let ruleId = editRuleId else { return }
         isLoadingRule = true
+        defer { isLoadingRule = false }
         errorMessage = nil
 
         do {
@@ -345,19 +346,20 @@ final class ContextRuleBuilderViewModel: ObservableObject {
                 existingExpiryLedger = validUntil.int64Value
             }
 
-            await populateSignersAndPolicies(from: parsed, ruleId: ruleId, bridge: bridge)
+            try await populateSignersAndPolicies(from: parsed, ruleId: ruleId, bridge: bridge)
 
             // Load all signers from all on-chain rules for the "Reuse Signer" picker.
             do {
                 let onChainSigners = try await bridge.loadAllOnChainSigners()
                 allOnChainSigners = KotlinInterop.toArray(onChainSigners, as: SignerInfoBridge.self)
             } catch {
+                guard KotlinInterop.operationError(error) != .cancelled else { throw error }
                 // Non-fatal: reuse picker will be empty.
             }
 
             // Load available signers for multi-signer picker. On failure, single-signer
             // editing stays usable; the load-failed flag drives the warning.
-            let pickerLoad = await SignerSelectionSupport.loadAvailableSigners(bridge: bridge)
+            guard let pickerLoad = await SignerSelectionSupport.loadAvailableSigners(bridge: bridge) else { return }
             if !pickerLoad.loadFailed {
                 availableSignersForPicker = pickerLoad.signers
             }
@@ -365,10 +367,9 @@ final class ContextRuleBuilderViewModel: ObservableObject {
             signersForPickerLoadFailed = pickerLoad.loadFailed
 
         } catch {
+            guard KotlinInterop.operationError(error) != .cancelled else { return }
             errorMessage = "Failed to load rule #\(ruleId): \(error.localizedDescription)"
         }
-
-        isLoadingRule = false
     }
 
     /// Reloads the rule from chain after a partial edit failure.
@@ -377,7 +378,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         do {
             let parsed = try await bridge.loadContextRuleForEdit(ruleId: ruleId)
 
-            await populateSignersAndPolicies(from: parsed, ruleId: ruleId, bridge: bridge)
+            try await populateSignersAndPolicies(from: parsed, ruleId: ruleId, bridge: bridge)
 
             // Refresh the cross-rule signer reuse list so it reflects the post-edit
             // on-chain state (a partially applied edit may have added signers).
@@ -385,6 +386,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
                 let onChainSigners = try await bridge.loadAllOnChainSigners()
                 allOnChainSigners = KotlinInterop.toArray(onChainSigners, as: SignerInfoBridge.self)
             } catch {
+                guard KotlinInterop.operationError(error) != .cancelled else { throw error }
                 // Non-fatal: reuse list keeps its previous contents.
             }
 
@@ -399,6 +401,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
             expiryModified = false
 
         } catch {
+            guard KotlinInterop.operationError(error) != .cancelled else { return }
             errorMessage = "Failed to reload rule: \(error.localizedDescription)"
         }
     }
@@ -410,7 +413,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         from parsed: ParsedRuleBridge,
         ruleId: Int32,
         bridge: MacOSBridge
-    ) async {
+    ) async throws {
         ruleName = parsed.name
         originalName = parsed.name
 
@@ -440,11 +443,15 @@ final class ContextRuleBuilderViewModel: ObservableObject {
             // Read on-chain params for known policies.
             var params: PolicyParamsBridge? = nil
             if let knownType = known?.type, policyId != nil {
-                params = try? await bridge.readPolicyParams(
-                    policyAddress: desc.policyAddress,
-                    policyType: knownType,
-                    contextRuleId: ruleId
-                )
+                do {
+                    params = try await bridge.readPolicyParams(
+                        policyAddress: desc.policyAddress,
+                        policyType: knownType,
+                        contextRuleId: ruleId
+                    )
+                } catch {
+                    guard KotlinInterop.operationError(error) != .cancelled else { throw error }
+                }
             }
 
             policyEntries.append(PolicyEntry(
@@ -601,6 +608,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
             return
         }
         isRegistering = true
+        defer { isRegistering = false }
         fieldErrors.removeValue(forKey: "passkeyName")
         fieldErrors.removeValue(forKey: "signers")
 
@@ -635,19 +643,20 @@ final class ContextRuleBuilderViewModel: ObservableObject {
                 requestScrollToStagedSigners()
             }
         } catch {
+            let kind = KotlinInterop.operationError(error)
+            guard kind != .cancelled else { return }
             let msg = error.localizedDescription
-            if bridge.isUserCancellation(message: msg) {
+            if kind == .dismissed {
                 // Silent cancellation.
             } else {
                 fieldErrors["signers"] = "Failed to register passkey: \(msg)"
             }
         }
-
-        isRegistering = false
     }
 
     func loadAvailablePasskeys(bridge: MacOSBridge) async {
         isLoadingPasskeys = true
+        defer { isLoadingPasskeys = false }
         fieldErrors.removeValue(forKey: "signers")
         do {
             let credentialId = bridge.getCredentialId()
@@ -655,9 +664,9 @@ final class ContextRuleBuilderViewModel: ObservableObject {
             availablePasskeys = KotlinInterop.toArray(result, as: SignerInfoBridge.self)
             passkeysLoaded = true
         } catch {
+            guard KotlinInterop.operationError(error) != .cancelled else { return }
             fieldErrors["signers"] = "Failed to load passkeys: \(error.localizedDescription)"
         }
-        isLoadingPasskeys = false
     }
 
     func addPasskeyFromList(_ signer: SignerInfoBridge) {
@@ -1085,6 +1094,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         fieldErrors = [:]
         errorMessage = nil
         isSubmitting = true
+        defer { isSubmitting = false }
         hasSubmitted = false
 
         do {
@@ -1096,10 +1106,9 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         } catch let submissionErr as SubmissionError {
             setSubmissionFailure(submissionErr.errorDescription)
         } catch {
+            guard KotlinInterop.operationError(error) != .cancelled else { return }
             setSubmissionFailure(error.localizedDescription)
         }
-
-        isSubmitting = false
     }
 
     /// Records a failed create-mode submission for the result card.
@@ -1124,6 +1133,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         guard !diff.isEmpty else { return }
 
         isSubmitting = true
+        defer { isSubmitting = false }
         errorMessage = nil
         editResult = nil
         // Clear any previous attempt's progress so an error thrown before the first
@@ -1151,7 +1161,6 @@ final class ContextRuleBuilderViewModel: ObservableObject {
                             transactionHashes: []
                         )
                         scrollTarget = Self.scrollAnchorEditResult
-                        isSubmitting = false
                         return
                     }
                     let absoluteLedgerKt = try await bridge.resolveAbsoluteLedger(offset: offset)
@@ -1238,6 +1247,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
             // only for flow-returned failures above, where the on-chain state may have
             // partially advanced.
             submissionProgress?.isActive = false
+            guard KotlinInterop.operationError(error) != .cancelled else { return }
             let msg = error.localizedDescription
             if bridge.isUserCancellation(message: msg) {
                 editResult = EditResult(
@@ -1258,8 +1268,6 @@ final class ContextRuleBuilderViewModel: ObservableObject {
                 ActivityLogState.shared.error(message: "Edit failed: \(msg)")
             }
         }
-
-        isSubmitting = false
     }
 
     // MARK: - Private Submission Helpers
@@ -1271,7 +1279,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         }
 
         // A context-rule edit is an admin operation authorized by the wallet's signer set
-        // (the default rule governs it), not by the signers of the rule being edited. Gate
+        // (the SDK selects the authorizing rule), not by the signers of the rule being edited. Gate
         // multi-signer routing on the same all-rules signer list the picker offers, matching
         // the create path.
         let isSinglePasskey = !(signersForPickerLoaded && availableSignersForPicker.count > 1)
@@ -1315,6 +1323,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         ed25519SecretKeys: [String: String]
     ) async {
         isSubmitting = true
+        defer { isSubmitting = false }
         errorMessage = nil
 
         do {
@@ -1331,6 +1340,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         } catch let submissionErr as SubmissionError {
             setSubmissionFailure(submissionErr.errorDescription)
         } catch {
+            guard KotlinInterop.operationError(error) != .cancelled else { return }
             let msg = error.localizedDescription
             if bridge.isUserCancellation(message: msg) {
                 setSubmissionFailure("Passkey authentication cancelled")
@@ -1338,8 +1348,6 @@ final class ContextRuleBuilderViewModel: ObservableObject {
                 setSubmissionFailure(msg)
             }
         }
-
-        isSubmitting = false
     }
 
     /// Shared create-mode submission logic used by both single-signer and multi-signer paths.

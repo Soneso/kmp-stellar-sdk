@@ -7,12 +7,18 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.smartaccount.oz.*
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.StrKey
 import com.soneso.stellar.sdk.Util
+import com.soneso.stellar.sdk.unitTests.smartaccount.KeyPairDeployerSigner
+import com.soneso.stellar.sdk.unitTests.smartaccount.MockWebAuthnProvider
+import com.soneso.stellar.sdk.unitTests.smartaccount.ConnectWorld
+import com.soneso.stellar.sdk.unitTests.smartaccount.TEST_ACCOUNT_WASM
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildNoRpcMockServer
+import com.soneso.stellar.sdk.unitTests.smartaccount.contextRuleScVal
 import com.ionspin.kotlin.bignum.integer.BigInteger
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.crypto.getEd25519Crypto
@@ -33,6 +39,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -57,6 +64,41 @@ import kotlin.test.assertTrue
  */
 @OptIn(kotlin.time.ExperimentalTime::class)
 class SmartAccountKitTest {
+    @Test
+    fun testCallerCancellationBoundaries() = runTest {
+        val backing = InMemoryStorageAdapter()
+        var clears = 0
+        var cancelOnClear: () -> Unit = {}
+        val storage = object : StorageAdapter by backing {
+            override suspend fun clearSession() { clears++; cancelOnClear(); backing.clearSession() }
+        }
+        val config = createTestConfig().copy(storage = storage)
+        val kit = OZSmartAccountKit.createWithServer(config, buildNoRpcMockServer())
+        val contract = config.webauthnVerifierAddress
+        kit.setConnectedState("credential", contract)
+        val session = StoredSession("credential", contract, 1L, Long.MAX_VALUE)
+        backing.saveSession(session)
+        // Cache the deployer so this row has no dependency to inject.
+        kit.getDeployer()
+        val calls: List<Pair<String, suspend () -> Unit>> = listOf(
+            "disconnect" to { kit.disconnect() }, "getDeployer" to { kit.getDeployer() }
+        )
+        for ((name, call) in calls) for (onEntry in if (name == "disconnect") listOf(true, false) else listOf(true)) {
+            kit.setConnectedState("credential", contract)
+            backing.saveSession(session)
+            clears = 0
+            assertCallerCancellation { cancel ->
+                cancelOnClear = if (onEntry) ({}) else cancel
+                if (onEntry) cancel()
+                call()
+            }
+            assertEquals(if (onEntry) 0 else 1, clears)
+            assertEquals(if (onEntry) session else null, backing.getSession())
+            assertEquals(if (onEntry) contract else null, kit.contractId)
+            assertEquals(if (onEntry) "credential" else null, kit.credentialId)
+        }
+        kit.close()
+    }
 
     // MARK: - Test Fixtures
 
@@ -70,7 +112,7 @@ class SmartAccountKitTest {
         return OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63), // 64 hex chars
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a", // 64 hex chars
             webauthnVerifierAddress = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
             deployerKeypair = deployer,
             relayerUrl = relayerUrl,
@@ -100,7 +142,7 @@ class SmartAccountKitTest {
             OZSmartAccountConfig(
                 rpcUrl = "",
                 networkPassphrase = Network.TESTNET.networkPassphrase,
-                accountWasmHash = "a" + "0".repeat(63),
+                accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
                 webauthnVerifierAddress = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
             )
         }
@@ -112,7 +154,7 @@ class SmartAccountKitTest {
             OZSmartAccountConfig(
                 rpcUrl = "https://soroban-testnet.stellar.org",
                 networkPassphrase = "",
-                accountWasmHash = "a" + "0".repeat(63),
+                accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
                 webauthnVerifierAddress = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
             )
         }
@@ -136,7 +178,7 @@ class SmartAccountKitTest {
             OZSmartAccountConfig(
                 rpcUrl = "https://soroban-testnet.stellar.org",
                 networkPassphrase = Network.TESTNET.networkPassphrase,
-                accountWasmHash = "a" + "0".repeat(63),
+                accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
                 webauthnVerifierAddress = "G" + "A".repeat(55)
             )
         }
@@ -148,7 +190,7 @@ class SmartAccountKitTest {
             OZSmartAccountConfig(
                 rpcUrl = "https://soroban-testnet.stellar.org",
                 networkPassphrase = Network.TESTNET.networkPassphrase,
-                accountWasmHash = "a" + "0".repeat(63),
+                accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
                 webauthnVerifierAddress = "CABC"
             )
         }
@@ -487,10 +529,9 @@ class SmartAccountKitTest {
         )
 
         storage.saveSession(session)
-        val retrieved = storage.getSession()
 
-        // Expired session should be automatically cleared
-        assertNull(retrieved)
+        // The kit clears an expired session itself, so the adapter returns it
+        assertEquals(session, storage.getSession())
     }
 
     @Test
@@ -517,17 +558,16 @@ class SmartAccountKitTest {
         val config = createTestConfig()
         val kit = OZSmartAccountKit.create(config)
 
-        val publicKey = ByteArray(65)
-        publicKey[0] = SmartAccountConstants.UNCOMPRESSED_PUBKEY_PREFIX
+        val publicKey = MockWebAuthnProvider.testPublicKey()
 
         val credential = kit.credentialManager.createPendingCredential(
-            credentialId = "test-credential-1",
+            credentialId = "test-credential-1AAA",
             publicKey = publicKey,
             contractId = "CBCD1234" + "A".repeat(48)
         )
 
         assertNotNull(credential)
-        assertEquals("test-credential-1", credential.credentialId)
+        assertEquals("test-credential-1AAA", credential.credentialId)
         assertEquals(CredentialDeploymentStatus.PENDING, credential.deploymentStatus)
         assertFalse(credential.isPrimary)
     }
@@ -564,60 +604,21 @@ class SmartAccountKitTest {
     }
 
     @Test
-    fun testCredentialManager_markDeploymentFailed() = runTest {
-        val config = createTestConfig()
-        val kit = OZSmartAccountKit.create(config)
-
-        val publicKey = ByteArray(65)
-        publicKey[0] = SmartAccountConstants.UNCOMPRESSED_PUBKEY_PREFIX
-
-        kit.credentialManager.createPendingCredential(
-            credentialId = "test-credential-1",
-            publicKey = publicKey,
-            contractId = "CBCD1234" + "A".repeat(48)
-        )
-
-        kit.credentialManager.markDeploymentFailed(
-            credentialId = "test-credential-1",
-            error = "Test deployment error"
-        )
-
-        val credential = kit.credentialManager.getCredential("test-credential-1")
-        assertNotNull(credential)
-        assertEquals(CredentialDeploymentStatus.FAILED, credential.deploymentStatus)
-        assertEquals("Test deployment error", credential.deploymentError)
-    }
-
-    @Test
-    fun testCredentialManager_markDeploymentFailed_nonExistent() = runTest {
-        val config = createTestConfig()
-        val kit = OZSmartAccountKit.create(config)
-
-        assertFailsWith<CredentialException.NotFound> {
-            kit.credentialManager.markDeploymentFailed(
-                credentialId = "non-existent",
-                error = "Test error"
-            )
-        }
-    }
-
-    @Test
     fun testCredentialManager_delete() = runTest {
         val config = createTestConfig()
         val kit = OZSmartAccountKit.create(config)
 
-        val publicKey = ByteArray(65)
-        publicKey[0] = SmartAccountConstants.UNCOMPRESSED_PUBKEY_PREFIX
+        val publicKey = MockWebAuthnProvider.testPublicKey()
 
         kit.credentialManager.createPendingCredential(
-            credentialId = "test-credential-1",
+            credentialId = "test-credential-1AAA",
             publicKey = publicKey,
             contractId = "CBCD1234" + "A".repeat(48)
         )
 
-        kit.credentialManager.deleteCredential("test-credential-1")
+        kit.credentialManager.deleteCredential("test-credential-1AAA")
 
-        val credential = kit.credentialManager.getCredential("test-credential-1")
+        val credential = kit.credentialManager.getCredential("test-credential-1AAA")
         assertNull(credential)
     }
 
@@ -683,30 +684,19 @@ class SmartAccountKitTest {
 
     @Test
     fun testWalletOperations_connectWallet_withValidSession_noNetwork() = runTest {
-        // Session restore verifies the stored contractId on-chain. The session
-        // contractId here is malformed (it would also fail address parsing on
-        // the way to the RPC), and there is no real network in this test
-        // environment. The session-restore catch only handles
-        // WalletException.NotFound (genuine "contract is not on-chain"); other
-        // failures propagate so the calling app can show a real error and the
-        // saved session is preserved for retry once the network is healthy.
+        // A session whose credential has no approved record ends before any network read.
         val config = createTestConfig()
         val storage = InMemoryStorageAdapter()
         val kit = OZSmartAccountKit.create(config.copy(storage = storage))
 
         val session = StoredSession(
-            credentialId = "test-credential-1",
+            credentialId = "AQID",
             contractId = "CBCD1234" + "A".repeat(48),
             connectedAt = Clock.System.now().toEpochMilliseconds(),
             expiresAt = Clock.System.now().toEpochMilliseconds() + 60000
         )
         storage.saveSession(session)
 
-        // The malformed-address case actually does throw WalletException.NotFound
-        // (verifyContractExists wraps IllegalArgumentException). It is therefore
-        // caught and clears the session. For a transient RPC error path we'd
-        // expect propagation; that path requires a fake RPC and is covered
-        // separately by future test infrastructure.
         val result = kit.walletOperations.connectWallet()
         assertNull(result)
         assertNull(storage.getSession())
@@ -917,29 +907,35 @@ class SmartAccountKitTest {
         }
     }
 
+    /**
+     * A kit connected to a wallet that holds context rule 0, with this device's approved record of
+     * the connected passkey, over a [ConnectWorld] that refuses the `add_signer` simulation.
+     */
+    private suspend fun additionKit(provider: WebAuthnProvider, storage: InMemoryStorageAdapter): OZSmartAccountKit {
+        val contractId = StrKey.encodeContract(ByteArray(32) { (it + 61).toByte() })
+        val connected = Util.base64urlEncode(ByteArray(16) { 5 })
+        storage.save(StoredCredential(connected, MockWebAuthnProvider.testPublicKey(seed = 1), contractId,
+            deploymentStatus = CredentialDeploymentStatus.DEPLOYED, birthWasmHash = TEST_ACCOUNT_WASM))
+        val world = ConnectWorld()
+        world.rules[contractId to 0u] = contextRuleScVal(emptyList())
+        val kit = world.kit(createTestConfig(deployer = KeyPair.random(), webauthnProvider = provider).copy(storage = storage))
+        kit.setConnectedState(connected, contractId)
+        return kit
+    }
+
     @Test
     fun testAddNewPasskeySigner_registersCredentialAndEmitsEvent() = runTest {
         // addNewPasskeySigner registers the passkey, stores the credential and announces it
-        // before it ever reaches the contract, so all three are observable even though the
-        // RPC boundary here is closed.
-        val mockProvider = CancellableWebAuthnProvider()
-        val config = createTestConfig(webauthnProvider = mockProvider)
+        // before it reaches the contract; a submission that fails before sending marks it failed.
         val storage = InMemoryStorageAdapter()
-        val contractId = StrKey.encodeContract(ByteArray(32) { (it + 61).toByte() })
-        val kit = OZSmartAccountKit.createWithServer(
-            config.copy(storage = storage),
-            buildNoRpcMockServer()
-        )
-
-        kit.setConnectedState("existing-credential", contractId)
-        assertTrue(kit.isConnected)
+        val kit = additionKit(CancellableWebAuthnProvider(), storage)
 
         var credentialCreatedEvent: SmartAccountEvent.CredentialCreated? = null
         kit.events.on<SmartAccountEvent.CredentialCreated> { event ->
             credentialCreatedEvent = event
         }
 
-        // The mock server rejects every request, so the call fails at the on-chain step.
+        // The world refuses the add_signer simulation, so the call fails at the on-chain step.
         // Asserting that it is not a validation failure is what keeps the assertions below
         // meaningful: a malformed fixture would otherwise abort before any of them applies.
         val failure = assertFails {
@@ -949,8 +945,8 @@ class SmartAccountKitTest {
             )
         }
         assertFalse(
-            failure is ValidationException,
-            "The flow must reach the on-chain step rather than fail local validation, got: $failure"
+            failure is ValidationException || failure is WalletException,
+            "The flow must reach the on-chain step rather than fail a local check, got: $failure"
         )
 
         val emittedCredential = assertNotNull(
@@ -960,11 +956,11 @@ class SmartAccountKitTest {
         assertTrue(emittedCredential.credentialId.isNotEmpty())
         assertEquals(65, emittedCredential.publicKey.size)
         assertEquals(SmartAccountConstants.UNCOMPRESSED_PUBKEY_PREFIX, emittedCredential.publicKey[0])
-        assertEquals(contractId, emittedCredential.contractId)
+        assertEquals(kit.contractId, emittedCredential.contractId)
         assertEquals(CredentialDeploymentStatus.PENDING, emittedCredential.deploymentStatus)
+        assertEquals(0u, emittedCredential.contextRuleId)
 
-        // The announced credential is the one that reached storage, and it is still pending
-        // because the on-chain step never completed.
+        // The announced credential reached storage and is failed: its transaction never left the device.
         val newCredential = assertNotNull(
             storage.get(emittedCredential.credentialId),
             "The announced credential must be persisted"
@@ -973,19 +969,17 @@ class SmartAccountKitTest {
             emittedCredential.publicKey.contentEquals(newCredential.publicKey),
             "The stored public key must be the one the authenticator produced"
         )
-        assertEquals(contractId, newCredential.contractId)
-        assertEquals(CredentialDeploymentStatus.PENDING, newCredential.deploymentStatus)
+        assertEquals(kit.contractId, newCredential.contractId)
+        assertEquals(CredentialDeploymentStatus.FAILED, newCredential.deploymentStatus)
+        kit.close()
     }
 
     @Test
     fun testAddNewPasskeySigner_registrationFailurePropagatesAsWebAuthnException() = runTest {
         // When the WebAuthn provider throws during registration, addNewPasskeySigner
         // should wrap it in a WebAuthnException.RegistrationFailed
-        val mockProvider = CancellableWebAuthnProvider(shouldCancel = true)
-        val config = createTestConfig(webauthnProvider = mockProvider)
-        val kit = OZSmartAccountKit.create(config)
-
-        kit.setConnectedState("existing-credential", "CBCD1234" + "A".repeat(48))
+        val storage = InMemoryStorageAdapter()
+        val kit = additionKit(CancellableWebAuthnProvider(shouldCancel = true), storage)
 
         val exception = assertFailsWith<WebAuthnException.RegistrationFailed> {
             kit.signerManager.addNewPasskeySigner(
@@ -994,6 +988,8 @@ class SmartAccountKitTest {
             )
         }
         assertTrue(exception.message.contains("WebAuthn registration failed"))
+        assertEquals(1, storage.getAll().size, "No record without a registration")
+        kit.close()
     }
 
     // MARK: - 6b. AddPasskeySignerResult Tests
@@ -1571,11 +1567,23 @@ class SmartAccountKitTest {
     }
 
     @Test
+    fun testGetDeployer_withDeployerSigner_returnsCachedPublicOnlyKeypair() = runTest {
+        val signer = KeyPairDeployerSigner(KeyPair.random())
+        val kit = OZSmartAccountKit.createWithServer(createTestConfig().copy(deployerSigner = signer), buildNoRpcMockServer())
+        val deployer = kit.getDeployer()
+        assertEquals(signer.address, deployer.getAccountId())
+        assertFalse(deployer.canSign())
+        assertSame(deployer, kit.getDeployer())
+        assertTrue(signer.calls.isEmpty())
+        kit.close()
+    }
+
+    @Test
     fun testConfigBuilder() = runTest {
         val config = OZSmartAccountConfig.builder(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
         )
             .sessionExpiryMs(86400000L)
@@ -1639,7 +1647,7 @@ class SmartAccountKitTest {
         val config = OZSmartAccountConfig.builder(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
         )
             .storage(customStorage)
@@ -1656,7 +1664,7 @@ class SmartAccountKitTest {
         val defaultConfig = OZSmartAccountConfig.builder(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
         ).build()
 
@@ -2027,6 +2035,32 @@ class SmartAccountKitTest {
     // MARK: - FP3: CreateWalletResult.signedTransactionXdr field
 
     @Test
+    fun testDeploymentResults_comparePayloadFundingAndErrorValues() {
+        val payload = RelayerDeploymentPayload("func", listOf("auth"))
+        val firstError = TransactionException.submissionFailed("funding failed")
+        val secondError = TransactionException.submissionFailed("funding failed")
+        val funding = FundWalletResult(false, transactionHash = "a".repeat(64), error = firstError)
+        val equivalent = funding.copy(error = secondError)
+        assertEquals(funding, equivalent)
+        assertEquals(funding.hashCode(), equivalent.hashCode())
+        assertNotEquals(funding, funding.copy(error = TransactionException.timeout("funding failed")))
+        assertNotEquals(funding.hashCode(), funding.copy(error = TransactionException.timeout("funding failed")).hashCode())
+        assertNotEquals(funding, funding.copy(error = TransactionException.submissionFailed("other")))
+        val created = CreateWalletResult("credential", "contract", byteArrayOf(4), null, relayerPayload = payload, fundResult = funding)
+        assertEquals(created, created.copy(fundResult = equivalent))
+        assertEquals(created.hashCode(), created.copy(fundResult = equivalent).hashCode())
+        assertNotEquals(created, created.copy(relayerPayload = payload.copy(func = "other")))
+        assertNotEquals(created.hashCode(), created.copy(relayerPayload = payload.copy(func = "other")).hashCode())
+        assertNotEquals(created, created.copy(fundResult = null))
+        assertNotEquals(created.hashCode(), created.copy(fundResult = null).hashCode())
+        val pending = DeployPendingResult("contract", null, relayerPayload = payload, fundResult = funding)
+        assertEquals(pending, pending.copy(fundResult = equivalent))
+        assertEquals(pending.hashCode(), pending.copy(fundResult = equivalent).hashCode())
+        assertNotEquals(pending, pending.copy(relayerPayload = payload.copy(auth = listOf("other"))))
+        assertNotEquals(pending, pending.copy(fundResult = null))
+    }
+
+    @Test
     fun testCreateWalletResult_signedTransactionXdrField_exists() = runTest {
         // Compile-time test: verify the field exists and is accessible
         val fakePublicKey = ByteArray(65) { it.toByte() }
@@ -2170,7 +2204,7 @@ class SmartAccountKitTest {
 
         assertFailsWith<CredentialException> {
             kit.walletOperations.deployPendingCredential(
-                credentialId = "nonexistent-credential"
+                credentialId = "nonexistent-credentialAA"
             )
         }
     }
@@ -2213,25 +2247,25 @@ class SmartAccountKitTest {
     @Test
     fun testConnectWallet_withOptionsAcceptsParameter() = runTest {
         // ConnectWalletOptions() with defaults (prompt=false, fresh=false) should work.
-        // Without network access, session verification fails and returns null.
+        // A session without an approved record is cleared and the call returns null.
         val mockProvider = CancellableWebAuthnProvider()
         val config = createTestConfig(webauthnProvider = mockProvider)
         val storage = InMemoryStorageAdapter()
         val kit = OZSmartAccountKit.create(config.copy(storage = storage))
 
         val session = StoredSession(
-            credentialId = "test-credential-1",
+            credentialId = "AQID",
             contractId = "CBCD1234" + "A".repeat(48),
             connectedAt = kotlin.time.Clock.System.now().toEpochMilliseconds(),
             expiresAt = kotlin.time.Clock.System.now().toEpochMilliseconds() + 60000
         )
         storage.saveSession(session)
 
-        // On-chain verification fails -> session cleared -> returns null (prompt=false)
         val result = kit.walletOperations.connectWallet(
             options = OZWalletOperations.ConnectWalletOptions()
         )
         assertNull(result)
+        assertNull(storage.getSession())
     }
 
     @Test
@@ -2760,12 +2794,7 @@ private class CancellableWebAuthnProvider(
         val crypto = getEd25519Crypto()
         val credentialId = crypto.generatePrivateKey() // 32 random bytes
 
-        val publicKey = ByteArray(65)
-        publicKey[0] = SmartAccountConstants.UNCOMPRESSED_PUBKEY_PREFIX
-        // Fill rest with deterministic data
-        for (i in 1 until 65) {
-            publicKey[i] = (i % 256).toByte()
-        }
+        val publicKey = MockWebAuthnProvider.testPublicKey()
 
         val attestationObject = ByteArray(100) { 0x00 }
 

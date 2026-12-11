@@ -7,6 +7,7 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCancellationBoundaries
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertKeysAreInHostOrder
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountEntryXdr
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildMinimalSorobanData
@@ -149,6 +150,39 @@ private fun policySubmittedAuth(requestBody: String): List<SorobanAuthorizationE
  * the multi-signer submission pipelines.
  */
 class PolicyManagerTest {
+    @Test
+    fun testCallerCancellationOnEntry_precedesValidation() = runTest {
+        // Disconnected fixture or invalid input: only the entry check can win.
+        assertCancellationBoundaries(
+            "addSimpleThreshold entry" to { f -> f.kit.policyManager.addSimpleThreshold(0u, f.contract, 0u) },
+            "addWeightedThreshold entry" to { f -> f.kit.policyManager.addWeightedThreshold(0u, f.contract, mapOf(DelegatedSigner(f.account) to 1u), 0u) },
+            "addSpendingLimit entry" to { f -> f.kit.policyManager.addSpendingLimit(0u, f.contract, "invalid", 10u) },
+            "removePolicyById entry" to { f -> f.kit.policyManager.removePolicy(0u, 1u) },
+            "removePolicy entry" to { f -> f.kit.policyManager.removePolicy(0u, "invalid") },
+            "addPolicyRaw entry" to { f -> f.kit.policyManager.addPolicy(0u, f.contract, Scv.toVoid()) },
+            "addPolicy entry" to { f -> f.kit.policyManager.addPolicy(0u, f.contract, PolicyInstallParams.SimpleThreshold(0u)) },
+            onEntryOnly = true
+        )
+    }
+
+    @Test
+    fun testCallerCancellationBoundaries() = runTest {
+        // Guards: valid connected calls also encounter inner cancellation boundaries.
+        assertCancellationBoundaries(
+            // Delegating guard: cancellation is also enforced by the called operation.
+            "addSimpleThreshold" to { f -> f.kit.policyManager.addSimpleThreshold(0u, f.contract, 1u) },
+            // Delegating guard: cancellation is also enforced by the called operation.
+            "addWeightedThreshold" to { f -> f.kit.policyManager.addWeightedThreshold(0u, f.contract, mapOf(DelegatedSigner(f.account) to 1u), 1u) },
+            // Delegating guard: cancellation is also enforced by the called operation.
+            "addSpendingLimit" to { f -> f.kit.policyManager.addSpendingLimit(0u, f.contract, "1", 10u) },
+            "removePolicyById" to { f -> f.kit.policyManager.removePolicy(0u, 1u) },
+            // Delegating guard: cancellation is also enforced by the called operation.
+            "removePolicy" to { f -> f.kit.policyManager.removePolicy(0u, f.contract) },
+            "addPolicyRaw" to { f -> f.kit.policyManager.addPolicy(0u, f.contract, Scv.toVoid()) },
+            // Delegating guard: cancellation is also enforced by the called operation.
+            "addPolicy" to { f -> f.kit.policyManager.addPolicy(0u, f.contract, PolicyInstallParams.SimpleThreshold(1u)) }
+        )
+    }
 
     // MARK: - SimpleThreshold Tests
 
@@ -763,16 +797,14 @@ class PolicyManagerTest {
     private fun buildKitConfig(deployer: KeyPair): OZSmartAccountConfig = OZSmartAccountConfig(
         rpcUrl = "https://soroban-testnet.stellar.org",
         networkPassphrase = Network.TESTNET.networkPassphrase,
-        accountWasmHash = "a" + "0".repeat(63),
+        accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
         webauthnVerifierAddress = VERIFIER_A,
         deployerKeypair = deployer
     )
 
     /**
      * Builds an auth entry whose credentials name [address] and whose root invocation targets
-     * [targetContract]. When [address] differs from the connected smart account, the
-     * single-signer submit pipeline passes the entry through untouched, so the round-trip
-     * needs no passkey.
+     * [targetContract].
      */
     private fun authEntryFor(
         address: String,
@@ -798,20 +830,22 @@ class PolicyManagerTest {
         )
     )
 
+    /** A source-account (Void) entry: it allows a round trip without authorization signing. */
+    private fun sourceAccountEntry(): SorobanAuthorizationEntryXdr =
+        authEntryFor(VERIFIER_A).copy(credentials = SorobanCredentialsXdr.Void)
+
     /**
-     * The nine scripted responses of a single-signer submit round-trip: deployer lookup,
-     * simulation, latest ledger, the two-call `get_context_rules_count` query (zero rules),
-     * deployer re-fetch, re-simulation, submission, and one confirmation poll.
+     * The seven scripted responses of a single-signer RPC submit round-trip: simulation, latest
+     * ledger, the `get_context_rules_count` query (zero rules), deployer lookup, re-simulation,
+     * submission, and one confirmation poll.
      */
     private fun submitResponses(
         accountXdr: String,
         authEntryXdr: String,
         sorobanDataXdr: String
     ): List<String> = listOf(
-        ledgerEntriesResponseJson(accountXdr),
         simulateWithAuthResponseJson(authEntryXdr, sorobanDataXdr),
         latestLedgerResponseJson(),
-        ledgerEntriesResponseJson(accountXdr),
         simulateCountResponseJson(SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64(), sorobanDataXdr),
         ledgerEntriesResponseJson(accountXdr),
         simulateWithAuthResponseJson(authEntryXdr, sorobanDataXdr),
@@ -846,7 +880,7 @@ class PolicyManagerTest {
         val deployer = KeyPair.random()
         val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = authEntryFor(VERIFIER_A).toXdrBase64()
+        val authEntryXdr = sourceAccountEntry().toXdrBase64()
 
         var simulateBody: String? = null
         var requestCount = 0
@@ -854,7 +888,7 @@ class PolicyManagerTest {
             submitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
         ) { index, body ->
             requestCount = index + 1
-            if (index == 1) simulateBody = body
+            if (index == 0) simulateBody = body
         }
 
         val kit = OZSmartAccountKit.createWithServer(buildKitConfig(deployer), server)
@@ -874,7 +908,7 @@ class PolicyManagerTest {
 
         assertTrue(result.success, "Round-trip must succeed; error=${result.error}")
         assertEquals(policyTxHash, result.hash)
-        assertEquals(9, requestCount, "The round-trip must issue exactly nine RPC calls")
+        assertEquals(7, requestCount, "The round-trip must issue exactly seven RPC calls")
 
         val invocation = policyInvocation(assertNotNull(simulateBody))
         assertEquals("add_policy", invocation.functionName.value)
@@ -908,8 +942,8 @@ class PolicyManagerTest {
         val server = policyMockServer(
             submitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
         ) { index, body ->
-            if (index == 1) simulateBody = body
-            if (index == 7) sendBody = body
+            if (index == 0) simulateBody = body
+            if (index == 5) sendBody = body
         }
 
         val kit = OZSmartAccountKit.createWithServer(buildKitConfig(deployer), server)
@@ -927,7 +961,7 @@ class PolicyManagerTest {
         assertEquals("add_policy", policyInvocation(assertNotNull(simulateBody)).functionName.value)
 
         // The multi-signer pipeline stamps an expiration and writes the wallet signature onto
-        // the entry; the single-signer pipeline would have passed the entry through untouched.
+        // the entry; the single-signer pipeline refuses this entry for another address.
         val submitted = policySubmittedAuth(assertNotNull(sendBody))
         assertEquals(1, submitted.size)
         val credentials = (submitted[0].credentials as SorobanCredentialsXdr.Address).value
@@ -948,12 +982,12 @@ class PolicyManagerTest {
         val deployer = KeyPair.random()
         val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = authEntryFor(VERIFIER_A).toXdrBase64()
+        val authEntryXdr = sourceAccountEntry().toXdrBase64()
 
         var simulateBody: String? = null
         val server = policyMockServer(
             submitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
-        ) { index, body -> if (index == 1) simulateBody = body }
+        ) { index, body -> if (index == 0) simulateBody = body }
 
         val kit = OZSmartAccountKit.createWithServer(buildKitConfig(deployer), server)
         kit.setConnectedState("test-credential-id", smartAccount)
@@ -1005,12 +1039,12 @@ class PolicyManagerTest {
         val deployer = KeyPair.random()
         val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = authEntryFor(VERIFIER_A).toXdrBase64()
+        val authEntryXdr = sourceAccountEntry().toXdrBase64()
 
         var simulateBody: String? = null
         val server = policyMockServer(
             submitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
-        ) { index, body -> if (index == 1) simulateBody = body }
+        ) { index, body -> if (index == 0) simulateBody = body }
 
         val kit = OZSmartAccountKit.createWithServer(buildKitConfig(deployer), server)
         kit.setConnectedState("test-credential-id", smartAccount)
@@ -1077,7 +1111,7 @@ class PolicyManagerTest {
         val deployer = KeyPair.random()
         val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = authEntryFor(VERIFIER_A).toXdrBase64()
+        val authEntryXdr = sourceAccountEntry().toXdrBase64()
 
         var simulateBody: String? = null
         var requestCount = 0
@@ -1085,7 +1119,7 @@ class PolicyManagerTest {
             submitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
         ) { index, body ->
             requestCount = index + 1
-            if (index == 1) simulateBody = body
+            if (index == 0) simulateBody = body
         }
 
         val kit = OZSmartAccountKit.createWithServer(buildKitConfig(deployer), server)
@@ -1096,7 +1130,7 @@ class PolicyManagerTest {
         assertTrue(result.success, "Round-trip must succeed; error=${result.error}")
         assertEquals(policyTxHash, result.hash)
         assertEquals(1001u, result.ledger, "Ledger must come from the confirmation poll")
-        assertEquals(9, requestCount, "The round-trip must issue exactly nine RPC calls")
+        assertEquals(7, requestCount, "The round-trip must issue exactly seven RPC calls")
 
         val invocation = policyInvocation(assertNotNull(simulateBody))
         assertEquals("remove_policy", invocation.functionName.value)
@@ -1125,8 +1159,8 @@ class PolicyManagerTest {
         val server = policyMockServer(
             submitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
         ) { index, body ->
-            if (index == 1) simulateBody = body
-            if (index == 7) sendBody = body
+            if (index == 0) simulateBody = body
+            if (index == 5) sendBody = body
         }
 
         val kit = OZSmartAccountKit.createWithServer(buildKitConfig(deployer), server)
@@ -1162,7 +1196,7 @@ class PolicyManagerTest {
         val deployer = KeyPair.random()
         val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
-        val authEntryXdr = authEntryFor(VERIFIER_A).toXdrBase64()
+        val authEntryXdr = sourceAccountEntry().toXdrBase64()
         val rule = contextRuleScVal(
             id = 2u,
             name = "TokenOps",
@@ -1174,12 +1208,11 @@ class PolicyManagerTest {
         var simulateBody: String? = null
         val server = policyMockServer(
             listOf(
-                ledgerEntriesResponseJson(accountXdr),
                 simulateCountResponseJson(rule.toXdrBase64(), sorobanDataXdr)
             ) + submitResponses(accountXdr, authEntryXdr, sorobanDataXdr)
         ) { index, body ->
-            if (index == 1) ruleQueryBody = body
-            if (index == 3) simulateBody = body
+            if (index == 0) ruleQueryBody = body
+            if (index == 1) simulateBody = body
         }
 
         val kit = OZSmartAccountKit.createWithServer(buildKitConfig(deployer), server)
@@ -1206,7 +1239,6 @@ class PolicyManagerTest {
     @Test
     fun testRemovePolicyByAddress_addressNotOnContextRule_throwsValidationException() = runTest {
         val deployer = KeyPair.random()
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         val rule = contextRuleScVal(
             id = 1u,
@@ -1217,7 +1249,6 @@ class PolicyManagerTest {
 
         val server = policyMockServer(
             listOf(
-                ledgerEntriesResponseJson(accountXdr),
                 simulateCountResponseJson(rule.toXdrBase64(), sorobanDataXdr)
             )
         )
@@ -1241,7 +1272,6 @@ class PolicyManagerTest {
     @Test
     fun testRemovePolicyByAddress_policyIdsShorterThanPolicies_throwsValidationException() = runTest {
         val deployer = KeyPair.random()
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         // A rule whose policy_ids vector does not cover every installed policy: the address
         // resolves to index 1, for which no ID exists.
@@ -1254,7 +1284,6 @@ class PolicyManagerTest {
 
         val server = policyMockServer(
             listOf(
-                ledgerEntriesResponseJson(accountXdr),
                 simulateCountResponseJson(rule.toXdrBase64(), sorobanDataXdr)
             )
         )

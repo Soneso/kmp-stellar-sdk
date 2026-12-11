@@ -12,6 +12,7 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
 import io.ktor.http.encodeURLPathPart
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -127,6 +128,7 @@ class HttpCoordinationClient(
                 parameter("status", CoordinationRequest.STATUS_PENDING)
             }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             throw CoordinationException("GET /requests failed: ${e.message}")
         }
         val text = ensureStatus(response, expectedStatus = 200, context = "list")
@@ -143,6 +145,7 @@ class HttpCoordinationClient(
                 header(HttpHeaders.Authorization, "Bearer $token")
             }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             throw CoordinationException("GET /requests/$id failed: ${e.message}")
         }
         return parse(response, expectedStatus = 200, context = "get")
@@ -157,6 +160,7 @@ class HttpCoordinationClient(
                 setBody(body)
             }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             throw CoordinationException("POST /requests/$id/approve failed: ${e.message}")
         }
         return parse(response, expectedStatus = 200, context = "approve")
@@ -171,6 +175,7 @@ class HttpCoordinationClient(
                 setBody(body)
             }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             throw CoordinationException("POST /requests/$id/reject failed: ${e.message}")
         }
         return parse(response, expectedStatus = 200, context = "reject")

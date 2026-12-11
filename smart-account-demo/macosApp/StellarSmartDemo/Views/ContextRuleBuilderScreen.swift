@@ -108,7 +108,7 @@ struct ContextRuleBuilderScreen: View {
                     // Load available signers for create mode multi-signer authorization.
                     // On failure, single-signer creation stays usable; the load-failed
                     // flag drives the multi-signer-unavailable warning.
-                    let result = await SignerSelectionSupport.loadAvailableSigners(bridge: bridge)
+                    guard let result = await SignerSelectionSupport.loadAvailableSigners(bridge: bridge) else { return }
                     if !result.loadFailed {
                         viewModel.availableSignersForPicker = result.signers
                     }

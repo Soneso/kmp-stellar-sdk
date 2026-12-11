@@ -1,5 +1,7 @@
 package com.soneso.smartdemo.config
 
+import com.soneso.stellar.sdk.smartaccount.core.AuthDigestScheme
+
 /**
  * Demo configuration with Stellar testnet defaults.
  *
@@ -20,12 +22,24 @@ object DemoConfig {
     // -- Smart Account Contract --
 
     /** WASM hash of the multisig smart account contract (OZ stellar-contracts v0.8.0).
-     *  Passed to OZSmartAccountConfig.accountWasmHash for wallet deployment. The SDK signs
-     *  for this build with the v0.8.0 digest and for wallets on other builds, such as the
-     *  v0.7.0 build 86b49fe0, with the v0.7 digest.
+     *  Used for deployment with PREIMAGE_V1 signing. [ACCEPTED_WASM_HASHES] also accepts
+     *  the v0.7.0 build 86b49fe0, mapped to LEGACY_CONCAT by [AUTH_DIGEST_SCHEMES].
      *  This hash can change when the contract is upgraded or testnet is reset.
      *  See docs/smart-accounts/README.md#testnet-contract-addresses for upload instructions. */
     const val ACCOUNT_WASM_HASH = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
+
+    private const val LEGACY_ACCOUNT_WASM_HASH = "86b49fe03f7df0ad1c2a28bd8361b923ab57096e09f397f92f0c00ae3bd06d28"
+
+    /** Account builds accepted by the demo: current v0.8.0, then v0.7.0. */
+    val ACCEPTED_WASM_HASHES: List<String> = listOf(
+        ACCOUNT_WASM_HASH,
+        LEGACY_ACCOUNT_WASM_HASH
+    )
+
+    /** Digest for v0.7.0; the SDK table supplies PREIMAGE_V1 for the current build. */
+    val AUTH_DIGEST_SCHEMES: Map<String, AuthDigestScheme> = mapOf(
+        LEGACY_ACCOUNT_WASM_HASH to AuthDigestScheme.LEGACY_CONCAT
+    )
 
     // -- Verifier Contracts --
 
@@ -70,9 +84,8 @@ object DemoConfig {
 
     // -- Relayer --
 
-    /** Relayer proxy for fee-sponsored transaction submission. The relayer wraps
-     *  transactions in a fee-bump so users don't need XLM to pay fees. */
-    const val DEFAULT_RELAYER_URL = "https://smart-account-relayer-proxy.soneso.workers.dev"
+    /** Relayer proxy for fee-sponsored submission, including shared-deployer authorization payloads. */
+    const val DEFAULT_RELAYER_URL = "https://smart-account-relayer-proxy-next.soneso.workers.dev"
 
     // -- Indexer --
 

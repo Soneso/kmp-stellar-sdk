@@ -15,12 +15,15 @@ import com.soneso.stellar.sdk.smartaccount.core.AuthDigestScheme
 object OZConstants {
 
     /**
-     * Account WASM hashes (lowercase hex) whose digest scheme needs no configuration:
-     * the stellar-accounts 0.8.0 build of `multisig-account-example` (Stellar CLI 28.1.0).
-     * [OZSmartAccountConfig.authDigestSchemes] entries take precedence; every other hash
-     * signs with [AuthDigestScheme.LEGACY_CONCAT].
+     * Account WASM hashes (lowercase hex) whose digest scheme needs no configuration. Configured
+     * [OZSmartAccountConfig.authDigestSchemes] entries take precedence.
      */
     internal val KNOWN_AUTH_DIGEST_SCHEMES: Map<String, AuthDigestScheme> = mapOf(
+        // stellar-contracts 1e513890 (Stellar CLI 27.0.0)
+        "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a" to AuthDigestScheme.LEGACY_CONCAT,
+        // stellar-accounts 0.7.3 (Stellar CLI 27.0.0)
+        "203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f" to AuthDigestScheme.LEGACY_CONCAT,
+        // stellar-accounts 0.8.0 (Stellar CLI 28.1.0)
         "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1" to AuthDigestScheme.PREIMAGE_V1
     )
 

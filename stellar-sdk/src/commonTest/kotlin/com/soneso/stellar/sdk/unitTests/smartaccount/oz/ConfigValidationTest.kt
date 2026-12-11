@@ -7,6 +7,13 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.KeyPair
+import com.soneso.stellar.sdk.StrKey
+import com.soneso.stellar.sdk.scval.Scv
+import com.soneso.stellar.sdk.xdr.SCValXdr
+import com.soneso.stellar.sdk.unitTests.smartaccount.KeyPairDeployerSigner
+import com.soneso.stellar.sdk.unitTests.smartaccount.MockWebAuthnProvider
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.smartaccount.core.*
@@ -16,6 +23,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -39,12 +47,20 @@ import kotlin.test.assertTrue
  * - Builder produces identical config to constructor
  */
 class ConfigValidationTest {
+    @Test
+    fun testCallerCancellationBoundaries() = runTest {
+        val config = validConfig().copy(deployerKeypair = OZSmartAccountConfig.createDefaultDeployer())
+        val calls: List<suspend () -> Unit> = listOf(
+            { OZSmartAccountConfig.createDefaultDeployer() }, { config.effectiveDeployer() }
+        )
+        for (call in calls) assertCallerCancellation { cancel -> cancel(); call() }
+    }
 
     // MARK: - Test Fixtures
 
     private val validRpcUrl = "https://soroban-testnet.stellar.org"
     private val validPassphrase = Network.TESTNET.networkPassphrase
-    private val validWasmHash = "a" + "0".repeat(63)
+    private val validWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"
     private val validVerifier = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
 
     private fun validConfig(
@@ -101,7 +117,7 @@ class ConfigValidationTest {
     }
 
     @Test
-    fun testWebauthnVerifierAddress_startsWithGThrows() {
+    fun testWebauthnVerifierAddress_startsWithGThrows() = runTest {
         assertFailsWith<ConfigurationException.InvalidConfig> {
             OZSmartAccountConfig(
                 rpcUrl = validRpcUrl,
@@ -110,6 +126,12 @@ class ConfigValidationTest {
                 webauthnVerifierAddress = "G" + "A".repeat(55) // account address, not contract
             )
         }
+
+        val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val error = runCatching { validConfig(webauthnVerifierAddress = seed) }.exceptionOrNull()
+        assertTrue(error is ConfigurationException.InvalidConfig)
+        assertTrue(error.message?.contains(seed) == false)
+        assertTrue(error.message?.contains("a secret seed (S...)") == true)
     }
 
     @Test
@@ -663,6 +685,455 @@ class ConfigValidationTest {
             deployer2.getAccountId(),
             "createDefaultDeployer() must produce the same G-address on every call"
         )
+    }
+
+    @Test
+    fun testAccountWasmHash_unmappedHash_throwsInvalidConfig() {
+        val unmappedHash = "f".repeat(64)
+        val ex = assertFailsWith<ConfigurationException.InvalidConfig> {
+            validConfig(accountWasmHash = unmappedHash)
+        }
+        assertEquals(
+            "Invalid configuration: acceptedWasmHashes entry $unmappedHash has no digest scheme; add it to authDigestSchemes",
+            ex.message
+        )
+    }
+
+    @Test
+    fun testAcceptedWasmHashes_default_isLowercaseAccountWasmHashAlone() {
+        val config = validConfig(accountWasmHash = validWasmHash.uppercase())
+
+        assertNull(config.acceptedWasmHashes)
+        assertEquals(listOf(validWasmHash), config.resolvedAcceptedWasmHashes)
+    }
+
+    @Test
+    fun testAcceptedWasmHashes_explicitEmptyList_throwsInvalidConfig() {
+        val ex = assertFailsWith<ConfigurationException.InvalidConfig> {
+            OZSmartAccountConfig(
+                rpcUrl = validRpcUrl,
+                networkPassphrase = validPassphrase,
+                accountWasmHash = validWasmHash,
+                webauthnVerifierAddress = validVerifier,
+                acceptedWasmHashes = emptyList()
+            )
+        }
+        assertEquals(
+            "Invalid configuration: acceptedWasmHashes must not be empty; omit it to accept only accountWasmHash",
+            ex.message
+        )
+    }
+
+    @Test
+    fun testAcceptedWasmHashes_invalidEntry_throwsInvalidConfigNamingEntry() {
+        val tooShort = "a".repeat(63)
+        val nonHex = "g" + "a".repeat(63)
+        for (entry in listOf(tooShort, nonHex)) {
+            val ex = assertFailsWith<ConfigurationException.InvalidConfig> {
+                OZSmartAccountConfig(
+                    rpcUrl = validRpcUrl,
+                    networkPassphrase = validPassphrase,
+                    accountWasmHash = validWasmHash,
+                    webauthnVerifierAddress = validVerifier,
+                    acceptedWasmHashes = listOf(validWasmHash, entry)
+                )
+            }
+            assertEquals(
+                "Invalid configuration: acceptedWasmHashes entry must be a 64-character hex string (SHA-256 of WASM), got: $entry",
+                ex.message
+            )
+        }
+    }
+
+    @Test
+    fun testAcceptedWasmHashes_caseNormalizedAndDuplicatesCollapsedInOrder() {
+        val v073Hash = "203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f"
+        val v08Hash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
+        val mixedV08 = v08Hash.take(32).uppercase() + v08Hash.drop(32)
+        val config = OZSmartAccountConfig(
+            rpcUrl = validRpcUrl,
+            networkPassphrase = validPassphrase,
+            accountWasmHash = validWasmHash,
+            webauthnVerifierAddress = validVerifier,
+            acceptedWasmHashes = listOf(v073Hash.uppercase(), validWasmHash.uppercase(), mixedV08, v073Hash, validWasmHash)
+        )
+
+        assertEquals(
+            listOf(v073Hash, validWasmHash, v08Hash),
+            config.resolvedAcceptedWasmHashes
+        )
+    }
+
+    @Test
+    fun testAcceptedWasmHashes_withoutAccountWasmHash_throwsInvalidConfig() {
+        val v08Hash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
+        val ex = assertFailsWith<ConfigurationException.InvalidConfig> {
+            OZSmartAccountConfig(
+                rpcUrl = validRpcUrl,
+                networkPassphrase = validPassphrase,
+                accountWasmHash = validWasmHash.uppercase(),
+                webauthnVerifierAddress = validVerifier,
+                acceptedWasmHashes = listOf(v08Hash)
+            )
+        }
+        assertEquals(
+            "Invalid configuration: acceptedWasmHashes must contain accountWasmHash ($validWasmHash)",
+            ex.message
+        )
+    }
+
+    @Test
+    fun testAcceptedWasmHashes_unmappedEntryRequiresAuthDigestSchemesEntry() {
+        val customHash = "f".repeat(64)
+        val ex = assertFailsWith<ConfigurationException.InvalidConfig> {
+            OZSmartAccountConfig(
+                rpcUrl = validRpcUrl,
+                networkPassphrase = validPassphrase,
+                accountWasmHash = validWasmHash,
+                webauthnVerifierAddress = validVerifier,
+                acceptedWasmHashes = listOf(validWasmHash, customHash)
+            )
+        }
+        assertEquals(
+            "Invalid configuration: acceptedWasmHashes entry $customHash has no digest scheme; add it to authDigestSchemes",
+            ex.message
+        )
+
+        val configured = OZSmartAccountConfig(
+            rpcUrl = validRpcUrl,
+            networkPassphrase = validPassphrase,
+            accountWasmHash = validWasmHash,
+            webauthnVerifierAddress = validVerifier,
+            authDigestSchemes = mapOf(customHash to AuthDigestScheme.PREIMAGE_V1),
+            acceptedWasmHashes = listOf(validWasmHash, customHash)
+        )
+        assertEquals(listOf(validWasmHash, customHash), configured.resolvedAcceptedWasmHashes)
+        assertEquals(AuthDigestScheme.PREIMAGE_V1, configured.acceptedCodeSchemes[customHash])
+    }
+
+    @Test
+    fun testBuiltInTableBuilds_constructWithoutAuthDigestSchemes() {
+        val v1e51 = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"
+        val v073 = "203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f"
+        val v080 = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
+
+        val config1 = validConfig(accountWasmHash = v1e51)
+        val config2 = validConfig(accountWasmHash = v073)
+        val config3 = validConfig(accountWasmHash = v080)
+
+        assertEquals(AuthDigestScheme.LEGACY_CONCAT, config1.acceptedCodeSchemes[v1e51])
+        assertEquals(AuthDigestScheme.LEGACY_CONCAT, config2.acceptedCodeSchemes[v073])
+        assertEquals(AuthDigestScheme.PREIMAGE_V1, config3.acceptedCodeSchemes[v080])
+    }
+
+    @Test
+    fun testAcceptedWasmHashes_passesThroughBuilderAndCopy() {
+        val v08Hash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
+        val list = listOf(validWasmHash, v08Hash)
+
+        val defaultBuilderConfig = OZSmartAccountConfig.builder(
+            rpcUrl = validRpcUrl,
+            networkPassphrase = validPassphrase,
+            accountWasmHash = validWasmHash,
+            webauthnVerifierAddress = validVerifier
+        ).build()
+        assertNull(defaultBuilderConfig.acceptedWasmHashes)
+        assertEquals(listOf(validWasmHash), defaultBuilderConfig.resolvedAcceptedWasmHashes)
+
+        val built = OZSmartAccountConfig.builder(
+            rpcUrl = validRpcUrl,
+            networkPassphrase = validPassphrase,
+            accountWasmHash = validWasmHash,
+            webauthnVerifierAddress = validVerifier
+        )
+            .acceptedWasmHashes(list)
+            .build()
+        assertEquals(list, built.acceptedWasmHashes)
+        assertEquals(list, built.resolvedAcceptedWasmHashes)
+
+        val copied = defaultBuilderConfig.copy(acceptedWasmHashes = list)
+        assertEquals(list, copied.acceptedWasmHashes)
+        assertEquals(list, copied.resolvedAcceptedWasmHashes)
+    }
+
+    @Test
+    fun testConfigCopy_accountWasmHash_defaultFollowsNewHashAndExplicitValidatesAgainstNewHash() {
+        val v073Hash = "203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f"
+        val v08Hash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
+
+        val defaultCopied = validConfig().copy(accountWasmHash = v08Hash)
+        assertNull(defaultCopied.acceptedWasmHashes)
+        assertEquals(listOf(v08Hash), defaultCopied.resolvedAcceptedWasmHashes)
+
+        val explicit = OZSmartAccountConfig(
+            rpcUrl = validRpcUrl,
+            networkPassphrase = validPassphrase,
+            accountWasmHash = validWasmHash,
+            webauthnVerifierAddress = validVerifier,
+            acceptedWasmHashes = listOf(validWasmHash, v073Hash)
+        )
+        val ex = assertFailsWith<ConfigurationException.InvalidConfig> {
+            explicit.copy(accountWasmHash = v08Hash)
+        }
+        assertEquals(
+            "Invalid configuration: acceptedWasmHashes must contain accountWasmHash ($v08Hash)",
+            ex.message
+        )
+    }
+
+    // MARK: - deployerSigner
+
+    /** Equal to every signer of its class, so only an identity comparison tells two apart. */
+    private class ValueEqualDeployerSigner(override val address: String) : OZDeployerSigner {
+        override suspend fun signAuthEntry(preimageXdr: String, options: SignAuthEntryOptions): SignAuthEntryResult =
+            throw UnsupportedOperationException("not signed in configuration tests")
+        override fun equals(other: Any?): Boolean = other is ValueEqualDeployerSigner
+        override fun hashCode(): Int = 0
+    }
+
+    private fun builder() = OZSmartAccountConfig.builder(validRpcUrl, validPassphrase, validWasmHash, validVerifier)
+
+    /** Every entry that constructs a config: constructor, builder and copy. */
+    private val signerEntries = listOf<Pair<String, (OZDeployerSigner, KeyPair?) -> OZSmartAccountConfig>>(
+        "constructor" to { signer, keypair ->
+            OZSmartAccountConfig(validRpcUrl, validPassphrase, validWasmHash, validVerifier, deployerKeypair = keypair, deployerSigner = signer)
+        },
+        "builder" to { signer, keypair -> builder().deployerKeypair(keypair).deployerSigner(signer).build() },
+        "copy" to { signer, keypair -> validConfig().copy(deployerKeypair = keypair, deployerSigner = signer) }
+    )
+
+    @Test
+    fun testDeployerSigner_withDeployerKeypair_refusedByEveryEntry() = runTest {
+        val keypair = KeyPair.random()
+        val signer = KeyPairDeployerSigner(keypair)
+        val calls = signerEntries.map { (name, entry) -> name to { entry(signer, keypair) } } + listOf(
+            "copy adding the keypair" to { validConfig().copy(deployerSigner = signer).copy(deployerKeypair = keypair) },
+            "copy adding the signer" to { validConfig().copy(deployerKeypair = keypair).copy(deployerSigner = signer) }
+        )
+        for ((name, call) in calls) {
+            val ex = assertFailsWith<ConfigurationException.InvalidConfig>(name) { call() }
+            assertEquals("Invalid configuration: Set either deployerKeypair or deployerSigner, not both", ex.message, name)
+        }
+    }
+
+    @Test
+    fun testDeployerSigner_addressThatIsNoAccount_refusedNamingItsKindWithoutSeed() = runTest {
+        val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val muxedAccount = StrKey.encodeMed25519PublicKey(ByteArray(40) { 1 })
+        val contract = StrKey.encodeContract(ByteArray(32) { 2 })
+        val muxedContract = StrKey.encodeMuxedContract(ByteArray(40) { 3 })
+        val cases = listOf(
+            muxedAccount to "a muxed account (M...) address: $muxedAccount",
+            contract to "a contract (C...) address: $contract",
+            muxedContract to "a muxed contract (W...) address: $muxedContract",
+            seed to "a secret seed (S...)",
+            "S${seed.drop(1).reversed()}" to "a value starting with S (not shown, it may be a secret seed)"
+        )
+        for ((address, kind) in cases) for ((name, entry) in signerEntries) {
+            val ex = assertFailsWith<ConfigurationException.InvalidConfig>("$name, $kind") {
+                entry(ValueEqualDeployerSigner(address), null)
+            }
+            assertEquals("Invalid configuration: deployerSigner.address must be an account (G...) address, got $kind", ex.message)
+            assertFalse(ex.message!!.contains(seed.drop(1)), "$name, $kind: the seed must not be echoed")
+        }
+    }
+
+    @Test
+    fun testDeployerSigner_carriedByBuilderAndCopy_comparedByIdentity() = runTest {
+        val address = KeyPair.random().getAccountId()
+        val signer = ValueEqualDeployerSigner(address)
+        val twin = ValueEqualDeployerSigner(address)
+        assertEquals<OZDeployerSigner>(signer, twin, "the twin signers report value equality")
+
+        val configs = signerEntries.map { (name, entry) -> name to entry(signer, null) }
+        for ((name, config) in configs) {
+            assertSame(signer, config.deployerSigner, name)
+            assertEquals(configs.first().second, config, name)
+            assertEquals(configs.first().second.hashCode(), config.hashCode(), name)
+            assertEquals(config, config.copy(timeoutInSeconds = config.timeoutInSeconds), "$name: a copy keeping the signer")
+            assertNotEquals(config, config.copy(deployerSigner = twin), "$name: another signer instance")
+            val deployer = config.effectiveDeployer()
+            assertEquals(address, deployer.getAccountId(), name)
+            assertFalse(deployer.canSign(), "$name: the deployer of a signer holds no secret key")
+        }
+
+        // Every other field keeps its value comparison.
+        val base = configs.first().second
+        val v08Hash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
+        val variants = listOf(
+            base.copy(rpcUrl = "https://rpc.example.com"), base.copy(networkPassphrase = Network.PUBLIC.networkPassphrase),
+            base.copy(accountWasmHash = v08Hash), base.copy(webauthnVerifierAddress = StrKey.encodeContract(ByteArray(32) { 9 })),
+            base.copy(sessionExpiryMs = 1L), base.copy(signatureExpirationLedgers = 1), base.copy(timeoutInSeconds = 1),
+            base.copy(relayerUrl = "https://relayer.example.com"), base.copy(indexerUrl = "https://indexer.example.com"),
+            base.copy(webauthnProvider = MockWebAuthnProvider()), base.copy(storage = object : StorageAdapter by InMemoryStorageAdapter() {}),
+            base.copy(externalWallet = object : ExternalWalletAdapter {
+                override suspend fun connect(): ConnectedWallet? = null
+                override suspend fun disconnect() {}
+                override suspend fun signAuthEntry(preimageXdr: String, options: SignAuthEntryOptions?): SignAuthEntryResult =
+                    throw UnsupportedOperationException("not signed in configuration tests")
+                override fun getConnectedWallets(): List<ConnectedWallet> = emptyList()
+                override fun canSignFor(address: String): Boolean = false
+            }),
+            base.copy(externalEd25519Adapter = StubEd25519Adapter()), base.copy(maxContextRuleScanId = 1u),
+            base.copy(defaultPolicies = mapOf(validVerifier to Scv.toVoid())), base.copy(useUpgradedAuthForWalletSigners = false),
+            base.copy(useUpgradedAuth = false), base.copy(authDigestSchemes = mapOf(v08Hash to AuthDigestScheme.PREIMAGE_V1)),
+            base.copy(acceptedWasmHashes = listOf(validWasmHash)),
+            base.copy(acceptedDeployers = listOf(KeyPair.random().getAccountId())),
+            base.copy(acceptedBirthWasmHashes = listOf(validWasmHash)),
+            base.copy(acceptedPolicySets = listOf(emptyMap())),
+            base.copy(horizonUrl = OZHorizonUrl.Disabled)
+        )
+        variants.forEachIndexed { index, variant -> assertNotEquals(base, variant, "field variant $index") }
+        val keypairBase = base.copy(deployerSigner = null)
+        assertNotEquals(keypairBase, keypairBase.copy(deployerKeypair = KeyPair.fromAccountId(address)), "deployerKeypair")
+    }
+
+    // MARK: - Accepted deployers, birth builds, policy sets and Horizon
+
+    private val otherBuildHash = "203e2970" + "a".repeat(56)
+
+    private fun xdrHex(value: SCValXdr): String = Util.bytesToHex(OZPolicyManager.scValToXdrBytes(value))
+
+    @Test
+    fun testConnectPathDefaults() {
+        val config = validConfig()
+        assertEquals(emptyList(), config.acceptedDeployers)
+        assertNull(config.acceptedBirthWasmHashes)
+        assertEquals(listOf(validWasmHash), config.resolvedAcceptedBirthWasmHashes)
+        assertEquals(emptyList(), config.acceptedPolicySets)
+        assertEquals(OZHorizonUrl.NetworkDefault, config.horizonUrl)
+        assertEquals(listOf(xdrHex(OZPolicyManager.policiesToScVal(emptyMap()))), config.acceptedBirthPolicyMaps.map { xdrHex(it) })
+    }
+
+    @Test
+    fun testEffectiveHorizonUrl() {
+        assertEquals("https://horizon-testnet.stellar.org", validConfig().effectiveHorizonUrl())
+        assertEquals("https://horizon.stellar.org", validConfig(networkPassphrase = Network.PUBLIC.networkPassphrase).effectiveHorizonUrl())
+        assertNull(validConfig(networkPassphrase = "Custom Network ; 2026").effectiveHorizonUrl())
+        assertNull(validConfig().copy(horizonUrl = OZHorizonUrl.Disabled).effectiveHorizonUrl())
+        assertEquals(
+            "https://history.example.com",
+            validConfig(networkPassphrase = "Custom Network ; 2026")
+                .copy(horizonUrl = OZHorizonUrl.Custom("https://history.example.com")).effectiveHorizonUrl()
+        )
+    }
+
+    @Test
+    fun testHorizonUrl_customUrlUsesTheIndexerUrlRule() {
+        for (url in listOf("https://history.example.com", "http://localhost", "http://localhost:8000/horizon")) {
+            assertEquals(url, validConfig().copy(horizonUrl = OZHorizonUrl.Custom(url)).effectiveHorizonUrl())
+        }
+        val refused = mapOf(
+            "http://history.example.com" to "Invalid configuration: Horizon URL must use HTTPS (or http://localhost " +
+                "for development): http://history.example.com",
+            "http://localhost.evil.com" to "Invalid configuration: Horizon URL must use HTTPS (or http://localhost " +
+                "for development): http://localhost.evil.com",
+            " " to "Invalid configuration: Horizon URL is required"
+        )
+        for ((url, message) in refused) {
+            val ex = assertFailsWith<ConfigurationException.InvalidConfig>(url) {
+                OZSmartAccountConfig.builder(validRpcUrl, validPassphrase, validWasmHash, validVerifier)
+                    .horizonUrl(OZHorizonUrl.Custom(url)).build()
+            }
+            assertEquals(message, ex.message)
+        }
+    }
+
+    @Test
+    fun testAcceptedBirthWasmHashes_normalizedAndNeedNoDigestScheme() {
+        // otherBuildHash has no digest scheme; a hash listed only for births needs none
+        val config = validConfig().copy(
+            acceptedBirthWasmHashes = listOf(otherBuildHash.uppercase(), validWasmHash.uppercase(), otherBuildHash)
+        )
+        assertEquals(listOf(otherBuildHash, validWasmHash), config.resolvedAcceptedBirthWasmHashes)
+        assertEquals(listOf(validWasmHash), config.resolvedAcceptedWasmHashes)
+    }
+
+    @Test
+    fun testAcceptedBirthWasmHashes_invalidListsRefused() {
+        val cases = mapOf(
+            emptyList<String>() to "acceptedBirthWasmHashes must not be empty; omit it to accept only accountWasmHash",
+            listOf(validWasmHash, "abc") to "acceptedBirthWasmHashes entry must be a 64-character hex string (SHA-256 of WASM), got: abc",
+            listOf(otherBuildHash) to "acceptedBirthWasmHashes must contain accountWasmHash ($validWasmHash)"
+        )
+        for ((hashes, reason) in cases) {
+            val ex = assertFailsWith<ConfigurationException.InvalidConfig>(reason) {
+                builder().acceptedBirthWasmHashes(hashes).build()
+            }
+            assertEquals("Invalid configuration: $reason", ex.message)
+        }
+    }
+
+    @Test
+    fun testAcceptedDeployers_acceptAccountsAndRefuseOtherAddresses() = runTest {
+        val accounts = listOf(KeyPair.random().getAccountId(), KeyPair.random().getAccountId())
+        assertEquals(accounts, builder().acceptedDeployers(accounts).build().acceptedDeployers)
+
+        val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val contract = StrKey.encodeContract(ByteArray(32) { 2 })
+        val cases = listOf(
+            contract to "a contract (C...) address: $contract",
+            seed to "a secret seed (S...)"
+        )
+        for ((address, kind) in cases) {
+            val ex = assertFailsWith<ConfigurationException.InvalidConfig>(kind) {
+                validConfig().copy(acceptedDeployers = accounts + address)
+            }
+            assertEquals("Invalid configuration: acceptedDeployers entry must be an account (G...) address, got $kind", ex.message)
+        }
+    }
+
+    @Test
+    fun testPolicySets_validatedAndEncodedAtConstruction() {
+        val policy = StrKey.encodeContract(ByteArray(32) { 5 })
+        val otherPolicy = StrKey.encodeContract(ByteArray(32) { 6 })
+        val defaults = mapOf(policy to Scv.toVoid())
+        val earlier = mapOf(otherPolicy to Scv.toUint32(7u), policy to Scv.toVoid())
+        val config = builder().defaultPolicies(defaults).acceptedPolicySets(listOf(earlier)).build()
+
+        assertEquals(listOf(earlier), config.acceptedPolicySets)
+        assertEquals(
+            listOf(defaults, earlier).map { xdrHex(OZPolicyManager.policiesToScVal(it)) },
+            config.acceptedBirthPolicyMaps.map { xdrHex(it) }
+        )
+    }
+
+    @Test
+    fun testPolicySets_invalidMapsRefusedNamingTheField() = runTest {
+        val account = KeyPair.random().getAccountId()
+        val tooMany = (1..OZConstants.MAX_POLICIES + 1).associate {
+            StrKey.encodeContract(ByteArray(32) { _ -> it.toByte() }) to Scv.toVoid()
+        }
+        val defaultsError = assertFailsWith<ConfigurationException.InvalidConfig> {
+            builder().defaultPolicies(mapOf(account to Scv.toVoid())).build()
+        }
+        assertTrue(defaultsError.message!!.startsWith("Invalid configuration: defaultPolicies is invalid: "))
+        assertTrue(defaultsError.cause is ValidationException.InvalidAddress)
+
+        val setError = assertFailsWith<ConfigurationException.InvalidConfig> {
+            builder().acceptedPolicySets(listOf(emptyMap(), tooMany)).build()
+        }
+        assertTrue(setError.message!!.startsWith("Invalid configuration: acceptedPolicySets[1] is invalid: "))
+    }
+
+    @Test
+    fun testConnectPathFields_carriedByBuilderAndCopy() = runTest {
+        val deployer = KeyPair.random().getAccountId()
+        val policySet = mapOf(StrKey.encodeContract(ByteArray(32) { 5 }) to Scv.toVoid())
+        val built = builder()
+            .acceptedDeployers(listOf(deployer))
+            .acceptedBirthWasmHashes(listOf(validWasmHash, otherBuildHash))
+            .acceptedPolicySets(listOf(policySet))
+            .horizonUrl(OZHorizonUrl.Custom("https://history.example.com"))
+            .build()
+        val constructed = validConfig().copy(
+            acceptedDeployers = listOf(deployer),
+            acceptedBirthWasmHashes = listOf(validWasmHash, otherBuildHash),
+            acceptedPolicySets = listOf(policySet),
+            horizonUrl = OZHorizonUrl.Custom("https://history.example.com")
+        )
+        assertEquals(constructed, built)
+        assertEquals(constructed.hashCode(), built.hashCode())
     }
 }
 

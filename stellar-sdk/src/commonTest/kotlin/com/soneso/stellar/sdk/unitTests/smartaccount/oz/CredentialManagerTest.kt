@@ -7,14 +7,31 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.KeyPair
+import kotlin.coroutines.cancellation.CancellationException
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCancellationBoundaries
 import com.soneso.stellar.sdk.Network
+import com.soneso.stellar.sdk.Util
+import com.soneso.stellar.sdk.currentTimeMillis
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.smartaccount.oz.*
+import com.soneso.stellar.sdk.unitTests.smartaccount.ConnectWorld
+import com.soneso.stellar.sdk.unitTests.smartaccount.MockWebAuthnProvider
+import com.soneso.stellar.sdk.unitTests.smartaccount.CreationTx
+import com.soneso.stellar.sdk.unitTests.smartaccount.TEST_ACCOUNT_WASM
+import com.soneso.stellar.sdk.unitTests.smartaccount.TEST_PASSKEY_PUBLIC_KEY
+import com.soneso.stellar.sdk.unitTests.smartaccount.TEST_VERIFIER
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildConstantResponseMockServer
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildNoRpcMockServer
+import com.soneso.stellar.sdk.unitTests.smartaccount.contextRuleScVal
 import com.soneso.stellar.sdk.unitTests.smartaccount.contractInstanceEntriesResponseJson
+import com.soneso.stellar.sdk.unitTests.smartaccount.creationTx
 import com.soneso.stellar.sdk.unitTests.smartaccount.emptyLedgerEntriesResponseJson
+import com.soneso.stellar.sdk.unitTests.smartaccount.passkeySignerScVal
+import com.soneso.stellar.sdk.rpc.exception.SorobanRpcException
+import com.soneso.stellar.sdk.scval.Scv
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -32,6 +49,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 /**
@@ -44,17 +62,142 @@ import kotlin.test.assertTrue
  * - deleteCredential
  * - createPendingCredential with duplicate ID
  * - clearAll
- * - setPrimary
  * - getCredentialsByContract
  * - getForConnectedWallet
- * - sync / syncAll against on-chain contract state
+ * - sync / syncAll against on-chain state, and the sync gate of deleteCredential
  * - the storage failure translation every public method performs
  *
  * Tests are hermetic: storage is either an [InMemoryStorageAdapter] or a
- * [FaultyStorageAdapter] that injects failures, and the Soroban RPC calls made by
- * [OZCredentialManager.sync] are served by a Ktor MockEngine.
+ * [FaultyStorageAdapter] that injects failures, and the RPC, Horizon and indexer calls made by
+ * [OZCredentialManager.sync] are served by Ktor MockEngines ([ConnectWorld]).
  */
 class CredentialManagerTest {
+    @Test
+    fun testCredentialWrites_cancelledOnEntry_keepStoredData() = runTest {
+        // Guards: the entry boundary protects writes without an earlier suspension.
+        for (clear in listOf(false, true)) {
+            val storage = InMemoryStorageAdapter()
+            val previous = storedCredential("previous")
+            storage.save(previous)
+            val kit = createKitWith(storage)
+            assertCallerCancellation { cancel ->
+                cancel()
+                if (clear) kit.credentialManager.clearAll()
+                else kit.credentialManager.saveCredential("new", testPublicKey())
+            }
+            assertEquals(listOf(previous), storage.getAll())
+            kit.close()
+        }
+    }
+
+
+    @Test
+    fun testSync_cancelledReply_keepsCredential() = runTest {
+        assertCancelledCredentialLookup(deployed = true)
+    }
+
+    @Test
+    fun testDeleteCredential_cancelledEmptyReply_keepsCredential() = runTest {
+        // Guard: the public sync boundary already stops the delete after an empty reply.
+        assertCancelledCredentialLookup(deployed = false)
+    }
+
+    private suspend fun assertCancelledCredentialLookup(deployed: Boolean) {
+        var cancel: () -> Unit = {}
+        val storage = InMemoryStorageAdapter()
+        // Without a contract the record is synced at the configured deployer's derived address.
+        val credential = storedCredential("credentialAA", contractId = null)
+        storage.save(credential)
+        val reply = if (deployed) contractInstanceEntriesResponseJson(deployedContractId) else emptyLedgerEntriesResponseJson()
+        val kit = createKitWith(storage, buildConstantResponseMockServer(reply) { cancel() })
+        assertCallerCancellation { cancelCall ->
+            cancel = cancelCall
+            if (deployed) kit.credentialManager.sync(credential.credentialId)
+            else kit.credentialManager.deleteCredential(credential.credentialId)
+        }
+        assertEquals(credential, storage.get(credential.credentialId))
+        kit.close()
+    }
+
+    @Test
+    fun testSync_dependencyCancellationWithActiveCaller_isThrownAndKeepsCredential() = runTest {
+        val storage = InMemoryStorageAdapter()
+        val credential = storedCredential("credentialAA", contractId = null)
+        storage.save(credential)
+        val kit = createKitWith(storage, buildConstantResponseMockServer(
+            contractInstanceEntriesResponseJson(deployedContractId)
+        ) { throw CancellationException("RPC cancelled") })
+        assertFailsWith<CancellationException> { kit.credentialManager.sync("credentialAA") }
+        assertEquals(credential, storage.get("credentialAA"))
+        kit.close()
+    }
+
+    @Test
+    fun testCreatePendingCredential_cancelledDuplicateRead_doesNotSave() = runTest {
+        var cancel: () -> Unit = {}
+        var saves = 0
+        val storage = object : StorageAdapter by InMemoryStorageAdapter() {
+            override suspend fun get(credentialId: String): StoredCredential? { cancel(); return null }
+            override suspend fun save(credential: StoredCredential) { saves++ }
+        }
+        val kit = createKitWith(storage)
+        assertCallerCancellation { cancelCall ->
+            cancel = cancelCall
+            kit.credentialManager.createPendingCredential("credentialAA", testPublicKey(), deployedContractId)
+        }
+        assertEquals(0, saves)
+        kit.close()
+    }
+
+    @Test
+    fun testUpdateNickname_cancelledRead_doesNotWrite() = runTest {
+        for (answer in listOf("credentialAA", "null", "error")) {
+            var cancel: () -> Unit = {}
+            var writes = 0
+            val storage = object : StorageAdapter by InMemoryStorageAdapter() {
+                override suspend fun get(credentialId: String): StoredCredential? {
+                    cancel()
+                    // Null and error are guards for the public boundary.
+                    return when (answer) {
+                        "null" -> null
+                        "error" -> throw IllegalStateException("read failed")
+                        else -> storedCredential(credentialId)
+                    }
+                }
+                override suspend fun update(credentialId: String, updates: StoredCredentialUpdate) { writes++ }
+            }
+            val kit = createKitWith(storage)
+            assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.credentialManager.updateNickname("credentialAA", "new") }
+            assertEquals(0, writes, answer)
+            kit.close()
+        }
+    }
+
+
+    @Test
+    fun testCallerCancellationBoundaries() = runTest {
+        val disconnected = createKit()
+        try {
+            assertCallerCancellation { cancel -> cancel(); disconnected.credentialManager.getForConnectedWallet() }
+        } finally {
+            disconnected.close()
+        }
+        // Connected lookup is a delegating guard; the disconnected fast path above pins entry cancellation.
+        assertCancellationBoundaries(
+            "createPendingCredential" to { f -> f.kit.credentialManager.createPendingCredential("credentialAA", f.publicKey, f.contract) },
+            "saveCredential" to { f -> f.kit.credentialManager.saveCredential("credentialAA", f.publicKey) },
+            "sync" to { f -> f.kit.credentialManager.sync("credentialAA") },
+            "syncAll" to { f -> f.kit.credentialManager.syncAll() },
+            "deleteCredential" to { f -> f.kit.credentialManager.deleteCredential("credentialAA") },
+            "getCredential" to { f -> f.kit.credentialManager.getCredential("credentialAA") },
+            "getCredentialsByContract" to { f -> f.kit.credentialManager.getCredentialsByContract(f.contract) },
+            "getAllCredentials" to { f -> f.kit.credentialManager.getAllCredentials() },
+            "getForConnectedWallet" to { f -> f.kit.credentialManager.getForConnectedWallet() },
+            "getPendingCredentials" to { f -> f.kit.credentialManager.getPendingCredentials() },
+            "updateNickname" to { f -> f.kit.credentialManager.updateNickname("credentialAA", "new") },
+            "clearAll" to { f -> f.kit.credentialManager.clearAll() }
+        )
+    }
 
     // MARK: - Test Fixtures
 
@@ -62,7 +205,7 @@ class CredentialManagerTest {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
         )
         return OZSmartAccountKit.create(config)
@@ -79,7 +222,7 @@ class CredentialManagerTest {
         val config = OZSmartAccountConfig(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
             webauthnVerifierAddress = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
             storage = storage
         )
@@ -112,12 +255,11 @@ class CredentialManagerTest {
         return SorobanServer("https://soroban-testnet.stellar.org", client)
     }
 
-    private fun testPublicKey(): ByteArray {
-        val key = ByteArray(65)
-        key[0] = SmartAccountConstants.UNCOMPRESSED_PUBKEY_PREFIX
-        for (i in 1 until 65) key[i] = (i % 256).toByte()
-        return key
-    }
+    /** The P-256 generator point in uncompressed form, a key on the curve. */
+    private fun testPublicKey(): ByteArray = Util.hexToBytes(
+        "04" + "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296" +
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+    )
 
     private fun storedCredential(
         id: String,
@@ -134,6 +276,8 @@ class CredentialManagerTest {
     )
 
     private val testContractId = "CBCD1234" + "A".repeat(48)
+
+    private val testBirthWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"
 
     /** A well-formed contract address, required wherever an address is parsed for RPC. */
     private val deployedContractId = VERIFIER_B
@@ -152,12 +296,12 @@ class CredentialManagerTest {
         val kit = createKit()
 
         kit.credentialManager.createPendingCredential(
-            credentialId = "cred-1",
+            credentialId = "cred-1AA",
             publicKey = testPublicKey(),
             contractId = testContractId
         )
         kit.credentialManager.createPendingCredential(
-            credentialId = "cred-2",
+            credentialId = "cred-2AA",
             publicKey = testPublicKey(),
             contractId = testContractId
         )
@@ -166,11 +310,23 @@ class CredentialManagerTest {
         assertEquals(2, all.size)
 
         val ids = all.map { it.credentialId }.toSet()
-        assertTrue(ids.contains("cred-1"))
-        assertTrue(ids.contains("cred-2"))
+        assertTrue(ids.contains("cred-1AA"))
+        assertTrue(ids.contains("cred-2AA"))
     }
 
     // MARK: - getPendingCredentials Tests
+
+    @Test
+    fun testGetPendingCredentials_returnsOccupiedButNotDeployed() = runTest {
+        val kit = createKit()
+        kit.getStorage().save(storedCredential("cred-occupied", deploymentStatus = CredentialDeploymentStatus.OCCUPIED))
+        kit.getStorage().save(
+            storedCredential("cred-deployedAAA", deploymentStatus = CredentialDeploymentStatus.DEPLOYED)
+                .copy(birthWasmHash = testBirthWasmHash)
+        )
+
+        assertEquals(listOf("cred-occupied"), kit.credentialManager.getPendingCredentials().map { it.credentialId })
+    }
 
     @Test
     fun testGetPendingCredentials_returnsPendingAndFailed() = runTest {
@@ -182,13 +338,16 @@ class CredentialManagerTest {
             contractId = testContractId
         )
         kit.credentialManager.createPendingCredential(
-            credentialId = "cred-failed",
+            credentialId = "cred-failedA",
             publicKey = testPublicKey(),
             contractId = "CXYZ5678" + "B".repeat(48)
         )
-        kit.credentialManager.markDeploymentFailed(
-            credentialId = "cred-failed",
-            error = "Insufficient balance"
+        kit.getStorage().update(
+            "cred-failedA",
+            StoredCredentialUpdate(
+                deploymentStatus = CredentialDeploymentStatus.FAILED,
+                deploymentError = "Insufficient balance"
+            )
         )
 
         val pending = kit.credentialManager.getPendingCredentials()
@@ -196,9 +355,9 @@ class CredentialManagerTest {
 
         val pendingIds = pending.map { it.credentialId }.toSet()
         assertTrue(pendingIds.contains("cred-pending"))
-        assertTrue(pendingIds.contains("cred-failed"))
+        assertTrue(pendingIds.contains("cred-failedA"))
 
-        val failedCred = pending.first { it.credentialId == "cred-failed" }
+        val failedCred = pending.first { it.credentialId == "cred-failedA" }
         assertEquals(CredentialDeploymentStatus.FAILED, failedCred.deploymentStatus)
     }
 
@@ -216,17 +375,17 @@ class CredentialManagerTest {
         val kit = createKit()
 
         val saved = kit.credentialManager.saveCredential(
-            credentialId = "saved-cred",
+            credentialId = "saved-credAA",
             publicKey = testPublicKey(),
             nickname = "My MacBook",
             contractId = testContractId
         )
 
-        assertEquals("saved-cred", saved.credentialId)
+        assertEquals("saved-credAA", saved.credentialId)
         assertEquals("My MacBook", saved.nickname)
         assertEquals(CredentialDeploymentStatus.PENDING, saved.deploymentStatus)
 
-        val retrieved = kit.credentialManager.getCredential("saved-cred")
+        val retrieved = kit.credentialManager.getCredential("saved-credAA")
         assertNotNull(retrieved)
         assertEquals("My MacBook", retrieved.nickname)
     }
@@ -255,6 +414,151 @@ class CredentialManagerTest {
         }
     }
 
+    @Test
+    fun testCredentialWriters_refuseKeysOffTheUncompressedForm() = runTest {
+        val kit = createKit()
+        val key = testPublicKey()
+        val invalidKeys = mapOf(
+            "0x02 prefix" to byteArrayOf(0x02) + key.copyOfRange(1, 65),
+            "off the curve" to key.copyOf().also { it[64] = (it[64] + 1).toByte() },
+            "66 bytes" to key + byteArrayOf(0x00),
+            "64 bytes" to key.copyOf(64)
+        )
+        for ((name, invalid) in invalidKeys) {
+            val saveError = assertFailsWith<ValidationException.InvalidInput>(name) {
+                kit.credentialManager.saveCredential(credentialId = "cred-pending", publicKey = invalid)
+            }
+            assertTrue(saveError.message.contains("publicKey"), name)
+            assertFailsWith<ValidationException.InvalidInput>(name) {
+                kit.credentialManager.createPendingCredential("cred-pending", invalid, testContractId)
+            }
+        }
+        assertTrue(kit.credentialManager.getAllCredentials().isEmpty())
+    }
+
+    @Test
+    fun testSaveCredential_doesNotOverwriteAnApprovedRecord() = runTest {
+        val kit = createKit()
+        val approved = storedCredential("cred-pending", deploymentStatus = CredentialDeploymentStatus.DEPLOYED)
+            .copy(birthWasmHash = testBirthWasmHash, isPrimary = true)
+        kit.getStorage().save(approved)
+
+        val ex = assertFailsWith<CredentialException.AlreadyExists> {
+            kit.credentialManager.saveCredential(credentialId = "cred-pending", publicKey = testPublicKey())
+        }
+        assertEquals(SmartAccountErrorCode.CREDENTIAL_ALREADY_EXISTS, ex.code)
+        assertEquals(approved, kit.getStorage().get("cred-pending"))
+    }
+
+    @Test
+    fun testSaveCredential_replacesAnUnapprovedRecord() = runTest {
+        val kit = createKit()
+        kit.getStorage().save(storedCredential("cred-pending", deploymentStatus = CredentialDeploymentStatus.FAILED))
+
+        kit.credentialManager.saveCredential(credentialId = "cred-pending", publicKey = testPublicKey(), nickname = "new")
+
+        val stored = kit.getStorage().get("cred-pending")
+        assertEquals(CredentialDeploymentStatus.PENDING, stored?.deploymentStatus)
+        assertEquals("new", stored?.nickname)
+    }
+
+    // MARK: - Credential ID Spelling
+
+    @Test
+    fun testCredentialIds_storedAndReadInTheirUnpaddedForm() = runTest {
+        val kit = createKit()
+
+        val saved = kit.credentialManager.saveCredential(credentialId = "AQI=", publicKey = testPublicKey())
+        assertEquals("AQI", saved.credentialId)
+        assertNotNull(kit.getStorage().get("AQI"))
+        assertNull(kit.getStorage().get("AQI="))
+        assertEquals("AQI", kit.credentialManager.getCredential("AQI=")?.credentialId)
+
+        assertFailsWith<CredentialException.AlreadyExists> {
+            kit.credentialManager.createPendingCredential("AQI", testPublicKey(), testContractId)
+        }
+    }
+
+    @Test
+    fun testCredentialIds_refuseIdsThatAreNotBase64url() = runTest {
+        val kit = createKit()
+        for (id in listOf("cred-1", "not base64url!!")) {
+            assertFailsWith<ValidationException.InvalidInput>(id) { kit.credentialManager.getCredential(id) }
+            assertFailsWith<ValidationException.InvalidInput>(id) {
+                kit.credentialManager.saveCredential(credentialId = id, publicKey = testPublicKey())
+            }
+        }
+    }
+
+    @Test
+    fun testCredentialIds_recordUnderPaddedSpellingMovesOnTheNextWrite() = runTest {
+        val kit = createKit()
+        // A record an app stored under the padded spelling before the IDs were canonical
+        val legacy = storedCredential("AQI=").copy(nickname = "old", transports = listOf("internal"))
+        kit.getStorage().save(legacy)
+
+        assertEquals(legacy.copy(credentialId = "AQI"), kit.credentialManager.getCredential("AQI"))
+
+        kit.credentialManager.updateNickname("AQI", "new")
+
+        assertNull(kit.getStorage().get("AQI="))
+        assertEquals(legacy.copy(credentialId = "AQI", nickname = "new"), kit.getStorage().get("AQI"))
+    }
+
+    @Test
+    fun testCredentialIds_ofTwoSpellingsTheApprovedRecordWins() = runTest {
+        val kit = createKit()
+        val approvedLegacy = storedCredential("AQI=", deploymentStatus = CredentialDeploymentStatus.DEPLOYED)
+            .copy(birthWasmHash = testBirthWasmHash)
+        kit.getStorage().save(approvedLegacy)
+        kit.getStorage().save(storedCredential("AQI", deploymentStatus = CredentialDeploymentStatus.FAILED))
+
+        assertEquals(approvedLegacy.copy(credentialId = "AQI"), kit.credentialManager.getCredential("AQI"))
+
+        kit.credentialManager.updateNickname("AQI", "kept")
+        assertNull(kit.getStorage().get("AQI="))
+        assertEquals(approvedLegacy.copy(credentialId = "AQI", nickname = "kept"), kit.getStorage().get("AQI"))
+    }
+
+    @Test
+    fun testCredentialIds_ofTwoApprovedSpellingsTheCanonicalRecordWins() = runTest {
+        val kit = createKit()
+        kit.getStorage().save(
+            storedCredential("AQI=", deploymentStatus = CredentialDeploymentStatus.DEPLOYED)
+                .copy(birthWasmHash = testBirthWasmHash, nickname = "padded")
+        )
+        val canonical = storedCredential("AQI", deploymentStatus = CredentialDeploymentStatus.DEPLOYED)
+            .copy(birthWasmHash = testBirthWasmHash, nickname = "canonical")
+        kit.getStorage().save(canonical)
+
+        assertEquals(canonical, kit.credentialManager.getCredential("AQI"))
+    }
+
+    @Test
+    fun testSaveCredential_deployedRecordWithoutBirthHashIsNotApproved() = runTest {
+        // A custom adapter that drops birthWasmHash returns such a record; it holds no approval
+        val kit = createKit()
+        kit.getStorage().save(storedCredential("cred-pending", deploymentStatus = CredentialDeploymentStatus.DEPLOYED))
+
+        kit.credentialManager.saveCredential(credentialId = "cred-pending", publicKey = testPublicKey())
+
+        assertEquals(CredentialDeploymentStatus.PENDING, kit.getStorage().get("cred-pending")?.deploymentStatus)
+    }
+
+    @Test
+    fun testCredentialIds_ofTwoUnapprovedSpellingsTheCanonicalRecordWins() = runTest {
+        val kit = createKitWith(InMemoryStorageAdapter(), buildConstantResponseMockServer(emptyLedgerEntriesResponseJson()))
+        kit.getStorage().save(storedCredential("AQI=", contractId = null, deploymentStatus = CredentialDeploymentStatus.FAILED))
+        val canonical = storedCredential("AQI", contractId = null).copy(nickname = "canonical")
+        kit.getStorage().save(canonical)
+
+        assertEquals(canonical, kit.credentialManager.getCredential("AQI="))
+
+        kit.credentialManager.deleteCredential("AQI")
+        assertNull(kit.getStorage().get("AQI"))
+        assertNull(kit.getStorage().get("AQI="))
+    }
+
     // MARK: - updateNickname Tests
 
     @Test
@@ -262,14 +566,14 @@ class CredentialManagerTest {
         val kit = createKit()
 
         kit.credentialManager.createPendingCredential(
-            credentialId = "nick-cred",
+            credentialId = "nick-credAAA",
             publicKey = testPublicKey(),
             contractId = testContractId
         )
 
-        kit.credentialManager.updateNickname("nick-cred", "YubiKey 5")
+        kit.credentialManager.updateNickname("nick-credAAA", "YubiKey 5")
 
-        val updated = kit.credentialManager.getCredential("nick-cred")
+        val updated = kit.credentialManager.getCredential("nick-credAAA")
         assertNotNull(updated)
         assertEquals("YubiKey 5", updated.nickname)
     }
@@ -279,7 +583,7 @@ class CredentialManagerTest {
         val kit = createKit()
 
         assertFailsWith<CredentialException.NotFound> {
-            kit.credentialManager.updateNickname("nonexistent", "Name")
+            kit.credentialManager.updateNickname("nonexistentA", "Name")
         }
     }
 
@@ -290,20 +594,20 @@ class CredentialManagerTest {
         val kit = createKit()
 
         kit.credentialManager.createPendingCredential(
-            credentialId = "update-cred",
+            credentialId = "update-credA",
             publicKey = testPublicKey(),
             contractId = testContractId
         )
 
         kit.credentialManager.updateCredential(
-            "update-cred",
+            "update-credA",
             StoredCredentialUpdate(
                 nickname = "Updated Name",
                 isPrimary = false
             )
         )
 
-        val updated = kit.credentialManager.getCredential("update-cred")
+        val updated = kit.credentialManager.getCredential("update-credA")
         assertNotNull(updated)
         assertEquals("Updated Name", updated.nickname)
         assertEquals(false, updated.isPrimary)
@@ -317,7 +621,7 @@ class CredentialManagerTest {
 
         assertFailsWith<CredentialException.NotFound> {
             kit.credentialManager.updateCredential(
-                "nonexistent",
+                "nonexistentA",
                 StoredCredentialUpdate(nickname = "Fail")
             )
         }
@@ -362,7 +666,7 @@ class CredentialManagerTest {
         val kit = createKit()
 
         val credential = kit.credentialManager.createPendingCredential(
-            credentialId = "full-cred",
+            credentialId = "full-credAAA",
             publicKey = testPublicKey(),
             contractId = testContractId,
             transports = listOf("internal", "usb"),
@@ -382,12 +686,12 @@ class CredentialManagerTest {
         val kit = createKit()
 
         kit.credentialManager.createPendingCredential(
-            credentialId = "clear-1",
+            credentialId = "clear-1A",
             publicKey = testPublicKey(),
             contractId = testContractId
         )
         kit.credentialManager.createPendingCredential(
-            credentialId = "clear-2",
+            credentialId = "clear-2A",
             publicKey = testPublicKey(),
             contractId = "CXYZ5678" + "B".repeat(48)
         )
@@ -405,6 +709,59 @@ class CredentialManagerTest {
         // Should not throw
     }
 
+    @Test
+    fun testClearAll_clearsTheSessionOfAnAdapterWhoseClearKeepsIt_andEndsTheConnection() = runTest {
+        // A custom adapter's clear() may leave the session.
+        val backing = InMemoryStorageAdapter()
+        val storage = object : StorageAdapter by backing {
+            override suspend fun clear() {
+                getAll().forEach { delete(it.credentialId) }
+            }
+        }
+        val kit = createKitWith(storage)
+        storage.save(storedCredential("clear-1A"))
+        storage.saveSession(StoredSession("clear-1A", deployedContractId, currentTimeMillis(), currentTimeMillis() + 60_000L))
+        kit.setConnectedState("clear-1A", deployedContractId)
+        val disconnected = mutableListOf<String>()
+        kit.events.on<SmartAccountEvent.WalletDisconnected> { disconnected.add(it.contractId) }
+
+        kit.credentialManager.clearAll()
+
+        assertTrue(storage.getAll().isEmpty())
+        assertNull(backing.getSession())
+        assertFalse(kit.isConnected)
+        assertEquals(listOf(deployedContractId), disconnected)
+        kit.close()
+    }
+
+    @Test
+    fun testClearAll_withoutConnection_emitsNoEvent() = runTest {
+        val kit = createKitWith(InMemoryStorageAdapter())
+        val events = mutableListOf<SmartAccountEvent>()
+        kit.events.addListener { events.add(it) }
+
+        kit.credentialManager.clearAll()
+
+        assertTrue(events.isEmpty(), "$events")
+        kit.close()
+    }
+
+    @Test
+    fun testClearAll_failingSessionClear_stillEndsTheConnectionAndThrows() = runTest {
+        val storage = FaultyStorageAdapter()
+        storage.putDirectly(storedCredential("clear-1A"))
+        storage.clearSessionFailure = IllegalStateException("session locked")
+        val kit = createKitWith(storage)
+        kit.setConnectedState("clear-1A", deployedContractId)
+
+        val error = assertFailsWith<StorageException.WriteFailed> { kit.credentialManager.clearAll() }
+
+        assertEquals("session locked", error.cause?.message)
+        assertTrue(storage.getAll().isEmpty(), "The credentials are cleared before the session")
+        assertFalse(kit.isConnected)
+        kit.close()
+    }
+
     // MARK: - getCredentialsByContract Tests
 
     @Test
@@ -414,17 +771,17 @@ class CredentialManagerTest {
         val contractB = "CBBB1234" + "B".repeat(48)
 
         kit.credentialManager.createPendingCredential(
-            credentialId = "cred-a1",
+            credentialId = "cred-a1A",
             publicKey = testPublicKey(),
             contractId = contractA
         )
         kit.credentialManager.createPendingCredential(
-            credentialId = "cred-a2",
+            credentialId = "cred-a2A",
             publicKey = testPublicKey(),
             contractId = contractA
         )
         kit.credentialManager.createPendingCredential(
-            credentialId = "cred-b1",
+            credentialId = "cred-b1A",
             publicKey = testPublicKey(),
             contractId = contractB
         )
@@ -434,7 +791,7 @@ class CredentialManagerTest {
 
         val contractBCredentials = kit.credentialManager.getCredentialsByContract(contractB)
         assertEquals(1, contractBCredentials.size)
-        assertEquals("cred-b1", contractBCredentials[0].credentialId)
+        assertEquals("cred-b1A", contractBCredentials[0].credentialId)
     }
 
     @Test
@@ -442,7 +799,7 @@ class CredentialManagerTest {
         val kit = createKit()
 
         kit.credentialManager.createPendingCredential(
-            credentialId = "cred-1",
+            credentialId = "cred-1AA",
             publicKey = testPublicKey(),
             contractId = testContractId
         )
@@ -458,7 +815,7 @@ class CredentialManagerTest {
         val kit = createKit()
 
         kit.credentialManager.createPendingCredential(
-            credentialId = "cred-1",
+            credentialId = "cred-1AA",
             publicKey = testPublicKey(),
             contractId = testContractId
         )
@@ -473,21 +830,21 @@ class CredentialManagerTest {
         val kit = createKit()
 
         kit.credentialManager.createPendingCredential(
-            credentialId = "cred-1",
+            credentialId = "cred-1AA",
             publicKey = testPublicKey(),
             contractId = testContractId
         )
         kit.credentialManager.createPendingCredential(
-            credentialId = "cred-other",
+            credentialId = "cred-otherAA",
             publicKey = testPublicKey(),
             contractId = "CXYZ5678" + "B".repeat(48)
         )
 
-        kit.setConnectedState("cred-1", testContractId)
+        kit.setConnectedState("cred-1AA", testContractId)
 
         val result = kit.credentialManager.getForConnectedWallet()
         assertEquals(1, result.size)
-        assertEquals("cred-1", result[0].credentialId)
+        assertEquals("cred-1AA", result[0].credentialId)
     }
 
     // MARK: - updateLastUsed Tests
@@ -497,143 +854,17 @@ class CredentialManagerTest {
         val kit = createKit()
 
         kit.credentialManager.createPendingCredential(
-            credentialId = "used-cred",
+            credentialId = "used-credAAA",
             publicKey = testPublicKey(),
             contractId = testContractId
         )
 
-        kit.credentialManager.updateLastUsed("used-cred")
+        kit.credentialManager.updateLastUsed("used-credAAA")
 
-        val updated = kit.credentialManager.getCredential("used-cred")
+        val updated = kit.credentialManager.getCredential("used-credAAA")
         assertNotNull(updated)
         assertNotNull(updated.lastUsedAt)
         assertTrue(updated.lastUsedAt!! > 0)
-    }
-
-    // MARK: - setPrimary Tests
-
-    @Test
-    fun testSetPrimary_unsetsPreviousPrimary() = runTest {
-        val kit = createKit()
-
-        kit.credentialManager.createPendingCredential(
-            credentialId = "cred-a",
-            publicKey = testPublicKey(),
-            contractId = testContractId
-        )
-
-        // saveCredential does not check for duplicates, so we can use it for a second
-        kit.credentialManager.saveCredential(
-            credentialId = "cred-b",
-            publicKey = testPublicKey(),
-            contractId = testContractId
-        )
-
-        // Both credentials are stored non-primary, so cred-a has to be promoted first for the
-        // handover to have something to unset.
-        kit.credentialManager.setPrimary("cred-a")
-        assertEquals(true, kit.credentialManager.getCredential("cred-a")?.isPrimary)
-
-        kit.credentialManager.setPrimary("cred-b")
-
-        val credA = kit.credentialManager.getCredential("cred-a")
-        val credB = kit.credentialManager.getCredential("cred-b")
-
-        assertNotNull(credA)
-        assertNotNull(credB)
-        assertEquals(false, credA.isPrimary, "Promoting cred-b must unset the previous primary")
-        assertEquals(true, credB.isPrimary)
-    }
-
-    @Test
-    fun testSetPrimary_nonExistentThrows() = runTest {
-        val kit = createKit()
-
-        assertFailsWith<CredentialException.NotFound> {
-            kit.credentialManager.setPrimary("nonexistent")
-        }
-    }
-
-    @Test
-    fun testSetPrimary_sameContract_unsetsOnlyTheOtherPrimary() = runTest {
-        val storage = FaultyStorageAdapter()
-        storage.putDirectly(storedCredential("cred-old-primary", isPrimary = true))
-        storage.putDirectly(storedCredential("cred-secondary", isPrimary = false))
-        storage.putDirectly(storedCredential("cred-target", isPrimary = true))
-        val kit = createKitWith(storage)
-
-        kit.credentialManager.setPrimary("cred-target")
-
-        val oldPrimary = kit.credentialManager.getCredential("cred-old-primary")
-        val secondary = kit.credentialManager.getCredential("cred-secondary")
-        val target = kit.credentialManager.getCredential("cred-target")
-        assertNotNull(oldPrimary)
-        assertNotNull(secondary)
-        assertNotNull(target)
-
-        assertFalse(oldPrimary.isPrimary, "The previous primary for this contract must be unset")
-        assertFalse(secondary.isPrimary, "A non-primary credential must stay non-primary")
-        assertTrue(target.isPrimary, "The target credential must become primary")
-    }
-
-    @Test
-    fun testSetPrimary_credentialWithoutContract_unsetsPrimariesAcrossAllCredentials() = runTest {
-        val storage = FaultyStorageAdapter()
-        storage.putDirectly(storedCredential("cred-target", contractId = null, isPrimary = false))
-        storage.putDirectly(storedCredential("cred-orphan-primary", contractId = null, isPrimary = true))
-        // A primary belonging to a different contract is also unset: with no contract to scope
-        // the search to, setPrimary falls back to every stored credential.
-        storage.putDirectly(storedCredential("cred-other-contract-primary", isPrimary = true))
-        val kit = createKitWith(storage)
-
-        kit.credentialManager.setPrimary("cred-target")
-
-        val target = kit.credentialManager.getCredential("cred-target")
-        val orphanPrimary = kit.credentialManager.getCredential("cred-orphan-primary")
-        val otherContractPrimary = kit.credentialManager.getCredential("cred-other-contract-primary")
-        assertNotNull(target)
-        assertNotNull(orphanPrimary)
-        assertNotNull(otherContractPrimary)
-
-        assertTrue(target.isPrimary)
-        assertFalse(orphanPrimary.isPrimary)
-        assertFalse(otherContractPrimary.isPrimary)
-    }
-
-    @Test
-    fun testSetPrimary_unsettingPreviousPrimaryFails_newPrimaryStillSet() = runTest {
-        val storage = FaultyStorageAdapter()
-        storage.putDirectly(storedCredential("cred-stuck-primary", isPrimary = true))
-        storage.putDirectly(storedCredential("cred-new-primary", isPrimary = false))
-        storage.updateFailures["cred-stuck-primary"] = IllegalStateException("write barrier")
-        val kit = createKitWith(storage)
-
-        kit.credentialManager.setPrimary("cred-new-primary")
-
-        val newPrimary = kit.credentialManager.getCredential("cred-new-primary")
-        val stuckPrimary = kit.credentialManager.getCredential("cred-stuck-primary")
-        assertNotNull(newPrimary)
-        assertNotNull(stuckPrimary)
-
-        assertTrue(newPrimary.isPrimary, "The new primary must be set even if unsetting the old one failed")
-        assertTrue(
-            stuckPrimary.isPrimary,
-            "A failed unset is non-fatal and leaves the stale primary flag in place"
-        )
-    }
-
-    @Test
-    fun testSetPrimary_storageUpdateFails_throwsStorageWriteFailed() = runTest {
-        val storage = FaultyStorageAdapter()
-        storage.putDirectly(storedCredential("cred-primary-fail"))
-        storage.updateFailures["cred-primary-fail"] = IllegalStateException("write barrier")
-        val kit = createKitWith(storage)
-
-        val ex = assertFailsWith<StorageException.WriteFailed> {
-            kit.credentialManager.setPrimary("cred-primary-fail")
-        }
-        assertTrue(ex.message.contains("cred-primary-fail"), "The error must name the key; got: ${ex.message}")
-        assertEquals("write barrier", ex.cause?.message)
     }
 
     // MARK: - saveCredential Contract ID Defaulting
@@ -655,6 +886,72 @@ class CredentialManagerTest {
 
     // MARK: - sync
 
+    /** The configured deployer of the sync fixtures; its derived address of [syncPasskeyId] is the wallet. */
+    private val syncDeployer = KeyPair.fromAccountId("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7")
+
+    private val syncPasskeyId = ByteArray(16) { (it + 1).toByte() }
+    private val syncCredentialId = Util.base64urlEncode(syncPasskeyId)
+    private val syncSigner get() = passkeySignerScVal(TEST_PASSKEY_PUBLIC_KEY, syncPasskeyId)
+
+    /** Another valid key, for a record whose key is not the wallet's signer. */
+    private val otherPublicKey = MockWebAuthnProvider.testPublicKey(seed = 4)
+
+    /** A world in which the sync passkey created its wallet with [syncDeployer], indexed and in the history. */
+    private suspend fun syncWorld(creation: CreationTx? = null): Pair<ConnectWorld, CreationTx> {
+        val world = ConnectWorld()
+        val created = creation ?: creationTx(syncDeployer, syncPasskeyId)
+        world.land(created, listOf(syncSigner))
+        world.indexerAnswer = world.indexerJson(syncPasskeyId, listOf(world.candidateJson(created)))
+        return world to created
+    }
+
+    private fun syncKit(
+        world: ConnectWorld,
+        storage: StorageAdapter = InMemoryStorageAdapter(),
+        indexer: Boolean = true,
+        acceptedDeployers: List<String> = emptyList(),
+        acceptedBirthWasmHashes: List<String>? = null
+    ): OZSmartAccountKit = world.kit(
+        OZSmartAccountConfig(
+            rpcUrl = "https://soroban-testnet.stellar.org",
+            networkPassphrase = Network.TESTNET.networkPassphrase,
+            accountWasmHash = TEST_ACCOUNT_WASM,
+            webauthnVerifierAddress = TEST_VERIFIER,
+            deployerKeypair = syncDeployer,
+            storage = storage,
+            acceptedDeployers = acceptedDeployers,
+            acceptedBirthWasmHashes = acceptedBirthWasmHashes
+        ),
+        indexer = indexer
+    )
+
+    private fun syncRecord(
+        contractId: String?,
+        status: CredentialDeploymentStatus = CredentialDeploymentStatus.PENDING,
+        ruleId: UInt? = null,
+        birthWasmHash: String? = null,
+        hash: String? = null,
+        publicKey: ByteArray = TEST_PASSKEY_PUBLIC_KEY,
+        error: String? = null
+    ) = StoredCredential(
+        credentialId = syncCredentialId, publicKey = publicKey, contractId = contractId, deploymentStatus = status,
+        deploymentError = error, createdAt = 1700000000000L, deploymentTransactionHash = hash, contextRuleId = ruleId,
+        birthWasmHash = birthWasmHash
+    )
+
+    /**
+     * Syncs [record] in [world] and returns the result and the record afterwards. The kit stays
+     * open: closing it would close the world's shared clients.
+     */
+    private suspend fun syncOnce(
+        world: ConnectWorld,
+        record: StoredCredential,
+        kit: OZSmartAccountKit = syncKit(world)
+    ): Pair<Boolean, StoredCredential?> {
+        kit.getStorage().save(record)
+        return kit.credentialManager.sync(record.credentialId) to kit.getStorage().get(record.credentialId)
+    }
+
     @Test
     fun testSync_unknownCredential_throwsCredentialNotFound() = runTest {
         val kit = createKitWith(FaultyStorageAdapter())
@@ -668,77 +965,246 @@ class CredentialManagerTest {
     @Test
     fun testSync_storageReadFails_throwsStorageReadFailed() = runTest {
         val storage = FaultyStorageAdapter()
-        storage.putDirectly(storedCredential("cred-read-fail"))
+        storage.putDirectly(storedCredential("cred-read-failAA"))
         storage.getFailure = IllegalStateException("keychain locked")
         val kit = createKitWith(storage)
 
         val ex = assertFailsWith<StorageException.ReadFailed> {
-            kit.credentialManager.sync("cred-read-fail")
+            kit.credentialManager.sync("cred-read-failAA")
         }
-        assertTrue(ex.message.contains("cred-read-fail"), "The error must name the key; got: ${ex.message}")
+        assertTrue(ex.message.contains("cred-read-failAA"), "The error must name the key; got: ${ex.message}")
         assertEquals("keychain locked", ex.cause?.message)
     }
 
     @Test
-    fun testSync_credentialWithoutContractAddress_returnsFalseWithoutRpc() = runTest {
-        val storage = FaultyStorageAdapter()
-        storage.putDirectly(storedCredential("cred-null-contract", contractId = null))
-        storage.putDirectly(storedCredential("cred-empty-contract", contractId = ""))
-        // A server that fails on any request proves no on-chain lookup is attempted.
-        val kit = createKitWith(storage, buildNoRpcMockServer())
+    fun testSync_recordWithoutContract_isCheckedAtTheConfiguredDeployersAddress() = runTest {
+        val (world, creation) = syncWorld()
+        val kit = syncKit(world, acceptedDeployers = listOf(KeyPair.random().getAccountId()))
 
-        assertFalse(kit.credentialManager.sync("cred-null-contract"))
-        assertFalse(kit.credentialManager.sync("cred-empty-contract"))
-
-        assertNotNull(
-            kit.credentialManager.getCredential("cred-null-contract"),
-            "A credential without a contract address must survive the sync"
-        )
-        assertNotNull(kit.credentialManager.getCredential("cred-empty-contract"))
+        for (contractId in listOf(null, "")) {
+            val (synced, after) = syncOnce(world, syncRecord(contractId), kit)
+            assertTrue(synced, "contract '$contractId'")
+            assertEquals(contractId, after?.contractId)
+        }
+        assertEquals(creation.contractId, SmartAccountUtils.deriveContractAddress(syncPasskeyId, syncDeployer.getAccountId(), Network.TESTNET.networkPassphrase))
     }
 
     @Test
-    fun testSync_contractNotOnChain_returnsFalseAndKeepsCredential() = runTest {
-        val storage = FaultyStorageAdapter()
-        storage.putDirectly(storedCredential("cred-undeployed"))
-        val kit = createKitWith(storage, buildConstantResponseMockServer(emptyLedgerEntriesResponseJson()))
+    fun testSync_birthSignerRecord_walletAbsent_isFalseAndKeepsTheRecord() = runTest {
+        val world = ConnectWorld()
+        val record = syncRecord(creationTx(syncDeployer, syncPasskeyId).contractId, CredentialDeploymentStatus.FAILED, error = "not sent")
 
-        assertFalse(kit.credentialManager.sync("cred-undeployed"))
+        val (synced, after) = syncOnce(world, record)
 
-        assertNotNull(
-            kit.credentialManager.getCredential("cred-undeployed"),
-            "An undeployed credential must remain pending in storage"
-        )
+        assertFalse(synced)
+        assertEquals(record, after)
+        assertEquals(listOf("rpc:getLedgerEntries"), world.calls)
     }
 
     @Test
-    fun testSync_contractOnChain_returnsTrueAndDeletesCredential() = runTest {
-        val storage = FaultyStorageAdapter()
-        storage.putDirectly(storedCredential("cred-deployed"))
-        val kit = createKitWith(
-            storage,
-            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(deployedContractId))
-        )
+    fun testSync_approvedBirthSignerRecord_readsRuleZeroWithoutHistory() = runTest {
+        val (world, creation) = syncWorld()
+        val approved = syncRecord(creation.contractId, CredentialDeploymentStatus.DEPLOYED, birthWasmHash = TEST_ACCOUNT_WASM)
 
-        assertTrue(kit.credentialManager.sync("cred-deployed"))
+        val (present, unchanged) = syncOnce(world, approved)
+        assertTrue(present)
+        assertEquals(approved, unchanged)
+        assertEquals(listOf("rpc:getLedgerEntries", "rpc:simulate:get_context_rule"), world.calls)
 
-        assertNull(
-            kit.credentialManager.getCredential("cred-deployed"),
-            "A credential confirmed on-chain must be removed from storage"
-        )
+        // #3000, an expired rule and a rule without the exact signer give false; the record stays.
+        val otherSigner = passkeySignerScVal(otherPublicKey, syncPasskeyId)
+        for (rule in listOf<Any>(
+            "HostError: Error(Contract, #3000)",
+            contextRuleScVal(listOf(syncSigner), validUntil = (world.latestLedger - 1).toUInt()),
+            contextRuleScVal(listOf(otherSigner))
+        )) {
+            world.rules[creation.contractId to 0u] = rule
+            val (absent, after) = syncOnce(world, approved)
+            assertFalse(absent, "$rule")
+            assertEquals(approved, after)
+        }
+        // valid_until equal to the latest ledger is live.
+        world.rules[creation.contractId to 0u] = contextRuleScVal(listOf(syncSigner), validUntil = world.latestLedger.toUInt())
+        assertTrue(syncOnce(world, approved).first)
     }
 
     @Test
-    fun testSync_rpcFailure_returnsFalseAndKeepsCredential() = runTest {
+    fun testSync_approvedBirthSignerRecord_failedRuleRead_isThrownAndKeepsTheRecord() = runTest {
+        val (world, creation) = syncWorld()
+        world.rules[creation.contractId to 0u] = "HostError: Error(WasmVm, InvalidAction)"
+        val kit = syncKit(world)
+        val approved = syncRecord(creation.contractId, CredentialDeploymentStatus.DEPLOYED, birthWasmHash = TEST_ACCOUNT_WASM)
+        kit.getStorage().save(approved)
+
+        assertFailsWith<TransactionException.SimulationFailed> { kit.credentialManager.sync(syncCredentialId) }
+        assertEquals(approved, kit.getStorage().get(syncCredentialId))
+        kit.close()
+    }
+
+    @Test
+    fun testSync_unapprovedBirthSignerRecord_verifiedBirth_isTrueWithoutApproval() = runTest {
+        val (world, creation) = syncWorld()
+        for (status in listOf(CredentialDeploymentStatus.PENDING, CredentialDeploymentStatus.FAILED, CredentialDeploymentStatus.OCCUPIED)) {
+            val record = syncRecord(creation.contractId, status, error = "earlier".takeIf { status != CredentialDeploymentStatus.PENDING })
+
+            val (synced, after) = syncOnce(world, record)
+
+            assertTrue(synced, "$status")
+            // Failed and occupied records return to pending; no approval is written.
+            assertEquals(record.copy(deploymentStatus = CredentialDeploymentStatus.PENDING, deploymentError = null), after, "$status")
+        }
+        assertTrue("rpc:simulate:verify" !in world.calls, "sync runs no assertion")
+    }
+
+    @Test
+    fun testSync_creationOutsideTheBirthProfile_marksTheRecordOccupied() = runTest {
+        val otherPolicies = Scv.toMap(linkedMapOf(Scv.toAddress(com.soneso.stellar.sdk.Address(VERIFIER_B).toSCAddress()) to Scv.toVoid()))
+        val cases = listOf(
+            "policies" to creationTx(syncDeployer, syncPasskeyId, policies = otherPolicies),
+            "build" to creationTx(syncDeployer, syncPasskeyId, wasm = "ab".repeat(32)),
+            "signer" to creationTx(syncDeployer, syncPasskeyId, publicKey = otherPublicKey)
+        )
+        for ((case, creation) in cases) {
+            val (world, _) = syncWorld(creation)
+            val record = syncRecord(creation.contractId, hash = creation.hash)
+
+            val (synced, after) = syncOnce(world, record)
+
+            assertFalse(synced, case)
+            assertEquals(CredentialDeploymentStatus.OCCUPIED, after?.deploymentStatus, case)
+            assertTrue(after?.deploymentError?.contains(creation.contractId) == true, "$case: ${after?.deploymentError}")
+        }
+    }
+
+    @Test
+    fun testSync_occupiedRecord_recoversWhenTheConfigurationAcceptsTheBuild() = runTest {
+        val wasm = "ab".repeat(32)
+        val (world, creation) = syncWorld(creationTx(syncDeployer, syncPasskeyId, wasm = wasm))
+        val occupied = syncRecord(creation.contractId, CredentialDeploymentStatus.OCCUPIED, hash = creation.hash, error = "Address occupied")
+
+        val (synced, after) = syncOnce(world, occupied, syncKit(world, acceptedBirthWasmHashes = listOf(TEST_ACCOUNT_WASM, wasm)))
+
+        assertTrue(synced)
+        assertEquals(occupied.copy(deploymentStatus = CredentialDeploymentStatus.PENDING, deploymentError = null), after)
+    }
+
+    @Test
+    fun testSync_birthNotCheckable_isThrownAndKeepsTheRecord() = runTest {
+        val (world, creation) = syncWorld()
+        val record = syncRecord(creation.contractId, CredentialDeploymentStatus.FAILED, error = "not sent")
+        // A claim that names another ledger, no creation hash without an indexer, and an indexer behind.
+        val claimMismatch = world.indexerJson(syncPasskeyId, listOf(world.candidateJson(creation, ledger = 901)))
+        val behind = world.indexerJson(syncPasskeyId, emptyList(), indexedThroughLedger = world.latestLedger - 10)
+        for ((case, setup) in listOf<Pair<String, (ConnectWorld) -> Boolean>>(
+            "claim mismatch" to { w -> w.indexerAnswer = claimMismatch; true },
+            "no hash, no indexer" to { _ -> false },
+            "indexer behind" to { w -> w.indexerAnswer = behind; true }
+        )) {
+            val indexer = setup(world)
+            val kit = syncKit(world, indexer = indexer)
+            kit.getStorage().save(record)
+            val error = assertFailsWith<WalletException>(case) { kit.credentialManager.sync(syncCredentialId) }
+            when (case) {
+                "claim mismatch" -> assertEquals(WalletProvenanceReason.CLAIM_MISMATCH, assertIs<WalletException.ProvenanceUnverified>(error).reason)
+                "no hash, no indexer" -> assertEquals(WalletProvenanceReason.CREATION_HASH_UNKNOWN, assertIs<WalletException.ProvenanceUnverified>(error).reason)
+                else -> assertIs<WalletException.IndexerBehind>(error)
+            }
+            assertEquals(record, kit.getStorage().get(syncCredentialId), case)
+        }
+    }
+
+    @Test
+    fun testSync_failedRequest_isThrownAndKeepsTheRecord() = runTest {
         val storage = FaultyStorageAdapter()
-        storage.putDirectly(storedCredential("cred-rpc-error"))
+        val record = storedCredential("cred-rpc-errorAA", contractId = null)
+        storage.putDirectly(record)
         val kit = createKitWith(storage, rpcErrorMockServer())
 
-        assertFalse(
-            kit.credentialManager.sync("cred-rpc-error"),
-            "A failing RPC lookup must be treated as not-yet-deployed"
-        )
-        assertNotNull(kit.credentialManager.getCredential("cred-rpc-error"))
+        assertFailsWith<SorobanRpcException> { kit.credentialManager.sync("cred-rpc-errorAA") }
+        assertEquals(record, kit.credentialManager.getCredential("cred-rpc-errorAA"))
+    }
+
+    @Test
+    fun testSync_secondaryRecord_walletAbsent_isFalse() = runTest {
+        val world = ConnectWorld()
+        val record = syncRecord(VERIFIER_B, ruleId = 1u, birthWasmHash = TEST_ACCOUNT_WASM)
+
+        val (synced, after) = syncOnce(world, record)
+
+        assertFalse(synced)
+        assertEquals(record, after)
+        assertEquals(listOf("rpc:getLedgerEntries"), world.calls)
+    }
+
+    @Test
+    fun testSync_secondaryRecord_signerPresent_approvesAnAdditionMarker() = runTest {
+        val (world, creation) = syncWorld(creationTx(syncDeployer, ByteArray(16) { 9 }))
+        world.rules[creation.contractId to 2u] = contextRuleScVal(listOf(syncSigner), id = 2u)
+        for (status in listOf(CredentialDeploymentStatus.PENDING, CredentialDeploymentStatus.FAILED, CredentialDeploymentStatus.DEPLOYED)) {
+            val record = syncRecord(creation.contractId, status, ruleId = 2u, birthWasmHash = TEST_ACCOUNT_WASM, hash = "aa".repeat(32))
+
+            val (synced, after) = syncOnce(world, record)
+
+            assertTrue(synced, "$status")
+            // A present signer wins over a failed addition.
+            assertEquals(record.copy(deploymentStatus = CredentialDeploymentStatus.DEPLOYED, deploymentError = null), after, "$status")
+        }
+        assertTrue("rpc:getTransaction" !in world.calls, "A present signer needs no addition read")
+    }
+
+    @Test
+    fun testSync_secondaryRecord_signerAbsent_marksAFailedAdditionFailed() = runTest {
+        val (world, creation) = syncWorld(creationTx(syncDeployer, ByteArray(16) { 9 }))
+        val additionHash = "ad".repeat(32)
+        val marker = syncRecord(creation.contractId, ruleId = 2u, birthWasmHash = TEST_ACCOUNT_WASM, hash = additionHash)
+
+        // No rule 2 (#3000): the addition's own outcome decides.
+        world.rpcTransactions[additionHash] = world.rpcTransactionJson(creation.envelopeXdr, 950, status = "FAILED")
+        val (failed, afterFailed) = syncOnce(world, marker)
+        assertFalse(failed)
+        assertEquals(CredentialDeploymentStatus.FAILED, afterFailed?.deploymentStatus)
+        assertTrue(afterFailed?.deploymentError?.contains(additionHash) == true, "${afterFailed?.deploymentError}")
+
+        world.rpcTransactions[additionHash] = world.rpcTransactionJson(creation.envelopeXdr, 950)
+        assertEquals(marker, syncOnce(world, marker).second, "A successful addition leaves the record pending")
+        val withoutHash = marker.copy(deploymentTransactionHash = null)
+        assertEquals(withoutHash, syncOnce(world, withoutHash).second, "Without a stored addition the record stays")
+
+        // Neither the RPC nor Horizon holds the addition: its outcome is unknown.
+        world.rpcTransactions.remove(additionHash)
+        assertEquals(marker, syncOnce(world, marker).second)
+        assertTrue("horizon" in world.calls)
+
+        // An approved record is not marked, whatever the addition did.
+        val approved = marker.copy(deploymentStatus = CredentialDeploymentStatus.DEPLOYED)
+        world.rpcTransactions[additionHash] = world.rpcTransactionJson(creation.envelopeXdr, 950, status = "FAILED")
+        assertEquals(approved, syncOnce(world, approved).second)
+    }
+
+    @Test
+    fun testSync_secondaryRecord_failedAdditionRead_isThrown() = runTest {
+        val (world, creation) = syncWorld(creationTx(syncDeployer, ByteArray(16) { 9 }))
+        val additionHash = "ad".repeat(32)
+        world.horizonTransactions[additionHash] = 500 to """{"status":500,"title":"Internal Server Error"}"""
+        val kit = syncKit(world)
+        val marker = syncRecord(creation.contractId, ruleId = 2u, birthWasmHash = TEST_ACCOUNT_WASM, hash = additionHash)
+        kit.getStorage().save(marker)
+
+        assertFailsWith<Exception> { kit.credentialManager.sync(syncCredentialId) }
+        assertEquals(marker, kit.getStorage().get(syncCredentialId))
+        kit.close()
+    }
+
+    @Test
+    fun testSync_recordOfNeitherKind_isFalseWithoutRequest() = runTest {
+        val world = ConnectWorld()
+        val record = syncRecord(VERIFIER_B, CredentialDeploymentStatus.DEPLOYED, birthWasmHash = TEST_ACCOUNT_WASM)
+
+        val (synced, after) = syncOnce(world, record)
+
+        assertFalse(synced)
+        assertEquals(record, after)
+        assertTrue(world.calls.isEmpty())
     }
 
     // MARK: - syncAll
@@ -751,32 +1217,46 @@ class CredentialManagerTest {
     }
 
     @Test
-    fun testSyncAll_mixedStatuses_countsDeployedPendingAndFailed() = runTest {
-        val storage = FaultyStorageAdapter()
-        // Only the credential carrying a contract address reaches the RPC; the other two
-        // short-circuit on their empty contract address.
-        storage.putDirectly(storedCredential("cred-deployed"))
-        storage.putDirectly(storedCredential("cred-pending", contractId = ""))
-        storage.putDirectly(
-            storedCredential(
-                "cred-failed",
-                contractId = "",
-                deploymentStatus = CredentialDeploymentStatus.FAILED
-            )
-        )
-        val kit = createKitWith(
-            storage,
-            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(deployedContractId))
-        )
+    fun testSyncAll_reportsEveryOutcomeAndContinuesAfterAnError() = runTest {
+        val (world, creation) = syncWorld()
+        val absent = creationTx(KeyPair.random(), syncPasskeyId).contractId
+        val storage = InMemoryStorageAdapter()
+        val id = { n: Int -> Util.base64urlEncode(ByteArray(16) { (n * 16 + it).toByte() }) }
+        fun record(n: Int, contractId: String?, status: CredentialDeploymentStatus, ruleId: UInt? = null) =
+            syncRecord(contractId, status, ruleId, birthWasmHash = TEST_ACCOUNT_WASM.takeIf { status == CredentialDeploymentStatus.DEPLOYED })
+                .copy(credentialId = id(n))
+        // The passkey of record 1 created the world's wallet; the other records name other wallets.
+        storage.save(syncRecord(creation.contractId, CredentialDeploymentStatus.FAILED, error = "x"))
+        storage.save(record(2, absent, CredentialDeploymentStatus.PENDING, ruleId = 1u))
+        storage.save(record(3, absent, CredentialDeploymentStatus.FAILED, ruleId = 1u))
+        storage.save(record(4, absent, CredentialDeploymentStatus.OCCUPIED, ruleId = 1u))
+        storage.save(record(5, absent, CredentialDeploymentStatus.DEPLOYED, ruleId = 1u))
+        storage.save(record(6, VERIFIER_B, CredentialDeploymentStatus.PENDING))
+        world.rules[creation.contractId to 7u] = "HostError: Error(WasmVm, InvalidAction)"
+        storage.save(record(7, creation.contractId, CredentialDeploymentStatus.DEPLOYED, ruleId = 7u))
+        val kit = syncKit(world, storage)
+
+        val result = kit.credentialManager.syncAll()
 
         assertEquals(
-            SyncResult(deployed = 1, pending = 1, failed = 1),
-            kit.credentialManager.syncAll()
+            mapOf(
+                syncCredentialId to CredentialSyncOutcome.DEPLOYED,
+                id(2) to CredentialSyncOutcome.PENDING,
+                id(3) to CredentialSyncOutcome.FAILED,
+                id(4) to CredentialSyncOutcome.OCCUPIED,
+                id(5) to CredentialSyncOutcome.SIGNER_ABSENT,
+                id(6) to CredentialSyncOutcome.NOT_APPLICABLE,
+                id(7) to CredentialSyncOutcome.ERROR
+            ),
+            result.outcomes
         )
-
-        assertNull(kit.credentialManager.getCredential("cred-deployed"), "The deployed credential is removed")
-        assertNotNull(kit.credentialManager.getCredential("cred-pending"))
-        assertNotNull(kit.credentialManager.getCredential("cred-failed"))
+        assertEquals(
+            SyncResult(1, 1, 1, occupied = 1, signerAbsent = 1, notApplicable = 1, outcomes = result.outcomes, errors = result.errors),
+            result
+        )
+        assertEquals(setOf(id(7)), result.errors.keys)
+        assertIs<TransactionException.SimulationFailed>(result.errors.getValue(id(7)))
+        kit.close()
     }
 
     @Test
@@ -791,11 +1271,11 @@ class CredentialManagerTest {
     }
 
     @Test
-    fun testSyncAll_credentialRemovedMidRun_isCountedWithoutFailing() = runTest {
+    fun testSyncAll_credentialRemovedMidRun_isReportedAsErrorWithoutAbortingTheRun() = runTest {
         val storage = FaultyStorageAdapter()
         storage.putDirectly(storedCredential("cred-vanishing", contractId = ""))
-        storage.putDirectly(storedCredential("cred-survivor", contractId = ""))
-        val kit = createKitWith(storage)
+        storage.putDirectly(storedCredential("cred-survivorAAA", contractId = ""))
+        val kit = createKitWith(storage, buildConstantResponseMockServer(emptyLedgerEntriesResponseJson()))
 
         // Simulate a concurrent deletion between the enumeration and the per-credential read.
         storage.onGet = { id -> if (id == "cred-vanishing") storage.removeDirectly(id) }
@@ -803,13 +1283,36 @@ class CredentialManagerTest {
         val result = kit.credentialManager.syncAll()
         storage.onGet = null
 
-        assertEquals(
-            SyncResult(deployed = 0, pending = 2, failed = 0),
-            result,
-            "A credential that disappears mid-run must not abort the sync"
-        )
-        assertNull(kit.credentialManager.getCredential("cred-vanishing"))
-        assertNotNull(kit.credentialManager.getCredential("cred-survivor"))
+        assertEquals(CredentialSyncOutcome.PENDING, result.outcomes["cred-survivorAAA"])
+        assertEquals(CredentialSyncOutcome.ERROR, result.outcomes["cred-vanishing"])
+        assertIs<CredentialException.NotFound>(result.errors["cred-vanishing"])
+        assertEquals(1, result.pending)
+    }
+
+    @Test
+    fun testSyncAll_storedIdThatIsNotBase64url_isReportedAsError() = runTest {
+        val storage = InMemoryStorageAdapter()
+        storage.save(storedCredential("not base64!", contractId = null))
+        val kit = createKitWith(storage)
+
+        val result = kit.credentialManager.syncAll()
+
+        assertEquals(mapOf("not base64!" to CredentialSyncOutcome.ERROR), result.outcomes)
+        assertIs<ValidationException.InvalidInput>(result.errors["not base64!"])
+        kit.close()
+    }
+
+    @Test
+    fun testSyncAll_credentialUnderBothSpellings_isSyncedOnce() = runTest {
+        val storage = InMemoryStorageAdapter()
+        storage.save(storedCredential("AQI=", contractId = null))
+        storage.save(storedCredential("AQI", contractId = null))
+        val kit = createKitWith(storage, buildConstantResponseMockServer(emptyLedgerEntriesResponseJson()))
+
+        val result = kit.credentialManager.syncAll()
+
+        assertEquals(mapOf("AQI" to CredentialSyncOutcome.PENDING), result.outcomes)
+        kit.close()
     }
 
     // MARK: - deleteCredential
@@ -819,7 +1322,7 @@ class CredentialManagerTest {
         val storage = FaultyStorageAdapter()
         storage.putDirectly(storedCredential("cred-delete-fail", contractId = ""))
         storage.deleteFailure = IllegalStateException("keychain locked")
-        val kit = createKitWith(storage)
+        val kit = createKitWith(storage, buildConstantResponseMockServer(emptyLedgerEntriesResponseJson()))
 
         val ex = assertFailsWith<StorageException.WriteFailed> {
             kit.credentialManager.deleteCredential("cred-delete-fail")
@@ -829,21 +1332,88 @@ class CredentialManagerTest {
     }
 
     @Test
-    fun testDeleteCredential_deployedContract_throwsCredentialInvalid() = runTest {
-        val storage = FaultyStorageAdapter()
-        storage.putDirectly(storedCredential("cred-deployed"))
-        val kit = createKitWith(
-            storage,
-            buildConstantResponseMockServer(contractInstanceEntriesResponseJson(deployedContractId))
-        )
+    fun testDeleteCredential_unknownCredential_throwsNotFound() = runTest {
+        val kit = createKitWith(FaultyStorageAdapter())
 
-        val ex = assertFailsWith<CredentialException.Invalid> {
-            kit.credentialManager.deleteCredential("cred-deployed")
-        }
-        assertTrue(
-            ex.message.contains("deployed credential"),
-            "The error must explain the wallet exists on-chain; got: ${ex.message}"
+        assertFailsWith<CredentialException.NotFound> { kit.credentialManager.deleteCredential("cred-unknownAAA") }
+    }
+
+    @Test
+    fun testDeleteCredential_passkeyControllingItsWallet_isRefused() = runTest {
+        val (world, creation) = syncWorld()
+        val kit = syncKit(world)
+        val record = syncRecord(creation.contractId)
+        kit.getStorage().save(record)
+
+        val ex = assertFailsWith<CredentialException.Invalid> { kit.credentialManager.deleteCredential(syncCredentialId) }
+
+        assertTrue(ex.message.contains("controls its wallet"), ex.message)
+        assertEquals(record, kit.getStorage().get(syncCredentialId))
+        kit.close()
+    }
+
+    @Test
+    fun testDeleteCredential_syncThatThrows_isRefusedUnlessBirthIsPermanentlyUncheckable() = runTest {
+        val (world, creation) = syncWorld()
+        val record = syncRecord(creation.contractId)
+        val claimMismatch = world.indexerJson(syncPasskeyId, listOf(world.candidateJson(creation, ledger = 901)))
+        val behind = world.indexerJson(syncPasskeyId, emptyList(), indexedThroughLedger = world.latestLedger - 10)
+        val missing = world.indexerJson(syncPasskeyId, emptyList())
+        val malformed = """{"schema":1}"""
+        // Each case: indexer answer (null without an indexer), whether the history holds the creation, deleted.
+        val cases = listOf(
+            Triple("claim mismatch", claimMismatch, true) to false,
+            Triple("indexer behind", behind, true) to false,
+            Triple("indexer malformed", malformed, true) to false,
+            Triple("target missing from a current answer", missing, true) to true,
+            Triple("no hash, no indexer", null, true) to true,
+            Triple("history unavailable", world.indexerJson(syncPasskeyId, listOf(world.candidateJson(creation))), false) to true
         )
+        for ((case, deleted) in cases) {
+            val (name, answer, history) = case
+            world.indexerAnswer = answer
+            if (!history) {
+                world.rpcTransactions.remove(creation.hash)
+                world.rpcTransactions.remove(creation.outerHash)
+            }
+            val kit = syncKit(world, indexer = answer != null)
+            kit.getStorage().save(record)
+
+            if (deleted) {
+                kit.credentialManager.deleteCredential(syncCredentialId)
+                assertNull(kit.getStorage().get(syncCredentialId), name)
+            } else {
+                val ex = assertFailsWith<CredentialException.Invalid>(name) { kit.credentialManager.deleteCredential(syncCredentialId) }
+                assertIs<WalletException>(ex.cause, name)
+                assertEquals(record, kit.getStorage().get(syncCredentialId), name)
+            }
+        }
+    }
+
+    @Test
+    fun testDeleteCredential_transportFailure_isRefused() = runTest {
+        val storage = FaultyStorageAdapter()
+        val record = storedCredential("cred-rpc-errorAA", contractId = null)
+        storage.putDirectly(record)
+        val kit = createKitWith(storage, rpcErrorMockServer())
+
+        val ex = assertFailsWith<CredentialException.Invalid> { kit.credentialManager.deleteCredential("cred-rpc-errorAA") }
+
+        assertIs<SorobanRpcException>(ex.cause)
+        assertEquals(record, kit.credentialManager.getCredential("cred-rpc-errorAA"))
+    }
+
+    @Test
+    fun testDeleteCredential_unreadableRecord_namesClearAll() = runTest {
+        val storage = FaultyStorageAdapter()
+        storage.putDirectly(storedCredential("cred-corruptAAA"))
+        storage.getFailure = IllegalStateException("cannot decode")
+        val kit = createKitWith(storage)
+
+        val ex = assertFailsWith<StorageException.ReadFailed> { kit.credentialManager.deleteCredential("cred-corruptAAA") }
+
+        assertTrue(ex.message.contains("clearAll()"), ex.message)
+        assertIs<StorageException.ReadFailed>(ex.cause)
     }
 
     // MARK: - Storage Failure Translation
@@ -856,12 +1426,12 @@ class CredentialManagerTest {
 
         val ex = assertFailsWith<StorageException.WriteFailed> {
             kit.credentialManager.createPendingCredential(
-                credentialId = "cred-save-fail",
+                credentialId = "cred-save-failAA",
                 publicKey = testPublicKey(),
                 contractId = deployedContractId
             )
         }
-        assertTrue(ex.message.contains("cred-save-fail"), "The error must name the key; got: ${ex.message}")
+        assertTrue(ex.message.contains("cred-save-failAA"), "The error must name the key; got: ${ex.message}")
         assertEquals("keychain locked", ex.cause?.message)
     }
 
@@ -873,26 +1443,12 @@ class CredentialManagerTest {
 
         val ex = assertFailsWith<StorageException.WriteFailed> {
             kit.credentialManager.saveCredential(
-                credentialId = "cred-save-fail",
+                credentialId = "cred-save-failAA",
                 publicKey = testPublicKey()
             )
         }
-        assertTrue(ex.message.contains("cred-save-fail"), "The error must name the key; got: ${ex.message}")
+        assertTrue(ex.message.contains("cred-save-failAA"), "The error must name the key; got: ${ex.message}")
         assertEquals("keychain locked", ex.cause?.message)
-    }
-
-    @Test
-    fun testMarkDeploymentFailed_storageUpdateFails_throwsStorageWriteFailed() = runTest {
-        val storage = FaultyStorageAdapter()
-        storage.putDirectly(storedCredential("cred-mark-fail"))
-        storage.updateFailures["cred-mark-fail"] = IllegalStateException("write barrier")
-        val kit = createKitWith(storage)
-
-        val ex = assertFailsWith<StorageException.WriteFailed> {
-            kit.credentialManager.markDeploymentFailed("cred-mark-fail", "Insufficient balance")
-        }
-        assertTrue(ex.message.contains("cred-mark-fail"), "The error must name the key; got: ${ex.message}")
-        assertEquals("write barrier", ex.cause?.message)
     }
 
     @Test
@@ -926,6 +1482,12 @@ class CredentialManagerTest {
             "The error must name the contract-scoped key; got: ${ex.message}"
         )
         assertEquals("keychain locked", ex.cause?.message)
+
+        val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val error = runCatching { kit.credentialManager.getCredentialsByContract(seed) }.exceptionOrNull()
+        assertTrue(error is StorageException.ReadFailed)
+        assertTrue(error.message?.contains(seed) == false)
+        assertTrue(error.message?.contains("a secret seed (S...)") == true)
     }
 
     @Test
@@ -980,6 +1542,7 @@ private class FaultyStorageAdapter : StorageAdapter {
     var getByContractFailure: Throwable? = null
     var deleteFailure: Throwable? = null
     var clearFailure: Throwable? = null
+    var clearSessionFailure: Throwable? = null
 
     /** Failures raised by [update], keyed by the credential ID whose update should fail. */
     val updateFailures = mutableMapOf<String, Throwable>()
@@ -1032,6 +1595,7 @@ private class FaultyStorageAdapter : StorageAdapter {
     override suspend fun getSession(): StoredSession? = session?.takeIf { !it.isExpired }
 
     override suspend fun clearSession() {
+        clearSessionFailure?.let { throw it }
         session = null
     }
 

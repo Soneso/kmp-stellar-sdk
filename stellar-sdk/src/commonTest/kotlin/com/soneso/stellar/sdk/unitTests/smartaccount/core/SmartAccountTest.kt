@@ -580,8 +580,8 @@ class SmartAccountTest {
     fun testNormalizeSignature_alreadyLowS() {
         // Test Vector 1b: Already low-S (no normalization)
         val derSignature = hexToBytes(
-            "30440220010203040506070809101112131415161718192021222324252627282930313202" +
-            "200000000000000000000000000000000000000000000000000000000000000005"
+            "30250220010203040506070809101112131415161718192021222324252627282930313202" +
+            "0105"
         )
 
         val expected = hexToBytes(
@@ -652,7 +652,14 @@ class SmartAccountTest {
             0x37.toByte(), 0xBF.toByte(), 0x51.toByte(), 0xF5.toByte()
         )
 
-        val attestationData = ByteArray(10) + cosePrefix + xCoord + separator + yCoord + ByteArray(10)
+        // Authenticator data with the AT flag and an empty credential ID, then the COSE key,
+        // inside the CBOR attestation map {fmt: "none", attStmt: {}, authData: bytes}
+        val authData = ByteArray(32) + byteArrayOf(0x41) + ByteArray(4) + ByteArray(16) +
+            byteArrayOf(0x00, 0x00) + cosePrefix + xCoord + separator + yCoord
+        val attestationData = byteArrayOf(0xA3.toByte(), 0x63) + "fmt".encodeToByteArray() +
+            byteArrayOf(0x64) + "none".encodeToByteArray() + byteArrayOf(0x67) + "attStmt".encodeToByteArray() +
+            byteArrayOf(0xA0.toByte(), 0x68) + "authData".encodeToByteArray() +
+            byteArrayOf(0x58, authData.size.toByte()) + authData
 
         val publicKey = SmartAccountUtils.extractPublicKeyFromRegistration(attestationObject = attestationData)
 

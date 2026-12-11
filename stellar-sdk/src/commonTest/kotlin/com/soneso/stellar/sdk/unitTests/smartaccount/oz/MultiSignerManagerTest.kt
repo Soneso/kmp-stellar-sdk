@@ -7,6 +7,15 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.MockWebAuthnProvider
+import kotlin.test.assertEquals
+import com.soneso.stellar.sdk.unitTests.smartaccount.submitCancellationSigning
+import kotlin.test.assertSame
+import com.soneso.stellar.sdk.unitTests.smartaccount.cancellationSigningKit
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertLastUsedCancellation
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertNoSigningPromptAfterCancellation
+import com.soneso.stellar.sdk.unitTests.smartaccount.stubHostFunction
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCancellationBoundaries
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildConfig
 import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.smartaccount.oz.*
@@ -34,6 +43,62 @@ import kotlin.test.assertTrue
  * simulate a connected state via [OZSmartAccountKit.setConnectedState].
  */
 class MultiSignerManagerTest {
+    @Test
+    fun testPasskeyProviderException_preservesWebAuthnException() = runTest {
+        for (typed in listOf(false, true)) {
+            val failure = if (typed) WebAuthnException.cancelled() else IllegalStateException("provider failed")
+            val provider = object : WebAuthnProvider by MockWebAuthnProvider() {
+                override suspend fun authenticate(challenge: ByteArray, allowCredentials: List<AllowCredential>?): WebAuthnAuthenticationResult = throw failure
+            }
+            val kit = cancellationSigningKit(InMemoryStorageAdapter(), provider) {}
+            if (typed) {
+                val caught = assertFailsWith<WebAuthnException.Cancelled> { submitCancellationSigning(kit, true) }
+                assertSame(failure, caught)
+                assertEquals(4004, caught.code.code)
+            } else {
+                // Guard: an ordinary provider exception keeps its wrapper and cause.
+                assertSame(failure, assertFailsWith<WebAuthnException.AuthenticationFailed> { submitCancellationSigning(kit, true) }.cause)
+            }
+            kit.close()
+        }
+    }
+
+
+    @Test
+    fun testLastUsed_cancelledCaller_stopsBeforeWriteAndSubmission() = runTest {
+        assertLastUsedCancellation(true)
+    }
+
+
+    @Test
+    fun testSigningPrompt_cancelledByContextResolution_isNotShown() = runTest {
+        assertNoSigningPromptAfterCancellation(true)
+    }
+
+
+    @Test
+    fun testCallerCancellationOnEntry_precedesValidation() = runTest {
+        // Disconnected fixture or invalid input: only the entry check can win.
+        assertCancellationBoundaries(
+            "multiSignerTransfer entry" to { f -> f.kit.multiSignerManager.multiSignerTransfer(f.contract, f.contract, "1", selectedSigners = listOf(passkeySignerStub())) },
+            "multiSignerContractCall entry" to { f -> f.kit.multiSignerManager.multiSignerContractCall(f.contract, "noop", selectedSigners = listOf(passkeySignerStub())) },
+            "multiSignerExecuteAndSubmit entry" to { f -> f.kit.multiSignerManager.multiSignerExecuteAndSubmit(f.contract, "noop", selectedSigners = listOf(passkeySignerStub())) },
+            onEntryOnly = true
+        )
+    }
+
+    @Test
+    fun testCallerCancellationBoundaries() = runTest {
+        // Guards: valid connected calls also encounter inner cancellation boundaries.
+        assertCancellationBoundaries(
+            // Delegating guard: cancellation is also enforced by the called operation.
+            "multiSignerTransfer" to { f -> f.kit.multiSignerManager.multiSignerTransfer(f.contract, f.contract, "1", selectedSigners = listOf(passkeySignerStub())) },
+            "multiSignerContractCall" to { f -> f.kit.multiSignerManager.multiSignerContractCall(f.contract, "noop", selectedSigners = listOf(passkeySignerStub())) },
+            "multiSignerAdminContractCall" to { f -> f.kit.multiSignerManager.multiSignerAdminContractCall(f.contract, "noop", selectedSigners = listOf(passkeySignerStub())) },
+            "multiSignerExecuteAndSubmit" to { f -> f.kit.multiSignerManager.multiSignerExecuteAndSubmit(f.contract, "noop", selectedSigners = listOf(passkeySignerStub())) },
+            "submitWithMultipleSigners" to { f -> f.kit.multiSignerManager.submitWithMultipleSigners(stubHostFunction(f.contract), listOf(passkeySignerStub())) }
+        )
+    }
 
     // ========================================================================
     // Test Fixtures
@@ -55,11 +120,11 @@ class MultiSignerManagerTest {
         return kit
     }
 
-    /** Minimal passkey signer with no credential data (sufficient for list-length validation). */
+    /** Minimal passkey signer whose key data passes the signer validation. */
     private fun passkeySignerStub() = SelectedSigner.Passkey(
         credentialId = null,
         credentialIdBytes = null,
-        keyData = null
+        keyData = ByteArray(65)
     )
 
     // ========================================================================

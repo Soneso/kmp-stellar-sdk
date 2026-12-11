@@ -18,6 +18,7 @@ import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.token.DemoTokenService
 import com.soneso.smartdemo.util.parseDemoBalance
+import com.soneso.smartdemo.util.withReadableRuleErrors
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.Util
@@ -25,6 +26,7 @@ import com.soneso.stellar.sdk.contract.ContractClient
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
 import com.soneso.stellar.sdk.xdr.SCValXdr
+import kotlinx.coroutines.CancellationException
 
 /**
  * Result of a token approve operation.
@@ -86,11 +88,13 @@ suspend fun approveAllowance(
     val absoluteLedger = resolveAbsoluteLedger(expirationLedgerOffset)
     val args = buildApproveArgs(smartAccountAddress, spenderAddress, amount, absoluteLedger)
 
-    val result = kit.transactionOperations.contractCall(
-        target = tokenContract,
-        targetFn = "approve",
-        targetArgs = args
-    )
+    val result = withReadableRuleErrors {
+        kit.transactionOperations.contractCall(
+            target = tokenContract,
+            targetFn = "approve",
+            targetArgs = args
+        )
+    }
 
     if (result.success) {
         ActivityLogState.success("Approve successful! Hash: ${result.hash ?: "unknown"}")
@@ -139,12 +143,14 @@ suspend fun multiSignerApproveAllowance(
     val absoluteLedger = resolveAbsoluteLedger(expirationLedgerOffset)
     val args = buildApproveArgs(smartAccountAddress, spenderAddress, amount, absoluteLedger)
 
-    val result = kit.multiSignerManager.multiSignerContractCall(
-        target = tokenContract,
-        targetFn = "approve",
-        targetArgs = args,
-        selectedSigners = selectedSigners
-    )
+    val result = withReadableRuleErrors {
+        kit.multiSignerManager.multiSignerContractCall(
+            target = tokenContract,
+            targetFn = "approve",
+            targetArgs = args,
+            selectedSigners = selectedSigners
+        )
+    }
 
     if (result.success) {
         ActivityLogState.success("Multi-signer approve successful! Hash: ${result.hash ?: "unknown"}")
@@ -170,7 +176,8 @@ suspend fun multiSignerApproveAllowance(
  *
  * @param tokenContract The contract address (C-address) of the token.
  * @param spenderAddress The spender's Stellar address (G-address or C-address).
- * @return Formatted allowance string (e.g. "100.0"), or null on any error.
+ * @return Formatted allowance string (e.g. "100.0"), or null if the read fails.
+ * @throws CancellationException if the read is cancelled.
  */
 suspend fun fetchAllowance(
     tokenContract: String,
@@ -188,6 +195,7 @@ suspend fun fetchAllowance(
             network = Network(DemoConfig.NETWORK_PASSPHRASE)
         )
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         ActivityLogState.error("Failed to fetch allowance: ${e.message}")
         return null
     }
@@ -205,6 +213,7 @@ suspend fun fetchAllowance(
         )
         parseDemoBalance(result)
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         ActivityLogState.error("Failed to fetch allowance: ${e.message}")
         null
     } finally {

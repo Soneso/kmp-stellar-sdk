@@ -18,6 +18,8 @@ import com.ionspin.kotlin.bignum.integer.BigInteger
 import com.soneso.stellar.sdk.xdr.SCSymbolXdr
 import com.soneso.stellar.sdk.xdr.SCValXdr
 import com.soneso.stellar.sdk.xdr.XdrWriter
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 // MARK: - Policy Type Definitions
 
@@ -222,6 +224,13 @@ sealed class PolicyInstallParams {
 /**
  * Manager for policy operations on OpenZeppelin Smart Accounts.
  *
+ * A public suspend call whose coroutine is cancelled ends with
+ * [kotlin.coroutines.cancellation.CancellationException].
+ * Work already started may complete; cancellation does not undo a submitted transaction.
+ * [SmartAccountEvent.TransactionSubmitted] carries its hash for
+ * [addSimpleThreshold], [addWeightedThreshold], [addSpendingLimit], [addPolicy], and
+ * [removePolicy].
+ *
  * Provides functionality to add and remove policies on context rules. Policies
  * define authorization rules that must be satisfied for transactions to execute.
  *
@@ -231,7 +240,7 @@ sealed class PolicyInstallParams {
  * All state-changing methods accept an optional [selectedSigners] parameter for multi-signer
  * authorization. When empty (default), the operation uses single-signer auth with the
  * connected passkey. When non-empty, signatures are collected from all listed signers
- * via [OZMultiSignerManager.submitWithMultipleSigners].
+ * through the multi-signer admin signing pipeline.
  *
  * Policy lifecycle:
  * 1. Deploy policy contract to network
@@ -317,7 +326,11 @@ class OZPolicyManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException if validation fails
      * @throws TransactionException if transaction submission fails
      *
@@ -342,10 +355,12 @@ class OZPolicyManager internal constructor(
         policyAddress: String,
         threshold: UInt,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         val params = PolicyInstallParams.SimpleThreshold(threshold)
-        return addPolicy(contextRuleId, policyAddress, params.toScVal(), selectedSigners, forceMethod)
+        return addPolicy(contextRuleId, policyAddress, params.toScVal(), selectedSigners, forceMethod, resolveContextRuleIds = resolveContextRuleIds)
     }
 
     // MARK: - Add Weighted Threshold Policy
@@ -377,7 +392,11 @@ class OZPolicyManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException if validation fails
      * @throws TransactionException if transaction submission fails
      *
@@ -408,10 +427,12 @@ class OZPolicyManager internal constructor(
         signerWeights: Map<SmartAccountSigner, UInt>,
         threshold: UInt,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         val params = PolicyInstallParams.WeightedThreshold(signerWeights, threshold)
-        return addPolicy(contextRuleId, policyAddress, params.toScVal(), selectedSigners, forceMethod)
+        return addPolicy(contextRuleId, policyAddress, params.toScVal(), selectedSigners, forceMethod, resolveContextRuleIds = resolveContextRuleIds)
     }
 
     // MARK: - Add Spending Limit Policy
@@ -451,7 +472,11 @@ class OZPolicyManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException if validation fails
      * @throws TransactionException if transaction submission fails
      *
@@ -479,8 +504,10 @@ class OZPolicyManager internal constructor(
         periodLedgers: UInt,
         decimals: Int = 7,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         val baseUnits = try {
             OZTransactionOperations.amountToBaseUnits(spendingLimit, decimals)
         } catch (e: ValidationException.InvalidAmount) {
@@ -493,7 +520,7 @@ class OZPolicyManager internal constructor(
             )
         }
         val params = PolicyInstallParams.SpendingLimit(baseUnits, periodLedgers)
-        return addPolicy(contextRuleId, policyAddress, params.toScVal(), selectedSigners, forceMethod)
+        return addPolicy(contextRuleId, policyAddress, params.toScVal(), selectedSigners, forceMethod, resolveContextRuleIds = resolveContextRuleIds)
     }
 
     // MARK: - Remove Policy
@@ -522,7 +549,11 @@ class OZPolicyManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws WalletException.NotConnected if no wallet is connected
      * @throws TransactionException if simulation, signing, or submission fails
      * @throws WebAuthnException if biometric authentication fails
@@ -550,8 +581,10 @@ class OZPolicyManager internal constructor(
         contextRuleId: UInt,
         policyId: UInt,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         // Validate wallet is connected
         val (_, contractId) = kit.requireConnected()
 
@@ -564,9 +597,9 @@ class OZPolicyManager internal constructor(
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod)
+            kit.transactionOperations.submitWithIntent(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod)
+            kit.multiSignerManager.submitWithMultipleSignersWithIntent(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         }
     }
 
@@ -584,9 +617,15 @@ class OZPolicyManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws WalletException.NotConnected if no wallet is connected
-     * @throws ValidationException if the policy address is not found on the context rule
+     * @throws ValidationException if the policy address is not found on the context rule, or if,
+     *   when [selectedSigners] is empty, a simulated authorization entry is for
+     *   another address
      * @throws TransactionException if simulation, signing, or submission fails
      * @throws WebAuthnException if biometric authentication fails
      *
@@ -602,9 +641,17 @@ class OZPolicyManager internal constructor(
         contextRuleId: UInt,
         policyAddress: String,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         requireContractAddress(policyAddress, "policyAddress")
+        kit.requireConnected()
+
+        // A refused submission must not reach the rule lookup; local input errors come first.
+        kit.multiSignerManager.validateSelectedSigners(selectedSigners)
+        if (selectedSigners.isEmpty()) kit.transactionOperations.requirePasskeyConnection()
+        kit.transactionOperations.requireDeployerCanSourceEnvelope(forceMethod)
 
         // Fetch only the target context rule (single RPC call) and parse it
         val ruleScVal = kit.contextRuleManager.getContextRule(contextRuleId)
@@ -628,7 +675,7 @@ class OZPolicyManager internal constructor(
         }
 
         val policyId = rule.policyIds[policyIndex]
-        return removePolicy(contextRuleId, policyId, selectedSigners, forceMethod)
+        return removePolicy(contextRuleId, policyId, selectedSigners, forceMethod, resolveContextRuleIds = resolveContextRuleIds)
     }
 
     // MARK: - Add Generic Policy
@@ -669,7 +716,11 @@ class OZPolicyManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException if validation fails
      * @throws TransactionException if transaction submission fails
      *
@@ -701,8 +752,10 @@ class OZPolicyManager internal constructor(
         policyAddress: String,
         installParams: SCValXdr,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         // Validate wallet is connected
         val (_, contractId) = kit.requireConnected()
 
@@ -719,9 +772,9 @@ class OZPolicyManager internal constructor(
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod)
+            kit.transactionOperations.submitWithIntent(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod)
+            kit.multiSignerManager.submitWithMultipleSignersWithIntent(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         }
     }
 
@@ -741,7 +794,11 @@ class OZPolicyManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [TransactionResult] indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException if validation fails or the parameters are invalid
      * @throws TransactionException if transaction submission fails
      *
@@ -759,14 +816,17 @@ class OZPolicyManager internal constructor(
         policyAddress: String,
         installParams: PolicyInstallParams,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         return addPolicy(
             contextRuleId = contextRuleId,
             policyAddress = policyAddress,
             installParams = installParams.toScVal(),
             selectedSigners = selectedSigners,
-            forceMethod = forceMethod
+            forceMethod = forceMethod,
+            resolveContextRuleIds = resolveContextRuleIds
         )
     }
 

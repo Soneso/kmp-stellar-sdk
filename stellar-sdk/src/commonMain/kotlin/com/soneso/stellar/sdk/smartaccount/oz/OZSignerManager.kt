@@ -15,6 +15,11 @@ import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.xdr.HostFunctionXdr
 import com.soneso.stellar.sdk.xdr.InvokeContractArgsXdr
 import com.soneso.stellar.sdk.xdr.SCSymbolXdr
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * Result of the [OZSignerManager.addNewPasskeySigner] operation.
@@ -62,6 +67,12 @@ data class AddPasskeySignerResult(
 /**
  * Manager for smart account signer operations.
  *
+ * A public suspend call whose coroutine is cancelled ends with
+ * [kotlin.coroutines.cancellation.CancellationException].
+ * Work already started may complete; cancellation does not undo a submitted transaction.
+ * [SmartAccountEvent.TransactionSubmitted] carries its hash for
+ * [addNewPasskeySigner], [addPasskey], [addDelegated], [addEd25519], and [removeSigner].
+ *
  * OZSignerManager provides high-level operations for managing signers on a smart account.
  * It handles adding and removing different types of signers (passkeys, delegated accounts,
  * Ed25519 keys) to context rules, with automatic validation and transaction building.
@@ -77,7 +88,7 @@ data class AddPasskeySignerResult(
  * All state-changing methods accept an optional [selectedSigners] parameter for multi-signer
  * authorization. When empty (default), the operation uses single-signer auth with the
  * connected passkey. When non-empty, signatures are collected from all listed signers
- * via [OZMultiSignerManager.submitWithMultipleSigners].
+ * through the multi-signer admin signing pipeline.
  *
  * Example usage:
  * ```kotlin
@@ -123,18 +134,28 @@ class OZSignerManager internal constructor(
      * signers; use [addPasskey] if you already have the public key and credential ID.
      *
      * Flow:
-     * 1. Validates that a wallet is connected and a WebAuthnProvider is configured
-     * 2. Generates cryptographically secure random challenge and user ID (32 bytes each)
-     * 3. Triggers the platform WebAuthn registration ceremony (biometric prompt)
-     * 4. Base64URL-encodes the credential ID for storage
-     * 5. Saves the credential locally via [OZCredentialManager.createPendingCredential]
-     * 6. Emits a [SmartAccountEvent.CredentialCreated] event
-     * 7. Adds the passkey signer on-chain via [addPasskey]
+     * 1. Requires a connection made with a passkey whose record on this device approves the
+     *    connected wallet, a WebAuthnProvider, and context rule [contextRuleId] on the wallet
+     * 2. Triggers the platform WebAuthn registration ceremony (biometric prompt) and validates the
+     *    registered public key as [OZWalletOperations.createWallet] does
+     * 3. Saves the credential as pending with [contextRuleId] and the wallet's birth build, and
+     *    emits a [SmartAccountEvent.CredentialCreated] event
+     * 4. Adds the passkey signer on-chain and stores the transaction hash once it is known
+     * 5. Once the network reports the transaction, reads the rule: the record is approved when
+     *    the rule holds the new signer, and failed when it does not after a failed transaction
      *
      * The on-chain addition requires authorization from an existing signer on the
      * specified context rule. The user will be prompted for biometric authentication
      * twice: once for the new passkey registration and once for the existing signer
      * to authorize the on-chain transaction.
+     *
+     * A transaction refused before it reached the network marks the record failed and returns a
+     * failed result; retry it with [addPasskey] and the stored key. When the outcome of a sent
+     * transaction is unknown, a confirmation timeout included, the record stays pending and the
+     * failed result carries the transaction hash, when known, and the error; a send or poll request
+     * that fails after the transaction left the device throws its error and leaves the record pending.
+     * A later [OZCredentialManager.sync] or passkey connect approves the record once the rule holds
+     * the signer.
      *
      * @param contextRuleId The context rule ID to add the signer to (e.g., 0 for Default)
      * @param userName User-friendly name for the new passkey (displayed by the authenticator)
@@ -143,9 +164,23 @@ class OZSignerManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return [AddPasskeySignerResult] containing the credential ID, public key, and transaction result
-     * @throws WebAuthnException.NotSupported if no WebAuthnProvider is configured
      * @throws WalletException.NotConnected if no wallet is connected
+     * @throws WalletException.HeadlessConnection if the kit is connected without a passkey
+     *   ([OZWalletOperations.connectToContract]); [addPasskey] adds a known key there
+     * @throws WalletException.OwnershipUnverified if this device holds no approved record of the
+     *   connected passkey for the connected wallet
+     * @throws ValidationException.InvalidInput if the wallet has no context rule [contextRuleId],
+     *   or the registered public key is invalid
+     * @throws CredentialException.AlreadyExists if a record of the registered credential exists
+     * @throws TransactionException.SubmissionFailed if the shared default or a keyless deployer
+     *   would source the envelope: before the registration on the RPC route; for a source-account
+     *   entry on the relayer route after the registration and before the signing pass. Also after
+     *   signing if a custom deployer that signs the envelope has no account
+     * @throws TransactionException.SimulationFailed if the rule read after the transaction fails;
+     *   the record stays pending
+     * @throws WebAuthnException.NotSupported if no WebAuthnProvider is configured
      * @throws WebAuthnException if the WebAuthn registration ceremony fails or the user cancels
      * @throws SmartAccountException if credential storage or on-chain signer addition fails
      *
@@ -164,67 +199,276 @@ class OZSignerManager internal constructor(
         contextRuleId: UInt,
         userName: String,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
-    ): AddPasskeySignerResult {
-        // Step 1: Validate wallet is connected
-        val (_, contractId) = kit.requireConnected()
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
+    ): AddPasskeySignerResult = preserveCallerCancellation {
+        addNewPasskeySignerInternal(contextRuleId, userName, selectedSigners, forceMethod, resolveContextRuleIds)
+    }
 
-        // Step 2: Get WebAuthn provider, throw if not configured
+    private suspend fun addNewPasskeySignerInternal(
+        contextRuleId: UInt,
+        userName: String,
+        selectedSigners: List<SelectedSigner>,
+        forceMethod: SubmissionMethod?,
+        resolveContextRuleIds: ResolveContextRuleIds?
+    ): AddPasskeySignerResult {
+        val (connectedCredential, contractId) = kit.requireConnected()
+        if (connectedCredential == null) throw WalletException.HeadlessConnection(
+            "addNewPasskeySigner() needs a connection made with a passkey. On a connection without passkey, " +
+                "add a passkey whose key and credential ID you know with addPasskey()."
+        )
         val webauthnProvider = kit.config.webauthnProvider
             ?: throw WebAuthnException.notSupported(
                 "No WebAuthnProvider configured. Set webauthnProvider in config before calling addNewPasskeySigner()."
             )
 
-        // Step 3: Generate cryptographically secure random challenge and user ID (32 bytes each)
+        // Every refusal comes before the registration prompt; local input errors first.
+        kit.multiSignerManager.validateSelectedSigners(selectedSigners)
+        kit.transactionOperations.requireDeployerCanSourceEnvelope(forceMethod)
+        val birthWasmHash = connectedBirthWasmHash(
+            connectedCredential, contractId, ". Confirm the connected passkey with confirmPasskeySigner() first."
+        )
+        if (kit.contextRuleManager.readRule(contractId, contextRuleId) == null) throw ValidationException.invalidInput(
+            "contextRuleId", "The connected wallet has no context rule $contextRuleId"
+        )
+
+        // Generate cryptographically secure random challenge and user ID (32 bytes each)
         val crypto = getEd25519Crypto()
         val challengeData = crypto.generatePrivateKey()
         val userIdData = crypto.generatePrivateKey()
 
-        // Step 4: Trigger WebAuthn registration ceremony
         val registrationResult = try {
             webauthnProvider.register(
                 challenge = challengeData,
                 userId = userIdData,
                 userName = userName
             )
+        } catch (e: WebAuthnException) {
+            throw e
         } catch (e: Exception) {
             throw WebAuthnException.registrationFailed(
                 e.message ?: "Unknown error",
                 e
             )
         }
-
-        // Step 5: Base64URL-encode credential ID for storage
-        val credentialIdBase64url = Util.base64urlEncode(registrationResult.credentialId)
-
-        // Step 6: Save credential locally as pending (isPrimary defaults to false)
-        val credential = kit.credentialManager.createPendingCredential(
-            credentialId = credentialIdBase64url,
+        val publicKey = SmartAccountUtils.extractPublicKeyFromRegistration(
             publicKey = registrationResult.publicKey,
-            contractId = contractId,
-            transports = registrationResult.transports,
-            deviceType = registrationResult.deviceType,
-            backedUp = registrationResult.backedUp
+            attestationObject = registrationResult.attestationObject
         )
+        val signer = ExternalSigner.webAuthn(kit.config.webauthnVerifierAddress, publicKey, registrationResult.credentialId)
+        requireValidSigners(listOf(signer), contractId)
+        val credentialId = Util.base64urlEncode(registrationResult.credentialId)
 
-        // Step 7: Emit credential created event
+        // Save the completed ceremony even when the caller cancelled during the prompt.
+        val credential = withContext(NonCancellable) {
+            kit.credentialManager.createPendingCredentialInternal(
+                credentialId = credentialId,
+                publicKey = publicKey,
+                contractId = contractId,
+                nickname = null,
+                transports = registrationResult.transports,
+                deviceType = registrationResult.deviceType,
+                backedUp = registrationResult.backedUp,
+                contextRuleId = contextRuleId,
+                birthWasmHash = birthWasmHash
+            )
+        }
         kit.events.emit(SmartAccountEvent.CredentialCreated(credential = credential))
 
-        // Step 8: Add passkey signer on-chain (reuse existing low-level method)
-        val transactionResult = addPasskey(
-            contextRuleId = contextRuleId,
-            publicKey = registrationResult.publicKey,
-            credentialId = registrationResult.credentialId,
-            selectedSigners = selectedSigners,
-            forceMethod = forceMethod
+        val transactionResult = submitAddition(
+            credential, contractId, contextRuleId, signer, registrationResult.credentialId, selectedSigners, forceMethod,
+            resolveContextRuleIds
+        )
+        return AddPasskeySignerResult(credentialId = credentialId, publicKey = publicKey, transactionResult = transactionResult)
+    }
+
+    /**
+     * Submits the addition of [signer] for the pending [credential] and records each outcome on
+     * it: the hash once known; FAILED for a transaction that did not reach the network; and, once
+     * the network reports the transaction, DEPLOYED when [contextRuleId] holds the signer, FAILED
+     * when it does not after a failed transaction, otherwise PENDING. A sent transaction whose
+     * outcome is unknown leaves the record PENDING and gives a failed result with the hash, when
+     * known, and the error.
+     *
+     * @throws Exception the error of a send or poll request that fails after the transaction left
+     *   the device, or of a rule read after a known outcome; the record stays PENDING
+     */
+    private suspend fun submitAddition(
+        credential: StoredCredential,
+        contractId: String,
+        contextRuleId: UInt,
+        signer: ExternalSigner,
+        credentialIdBytes: ByteArray,
+        selectedSigners: List<SelectedSigner>,
+        forceMethod: SubmissionMethod?,
+        resolveContextRuleIds: ResolveContextRuleIds?
+    ): TransactionResult {
+        val credentialId = credential.credentialId
+        val hostFunction = addSignerCall(contractId, contextRuleId, signer)
+        var sent = false
+        var knownHash: String? = null
+        val recordHash: suspend (String) -> Unit = { hash ->
+            currentCoroutineContext().ensureActive()
+            kit.credentialManager.rewriteRecord(credentialId) { it.copy(deploymentTransactionHash = hash) }
+            knownHash = hash
+        }
+        val observer = SubmissionObserver(
+            onSending = { builtHash ->
+                builtHash?.let { recordHash(it) }
+                sent = true
+            },
+            onSubmittedHash = { hash -> if (!hash.isNullOrEmpty()) recordHash(hash) }
+        )
+        val outcome = try {
+            if (selectedSigners.isEmpty()) {
+                kit.transactionOperations.submitForOutcome(hostFunction, forceMethod, resolveContextRuleIds, observer)
+            } else {
+                kit.multiSignerManager.submitForOutcome(hostFunction, selectedSigners, forceMethod, resolveContextRuleIds, observer)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // A transaction that left the device may still land, so its record stays PENDING.
+            if (!sent) markFailedQuietly(credentialId, e.message ?: "The addition was not sent")
+            throw e
+        }
+        when (outcome) {
+            is SubmissionOutcome.NotSent -> kit.credentialManager.markStatus(
+                credentialId, CredentialDeploymentStatus.FAILED, outcome.error.message
+            )
+            // The record stays PENDING; a later sync or passkey connect reads the rule.
+            is SubmissionOutcome.Uncertain ->
+                return TransactionResult(success = false, hash = outcome.hash ?: knownHash, error = outcome.error.message)
+            is SubmissionOutcome.Known -> {
+                // A repeated addition of a signer that did land fails on chain, so the rule decides.
+                val holds = kit.contextRuleManager.holdsLiveSigner(
+                    contractId, contextRuleId, credentialId, credential.publicKey, credentialIdBytes
+                )
+                if (holds) {
+                    kit.credentialManager.markStatus(credentialId, CredentialDeploymentStatus.DEPLOYED)
+                } else if (!outcome.success) {
+                    kit.credentialManager.markStatus(
+                        credentialId, CredentialDeploymentStatus.FAILED, "The addition transaction ${outcome.hash} failed"
+                    )
+                }
+            }
+        }
+        return outcome.toTransactionResult()
+    }
+
+    /** Marks the record FAILED with [reason]; a storage error is dropped so the submission error reaches the caller. */
+    private suspend fun markFailedQuietly(credentialId: String, reason: String) {
+        try {
+            kit.credentialManager.markStatus(credentialId, CredentialDeploymentStatus.FAILED, reason)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * The birth build of the connected wallet from this device's approved record of the connected
+     * passkey [credentialId] for [contractId].
+     *
+     * @param hint What the caller can do, appended to the message
+     * @throws WalletException.OwnershipUnverified without such a record
+     */
+    private suspend fun connectedBirthWasmHash(credentialId: String, contractId: String, hint: String): String {
+        return kit.credentialManager.getCredential(credentialId)
+            ?.takeIf { it.isApproved && it.contractId == contractId }?.birthWasmHash
+            ?: throw WalletException.ownershipUnverified(
+                contractId, credentialId, "this device holds no approved record of the connected passkey for the wallet$hint"
+            )
+    }
+
+    // MARK: - Confirm Passkey Signer
+
+    /**
+     * Confirms on this device a passkey that is already a signer of the connected wallet, and
+     * saves its approved record, so the passkey connects to the wallet. Use it for a passkey added
+     * on another device or without a local record. No transaction is sent.
+     *
+     * Requires a connection made with a passkey whose record on this device approves the
+     * connected wallet. Reads context rule [contextRuleId] when given, otherwise every rule below
+     * [OZSmartAccountConfig.maxContextRuleScanId]. The External signers whose key data ends with
+     * the passkey's credential ID must be one signer of the configured WebAuthn verifier, held
+     * exactly once by an unexpired rule; the lowest such rule ID is stored. A passkey assertion
+     * for [credentialId] must then pass the verifier with that signer's key.
+     *
+     * The saved record replaces any record of the passkey, also one for another wallet. When the
+     * passkey created that other wallet, its next connect there reads the creation history; when
+     * it was added there, it needs a new confirmation.
+     *
+     * @param credentialId The Base64URL-encoded credential ID of the passkey to confirm
+     * @param contextRuleId The context rule that holds the passkey, or null to scan the rules
+     * @return The saved record
+     * @throws ValidationException.InvalidInput if [credentialId] is not base64url, the passkey
+     *   created the connected wallet (it connects without a confirmation), several distinct signers
+     *   carry its credential ID, the signer has another verifier, or its key is invalid
+     * @throws WalletException.NotConnected if no wallet is connected
+     * @throws WalletException.HeadlessConnection if the kit is connected without a passkey
+     * @throws WalletException.OwnershipUnverified if this device holds no approved record of the
+     *   connected passkey for the connected wallet, or the verifier refuses the assertion
+     * @throws SignerException.NotFound if no rule read holds the passkey's signer exactly once
+     *   while unexpired; the message names [OZSmartAccountConfig.maxContextRuleScanId] when the
+     *   wallet has rules beyond it
+     * @throws TransactionException.SimulationFailed if a rule read fails other than for a missing
+     *   rule, or the assertion simulation fails
+     * @throws WebAuthnException if the passkey ceremony fails or the user cancels
+     */
+    suspend fun confirmPasskeySigner(credentialId: String, contextRuleId: UInt? = null): StoredCredential =
+        preserveCallerCancellation {
+            confirmPasskeySignerInternal(credentialId, contextRuleId)
+        }
+
+    private suspend fun confirmPasskeySignerInternal(credentialId: String, contextRuleId: UInt?): StoredCredential {
+        val canonicalId = SmartAccountUtils.canonicalCredentialId(credentialId)
+        val credentialIdBytes = Util.base64urlDecode(canonicalId)
+        val (connectedCredential, contractId) = kit.transactionOperations.requirePasskeyConnection()
+        val birthWasmHash = connectedBirthWasmHash(connectedCredential, contractId, hint = "")
+        if (contractId in kit.credentialManager.derivedAddresses(credentialIdBytes)) throw ValidationException.invalidInput(
+            "credentialId", "Passkey $canonicalId created wallet $contractId and connects to it without a confirmation"
         )
 
-        // Step 9: Return combined result
-        return AddPasskeySignerResult(
-            credentialId = credentialIdBase64url,
-            publicKey = registrationResult.publicKey,
-            transactionResult = transactionResult
+        val scan = if (contextRuleId != null) {
+            // A single rule read is no scan, so no scan bound applies.
+            OZContextRuleManager.RuleScan(0u, listOfNotNull(kit.contextRuleManager.readRule(contractId, contextRuleId)))
+        } else {
+            kit.contextRuleManager.scanRules(contractId, kit.config.maxContextRuleScanId)
+        }
+        val rules = scan.rules.map { it to kit.contextRuleManager.parseContextRule(it.requireRule()) }
+        fun notFound(details: String): Nothing = throw SignerException.NotFound(
+            "No signer for passkey $canonicalId: $details" + if (scan.count > scan.rules.size.toUInt()) {
+                ". The wallet has ${scan.count} context rules and maxContextRuleScanId " +
+                    "${kit.config.maxContextRuleScanId} ends the scan before all of them; raise it or pass contextRuleId"
+            } else {
+                ""
+            }
         )
+
+        val signers = rules.flatMap { (_, rule) -> rule.signers }.filterIsInstance<ExternalSigner>()
+            .filter { SmartAccountBuilders.signerMatchesCredential(it, credentialIdBytes) }
+            .distinctBy { it.uniqueKey }
+        if (signers.size > 1) throw ValidationException.invalidInput(
+            "credentialId", "${signers.size} distinct signers of wallet $contractId carry credential ID $canonicalId"
+        )
+        val signer = signers.singleOrNull() ?: notFound("no context rule read holds it")
+        if (signer.verifierAddress != kit.config.webauthnVerifierAddress) throw ValidationException.invalidInput(
+            "credentialId",
+            "The signer of passkey $canonicalId has verifier ${signer.verifierAddress}, not the configured WebAuthn verifier"
+        )
+        // A signer that matches a credential carries a key before it.
+        val publicKey = checkNotNull(SmartAccountBuilders.getPublicKeyFromSigner(signer))
+        SmartAccountUtils.requireValidPublicKey(publicKey)
+        val ruleId = rules.filter { (read, rule) -> !rule.isExpiredAt(read.latestLedger) && rule.countOf(signer) == 1 }
+            .minOfOrNull { (_, rule) -> rule.id }
+            ?: notFound("no unexpired context rule holds it exactly once")
+
+        val existing = kit.credentialManager.getCredential(canonicalId)
+        val assertion = kit.walletOperations.acquireAssertion(canonicalId, credentialIdBytes, existing?.transports, "confirmPasskeySigner")
+        kit.walletProvenance.verifyAssertion(contractId, canonicalId, publicKey, credentialIdBytes, assertion.challenge, assertion.result)
+        currentCoroutineContext().ensureActive()
+        return kit.credentialManager.saveApprovedRecord(canonicalId, contractId, publicKey, birthWasmHash, ruleId)
     }
 
     /**
@@ -249,7 +493,11 @@ class OZSignerManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws SmartAccountException if validation fails or transaction fails
      *
      * Example:
@@ -272,8 +520,10 @@ class OZSignerManager internal constructor(
         publicKey: ByteArray,
         credentialId: ByteArray,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         // Validate inputs
         kit.requireConnected()
 
@@ -304,7 +554,7 @@ class OZSignerManager internal constructor(
         )
 
         // Add signer via contract invocation
-        return addSigner(contextRuleId = contextRuleId, signer = signer, selectedSigners = selectedSigners, forceMethod = forceMethod)
+        return addSigner(contextRuleId = contextRuleId, signer = signer, selectedSigners = selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
     }
 
     /**
@@ -332,9 +582,15 @@ class OZSignerManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException.InvalidAddress if the address is not a G-address
-     * @throws ValidationException.InvalidInput if the address is the shared default deployer
+     * @throws ValidationException.InvalidInput if the address is the shared default deployer, or if,
+     *   when [selectedSigners] is empty, a simulated authorization entry is for
+     *   another address
      * @throws SmartAccountException if validation fails or transaction fails
      *
      * Example:
@@ -360,8 +616,10 @@ class OZSignerManager internal constructor(
         contextRuleId: UInt,
         address: String,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         // Validate inputs
         kit.requireConnected()
 
@@ -369,7 +627,7 @@ class OZSignerManager internal constructor(
         val signer = DelegatedSigner(address = address)
 
         // Add signer via contract invocation
-        return addSigner(contextRuleId = contextRuleId, signer = signer, selectedSigners = selectedSigners, forceMethod = forceMethod)
+        return addSigner(contextRuleId = contextRuleId, signer = signer, selectedSigners = selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
     }
 
     /**
@@ -396,7 +654,11 @@ class OZSignerManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws SmartAccountException if validation fails or transaction fails
      *
      * Example:
@@ -417,8 +679,10 @@ class OZSignerManager internal constructor(
         verifierAddress: String,
         publicKey: ByteArray,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         // Validate inputs
         kit.requireConnected()
 
@@ -429,7 +693,7 @@ class OZSignerManager internal constructor(
         )
 
         // Add signer via contract invocation
-        return addSigner(contextRuleId = contextRuleId, signer = signer, selectedSigners = selectedSigners, forceMethod = forceMethod)
+        return addSigner(contextRuleId = contextRuleId, signer = signer, selectedSigners = selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds)
     }
 
     // MARK: - Remove Signer
@@ -457,7 +721,11 @@ class OZSignerManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws WalletException.NotConnected if no wallet is connected
      * @throws TransactionException if simulation, signing, or submission fails
      * @throws WebAuthnException if biometric authentication fails
@@ -479,8 +747,10 @@ class OZSignerManager internal constructor(
         contextRuleId: UInt,
         signerId: UInt,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         // Validate inputs
         val (_, contractId) = kit.requireConnected()
 
@@ -500,9 +770,9 @@ class OZSignerManager internal constructor(
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod)
+            kit.transactionOperations.submitWithIntent(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod)
+            kit.multiSignerManager.submitWithMultipleSignersWithIntent(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         }
     }
 
@@ -518,9 +788,15 @@ class OZSignerManager internal constructor(
      * @param signer The signer to remove (matched by equality against the rule's signers)
      * @param selectedSigners Optional list of [SelectedSigner] for multi-signer authorization.
      * @param forceMethod Optional submission method override.
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws WalletException.NotConnected if no wallet is connected
-     * @throws ValidationException if the signer is not found on the context rule
+     * @throws ValidationException if the signer is not found on the context rule, or if,
+     *   when [selectedSigners] is empty, a simulated authorization entry is for
+     *   another address
      * @throws TransactionException if simulation, signing, or submission fails
      * @throws WebAuthnException if biometric authentication fails
      *
@@ -536,8 +812,15 @@ class OZSignerManager internal constructor(
         contextRuleId: UInt,
         signer: SmartAccountSigner,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        kit.requireConnected()
+        // A refused submission must not reach the rule lookup; local input errors come first.
+        kit.multiSignerManager.validateSelectedSigners(selectedSigners)
+        if (selectedSigners.isEmpty()) kit.transactionOperations.requirePasskeyConnection()
+        kit.transactionOperations.requireDeployerCanSourceEnvelope(forceMethod)
+
         // Fetch only the target context rule (single RPC call) and parse it
         val ruleScVal = kit.contextRuleManager.getContextRule(contextRuleId)
         val rule = kit.contextRuleManager.parseContextRule(ruleScVal)
@@ -560,7 +843,7 @@ class OZSignerManager internal constructor(
         }
 
         val signerId = rule.signerIds[signerIndex]
-        return removeSigner(contextRuleId, signerId, selectedSigners, forceMethod)
+        return removeSigner(contextRuleId, signerId, selectedSigners, forceMethod, resolveContextRuleIds = resolveContextRuleIds)
     }
 
     // MARK: - Private Helpers
@@ -570,7 +853,7 @@ class OZSignerManager internal constructor(
      *
      * Builds the contract invocation for add_signer and submits it via the appropriate
      * submission path. When [selectedSigners] is empty, uses single-signer submission.
-     * When non-empty, delegates to [OZMultiSignerManager.submitWithMultipleSigners].
+     * When non-empty, uses the multi-signer admin signing pipeline.
      *
      * Note: The contract assigns a u32 signer ID to the newly added signer. This ID is not
      * included in the [TransactionResult]. To discover it, fetch the context rule via
@@ -581,6 +864,7 @@ class OZSignerManager internal constructor(
      * @param selectedSigners List of signers for multi-signer authorization (empty for single-signer)
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
      * @throws SmartAccountException if the operation fails
      */
@@ -588,33 +872,29 @@ class OZSignerManager internal constructor(
         contextRuleId: UInt,
         signer: SmartAccountSigner,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
         val (_, contractId) = kit.requireConnected()
 
         requireValidSigners(listOf(signer), contractId)
-
-        // Build contract invocation for add_signer
-        val signerScVal = signer.toScVal()
-
-        val functionArgs = listOf(
-            Scv.toUint32(contextRuleId),
-            signerScVal
-        )
-
-        val invokeArgs = InvokeContractArgsXdr(
-            contractAddress = Address(contractId).toSCAddress(),
-            functionName = SCSymbolXdr("add_signer"),
-            args = functionArgs
-        )
-
-        val hostFunction = HostFunctionXdr.InvokeContract(invokeArgs)
+        val hostFunction = addSignerCall(contractId, contextRuleId, signer)
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod)
+            kit.transactionOperations.submitWithIntent(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod)
+            kit.multiSignerManager.submitWithMultipleSignersWithIntent(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         }
     }
+
+    /** The `add_signer` call that adds [signer] to context rule [contextRuleId] of [contractId]. */
+    private fun addSignerCall(contractId: String, contextRuleId: UInt, signer: SmartAccountSigner): HostFunctionXdr =
+        HostFunctionXdr.InvokeContract(
+            InvokeContractArgsXdr(
+                contractAddress = Address(contractId).toSCAddress(),
+                functionName = SCSymbolXdr("add_signer"),
+                args = listOf(Scv.toUint32(contextRuleId), signer.toScVal())
+            )
+        )
 }

@@ -8,6 +8,7 @@
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildConfig
+import com.soneso.stellar.sdk.unitTests.smartaccount.extractSymbolName
 import com.soneso.stellar.sdk.unitTests.smartaccount.secp256r1Key
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.StrKey
@@ -79,6 +80,18 @@ class ContextRuleParsingTest {
             SCMapEntryXdr(key = Scv.toSymbol(key), `val` = value)
         }
         return SCValXdr.Map(SCMapXdr(mapEntries))
+    }
+
+    /** A complete rule map whose [field] holds [value]. */
+    private fun ruleMapWith(field: String, value: SCValXdr): SCValXdr {
+        val rule = buildFullRuleMap() as SCValXdr.Map
+        return SCValXdr.Map(SCMapXdr(rule.value!!.value.map { if (extractSymbolName(it.key) == field) it.copy(`val` = value) else it }))
+    }
+
+    /** A complete rule map without the entry [field]. */
+    private fun ruleMapWithout(field: String): SCValXdr {
+        val rule = buildFullRuleMap() as SCValXdr.Map
+        return SCValXdr.Map(SCMapXdr(rule.value!!.value.filter { extractSymbolName(it.key) != field }))
     }
 
     /** Creates an Address SCValXdr from a valid contract C-address. */
@@ -288,41 +301,37 @@ class ContextRuleParsingTest {
     }
 
     @Test
-    fun testParseContextRule_validUntilFieldMissing_returnsNull() = runTest {
-        val kit = OZSmartAccountKit.create(buildConfig())
-        val manager = kit.contextRuleManager
-
-        // Build a map without the valid_until field
-        val ruleMap = buildMapScVal(listOf(
-            "id" to Scv.toUint32(1u),
-            "name" to Scv.toString("NoExpiry"),
-            "context_type" to defaultContextTypeScVal(),
-            "signers" to Scv.toVec(emptyList()),
-            "signer_ids" to Scv.toVec(emptyList()),
-            "policies" to Scv.toVec(emptyList()),
-            "policy_ids" to Scv.toVec(emptyList())
-        ))
-        val result = manager.parseContextRule(ruleMap)
-
-        assertNull(result.validUntil)
+    fun testParseContextRule_requiredFieldMissing_throwsValidationException() = runTest {
+        val manager = OZSmartAccountKit.create(buildConfig()).contextRuleManager
+        for (field in listOf("valid_until", "signers", "policies")) {
+            val ex = assertFailsWith<ValidationException.InvalidInput>(field) { manager.parseContextRule(ruleMapWithout(field)) }
+            assertTrue(ex.message!!.contains("Missing required field: $field"), ex.message)
+        }
     }
 
     @Test
-    fun testParseContextRule_keyWhoseBytesAreNotUtf8_isSkipped() = runTest {
-        val kit = OZSmartAccountKit.create(buildConfig())
-        val manager = kit.contextRuleManager
+    fun testParseContextRule_signerAndPolicyIdsMissing_readAsEmpty() = runTest {
+        val manager = OZSmartAccountKit.create(buildConfig()).contextRuleManager
+        val rule = assertIs<SCValXdr.Map>(ruleMapWithout("signer_ids"))
+        val result = manager.parseContextRule(SCValXdr.Map(SCMapXdr(rule.value!!.value.filter { extractSymbolName(it.key) != "policy_ids" })))
+        assertTrue(result.signerIds.isEmpty())
+        assertTrue(result.policyIds.isEmpty())
+    }
 
+    @Test
+    fun testParseContextRule_keyNotAFieldOrRepeated_throwsValidationException() = runTest {
+        val manager = OZSmartAccountKit.create(buildConfig()).contextRuleManager
         val rule = assertIs<SCValXdr.Map>(buildFullRuleMap(id = 7u, name = "Rule"))
-        val notUtf8Key = SCMapEntryXdr(
-            key = SCValXdr.Sym(SCSymbolXdr(byteArrayOf(0xff.toByte(), 0xfe.toByte(), 0x20, 0x61))),
-            `val` = Scv.toUint32(1u)
+        val extraKeys = listOf(
+            SCValXdr.Sym(SCSymbolXdr(byteArrayOf(0xff.toByte(), 0xfe.toByte(), 0x20, 0x61))),
+            Scv.toSymbol("unknown"),
+            Scv.toSymbol("name"),
+            Scv.toUint32(0u)
         )
-        val ruleMap = SCValXdr.Map(SCMapXdr(listOf(notUtf8Key) + rule.value!!.value))
-
-        val result = manager.parseContextRule(ruleMap)
-
-        assertEquals(7u, result.id)
-        assertEquals("Rule", result.name)
+        for (key in extraKeys) {
+            val ruleMap = SCValXdr.Map(SCMapXdr(rule.value!!.value + SCMapEntryXdr(key = key, `val` = Scv.toString("x"))))
+            assertFailsWith<ValidationException.InvalidInput>(key.toString()) { manager.parseContextRule(ruleMap) }
+        }
     }
 
     // ========================================================================
@@ -455,12 +464,7 @@ class ContextRuleParsingTest {
         val kit = OZSmartAccountKit.create(buildConfig())
         val manager = kit.contextRuleManager
 
-        val ruleMap = buildMapScVal(listOf(
-            "id" to Scv.toUint32(1u),
-            "name" to Scv.toString("TestRule"),
-            "context_type" to defaultContextTypeScVal(),
-            "signer_ids" to Scv.toVec(listOf(Scv.toString("not-a-u32")))
-        ))
+        val ruleMap = ruleMapWith("signer_ids", Scv.toVec(listOf(Scv.toString("not-a-u32"))))
 
         val ex = assertFailsWith<ValidationException> {
             manager.parseContextRule(ruleMap)
@@ -473,12 +477,7 @@ class ContextRuleParsingTest {
         val kit = OZSmartAccountKit.create(buildConfig())
         val manager = kit.contextRuleManager
 
-        val ruleMap = buildMapScVal(listOf(
-            "id" to Scv.toUint32(1u),
-            "name" to Scv.toString("TestRule"),
-            "context_type" to defaultContextTypeScVal(),
-            "signer_ids" to Scv.toUint32(3u)
-        ))
+        val ruleMap = ruleMapWith("signer_ids", Scv.toUint32(3u))
 
         val ex = assertFailsWith<ValidationException> {
             manager.parseContextRule(ruleMap)
@@ -492,12 +491,7 @@ class ContextRuleParsingTest {
         val kit = OZSmartAccountKit.create(buildConfig())
         val manager = kit.contextRuleManager
 
-        val ruleMap = buildMapScVal(listOf(
-            "id" to Scv.toUint32(1u),
-            "name" to Scv.toString("TestRule"),
-            "context_type" to defaultContextTypeScVal(),
-            "policies" to addressScVal(validContractAddress2)
-        ))
+        val ruleMap = ruleMapWith("policies", addressScVal(validContractAddress2))
 
         val ex = assertFailsWith<ValidationException> {
             manager.parseContextRule(ruleMap)
@@ -1132,13 +1126,10 @@ class ContextRuleParsingTest {
                 policies = mapOf(validAccountAddress to Scv.toVoid())
             )
         }
-        assertTrue(
-            ex.message.contains("policyAddress must be a valid contract address"),
-            "The policy key must be rejected as a non-contract address; got: ${ex.message}"
-        )
-        assertTrue(
-            ex.message.contains(validAccountAddress),
-            "Exception message must echo the rejected G-address; got: ${ex.message}"
+        assertEquals(
+            "Invalid address: policyAddress must be a contract (C...) address, " +
+                "got an account (G...) address: $validAccountAddress",
+            ex.message
         )
     }
 
@@ -1244,26 +1235,6 @@ class ContextRuleParsingTest {
     // parseContextRule — Non-symbol keys are silently skipped
     // ========================================================================
 
-    @Test
-    fun testParseContextRule_nonSymbolKeysIgnored() = runTest {
-        val kit = OZSmartAccountKit.create(buildConfig())
-        val manager = kit.contextRuleManager
-
-        // Add entries with non-symbol keys alongside valid entries
-        val entries = listOf(
-            SCMapEntryXdr(key = Scv.toUint32(0u), `val` = Scv.toString("ignored")),
-            SCMapEntryXdr(key = Scv.toSymbol("id"), `val` = Scv.toUint32(7u)),
-            SCMapEntryXdr(key = Scv.toSymbol("name"), `val` = Scv.toString("WithExtra")),
-            SCMapEntryXdr(key = Scv.toSymbol("context_type"), `val` = defaultContextTypeScVal()),
-            SCMapEntryXdr(key = Scv.toBytes(ByteArray(4)), `val` = Scv.toVoid())
-        )
-        val ruleMap = SCValXdr.Map(SCMapXdr(entries))
-
-        val result = manager.parseContextRule(ruleMap)
-        assertEquals(7u, result.id)
-        assertEquals("WithExtra", result.name)
-    }
-
     // ========================================================================
     // parseContextRule — Policy address parsing errors
     // ========================================================================
@@ -1273,12 +1244,7 @@ class ContextRuleParsingTest {
         val kit = OZSmartAccountKit.create(buildConfig())
         val manager = kit.contextRuleManager
 
-        val ruleMap = buildMapScVal(listOf(
-            "id" to Scv.toUint32(1u),
-            "name" to Scv.toString("BadPolicies"),
-            "context_type" to defaultContextTypeScVal(),
-            "policies" to Scv.toVec(listOf(Scv.toString("not-an-address")))
-        ))
+        val ruleMap = ruleMapWith("policies", Scv.toVec(listOf(Scv.toString("not-an-address"))))
 
         val ex = assertFailsWith<ValidationException> {
             manager.parseContextRule(ruleMap)
@@ -1291,12 +1257,7 @@ class ContextRuleParsingTest {
         val kit = OZSmartAccountKit.create(buildConfig())
         val manager = kit.contextRuleManager
 
-        val ruleMap = buildMapScVal(listOf(
-            "id" to Scv.toUint32(1u),
-            "name" to Scv.toString("BadPolicyIds"),
-            "context_type" to defaultContextTypeScVal(),
-            "policy_ids" to Scv.toString("not-a-vec")
-        ))
+        val ruleMap = ruleMapWith("policy_ids", Scv.toString("not-a-vec"))
 
         val ex = assertFailsWith<ValidationException> {
             manager.parseContextRule(ruleMap)
@@ -1309,12 +1270,7 @@ class ContextRuleParsingTest {
         val kit = OZSmartAccountKit.create(buildConfig())
         val manager = kit.contextRuleManager
 
-        val ruleMap = buildMapScVal(listOf(
-            "id" to Scv.toUint32(1u),
-            "name" to Scv.toString("BadPolicyIdEntry"),
-            "context_type" to defaultContextTypeScVal(),
-            "policy_ids" to Scv.toVec(listOf(Scv.toString("not-a-u32")))
-        ))
+        val ruleMap = ruleMapWith("policy_ids", Scv.toVec(listOf(Scv.toString("not-a-u32"))))
 
         val ex = assertFailsWith<ValidationException> {
             manager.parseContextRule(ruleMap)
@@ -1395,11 +1351,11 @@ class ContextRuleParsingTest {
         )
 
         val ex = assertFailsWith<ValidationException.InvalidInput> {
-            manager.resolveContextRuleIdsForEntry(entry, emptyList(), emptyList())
+            manager.resolveContextRuleIdsForEntry(entry, emptyList(), emptyList(), latestLedger = null)
         }
         assertTrue(
             ex.message.contains(
-                "No context rule matches CreateContractExternalRef(owner=$validContractAddress2, tag=my-tag)"
+                "No context rule matches CreateContractExternalRef:$validContractAddress2:my-tag"
             ),
             "Exception message should name the executable reference context; got: ${ex.message}"
         )

@@ -959,82 +959,38 @@ class WebAuthnCborParserTest {
     }
 
     @Test
-    fun extractPublicKeyFromCoseKey_nonMapInput_fallsBackToPatternMatching() = runTest {
-        // Input is not a CBOR map — should try the pattern-matching path.
-        // Embed the COSE_ES256_KEY_PREFIX followed by X and Y with the correct structure.
-        // Pattern: 0xa5 01 02 03 26 20 01 21 58 20 <X 32 bytes> 22 58 20 <Y 32 bytes>
-        val prefix = byteArrayOf(
-            0xa5.toByte(), 0x01, 0x02, 0x03, 0x26.toByte(),
-            0x20.toByte(), 0x01, 0x21, 0x58, 0x20.toByte()
-        )
-        // The -3 (Y) CBOR header that follows X: 0x22 0x58 0x20
-        val yHeader = byteArrayOf(0x22, 0x58, 0x20)
-        // Wrap in an array (major type 4) to make it a non-map input
-        val inner = prefix + testX + yHeader + testY
-        val data = byteArrayOf(0x81.toByte()) + inner  // array(1) containing the raw bytes
-
-        // This particular wrapping won't match pattern at offset 1 due to context,
-        // but the raw concatenation (no array wrapper) exercises the pattern path directly.
-        val rawData = prefix + testX + yHeader + testY
-        val result = WebAuthnCborParser.extractPublicKeyFromCoseKey(rawData)
-        assertNotNull(result)
-        assertEquals(65, result.size)
-        assertContentEquals(testX, result.copyOfRange(1, 33))
-        assertContentEquals(testY, result.copyOfRange(33, 65))
+    fun extractPublicKeyFromCoseKey_nonMapInput_returnsNull() = runTest {
+        // A valid ES256 key behind a leading non-map byte is not read
+        val data = byteArrayOf(0x00) + buildCoseKey(testX, testY)
+        assertNull(WebAuthnCborParser.extractPublicKeyFromCoseKey(data))
     }
 
     @Test
-    fun extractPublicKeyFromCoseKey_mapParsingFailsThenPatternSucceeds() = runTest {
-        // Construct data where map(5) header is present but entries are garbled,
-        // yet the well-known COSE ES256 prefix exists somewhere in the bytes.
-        val prefix = byteArrayOf(
-            0xa5.toByte(), 0x01, 0x02, 0x03, 0x26.toByte(),
-            0x20.toByte(), 0x01, 0x21, 0x58, 0x20.toByte()
-        )
-        val yHeader = byteArrayOf(0x22, 0x58, 0x20)
-        // Data starts with map(5) but the map iteration will fail because the content
-        // doesn't parse as valid key-value pairs — however, extractPublicKeyByPattern
-        // will still locate the embedded prefix.
-        // We arrange the data so that the map header byte (0xa5) is the COSE prefix
-        // first byte as well, making the map parse attempt hit the pattern path after failing.
-        val fullData = prefix + testX + yHeader + testY
-        val result = WebAuthnCborParser.extractPublicKeyFromCoseKey(fullData)
-        assertNotNull(result)
-        assertEquals(65, result.size)
+    fun extractPublicKeyFromCoseKey_textLabelSkipped() = runTest {
+        // map(6): the five ES256 entries and a text label "a" -> 1, which is not a COSE key label
+        val data = byteArrayOf(0xa6.toByte(), 0x61, 0x61, 0x01) + buildCoseKey(testX, testY).copyOfRange(1, 77)
+        assertContentEquals(byteArrayOf(0x04) + testX + testY, WebAuthnCborParser.extractPublicKeyFromCoseKey(data))
     }
 
     @Test
-    fun extractPublicKeyFromCoseKey_patternFallbackValidSeparator() = runTest {
-        // Force the pattern-fallback path: a leading non-map byte (major type 0) makes
-        // the entry method skip map iteration entirely. The embedded structure carries
-        // a valid [0x22, 0x58, 0x20] Y-coordinate separator, so extraction succeeds.
-        val prefix = byteArrayOf(
-            0xa5.toByte(), 0x01, 0x02, 0x03, 0x26.toByte(),
-            0x20.toByte(), 0x01, 0x21, 0x58, 0x20.toByte()
-        )
-        val yHeader = byteArrayOf(0x22, 0x58, 0x20)
-        val data = byteArrayOf(0x00) + prefix + testX + yHeader + testY
-
-        val result = WebAuthnCborParser.extractPublicKeyFromCoseKey(data)
-        assertNotNull(result)
-        assertEquals(65, result.size)
-        assertEquals(0x04.toByte(), result[0])
-        assertContentEquals(testX, result.copyOfRange(1, 33))
-        assertContentEquals(testY, result.copyOfRange(33, 65))
+    fun extractPublicKeyFromCoseKey_coordinateThatIsNoByteString_returnsNull() = runTest {
+        // X (label -2) holds the integer 1 instead of a byte string
+        val data = byteArrayOf(0xa5.toByte(), 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x01, 0x22) +
+            buildCborByteString(testY)
+        assertNull(WebAuthnCborParser.extractPublicKeyFromCoseKey(data))
     }
 
     @Test
-    fun extractPublicKeyFromCoseKey_patternFallbackCorruptedSeparator_returnsNull() = runTest {
-        // Force the pattern-fallback path with a leading non-map byte, then corrupt the
-        // 3-byte Y-coordinate separator. The strict separator validation must reject the
-        // structure and return null instead of extracting a misaligned Y coordinate.
-        val prefix = byteArrayOf(
-            0xa5.toByte(), 0x01, 0x02, 0x03, 0x26.toByte(),
-            0x20.toByte(), 0x01, 0x21, 0x58, 0x20.toByte()
-        )
-        val corruptedYHeader = byteArrayOf(0xFF.toByte(), 0x58, 0x20)
-        val data = byteArrayOf(0x00) + prefix + testX + corruptedYHeader + testY
+    fun extractPublicKeyFromCoseKey_truncatedOrIndefiniteMap_returnsNull() = runTest {
+        assertNull(WebAuthnCborParser.extractPublicKeyFromCoseKey(buildCoseKey(testX, testY).copyOf(50)))
+        assertNull(WebAuthnCborParser.extractPublicKeyFromCoseKey(byteArrayOf(0xbf.toByte(), 0x01, 0x02, 0xff.toByte())))
+    }
 
+    @Test
+    fun extractPublicKeyFromCoseKey_duplicateLabel_returnsNull() = runTest {
+        // map(6) with the Y entry twice
+        val data = byteArrayOf(0xa6.toByte()) + buildCoseKey(testX, testY).copyOfRange(1, 77) +
+            byteArrayOf(0x22) + buildCborByteString(testY)
         assertNull(WebAuthnCborParser.extractPublicKeyFromCoseKey(data))
     }
 
@@ -1043,35 +999,34 @@ class WebAuthnCborParserTest {
     // =========================================================================
 
     @Test
-    fun extractPublicKeyFromSpki_exact65BytesWithPrefix() = runTest {
-        val spki = byteArrayOf(0x04.toByte()) + testX + testY
-        assertEquals(65, spki.size)
-        val result = WebAuthnCborParser.extractPublicKeyFromSpki(spki)
-        assertNotNull(result)
-        assertContentEquals(spki, result)
-    }
-
-    @Test
-    fun extractPublicKeyFromSpki_91ByteSpkiWithPrefixAt26() = runTest {
-        // Realistic 91-byte SPKI: 26-byte DER header + 65-byte uncompressed key
-        val header = ByteArray(26) { 0x30.toByte() }
+    fun extractPublicKeyFromSpki_p256Spki_returnsPoint() = runTest {
+        val header = byteArrayOf(
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86.toByte(), 0x48, 0xce.toByte(), 0x3d, 0x02,
+            0x01, 0x06, 0x08, 0x2a, 0x86.toByte(), 0x48, 0xce.toByte(), 0x3d, 0x03, 0x01, 0x07, 0x03,
+            0x42, 0x00
+        )
         val keyBytes = byteArrayOf(0x04.toByte()) + testX + testY
-        val spki = header + keyBytes
-        assertEquals(91, spki.size)
-        val result = WebAuthnCborParser.extractPublicKeyFromSpki(spki)
-        assertNotNull(result)
-        assertContentEquals(keyBytes, result)
+        assertContentEquals(keyBytes, WebAuthnCborParser.extractPublicKeyFromSpki(header + keyBytes))
     }
 
     @Test
-    fun extractPublicKeyFromSpki_largerThan91BytesWithPrefixAtCorrectPosition() = runTest {
-        // 100-byte input where 0x04 appears at byte index 35 (= 100 - 65)
+    fun extractPublicKeyFromSpki_rawKey_returnsNull() = runTest {
+        val rawKey = byteArrayOf(0x04.toByte()) + testX + testY
+        assertNull(WebAuthnCborParser.extractPublicKeyFromSpki(rawKey))
+    }
+
+    @Test
+    fun extractPublicKeyFromSpki_91BytesWithAnotherHeader_returnsNull() = runTest {
+        // 26 bytes that are not the P-256 SPKI header before an uncompressed point
+        val spki = ByteArray(26) { 0x30.toByte() } + byteArrayOf(0x04.toByte()) + testX + testY
+        assertNull(WebAuthnCborParser.extractPublicKeyFromSpki(spki))
+    }
+
+    @Test
+    fun extractPublicKeyFromSpki_largerThan91Bytes_returnsNull() = runTest {
         val spki = ByteArray(100) { 0x00 }
         spki[35] = 0x04.toByte()
-        val result = WebAuthnCborParser.extractPublicKeyFromSpki(spki)
-        assertNotNull(result)
-        assertEquals(65, result.size)
-        assertEquals(0x04.toByte(), result[0])
+        assertNull(WebAuthnCborParser.extractPublicKeyFromSpki(spki))
     }
 
     @Test

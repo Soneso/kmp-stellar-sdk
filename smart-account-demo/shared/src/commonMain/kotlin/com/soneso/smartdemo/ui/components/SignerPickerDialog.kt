@@ -69,6 +69,7 @@ import com.soneso.stellar.sdk.smartaccount.core.SmartAccountConstants
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
 import com.soneso.smartdemo.wallet.WalletConnector
 import com.soneso.smartdemo.wallet.WalletConnection
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
@@ -237,7 +238,8 @@ fun SignerPickerDialog(
                 scope.launch {
                     try {
                         walletConnector.disconnect(addressToDisconnect)
-                    } catch (_: Throwable) {
+                    } catch (e: Throwable) {
+                        if (e is CancellationException) throw e
                         // Best-effort disconnect — ignore errors on cleanup
                     }
                 }
@@ -379,7 +381,8 @@ fun SignerPickerDialog(
                                                 // Disconnect the mismatched session
                                                 try {
                                                     walletConnector.disconnect(connection.address)
-                                                } catch (_: Throwable) {
+                                                } catch (e: Throwable) {
+                                                    if (e is CancellationException) throw e
                                                     // Best-effort
                                                 }
                                                 return@launch
@@ -390,6 +393,7 @@ fun SignerPickerDialog(
                                                 DelegatedSignerAuth.Wallet(connection)
                                             selectedSignerKeys[signer.uniqueKey] = true
                                         } catch (e: Throwable) {
+                                            if (e is CancellationException) throw e
                                             walletErrors[signer.address] =
                                                 "Connection failed: ${e.message ?: "Unknown error"}"
                                         } finally {
@@ -406,7 +410,8 @@ fun SignerPickerDialog(
                                         scope.launch {
                                             try {
                                                 walletConnector.disconnect(signer.address)
-                                            } catch (_: Throwable) {
+                                            } catch (e: Throwable) {
+                                                if (e is CancellationException) throw e
                                                 // Best-effort
                                             }
                                         }

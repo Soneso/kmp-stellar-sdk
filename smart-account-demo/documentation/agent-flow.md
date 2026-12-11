@@ -4,8 +4,8 @@ This is the authoritative guide for running the full agent-signer flow against
 this KMP Compose-Multiplatform demo: an autonomous agent acts under a scoped,
 user-delegated Ed25519 authority; its over-limit call is rejected on-chain; it
 escalates to a coordination server; the user reviews and approves in the app;
-the call is re-submitted under the user's Default rule; and the agent learns the
-outcome by polling.
+the call is signed with the owner's passkey and the SDK selects the authorizing
+context rule; and the agent learns the outcome by polling.
 
 The subsystem is all-Kotlin. Three processes cooperate:
 
@@ -55,6 +55,7 @@ produced during the flow and copied between processes.
 | Coordination URL | binds `0.0.0.0:<port>` (`--port`/`PORT`, default 8787) | `AGENT_COORDINATION_URL` | `DemoConfig.COORDINATION_URL` (default `http://localhost:8787`) | agent posts and app polls the same server |
 | Coordination token | `--token`/`COORDINATION_TOKEN` (required) | `AGENT_COORDINATION_TOKEN` | `DemoConfig.COORDINATION_TOKEN` (default `dev-token-change-me`) | every `/requests*` call is bearer-authenticated |
 | Network passphrase | — | `AGENT_NETWORK_PASSPHRASE` | `DemoConfig.NETWORK_PASSPHRASE` | same network (defaults match) |
+| Account builds | — | `AgentDefaults.ACCEPTED_WASM_HASHES` plus a configured `--account-wasm-hash` | `DemoConfig.ACCEPTED_WASM_HASHES` | both accept current `c514d35e...` (v0.8.0, PREIMAGE_V1) and `86b49fe0...` (v0.7.0, LEGACY_CONCAT via `AUTH_DIGEST_SCHEMES`) |
 | RPC URL | — | `AGENT_RPC_URL` | `DemoConfig.RPC_URL` | same testnet RPC (defaults match) |
 | Ed25519 verifier | — | `AGENT_ED25519_VERIFIER` | `DemoConfig.ED25519_VERIFIER_ADDRESS` | the external Ed25519 signer verifies against the same verifier contract |
 | Smart account | — | `AGENT_SMART_ACCOUNT` (`C...`) | the connected account's "Contract address" | the agent connects to the account it was delegated on |
@@ -65,7 +66,9 @@ produced during the flow and copied between processes.
 | Destination | — | `AGENT_DESTINATION` (`G...`/`C...`) | — | the transfer recipient |
 | Relayer URL | — | `AGENT_RELAYER_URL` | `DemoConfig.DEFAULT_RELAYER_URL` | gasless submission via the same relayer (defaults match) |
 
-Because the agent's static defaults already mirror the app, a normal run only
+The agent's accepted builds and digest map mirror the app. A custom build outside
+the SDK table needs an entry in `AgentDefaults.AUTH_DIGEST_SCHEMES`; otherwise kit
+construction fails with the SDK's configuration message. A normal run only
 sets the per-run identity values (`AGENT_SMART_ACCOUNT`, `AGENT_SECRET_SEED`,
 `AGENT_DESTINATION`) plus an over-cap `AGENT_AMOUNT`.
 
@@ -187,7 +190,9 @@ and exposes the scoped **Token Contract** (tap to copy — this is the agent's
 `AGENT_TOKEN_CONTRACT`) and the transaction **Hash** as copyable values. Copy
 the value the agent needs from the app's wallet status card: the account
 **Contract address** (`C...`). The agent connects headlessly by contract address
-alone — it holds no passkey credential.
+alone — it holds no passkey credential. Connection verifies deployment and
+accepted code; a refused build raises `WalletException.CodeNotAccepted` (2005)
+and aborts the run without escalation.
 
 ## Step 3 — Configure and run the agent so its call is rejected
 
@@ -195,7 +200,8 @@ Set `AGENT_AMOUNT` ABOVE the cap from step 2 so the spending-limit policy reject
 the call. The agent connects headlessly via `connectToContract`, registers its
 Ed25519 key as an external signer, attempts the scoped `transfer` through the
 multi-signer pipeline, classifies the rejection, escalates it (`POST /requests`),
-and polls. The live run is gated by `AGENT_RUN_LIVE=true` **in the environment**,
+and polls. A rule or code refusal during the scoped call returns `CallFailed`
+without escalation. The live run is gated by `AGENT_RUN_LIVE=true` **in the environment**,
 so set the values as environment variables; the `run` task forwards them:
 
 ```sh
@@ -226,20 +232,24 @@ connected. Tapping it pushes the **Approval Inbox** screen:
    recipient, amount) and the rejection reason. The recipient and amount are
    decoded from the call arguments that actually execute and are authoritative;
    the server's `amount` field is display-only.
-2. **Approve** it. The app rebuilds the exact same call and re-submits it under
-   the user's **Default rule** (single-signer passkey, gasless via the relayer),
+2. **Approve** it. The app rebuilds the exact same call, signs with the owner's
+   passkey, and lets the SDK select the authorizing context rule (gasless via the relayer),
    then reports the resulting transaction hash back to the coordination server
    (`POST /requests/{id}/approve`). Rejecting instead opens a note dialog and
    posts `POST /requests/{id}/reject`. If the on-chain submission confirms but
    reporting it back fails, the card offers **Retry report** — the call is never
    re-submitted, only the report-back is retried.
 
+Within a signer-matching tier, a specific rule takes precedence over a Default rule.
+A lone candidate is chosen whatever its signers. If the SDK cannot select one rule
+(error 7003), this transaction is not submitted and the inbox request stays pending.
+
 ## Step 5 — The agent learns the outcome
 
 The agent's poll sees the request resolve to `approved` with the `resultHash` and
 returns `AgentResult.EscalationApproved(requestId, resultHash, errorCode)`. The
-agent does NOT re-submit — the app did, under the Default rule. A rejection in the
-inbox returns `AgentResult.EscalationRejected(...)`; no resolution within the poll
+agent does NOT re-submit — the app signed with the owner's passkey and the SDK
+selected the rule. A rejection in the inbox returns `AgentResult.EscalationRejected(...)`; no resolution within the poll
 budget returns `AgentResult.EscalationPending(...)`. A scoped call that is not
 policy-rejected returns `AgentResult.CallSucceeded(hash)` or
 `AgentResult.CallFailed(message)` without any escalation.
@@ -273,7 +283,10 @@ screens, so the bell and inbox may not appear there. Drive the device-only steps
   `AGENT_AMOUNT` above the cap, or lower the cap in a new delegation. Also confirm
   `AGENT_TOKEN_CONTRACT` matches the token the rule scopes; a call to a different
   token is not governed by that rule.
-- **Account mismatch / agent cannot connect or sign.** `AGENT_SMART_ACCOUNT` must
+- **Account mismatch / agent cannot connect or sign.** A refused account build
+  (2005) aborts connection; rule or code refusal during the scoped call returns
+  `CallFailed`. Neither escalates. Confirm the build is accepted and its digest
+  is configured. `AGENT_SMART_ACCOUNT` must
   be the exact "Contract address" of the account you delegated on in step 2, and
   the agent's 64-hex public key (derived from `AGENT_SECRET_SEED`) must be the key
   you pasted into Delegate to Agent. Re-derive it with

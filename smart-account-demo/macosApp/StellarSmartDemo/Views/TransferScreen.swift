@@ -385,7 +385,7 @@ struct TransferScreen: View {
     /// the load-failed flag drives the multi-signer-unavailable warning.
     private func loadSigners() async {
         guard appState.isConnected else { return }
-        let result = await SignerSelectionSupport.loadAvailableSigners(bridge: bridgeWrapper.bridge)
+        guard let result = await SignerSelectionSupport.loadAvailableSigners(bridge: bridgeWrapper.bridge) else { return }
         await MainActor.run {
             if !result.loadFailed {
                 availableSigners = result.signers
@@ -446,8 +446,9 @@ struct TransferScreen: View {
                 }
             } catch {
                 await MainActor.run {
+                    defer { isLoading = false }
+                    guard KotlinInterop.operationError(error) != .cancelled else { return }
                     handleTransferError(error.localizedDescription)
-                    isLoading = false
                 }
             }
         }
@@ -527,8 +528,9 @@ struct TransferScreen: View {
                 }
             } catch {
                 await MainActor.run {
+                    defer { isLoading = false }
+                    guard KotlinInterop.operationError(error) != .cancelled else { return }
                     handleTransferError(error.localizedDescription)
-                    isLoading = false
                 }
             }
         }

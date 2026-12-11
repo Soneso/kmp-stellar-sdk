@@ -7,6 +7,7 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.smartaccount.core.*
@@ -35,6 +36,57 @@ import kotlin.test.assertTrue
  * All tests use in-memory state to avoid network dependencies.
  */
 class ExternalSignerManagerTest {
+    @Test
+    fun testCallerCancellationBoundaries() = runTest {
+        val verifier = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+        val keypair = KeyPair.random()
+        val rows: List<Pair<String, suspend (OZExternalSignerManager) -> Unit>> = listOf(
+            "addFromSecret" to { it.addFromSecret(keypair.getSecretSeed()!!.concatToString()) },
+            "canSignFor" to { it.canSignFor(OTHER_WALLET_ADDRESS) },
+            "get" to { it.get(OTHER_WALLET_ADDRESS) }, "getAll" to { it.getAll() },
+            "hasSigners" to { it.hasSigners() },
+            "signAuthEntry" to { it.signAuthEntry(OTHER_WALLET_ADDRESS, "preimage") },
+            "remove" to { it.remove(OTHER_WALLET_ADDRESS) }, "removeAll" to { it.removeAll() },
+            "addEd25519FromRawKey" to { it.addEd25519FromRawKey(ByteArray(32), verifier) },
+            "signEd25519AuthDigest" to { it.signEd25519AuthDigest(verifier, ByteArray(32), ByteArray(32)) },
+            "removeEd25519" to { it.removeEd25519(verifier, ByteArray(32)) }
+        )
+        val noDependency = setOf("addFromSecret", "addEd25519FromRawKey", "removeEd25519")
+        for ((name, call) in rows) for (onEntry in listOf(true, false)) {
+            if (!onEntry && name in noDependency) continue
+            var calls = 0
+            var cancel: () -> Unit = {}
+            fun reply() { calls++; cancel() }
+            val adapter = object : ExternalWalletAdapter by RecordingWalletAdapter() {
+                override fun canSignFor(address: String): Boolean {
+                    if (name != "signAuthEntry") reply()
+                    return true
+                }
+                override fun getWalletForAddress(address: String): ConnectedWallet? { reply(); return null }
+                override fun getConnectedWallets(): List<ConnectedWallet> { reply(); return emptyList() }
+                override suspend fun signAuthEntry(preimageXdr: String, options: SignAuthEntryOptions?): SignAuthEntryResult {
+                    reply()
+                    throw IllegalStateException("signing failed")
+                }
+                override suspend fun disconnectByAddress(address: String) { reply() }
+                override suspend fun disconnect() { reply() }
+            }
+            val ed25519 = object : OZExternalEd25519SignerAdapter {
+                override fun canSignFor(verifierAddress: String, publicKey: ByteArray) = true
+                override suspend fun signAuthDigest(authDigest: ByteArray, publicKey: ByteArray): ByteArray {
+                    reply()
+                    return ByteArray(64)
+                }
+            }
+            val manager = OZExternalSignerManager(Network.TESTNET.networkPassphrase, adapter, ed25519)
+            assertCallerCancellation { cancelCall ->
+                cancel = cancelCall
+                if (onEntry) cancel()
+                call(manager)
+            }
+            assertEquals(if (onEntry) 0 else 1, calls, name)
+        }
+    }
 
     // MARK: - Test Fixtures
 
@@ -396,13 +448,18 @@ class ExternalSignerManagerTest {
 
     @Test
     fun testSignAuthEntry_noSignerThrows() = runTest {
-        val manager = createManager()
-
-        assertFailsWith<SignerException.NotFound> {
-            manager.signAuthEntry(
-                address = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
-                authEntry = "AAAA" // dummy base64
-            )
+        val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val cases: List<Pair<kotlin.reflect.KClass<out Throwable>, suspend () -> Unit>> = listOf(
+            SignerException.NotFound::class to { createManager().signAuthEntry(seed, "preimage") },
+            TransactionException.SigningFailed::class to {
+                createManager(RecordingWalletAdapter(wallets = listOf(ConnectedWallet(seed, walletId = "test", walletName = "Test")), signFailure = IllegalStateException("adapter failed"))).signAuthEntry(seed, "preimage")
+            }
+        )
+        for ((type, action) in cases) {
+            val error = runCatching { action() }.exceptionOrNull()
+            assertTrue(error != null && error::class == type)
+            assertTrue(error.message?.contains(seed) == false)
+            assertTrue(error.message?.contains("a secret seed (S...)") == true)
         }
     }
 

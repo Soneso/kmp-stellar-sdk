@@ -1,6 +1,7 @@
 package com.soneso.smartdemo.agent
 
 import com.soneso.stellar.sdk.StrKey
+import com.soneso.stellar.sdk.smartaccount.core.AuthDigestScheme
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
 import com.soneso.stellar.sdk.smartaccount.oz.OZTransactionOperations
 import kotlinx.serialization.json.Json
@@ -26,6 +27,19 @@ object AgentDefaults {
     /** WASM hash of the multisig smart-account contract on testnet (OZ stellar-contracts v0.8.0). */
     const val ACCOUNT_WASM_HASH = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
 
+    private const val LEGACY_ACCOUNT_WASM_HASH = "86b49fe03f7df0ad1c2a28bd8361b923ab57096e09f397f92f0c00ae3bd06d28"
+
+    /** Account builds accepted by the demo: current v0.8.0, then v0.7.0. */
+    val ACCEPTED_WASM_HASHES: List<String> = listOf(
+        ACCOUNT_WASM_HASH,
+        LEGACY_ACCOUNT_WASM_HASH
+    )
+
+    /** Digest for v0.7.0; the SDK table supplies PREIMAGE_V1 for the current build. */
+    val AUTH_DIGEST_SCHEMES: Map<String, AuthDigestScheme> = mapOf(
+        LEGACY_ACCOUNT_WASM_HASH to AuthDigestScheme.LEGACY_CONCAT
+    )
+
     /**
      * WebAuthn (secp256r1) signature verifier contract address. Required by
      * `OZSmartAccountConfig` even though the headless agent never signs with a
@@ -40,10 +54,11 @@ object AgentDefaults {
     const val ED25519_VERIFIER_ADDRESS = "CAW2Z46INPO5VIJEILMYSSEOLBVJIIII5GOE3TN5EUURSRM2FJCF7AJ6"
 
     /**
-     * Relayer proxy for fee-sponsored (gasless) submission. The empty string
-     * disables the relayer and submits directly via the RPC endpoint.
+     * Relayer proxy for fee-sponsored (gasless) submission. The agent's kit uses the
+     * shared default deployer, which never sources a transaction, so the agent submits
+     * only through this relayer.
      */
-    const val RELAYER_URL = "https://smart-account-relayer-proxy.soneso.workers.dev"
+    const val RELAYER_URL = "https://smart-account-relayer-proxy-next.soneso.workers.dev"
 
     /**
      * XLM native token Stellar Asset Contract (SAC) on testnet. Used as the
@@ -99,6 +114,8 @@ class AgentConfigException(override val message: String) : Exception(message)
 data class AgentConfig(
     val rpcUrl: String = AgentDefaults.RPC_URL,
     val networkPassphrase: String = AgentDefaults.NETWORK_PASSPHRASE,
+    /** Account build to add to the accepted defaults. A build outside the SDK table needs
+     * an entry in [AgentDefaults.AUTH_DIGEST_SCHEMES]. */
     val accountWasmHash: String = AgentDefaults.ACCOUNT_WASM_HASH,
     val webauthnVerifierAddress: String = AgentDefaults.WEBAUTHN_VERIFIER_ADDRESS,
     val ed25519VerifierAddress: String = AgentDefaults.ED25519_VERIFIER_ADDRESS,

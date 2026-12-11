@@ -58,6 +58,7 @@ import com.soneso.smartdemo.ui.components.SignerIdentityChip
 import com.soneso.smartdemo.util.formatContextType
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
 import com.soneso.stellar.sdk.smartaccount.oz.ParsedContextRule
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
@@ -88,6 +89,7 @@ class KnownSignersScreen : Screen {
                     val entries = loadAccountSigners()
                     signerEntries.addAll(entries)
                 } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
                     errorMessage = "Failed to load signers: ${e.message}"
                     ActivityLogState.error("Failed to load signers: ${e.message}")
                 } finally {

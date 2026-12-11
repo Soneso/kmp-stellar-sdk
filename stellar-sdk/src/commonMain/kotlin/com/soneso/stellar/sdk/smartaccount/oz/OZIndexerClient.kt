@@ -24,14 +24,27 @@ import io.ktor.serialization.kotlinx.json.*
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 // MARK: - Response Models
 
 /**
- * Response from looking up a credential ID in the indexer.
+ * Response from looking up a credential ID in the indexer, a schema-2 answer.
  *
  * Contains the credential ID, all contracts where this credential is registered as a signer,
- * and the total count of contracts.
+ * and the total count of contracts. Every listed contract is an unverified candidate: any
+ * wallet that holds the passkey as a signer is listed.
+ *
+ * @property credentialId The credential ID the indexer answered for, in hex
+ * @property contracts The candidate contracts
+ * @property count The number of candidate contracts
+ * @property schema The answer schema version, 2
+ * @property complete Whether the indexer scanned completely and confirmed every candidate
+ *   through the RPC
+ * @property indexedThroughLedger The latest ledger the answer reflects
+ * @property incompleteReasons Why the answer is incomplete (`reducer_errors`, `index_behind`);
+ *   null when [complete] is true or the indexer names no reason
  */
 @Serializable
 data class CredentialLookupResponse(
@@ -39,7 +52,12 @@ data class CredentialLookupResponse(
     // even though the inner contracts use snake_case column names.
     val credentialId: String,
     val contracts: List<IndexedContractSummary>,
-    val count: Int
+    val count: Int,
+    val schema: Int,
+    val complete: Boolean,
+    @SerialName("indexed_through_ledger")
+    val indexedThroughLedger: Long,
+    val incompleteReasons: List<String>? = null
 )
 
 /**
@@ -73,7 +91,19 @@ data class ContractDetailsResponse(
 /**
  * Summary information about a smart account contract.
  *
- * Contains aggregate counts and metadata about signers, policies, and context rules.
+ * Contains aggregate counts and metadata about signers, policies, and context rules. A credential
+ * lookup adds the creation facts of the candidate, each null when the indexer does not report it.
+ *
+ * @property birthWasmHash The WASM hash of the creation transaction, in hex
+ * @property creationTransactionHash The hash of the transaction that created the contract
+ * @property creationLedger The ledger of the creation
+ * @property currentWasmHash The WASM hash the contract runs, as the indexer confirmed it
+ * @property derivedAddress Whether the address matches the indexer's configured deployer and the
+ *   credential's salt
+ * @property collision Whether derived and non-derived candidates coexist in the answer
+ * @property incomplete Whether a fact about this candidate is unavailable
+ * @property incompleteReasons Why the candidate is incomplete; present only when [incomplete] is
+ *   true
  */
 @Serializable
 data class IndexedContractSummary(
@@ -92,7 +122,20 @@ data class IndexedContractSummary(
     @SerialName("last_seen_ledger")
     val lastSeenLedger: Int,
     @SerialName("context_rule_ids")
-    val contextRuleIds: List<Int>
+    val contextRuleIds: List<Int>,
+    @SerialName("birth_wasm_hash")
+    val birthWasmHash: String? = null,
+    @SerialName("creation_transaction_hash")
+    val creationTransactionHash: String? = null,
+    @SerialName("creation_ledger")
+    val creationLedger: Long? = null,
+    @SerialName("current_wasm_hash")
+    val currentWasmHash: String? = null,
+    @SerialName("derived_address")
+    val derivedAddress: Boolean? = null,
+    val collision: Boolean? = null,
+    val incomplete: Boolean? = null,
+    val incompleteReasons: List<String>? = null
 )
 
 /**
@@ -192,6 +235,9 @@ data class HealthCheckResponse(
 /**
  * Client for interacting with the OpenZeppelin Smart Account indexer service.
  *
+ * A public suspend call whose coroutine is cancelled ends with
+ * [kotlin.coroutines.cancellation.CancellationException].
+ *
  * The indexer maps WebAuthn credential IDs and signer addresses to deployed smart account
  * contract addresses, enabling "Connect Wallet" discovery and contract exploration.
  *
@@ -226,14 +272,7 @@ class OZIndexerClient(
     private val baseUrl: String
 
     init {
-        if (indexerUrl.isBlank()) {
-            throw ConfigurationException.invalidConfig("Indexer URL is required")
-        }
-        if (!indexerUrl.startsWith("https://") && !isLocalhostUrl(indexerUrl)) {
-            throw ConfigurationException.invalidConfig(
-                "Indexer URL must use HTTPS (or http://localhost for development): $indexerUrl"
-            )
-        }
+        requireSecureEndpointUrl(indexerUrl, "Indexer")
         baseUrl = indexerUrl.trimEnd('/')
     }
 
@@ -250,6 +289,24 @@ class OZIndexerClient(
 
     companion object {
         private const val HEALTH_STATUS_OK = "ok"
+
+        /** Response-level reasons of a schema-2 credential lookup. */
+        internal const val REASON_REDUCER_ERRORS = "reducer_errors"
+        internal const val REASON_INDEX_BEHIND = "index_behind"
+        private val LOOKUP_REASONS = setOf(REASON_REDUCER_ERRORS, REASON_INDEX_BEHIND)
+
+        /** Candidate-level reasons of a schema-2 credential lookup. */
+        private val CANDIDATE_REASONS = setOf(
+            "missing_birth", "rpc_unchecked", "signer_unconfirmed",
+            "instance_missing", "wasm_unresolved", "inconsistent_creation_ledger"
+        )
+
+        private val answerJson = Json { ignoreUnknownKeys = true; isLenient = true }
+        private val POSITIVE_INTEGER = Regex("[1-9][0-9]*")
+        private val NON_NEGATIVE_INTEGER = Regex("0|[1-9][0-9]*")
+
+        /** Candidate fields smart-account-kit reads as JSON booleans only. */
+        private val CANDIDATE_BOOLEANS = listOf("incomplete", "derived_address", "collision")
 
         /**
          * Default indexer URLs by network passphrase.
@@ -325,19 +382,42 @@ class OZIndexerClient(
      * Looks up smart account contracts by WebAuthn credential ID.
      *
      * Queries the indexer for all smart account contracts where the specified credential ID
-     * is registered as an external signer in any context rule.
+     * is registered as an external signer in any context rule. The answer must be a valid
+     * schema-2 answer: schema 2, a completeness flag, an indexed-through ledger of at least 1,
+     * the requested credential ID, a count equal to the number of contracts, and reason lists
+     * from the schema's closed sets. The listed contracts are unverified candidates.
      *
      * @param credentialId The credential ID to look up (base64url-encoded, no padding).
      *                     Will be converted to hex for the API call.
      * @return A response containing the credential ID, matching contracts, and count.
      * @throws ValidationException.InvalidInput if the credential ID is not valid base64url.
-     * @throws IndexerException.RequestFailed if the request fails.
+     * @throws IndexerException.RequestFailed if the request fails or the answer is not a valid
+     *   schema-2 answer.
      * @throws IndexerException.Timeout if the request times out.
      */
-    suspend fun lookupByCredentialId(credentialId: String): CredentialLookupResponse {
+    suspend fun lookupByCredentialId(credentialId: String): CredentialLookupResponse = try {
+        lookupSchema2(credentialId)
+    } catch (e: InvalidIndexerAnswer) {
+        throw IndexerException.requestFailed("Indexer returned an invalid schema-2 credential response: ${e.message}", e)
+    }
+
+    /**
+     * Looks up [credentialId] like [lookupByCredentialId] and throws [InvalidIndexerAnswer] for an
+     * answer that is not a valid schema-2 answer, so a caller can tell it from a failed request.
+     */
+    internal suspend fun lookupSchema2(credentialId: String): CredentialLookupResponse {
+        currentCoroutineContext().ensureActive()
         val hexCredentialId = base64UrlToHex(credentialId)
-        val url = "$baseUrl/api/lookup/$hexCredentialId"
-        return performRequest(url)
+        val body: String = performRequest("$baseUrl/api/lookup/$hexCredentialId")
+        val response = try {
+            val answer = Json.parseToJsonElement(body) as? JsonObject ?: throw InvalidIndexerAnswer("the answer is no JSON object")
+            requireSchema2Primitives(answer)
+            answerJson.decodeFromJsonElement(CredentialLookupResponse.serializer(), answer)
+        } catch (e: IllegalArgumentException) {
+            throw InvalidIndexerAnswer(e.message ?: "the answer does not decode")
+        }
+        requireSchema2(response, hexCredentialId)
+        return response
     }
 
     /**
@@ -353,6 +433,7 @@ class OZIndexerClient(
      * @throws IndexerException.Timeout if the request times out.
      */
     suspend fun lookupByAddress(address: String): AddressLookupResponse {
+        currentCoroutineContext().ensureActive()
         requireStellarAddress(address, "address")
 
         val url = "$baseUrl/api/lookup/address/$address"
@@ -372,6 +453,7 @@ class OZIndexerClient(
      * @throws IndexerException.Timeout if the request times out.
      */
     suspend fun getContract(contractId: String): ContractDetailsResponse {
+        currentCoroutineContext().ensureActive()
         requireContractAddress(contractId, "contractId")
 
         val url = "$baseUrl/api/contract/$contractId"
@@ -415,7 +497,11 @@ class OZIndexerClient(
      *
      * @return true if the indexer is healthy and reachable, false otherwise
      */
-    suspend fun isHealthy(): Boolean {
+    suspend fun isHealthy(): Boolean = preserveCallerCancellation {
+        isHealthyInternal()
+    }
+
+    private suspend fun isHealthyInternal(): Boolean {
         return try {
             val response: HttpResponse = effectiveClient.get("$baseUrl/") {
                 headers {
@@ -458,7 +544,7 @@ class OZIndexerClient(
      * @throws IndexerException.RequestFailed for non-success HTTP status or network/decoding errors
      * @throws IndexerException.Timeout if the request times out
      */
-    private suspend inline fun <reified T> performRequest(url: String): T {
+    private suspend inline fun <reified T> performRequest(url: String): T = preserveCallerCancellation {
         try {
             val response: HttpResponse = effectiveClient.get(url) {
                 headers {
@@ -475,7 +561,7 @@ class OZIndexerClient(
                 )
             }
 
-            return response.body()
+            response.body<T>()
         } catch (e: HttpRequestTimeoutException) {
             throw IndexerException.timeout(url, e)
         } catch (e: SmartAccountException) {
@@ -490,6 +576,60 @@ class OZIndexerClient(
             throw IndexerException.requestFailed(errorMessage, e)
         }
     }
+
+    /**
+     * Checks the top-level fields whose JSON type smart-account-kit checks strictly: `schema` is
+     * the number 2, `complete` a boolean, and `indexed_through_ledger` and `count` integers,
+     * given as numbers or, as Postgres returns big integers, as strings. A candidate's
+     * `incomplete`, `derived_address` and `collision` are booleans when present.
+     */
+    private fun requireSchema2Primitives(answer: JsonObject) {
+        fun invalid(field: String): Nothing = throw InvalidIndexerAnswer("$field is ${answer[field]}")
+        val schema = answer["schema"] as? JsonPrimitive
+        if (schema == null || schema.isString || schema.content != "2") invalid("schema")
+        if (!isBooleanLiteral(answer["complete"])) invalid("complete")
+        if (!isIntegerLiteral(answer["indexed_through_ledger"], POSITIVE_INTEGER)) invalid("indexed_through_ledger")
+        if (!isIntegerLiteral(answer["count"], NON_NEGATIVE_INTEGER)) invalid("count")
+        for (contract in (answer["contracts"] as? JsonArray).orEmpty()) {
+            for (field in CANDIDATE_BOOLEANS) {
+                val value = (contract as? JsonObject)?.get(field) ?: continue
+                if (value !is JsonNull && !isBooleanLiteral(value)) throw InvalidIndexerAnswer("candidate $field is $value")
+            }
+        }
+    }
+
+    private fun isBooleanLiteral(value: JsonElement?): Boolean =
+        value is JsonPrimitive && !value.isString && value.booleanOrNull != null
+
+    private fun isIntegerLiteral(value: JsonElement?, pattern: Regex): Boolean =
+        value is JsonPrimitive && value !is JsonNull && pattern.matches(value.content) && value.content.toLongOrNull() != null
+
+    /** Checks the schema-2 rules of the smart-account-kit `lookupByCredentialId`. */
+    private fun requireSchema2(response: CredentialLookupResponse, hexCredentialId: String) {
+        fun invalid(reason: String): Nothing = throw InvalidIndexerAnswer(reason)
+        if (response.credentialId.lowercase().removePrefix("0x") != hexCredentialId) {
+            invalid("the answer names credential ${response.credentialId}")
+        }
+        if (response.count != response.contracts.size) {
+            invalid("count ${response.count} for ${response.contracts.size} contracts")
+        }
+        val reasons = response.incompleteReasons
+        if (if (response.complete) reasons != null else reasons != null && !isReasonList(reasons, LOOKUP_REASONS)) {
+            invalid("incompleteReasons $reasons with complete ${response.complete}")
+        }
+        for (contract in response.contracts) {
+            val candidateReasons = contract.incompleteReasons
+            val valid = if (contract.incomplete == true) {
+                candidateReasons != null && isReasonList(candidateReasons, CANDIDATE_REASONS)
+            } else {
+                candidateReasons == null
+            }
+            if (!valid) invalid("contract ${contract.contractId} has incompleteReasons $candidateReasons")
+        }
+    }
+
+    private fun isReasonList(reasons: List<String>, allowed: Set<String>): Boolean =
+        reasons.isNotEmpty() && reasons.all { it in allowed }
 
     /**
      * Converts a base64url-encoded string to hex encoding.
@@ -512,4 +652,68 @@ class OZIndexerClient(
 
         return Util.bytesToHex(bytes)
     }
+}
+
+/** An indexer answer that is not a valid schema-2 answer. */
+internal class InvalidIndexerAnswer(reason: String) : Exception(reason)
+
+/**
+ * The creation of a connect target as the indexer reports it: an unverified claim that birth
+ * verification checks against the creation transaction.
+ */
+internal class IndexedCreation(val transactionHash: String, val ledger: Long, val birthWasmHash: String)
+
+private val HASH_HEX = Regex("[0-9a-f]{64}")
+
+/** [value] as lowercase hex without a `0x` prefix, or null when it is no 32-byte hex hash. */
+private fun normalizedHash(value: String?): String? =
+    value?.lowercase()?.removePrefix("0x")?.takeIf { HASH_HEX.matches(it) }
+
+/**
+ * Takes the creation claim of [target] from a schema-2 [lookup], checking the target's candidate
+ * as smart-account-kit checks each candidate. Other candidates and an index behind
+ * [latestLedger] do not block, since only the target's own creation is used.
+ *
+ * @throws WalletException.ProvenanceUnverified for reducer errors, an incomplete answer that
+ *   neither a lag nor an incomplete candidate explains, a missing, duplicate or incomplete target,
+ *   or a target created after the indexed-through ledger
+ * @throws WalletException.IndexerBehind when the target is missing from an answer that is behind
+ */
+internal fun indexedCreationOf(lookup: CredentialLookupResponse, target: String, latestLedger: Long): IndexedCreation {
+    fun refuse(reason: WalletProvenanceReason, details: String): Nothing =
+        throw WalletException.provenanceUnverified(target, reason, details)
+
+    val reasons = lookup.incompleteReasons.orEmpty()
+    if (OZIndexerClient.REASON_REDUCER_ERRORS in reasons) {
+        refuse(WalletProvenanceReason.INDEXER_REDUCER_ERRORS, "the indexer reports reducer errors")
+    }
+    val behind = OZIndexerClient.REASON_INDEX_BEHIND in reasons || lookup.indexedThroughLedger < latestLedger
+    if (!lookup.complete && !behind && lookup.contracts.none { it.incomplete == true }) {
+        refuse(WalletProvenanceReason.INDEXER_MALFORMED, "the indexer answer is incomplete without a reason")
+    }
+    val candidates = lookup.contracts.filter { it.contractId == target }
+    if (candidates.isEmpty()) {
+        if (behind) throw WalletException.indexerBehind(target, lookup.indexedThroughLedger, latestLedger)
+        refuse(WalletProvenanceReason.INDEXER_TARGET_MISSING, "the indexer does not list the wallet for this passkey")
+    }
+    val candidate = candidates.singleOrNull()
+        ?: refuse(WalletProvenanceReason.INDEXER_TARGET_DUPLICATE, "the indexer lists the wallet ${candidates.size} times")
+    val hash = normalizedHash(candidate.creationTransactionHash)
+    val ledger = candidate.creationLedger
+    val wasm = normalizedHash(candidate.birthWasmHash)
+    if (candidate.incomplete != false || hash == null || ledger == null || ledger < 1 || wasm == null ||
+        normalizedHash(candidate.currentWasmHash) == null || candidate.derivedAddress == null || candidate.collision == null
+    ) {
+        refuse(
+            WalletProvenanceReason.INDEXER_TARGET_INCOMPLETE,
+            "the indexer lists the wallet as incomplete (${candidate.incompleteReasons ?: "facts missing"})"
+        )
+    }
+    if (ledger > lookup.indexedThroughLedger) {
+        refuse(
+            WalletProvenanceReason.INDEXER_TARGET_INCOMPLETE,
+            "the indexer lists the creation in ledger $ledger, after the indexed-through ledger ${lookup.indexedThroughLedger}"
+        )
+    }
+    return IndexedCreation(hash, ledger, wasm)
 }

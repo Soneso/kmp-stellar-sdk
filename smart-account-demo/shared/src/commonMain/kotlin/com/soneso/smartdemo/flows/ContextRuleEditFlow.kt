@@ -28,6 +28,7 @@ package com.soneso.smartdemo.flows
 import com.soneso.smartdemo.config.DemoConfig
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
+import com.soneso.smartdemo.util.withReadableRuleErrors
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
@@ -36,6 +37,7 @@ import com.soneso.stellar.sdk.smartaccount.core.SmartAccountBuilders
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountConstants
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
 import com.soneso.stellar.sdk.xdr.SCValXdr
+import kotlinx.coroutines.CancellationException
 
 /**
  * Executes the full edit-mode submission flow for a context rule.
@@ -96,6 +98,7 @@ suspend fun submitContextRuleEdits(
             result.hash?.let { txHashes.add(it) }
             ActivityLogState.info("Rule name updated successfully")
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
@@ -117,6 +120,7 @@ suspend fun submitContextRuleEdits(
             completedOps++
             result.hash?.let { txHashes.add(it) }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
@@ -133,6 +137,7 @@ suspend fun submitContextRuleEdits(
             completedOps++
             result.hash?.let { txHashes.add(it) }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
@@ -178,6 +183,7 @@ suspend fun submitContextRuleEdits(
             completedOps++
             result.hash?.let { txHashes.add(it) }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
@@ -218,18 +224,22 @@ suspend fun submitContextRuleEdits(
                 )
 
                 val result = if (selectedSigners.isEmpty()) {
-                    kit.transactionOperations.executeAndSubmit(
-                        target = policyEntry.address,
-                        targetFn = "set_threshold",
-                        targetArgs = targetArgs
-                    )
+                    withReadableRuleErrors {
+                        kit.transactionOperations.executeAndSubmit(
+                            target = policyEntry.address,
+                            targetFn = "set_threshold",
+                            targetArgs = targetArgs
+                        )
+                    }
                 } else {
-                    kit.multiSignerManager.multiSignerExecuteAndSubmit(
-                        target = policyEntry.address,
-                        targetFn = "set_threshold",
-                        targetArgs = targetArgs,
-                        selectedSigners = selectedSigners
-                    )
+                    withReadableRuleErrors {
+                        kit.multiSignerManager.multiSignerExecuteAndSubmit(
+                            target = policyEntry.address,
+                            targetFn = "set_threshold",
+                            targetArgs = targetArgs,
+                            selectedSigners = selectedSigners
+                        )
+                    }
                 }
 
                 if (!result.success) {
@@ -262,6 +272,7 @@ suspend fun submitContextRuleEdits(
                 addResult.hash?.let { txHashes.add(it) }
             }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
@@ -281,6 +292,7 @@ suspend fun submitContextRuleEdits(
             completedOps++
             result.hash?.let { txHashes.add(it) }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
@@ -297,6 +309,7 @@ suspend fun submitContextRuleEdits(
             completedOps++
             result.hash?.let { txHashes.add(it) }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
@@ -313,6 +326,7 @@ suspend fun submitContextRuleEdits(
             kit.credentialManager.deleteCredential(credentialId)
             ActivityLogState.info("Cleaned up pending credential: $credentialId")
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             // Credential cleanup is non-fatal; log and continue
             ActivityLogState.info("Could not clean up pending credential $credentialId: ${e.message}")
         }
