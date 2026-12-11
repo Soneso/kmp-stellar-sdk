@@ -25,7 +25,7 @@ import kotlin.test.*
  * Fee bump transactions allow increasing the fee of a previously submitted transaction
  * that may be stuck due to insufficient fees. The fee bump transaction:
  * - Wraps an existing inner transaction
- * - Has its own fee source account that pays the additional fee
+ * - Has its own fee source account that pays the full fee
  * - Requires signatures from both the inner transaction source and fee source
  * - Preserves the inner transaction signatures
  *

@@ -187,6 +187,7 @@ val transaction = TransactionBuilder(account, Network.TESTNET)
         )
     )
     .addMemo(MemoText("Payment for services"))
+    .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
     .build()
 
 // Sign and submit
@@ -220,6 +221,7 @@ val transaction = TransactionBuilder(account, Network.TESTNET)
             asset = usdcAsset
         )
     ))
+    .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
     .build()
 
 // Both accounts must sign (source account pays fees and sends USDC, new account authorizes trustline)
@@ -485,6 +487,7 @@ val userAccount = server.loadAccount(userKeypair.getAccountId())
 // Step 1: Create trustline for pool shares
 val trustlineTx = TransactionBuilder(userAccount, Network.TESTNET)
     .addOperation(poolTrustlineOp)
+    .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
     .build()
 trustlineTx.sign(userKeypair)
 server.submitTransaction(trustlineTx.toEnvelopeXdrBase64())
@@ -503,6 +506,7 @@ val depositTx = TransactionBuilder(userAccount, Network.TESTNET)
             maxPrice = Price.fromString("1.05")
         )
     )
+    .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
     .build()
 depositTx.sign(userKeypair)
 server.submitTransaction(depositTx.toEnvelopeXdrBase64())
@@ -650,6 +654,7 @@ val sourceAccountId = sourceKeypair.getAccountId()
 val account = sorobanServer.getAccount(sourceAccountId)
 val transaction = TransactionBuilder(account, Network.TESTNET)
     .addOperation(invokeOp)
+    .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
     .build()
 
 // 3. Simulate to check the invocation succeeds (REQUIRED for Soroban)
@@ -837,12 +842,11 @@ val poolEffects = server.effects()
 ### Ledger Queries
 
 ```kotlin
-// transactionCount: from the previous steps of this flow
 val server = HorizonServer("https://horizon-testnet.stellar.org")
 // Get specific ledger by sequence (useful for analyzing specific blocks)
 val ledger = server.ledgers().ledger(12345678)
 println("Closed at: ${ledger.closedAt}")
-println("Transaction count: ${ledger.transactionCount}")
+println("Successful transaction count: ${ledger.successfulTransactionCount}")
 println("Operation count: ${ledger.operationCount}")
 
 // Query recent ledgers (useful for monitoring network activity)
@@ -852,7 +856,7 @@ val ledgers = server.ledgers()
     .execute()
 
 ledgers.records.forEach { ledger ->
-    println("Ledger ${ledger.sequence}: ${ledger.transactionCount} transactions")
+    println("Ledger ${ledger.sequence}: ${ledger.successfulTransactionCount} successful transactions")
 }
 ```
 
@@ -1765,6 +1769,7 @@ val transaction = TransactionBuilder(sourceAccount, Network.TESTNET)
             )
         )
     )
+    .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
     .build()
 
 // Simulate transaction to calculate resource requirements and preview results
@@ -1819,11 +1824,12 @@ events.events.forEach { event ->
 
 ### Transaction Submission
 
-```kotlin
-import kotlinx.coroutines.delay
+Build and sign the transaction, then choose one of the two submission methods below.
 
+```kotlin
 val server = HorizonServer("https://horizon-testnet.stellar.org")
 // Build and sign a transaction first
+val sourceKeypair = KeyPair.fromSecretSeed("SDJHRQF4GCMIIKAAAQ6IHY42X73FQFLHUULAPSKKD4DFDM7UXWWCRHBE")
 val sourceAccount = server.loadAccount(sourceKeypair.getAccountId())
 val transaction = TransactionBuilder(sourceAccount, Network.TESTNET)
     .addOperation(
@@ -1841,49 +1847,69 @@ transaction.sign(sourceKeypair)
 
 // Submit synchronously (waits for transaction to be included in ledger)
 // Use this when you need immediate confirmation that the transaction was applied
-val response = server.submitTransaction(transaction.toEnvelopeXdrBase64())
-if (response.successful) {
+try {
+    val response = server.submitTransaction(transaction.toEnvelopeXdrBase64())
     println("TX Hash: ${response.hash}")
     println("Ledger: ${response.ledger}")
-} else {
-    // Transaction failed validation or execution
-    println("Failed: ${response.resultXdr}")
+} catch (e: BadRequestException) {
+    // Transaction failures include extras.result_codes in this JSON body.
+    println("Submission failed: ${e.body}")
 }
+```
 
-// Submit asynchronously (returns immediately after Stellar Core acceptance)
-// Use this for fire-and-forget scenarios or when you want to poll separately
+For asynchronous submission, use the signed `transaction` above:
+
+```kotlin
+import kotlinx.coroutines.delay
+
+// server, sourceKeypair, transaction: from the previous steps of this flow
+// Submit asynchronously (returns Stellar Core's submission status)
+// PENDING: poll for the result below; TRY_AGAIN_LATER: submit the transaction again later
 // Faster response time but requires polling to confirm ledger inclusion
 val asyncResponse = server.submitTransactionAsync(transaction.toEnvelopeXdrBase64())
 println("TX Hash: ${asyncResponse.hash}")
 println("Status: ${asyncResponse.txStatus}")
 
-// Poll for transaction completion when using async submission
-// Continue polling until transaction is included in a ledger
-var status = asyncResponse.txStatus
-while (status == SubmitTransactionAsyncResponse.TransactionStatus.PENDING) {
-    delay(1000)  // Wait 1 second between polls
-    val result = server.transactions().transaction(asyncResponse.hash)
-    if (result.successful) {
-        println("Transaction applied in ledger ${result.ledger}")
-        break
-    } else {
-        println("Transaction failed: ${result.resultXdr}")
-        break
-    }
+if (asyncResponse.txStatus == SubmitTransactionAsyncResponse.TransactionStatus.TRY_AGAIN_LATER) {
+    // Horizon returns this status with HTTP 503 when Stellar Core cannot accept the transaction at the moment
+    println("Submit the transaction again later")
 }
 
-// Fee bump for stuck transactions due to insufficient fees
-// Use this when network fees spike or you need to prioritize a pending transaction
-// The fee source account pays the additional fee (can be different from original source)
-val feeSourceKeypair = KeyPair.random()  // Account that will pay the fee increase
-val feeBump = FeeBumpTransaction.createWithBaseFee(
-    feeSource = feeSourceKeypair.getAccountId(),
-    baseFee = 1000,  // Must be higher than original transaction's base fee
-    innerTransaction = transaction
-)
-// Fee bump requires signature from the fee source account
-feeBump.sign(feeSourceKeypair)
-server.submitTransaction(feeBump.toEnvelopeXdrBase64())
+// Horizon may return HTTP 404 until it ingests the transaction.
+if (asyncResponse.txStatus == SubmitTransactionAsyncResponse.TransactionStatus.PENDING) {
+    var found = false
+    for (attempt in 1..30) {
+        delay(1000)
+        try {
+            val result = server.transactions().transaction(asyncResponse.hash)
+            if (result.successful) {
+                println("Transaction applied in ledger ${result.ledger}")
+            } else {
+                println("Transaction failed: ${result.resultXdr}")
+            }
+            found = true
+            break
+        } catch (e: BadRequestException) {
+            if (e.code != 404) throw e
+        }
+    }
+    if (!found) {
+        println("Transaction outcome is unknown after 30 attempts")
+
+        // Still pending: a fee bump with a higher fee replaces it in the queue
+        // Use this when network fees spike or you need to prioritize a pending transaction
+        // The fee source account pays the full fee of the fee bump transaction (can be different from original source)
+        val feeSourceKeypair = sourceKeypair  // Funded account that pays the fee bump
+        val feeBump = FeeBumpTransaction.createWithBaseFee(
+            feeSource = feeSourceKeypair.getAccountId(),
+            baseFee = 1000,  // Must be higher than original transaction's base fee
+            innerTransaction = transaction
+        )
+        // Fee bump requires signature from the fee source account
+        feeBump.sign(feeSourceKeypair)
+        server.submitTransaction(feeBump.toEnvelopeXdrBase64())
+    }
+}
 ```
 
 ## Assets

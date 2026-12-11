@@ -2,10 +2,10 @@
 name: kmp-stellar-sdk
 description: Build Stellar blockchain applications with the Soneso KMP (Kotlin Multiplatform) SDK. Covers keypair generation, transaction building, Horizon queries, Soroban smart contracts, smart accounts (OpenZeppelin) with passkey / WebAuthn authentication, XDR encoding, and SEP integrations. Use when the developer is working with Kotlin, KMP, or Android and mentions Stellar, blockchain, cryptocurrency, passkey, or smart wallet operations.
 license: Apache-2.0
-compatibility: Requires Kotlin 2.2+ and com.soneso.stellar:stellar-sdk 1.19.0. Supports JVM (Java 17+), Android (API 24+), iOS, macOS, and JavaScript (Browser/Node.js).
+compatibility: Requires Kotlin 2.2+ and com.soneso.stellar:stellar-sdk 1.20.0. Supports JVM (Java 17+), Android (API 24+), iOS, macOS, and JavaScript (Browser/Node.js).
 metadata:
   author: soneso
-  version: "1.9.0"
+  version: "1.10.0"
   sdk_repo: https://github.com/Soneso/kmp-stellar-sdk
 ---
 
@@ -20,7 +20,7 @@ The KMP Stellar SDK (`com.soneso.stellar:stellar-sdk`) is a Kotlin Multiplatform
 ```kotlin
 // build.gradle.kts
 dependencies {
-    implementation("com.soneso.stellar:stellar-sdk:1.19.0")
+    implementation("com.soneso.stellar:stellar-sdk:1.20.0")
 }
 ```
 
@@ -203,7 +203,9 @@ Complete transaction lifecycle: Build -> Sign -> Submit.
 ### Transaction Lifecycle
 
 ```kotlin
-// getAccountId, senderSecret: from the previous steps of this flow
+import com.soneso.stellar.sdk.horizon.exceptions.BadRequestException
+
+// destinationAccountId, network, senderSecret: from the previous steps of this flow
 val server = HorizonServer("https://horizon-testnet.stellar.org")
 
 // 1. Load sender keypair (suspend function)
@@ -233,11 +235,12 @@ val transaction = TransactionBuilder(senderAccount, network)
 transaction.sign(senderKeyPair)
 
 // 5. Submit to Horizon
-val response = server.submitTransaction(transaction.toEnvelopeXdrBase64())
-if (response.successful) {
+try {
+    val response = server.submitTransaction(transaction.toEnvelopeXdrBase64())
     println("Success! Hash: ${response.hash}")
-} else {
-    println("Failed! Check result XDR: ${response.resultXdr}")
+} catch (e: BadRequestException) {
+    // Transaction failures include extras.result_codes in this JSON body.
+    println("Submission failed: ${e.body}")
 }
 
 // WRONG: TransactionBuilder(account) — missing Network parameter
@@ -446,7 +449,7 @@ try {
 // CORRECT: response.successful — Boolean; on failure inspect response.resultXdr
 ```
 
-A rejected `submitTransaction` raises `BadRequestException` (result codes in the body); a returned `TransactionResponse` reports `successful` and `resultXdr` (`tx_failed`: check operation results; `tx_bad_seq`: reload the account). Soroban contract failures raise the 11 exception types in `com.soneso.stellar.sdk.contract.exception` (SimulationFailedException, SendTransactionFailedException, TransactionFailedException, ExpiredStateException, ...); check RPC health with `SorobanServer.getHealth()` (`status != "healthy"`). Full error catalog and solutions: [Troubleshooting Guide](./references/troubleshooting.md)
+A failed `submitTransaction` raises `BadRequestException`; its body holds `extras.result_codes` (`tx_failed`: check the operation codes; `tx_bad_seq`: reload the account). A `TransactionResponse` that `submitTransaction` returns describes a successful transaction; one read with `server.transactions().transaction(hash)` can be a failed one, so check `successful` there. Soroban contract failures raise the 11 exception types in `com.soneso.stellar.sdk.contract.exception` (SimulationFailedException, SendTransactionFailedException, TransactionFailedException, ExpiredStateException, ...); check RPC health with `SorobanServer.getHealth()` (`status != "healthy"`). Full error catalog and solutions: [Troubleshooting Guide](./references/troubleshooting.md)
 
 ## 10. Security Best Practices
 

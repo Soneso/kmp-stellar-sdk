@@ -566,12 +566,9 @@ suspend fun sendRegulatedAssetPayment(
 
     // Step 5: Submit approved transaction to Stellar network
     if (approvedTxXdr != null) {
+        // submitTransaction throws BadRequestException when the transaction fails
         val result = horizonServer.submitTransaction(approvedTxXdr)
-        if (result.successful) {
-            println("Submitted: ${result.hash}")
-        } else {
-            println("Submission failed")
-        }
+        println("Submitted: ${result.hash}")
     }
 }
 ```
