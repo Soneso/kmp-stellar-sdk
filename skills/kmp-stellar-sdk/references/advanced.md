@@ -238,12 +238,10 @@ tx.sign(sponsoredKeyPair)
 val response = server.submitTransaction(tx.toEnvelopeXdrBase64())
 println("Sponsorship success: ${response.successful}")
 
-// Verify sponsorship counts (numSponsoring and numSponsored are Int? — nullable)
+// Verify sponsorship counts
 val sponsor = server.accounts().account(sponsorId)
-if (sponsor.numSponsoring != null) println("Sponsoring: ${sponsor.numSponsoring}")
-else println("Sponsoring: N/A")
-if (sponsor.numSponsored != null) println("Sponsored: ${sponsor.numSponsored}")
-else println("Sponsored: N/A")
+println("Sponsoring: ${sponsor.numSponsoring}")
+println("Sponsored: ${sponsor.numSponsored}")
 
 // Sponsored account exists with 0 XLM (reserves are sponsored)
 val sponsored = server.accounts().account(sponsoredId)
@@ -343,7 +341,6 @@ After submitting, extract the balance ID by querying effects for the transaction
 ```kotlin
 import com.soneso.stellar.sdk.horizon.responses.effects.ClaimableBalanceCreatedEffectResponse
 
-val balanceId = "00000000929b20b72e5890ab51c24f1cc46fa01c4f318d8d33367d24dd614cfdf5491072" // 72-char hex id from Horizon
 // response: from the previous steps of this flow
 val server = HorizonServer("https://horizon-testnet.stellar.org")
 

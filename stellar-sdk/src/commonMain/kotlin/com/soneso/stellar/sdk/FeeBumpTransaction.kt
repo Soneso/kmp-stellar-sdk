@@ -14,7 +14,7 @@ import kotlin.io.encoding.Base64
  *
  * A fee bump transaction wraps an existing transaction (the "inner transaction") and specifies
  * a new, higher fee. The fee bump transaction has its own source account (the "fee source")
- * which pays the additional fee. This allows a different account to sponsor the fee increase.
+ * which pays the full fee of the fee bump transaction. This allows a different account to sponsor the fee.
  *
  * ## Important Rules
  *
@@ -45,7 +45,7 @@ import kotlin.io.encoding.Base64
  *
  * // Create fee bump to increase priority
  * val feeBump = FeeBumpTransaction.createWithBaseFee(
- *     feeSource = "GFEE...",  // Account paying the additional fee
+ *     feeSource = "GFEE...",  // Account paying the full fee
  *     baseFee = 1000,          // New base fee (must be higher)
  *     innerTransaction = originalTx
  * )
@@ -61,7 +61,7 @@ import kotlin.io.encoding.Base64
  *
  * - If the inner transaction has already been applied, the fee bump will fail
  * - If the inner transaction is in the queue, it will be replaced by the fee bump
- * - The fee source account must have sufficient balance to cover the fee increase
+ * - The fee source account must have sufficient balance to cover the full fee of the fee bump transaction
  *
  * @property feeSource The account paying for the transaction fee (G... or M... address)
  * @property fee The maximum fee willing to be paid for this transaction (in stroops)

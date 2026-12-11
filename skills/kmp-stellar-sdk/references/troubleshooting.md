@@ -36,10 +36,10 @@ All Horizon HTTP exceptions extend `NetworkException`:
 |-----------|---------|----------------|
 | `NetworkException` | Base class for all network errors | `code: Int?`, `body: String?` |
 | `BadRequestException` | HTTP 4xx client errors (400, 404, etc.) | `code`, `body` (JSON with result codes) |
-| `BadResponseException` | HTTP 5xx server errors | `code`, `body` |
+| `BadResponseException` | HTTP 5xx server errors other than 504, except the HTTP 503 answer with status `TRY_AGAIN_LATER`, which `submitTransactionAsync()` returns as a response | `code`, `body` |
 | `TooManyRequestsException` | HTTP 429 rate limiting | `code`, `body` |
-| `RequestTimeoutException` | HTTP 504 or connection timeout | `code`, `body` |
-| `ConnectionErrorException` | DNS failure, connectivity loss | `cause` (original exception) |
+| `RequestTimeoutException` | HTTP 504 Gateway Timeout from Horizon | `code`, `body` |
+| `ConnectionErrorException` | DNS failure, connectivity loss, client-side connect, socket or request timeout | `cause` (original exception) |
 | `UnknownResponseException` | Unrecognized status code | `code`, `body` |
 
 Non-network SDK exceptions:
@@ -116,7 +116,7 @@ try {
     // HTTP 429 -- rate limited
     println("Rate limited (${e.code}), retry later")
 } catch (e: RequestTimeoutException) {
-    // HTTP 504 or connection timeout
+    // HTTP 504 Gateway Timeout
     println("Timeout: ${e.message}")
 } catch (e: BadRequestException) {
     // HTTP 4xx -- includes 404 Not Found
@@ -218,7 +218,7 @@ fun parseHorizonErrorSimple(body: String?) {
 
 ### Async Submission (submitTransactionAsync)
 
-The async endpoint returns `SubmitTransactionAsyncResponse` with status codes instead of throwing:
+`submitTransactionAsync()` reports the submission outcome in `txStatus`. It still throws for the SEP-29 memo check, other HTTP errors and transport failures:
 
 ```kotlin
 // transaction: from the previous steps of this flow
@@ -719,7 +719,7 @@ try {
 
 **Forgetting to prepare Soroban transactions:** After simulating a Soroban transaction, you must apply the simulation results before signing. Use `rpcServer.prepareTransaction(tx)` which handles this automatically.
 
-**Confusing sync vs async submit:** `submitTransaction()` throws on failure (4xx becomes `BadRequestException`). `submitTransactionAsync()` returns a response object with a `txStatus` field -- check the status instead of catching exceptions.
+**Confusing sync vs async submit:** `submitTransaction()` throws when the transaction fails: `BadRequestException` for HTTP 4xx (result codes in the body), `TooManyRequestsException` for 429. `submitTransactionAsync()` reports the outcome in `txStatus`; it throws only for the SEP-29 memo check, other HTTP errors and transport failures.
 
 **Missing `suspend` on crypto calls:** `KeyPair.random()`, `KeyPair.fromSecretSeed()`, `transaction.sign()` are all `suspend` functions. Calling them outside a coroutine context causes a compile error:
 
