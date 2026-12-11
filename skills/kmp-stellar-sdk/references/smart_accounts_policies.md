@@ -71,7 +71,11 @@ Rule limits: 15 signers, 5 policies, 20-byte name. Full `OZConstants` table: [sm
 
 ### addNewPasskeySigner — register and add in one step
 
-Runs a WebAuthn registration ceremony, persists the credential locally, emits `CredentialCreated`, and then submits the on-chain `add_signer` call. Requires `webauthnProvider` in config.
+Requires a connection made with a passkey whose record on this device approves the connected wallet, an existing rule `contextRuleId`, and `webauthnProvider` in config. The kit checks them before the registration prompt: without the approval it throws `WalletException.OwnershipUnverified` (2007), without the rule `ValidationException.InvalidInput`. It then runs a WebAuthn registration ceremony, reads the registered key as `createWallet` does, saves the record as `PENDING` with the rule ID, emits `CredentialCreated`, and then submits the on-chain `add_signer` call.
+
+The record stays `PENDING` until the rule holds the new signer. A transaction refused before it reached the network marks it `FAILED`. Once the network reports the transaction, the record is `DEPLOYED` when the rule holds the signer, `FAILED` when the transaction failed and the rule does not hold it, otherwise `PENDING`. An unknown outcome, a confirmation timeout included, returns a failed result, with the transaction hash when one is known, and leaves the record `PENDING`; it throws no `Timeout`. A send or poll request that fails after the transaction left the device throws, and the record stays `PENDING`.
+
+A passkey added on another device connects here only after `confirmPasskeySigner(credentialId, contextRuleId)` on this device, from a connection made with a passkey this device approved. Until then its connect throws `WalletException.NotFound`.
 
 ```kotlin
 suspend fun addNewPasskeySigner(
@@ -106,6 +110,13 @@ The user sees two biometric prompts: one for registering the new passkey, one fo
 // WRONG: calling addNewPasskeySigner without webauthnProvider in config
 //   -> throws WebAuthnException.NotSupported
 // CORRECT: configure webauthnProvider before calling this method
+// WRONG: calling addNewPasskeySigner after connectToContract, also with selectedSigners
+//   -> throws WalletException.HeadlessConnection (2004)
+// CORRECT: on a connection without passkey, add a passkey whose key you know with addPasskey
+// WRONG: a connection whose passkey this device has not approved -> OwnershipUnverified (2007)
+// CORRECT: connect with a passkey whose record on this device approves the wallet
+// WRONG: a contextRuleId the wallet does not have -> ValidationException.InvalidInput
+// CORRECT: pass the ID of an existing context rule
 ```
 
 ### addPasskey — add a pre-registered passkey
@@ -275,7 +286,7 @@ The contract rejects removing the final signer when the rule has no policies —
 
 Every smart account is deployed with one rule at `id = 0u`: `contextType = Default`, `name = "multisig"` (assigned by the account contract's constructor), signers `[initial passkey]`, policies `[]`. A Default rule matches any operation context. You can add signers/policies to it; do not remove it (see [removeContextRule](#removecontextrule)).
 
-The Default rule can also deploy with policies already installed, instead of adding them afterward: pass a `policies: Map<String, SCValXdr>` (policy contract address to install-param `SCValXdr`) to `kit.walletOperations.createWallet(...)` or `deployPendingCredential(...)`, or set `OZSmartAccountConfig.defaultPolicies` for a config-level default that a per-call argument overrides. The kit passes them through the contract constructor; they are validated (max 5, valid C-addresses) before the passkey ceremony. Constructor args are not part of the contract-address preimage, so the derived address is unchanged. The built-in policies' own install rules apply against this Default rule and its single initial signer: spending-limit installs only on CallContract rules (error 3227) and a threshold above the signer count is rejected (error 3201). A threshold of 1 installs and keeps the rule at 1-of-N as signers are added later; beyond that, constructor policies are primarily useful for custom policies.
+The Default rule can also deploy with policies already installed, instead of adding them afterward: pass a `policies: Map<String, SCValXdr>` (policy contract address to install-param `SCValXdr`) to `kit.walletOperations.createWallet(...)` or `deployPendingCredential(...)`, or set `OZSmartAccountConfig.defaultPolicies` for a config-level default. A per-call map must equal `defaultPolicies` or an entry of `acceptedPolicySets`: a connect verifies the wallet's creation against these maps, so a wallet created with another map could not connect. Another map throws `ValidationException.InvalidInput` (7003) before the passkey prompt. The kit also checks the map (max 5, valid C-addresses) before the prompt and passes the policies through the contract constructor. Constructor args are not part of the contract-address preimage, so the derived address is unchanged. The built-in policies' own install rules apply against this Default rule and its single initial signer: spending-limit installs only on CallContract rules (error 3227) and a threshold above the signer count is rejected (error 3201). A threshold of 1 installs and keeps the rule at 1-of-N as signers are added later; beyond that, constructor policies are primarily useful for custom policies.
 
 ### ContextRuleType
 
@@ -1067,10 +1078,10 @@ Three worked end-to-end flows that combine the building blocks above. Each one a
 
 **Preconditions.** A backup `DelegatedSigner(G-address)` was added earlier to the Default rule on a second device, and the user still controls the corresponding Stellar account (through an `ExternalWalletAdapter` configured on `OZSmartAccountConfig.externalWallet`). The original passkey is gone (lost device, reset browser profile, etc.). The smart account's contract ID is known (stored server-side, indexed, or backed up).
 
-**Flow.** Register a fresh passkey on the new device, persist it locally with the known contract ID, connect directly to the contract using the new credential + contract pair, then add the new passkey on-chain authorized by the backup signer, and finally remove the old passkey signer.
+**Flow.** Register a fresh passkey on the new device and connect to the contract by its known address with `connectToContract`. Then add the new passkey on-chain, authorized by the backup signer, and finally remove the old passkey signer. A `connectWallet` with the new passkey and this contract throws `WalletException.ProvenanceUnverified` (`NOT_DERIVED_ADDRESS`) before any request, because the contract is not an address derived from the new passkey. The new passkey has no record on the device and cannot be confirmed without a passkey connection this device approved. So the app keeps signing for this wallet through `connectToContract` with `selectedSigners`.
 
 ```kotlin
-val contractId = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
+val knownContractId = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
 // The old credential ID must be available from out-of-band storage
 // (server-side record, encrypted backup, etc.) so step 5 can locate the
 // old passkey's signer entry on the Default rule.
@@ -1086,35 +1097,26 @@ val webauthn     = kit.config.webauthnProvider
     ?: error("webauthnProvider must be configured for recovery")
 val reg          = webauthn.register(challenge, userIdBytes, userName = "Recovery Device")
 val newCredBytes = reg.credentialId
-val newCredB64   = Util.base64urlEncode(newCredBytes)
 
-// 2. Direct connect using the known (credentialId, contractId) pair. When both
-//    are supplied, the kit skips session restore, skips WebAuthn, and skips
-//    storage lookup for the contract — it trusts the supplied contractId and
-//    verifies only that the contract exists on-chain. The new passkey is not
-//    yet on-chain, but that is fine: every subsequent call routes signing to
-//    the backup via `selectedSigners`.
+// 2. Connect by the known address. connectToContract checks that the contract
+//    exists and runs accepted code; it verifies neither the wallet's creation nor
+//    a passkey. The new passkey is not yet on-chain, so every subsequent call
+//    routes signing to the backup via `selectedSigners`.
 //
 //    IMPORTANT: verify `knownContractId` against at least two independent
-//    channels before this step — a deterministic address derivation check
-//    against the backup G-address plus an indexer lookup. If an attacker can
-//    inject a fake contractId, the user's fresh passkey is added to the
-//    attacker's contract.
-val connected = kit.walletOperations.connectWallet(
-    OZWalletOperations.ConnectWalletOptions(
-        credentialId = newCredB64,
-        contractId   = knownContractId
-    )
-) ?: error("Unable to reconnect to $knownContractId")
+//    channels before this step: a derivation of the wallet address from the
+//    deployer and the old passkey's credential ID, plus an indexer lookup.
+//    If an attacker can inject a fake contractId, the user's fresh passkey
+//    is added to the attacker's contract.
+val connected = kit.walletOperations.connectToContract(knownContractId)
 
 // 3. Identify the backup signer on the Default rule. For a delegated G-address
 //    held by the user's external wallet:
 val backup = SelectedSigner.Wallet("GBPHPX7SZKYEDV5CVOA5JOJE2RHJJDCJMRWMV4KBOIE5VSDJ6VAESR2W")
 
 // 4. Add the new passkey on-chain, authorized by the backup signer. The
-//    non-empty `selectedSigners` list is load-bearing: with an empty list the
-//    kit routes through single-signer auth and tries to sign with the (non-
-//    existent) new passkey, which fails simulation with 3016 UNAUTHORIZED_SIGNER.
+//    non-empty `selectedSigners` list is load-bearing: the connection holds no
+//    passkey, so with an empty list the call throws WalletException.HeadlessConnection.
 val addResult = kit.signerManager.addPasskey(
     contextRuleId   = 0u,
     publicKey       = reg.publicKey,
@@ -1139,7 +1141,7 @@ if (oldIdx >= 0) {
 }
 ```
 
-**Why this pattern.** A raw-Ed25519 backup added via `addEd25519` uses a different auth path (the kit's external-signer pipeline) and is not expressible as a `SelectedSigner.Wallet` — register the backup as a delegated G-address instead if you need the multi-signer flow shown here. Direct connect (both `credentialId` and `contractId` supplied) trusts the pair and only verifies contract presence on-chain, so the new credential does not need to be pre-saved locally.
+**Why this pattern.** A raw-Ed25519 backup added via `addEd25519` uses a different auth path (the kit's external-signer pipeline) and is not expressible as a `SelectedSigner.Wallet`. Register the backup as a delegated G-address instead if you need the multi-signer flow shown here. `connectToContract` verifies only that the contract exists with accepted code. So it reaches a wallet that the new passkey cannot connect to by passkey, and the new credential needs no local record.
 
 ```kotlin
 // WRONG: calling webauthnProvider.authenticate on the new device to sign the
@@ -1156,9 +1158,13 @@ if (oldIdx >= 0) {
 **Flow.** Register the new passkey while the old passkey authorizes the add. Then re-connect using the new passkey, and remove the old one. Do the add first — never remove first.
 
 ```kotlin
-// 1. On the old device, register the new passkey and add it on-chain.
-//    addNewPasskeySigner runs register() + createPendingCredential() + add_signer
-//    in one call; the old passkey authorizes because selectedSigners is empty.
+// 1. On the old device, register the new passkey and add it on-chain. This needs
+//    a connection with a passkey this device approved, and an existing rule 0u.
+//    The old passkey authorizes because selectedSigners is empty. The new record
+//    carries the rule ID and stays PENDING until the rule holds the new signer.
+//    success = false with a hash can mean an unknown outcome: the addition may
+//    still land, and a later sync approves the record. A send or poll request
+//    that fails after sending throws.
 val added = kit.signerManager.addNewPasskeySigner(
     contextRuleId = 0u,
     userName      = "User name on new device"
@@ -1172,13 +1178,11 @@ val newCredentialId = added.credentialId   // Base64URL
 val oldCredentialId = kit.credentialId
     ?: error("No connected credential — old session already lost")
 
-// 3. Re-connect using the new passkey. `addNewPasskeySigner` already persisted
-//    the new credential in local storage with the correct contract ID, so
-//    connectWallet(credentialId = ...) resolves the contract from storage and
-//    sets the new credential as the active session — no WebAuthn prompt.
-//    (The `fresh` option has no effect when a `credentialId` is supplied;
-//    the direct-connect path skips both session and WebAuthn. If biometric
-//    re-verification is required, call `authenticatePasskey` separately.)
+// 3. Re-connect using the new passkey. `addNewPasskeySigner` stored its record
+//    with the contract ID and the rule ID, so connectWallet(credentialId = ...)
+//    resolves the contract from storage and connects without a WebAuthn prompt
+//    once the rule holds the new passkey. With `fresh = true` the connect
+//    prompts; a passkey without such a record on this device prompts too.
 val reconn = kit.walletOperations.connectWallet(
     OZWalletOperations.ConnectWalletOptions(
         credentialId = newCredentialId

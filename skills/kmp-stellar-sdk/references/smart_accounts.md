@@ -111,7 +111,7 @@ import com.soneso.stellar.sdk.smartaccount.core.*
 | `signatureExpirationLedgers` | `Int` | `720` (`Util.LEDGERS_PER_HOUR`, ~1 hour) | Auth entry expiration, in ledgers (not seconds). **Replay-protection window**: if an attacker intercepts a signed envelope (via a compromised relayer, MITM, or logged XDR) they can resubmit it until this ledger passes. Default ~1 h is long for interactive flows — consider 60–180 (5–15 min) for high-value transfers |
 | `timeoutInSeconds` | `Int` | `30` | Transaction `TimeBounds` for transaction operations, in seconds |
 | `relayerUrl` | `String?` | `null` | Enables the relayer; required with the shared default deployer. See [Trust model](#relayer-modes) for the security boundary |
-| `indexerUrl` | `String?` | `null` | Enables credential-to-contract discovery |
+| `indexerUrl` | `String?` | `null` | Indexer the kit reads a wallet's creation claim from when it verifies a wallet this device has not approved. `null` uses the default of testnet and mainnet |
 | `webauthnProvider` | `WebAuthnProvider?` | `null` | Platform passkey implementation |
 | `storage` | `StorageAdapter` | `InMemoryStorageAdapter()` | Credential/session persistence. **DANGER: the default `InMemoryStorageAdapter` is tests-only.** Omit `storage = ...` in production and credentials are lost when the process exits — the on-chain smart account becomes unreachable. Always pass a platform adapter (Android Keystore / iOS Keychain / IndexedDB). See [smart_accounts_webauthn.md](./smart_accounts_webauthn.md) |
 | `externalWallet` | `ExternalWalletAdapter?` | `null` | Wallet adapter (Freighter/Lobstr-style) backing the adapter custody model for `SelectedSigner.Wallet` signers. Injected into `kit.externalSigners`. |
@@ -120,6 +120,10 @@ import com.soneso.stellar.sdk.smartaccount.core.*
 | `authDigestSchemes` | `Map<String, AuthDigestScheme>` | `emptyMap()` | Account WASM hash (hex) to the digest its `__check_auth` checks. Entries override the built-in table of three builds. Every accepted hash needs a scheme from one of the two; no hash signs with a default scheme. See [Code identity](#code-identity) |
 | `acceptedWasmHashes` | `List<String>?` | `null` (`accountWasmHash` alone) | WASM hashes (hex, 64 chars, any case) of the account builds the kit connects to. An explicit list contains `accountWasmHash`. `resolvedAcceptedWasmHashes` gives the list as the kit applies it: lowercase, duplicates collapsed. See [Code identity](#code-identity) |
 | `deployerSigner` | `OZDeployerSigner?` | `null` | Signs the deployment authorization of your own deployer account (G-address) whose secret key the app does not hold. Needs `relayerUrl` with `autoSubmit = true`. Throws `ConfigurationException.InvalidConfig` when set with `deployerKeypair` or with a non-G address. See [Deployer key on a backend](#deployer-key-on-a-backend) |
+| `acceptedDeployers` | `List<String>` | `emptyList()` | Account (G-address) deployers, beside the configured one, whose wallets a passkey connect finds at the passkey's derived addresses. List a deployer the app used before |
+| `acceptedBirthWasmHashes` | `List<String>?` | `null` (`accountWasmHash` alone) | WASM hashes of the builds a wallet may have been created with; a passkey connect refuses another build. An explicit list contains `accountWasmHash`. See [Code identity](#code-identity) |
+| `acceptedPolicySets` | `List<Map<String, SCValXdr>>` | `emptyList()` | Constructor policy maps a wallet may have been created with, beside `defaultPolicies`; a device that verifies a creation refuses another map |
+| `horizonUrl` | `OZHorizonUrl` | `OZHorizonUrl.NetworkDefault` | Horizon server for a wallet's creation transaction when the RPC does not hold it. The default on testnet and mainnet keeps about one year; set `OZHorizonUrl.Custom` with a full-history server for older wallets |
 
 ```kotlin
 // WRONG: sessionExpiryMs = 7  — interpreted as 7 milliseconds, expires immediately
@@ -191,8 +195,10 @@ The WASM hash in the instance entry of a smart account names the code it runs. T
 ```kotlin
 import com.soneso.stellar.sdk.Network
 
-// New wallets deploy the stellar-accounts 0.8.0 build. Wallets of the 0.7.0 build 86b49fe0...
-// stay reachable; that build is not in the built-in table, so it is mapped to its digest.
+// New wallets deploy the stellar-accounts 0.8.0 build. Wallets created with the 0.7.0 build
+// 86b49fe0... connect by passkey with that hash in acceptedBirthWasmHashes, and in
+// acceptedWasmHashes while they run it; connectToContract checks only the current code.
+// That build is not in the built-in table, so it is mapped to its digest.
 val config = OZSmartAccountConfig(
     rpcUrl = "https://soroban-testnet.stellar.org",
     networkPassphrase = Network.TESTNET.networkPassphrase,
@@ -202,6 +208,10 @@ val config = OZSmartAccountConfig(
         "86b49fe03f7df0ad1c2a28bd8361b923ab57096e09f397f92f0c00ae3bd06d28" to AuthDigestScheme.LEGACY_CONCAT
     ),
     acceptedWasmHashes = listOf(
+        "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1",
+        "86b49fe03f7df0ad1c2a28bd8361b923ab57096e09f397f92f0c00ae3bd06d28"
+    ),
+    acceptedBirthWasmHashes = listOf(
         "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1",
         "86b49fe03f7df0ad1c2a28bd8361b923ab57096e09f397f92f0c00ae3bd06d28"
     )
@@ -288,7 +298,7 @@ try {
 >
 > A freshly-created wallet has exactly one signer: the passkey on the device that ran `createWallet`. If that device is lost, wiped, or the OS resets the authenticator (and iCloud/Google passkey sync is disabled or unavailable), the account and any funds it holds are **permanently inaccessible** — no one, including Soneso or OpenZeppelin, can recover it.
 >
-> Before funding a production smart account, add at least one backup signer via `signerManager.addNewPasskeySigner` (second device), `addDelegated` (a recovery G-address held offline), or `addEd25519`. See [Signer Management in smart_accounts_policies.md](./smart_accounts_policies.md#signer-management). Treat "first, add a backup signer" as the very next step after `createWallet`. The signer manager acts on the connected wallet, so after `createWallet(autoSubmit = false)` that step waits until the network confirms the deployment and `connectWallet` with the new credential ID has connected the kit.
+> Before funding a production smart account, add at least one backup signer via `signerManager.addNewPasskeySigner`, `addDelegated` (a recovery G-address held offline), or `addEd25519`. A backup passkey connects by passkey on another device only after `confirmPasskeySigner` there, which needs a passkey connection that device has approved. After the loss of every confirmed passkey, the wallet stays reachable through `connectToContract` with its address, signing with `selectedSigners`, so keep the wallet address. See [Signer Management in smart_accounts_policies.md](./smart_accounts_policies.md#signer-management). Treat "first, add a backup signer" as the very next step after `createWallet`. The signer manager acts on the connected wallet, so after `createWallet(autoSubmit = false)` that step waits until the network confirms the deployment and `connectWallet` with the new credential ID has connected the kit.
 
 ### Signature
 
@@ -336,7 +346,7 @@ These two flags are distinct and frequently confused:
 
 When `autoFund = true`, the SDK runs [fundWallet](#fundwallet) after the deploy. A funding error does not throw: check `fundResult.success`, and fund again with `fundWallet`.
 
-With `autoSubmit = true`, `createWallet` checks the transaction that the network confirmed under the hash the relayer or the RPC returned: it must contain this wallet creation exactly once. Only then does it set the connection, emit `WalletConnected`, and save the session. Funding with `autoFund` follows, and the call tries to delete the stored credential last.
+With `autoSubmit = true`, `createWallet` checks the transaction that the network confirmed under the hash the relayer or the RPC returned. The transaction must be in a ledger, which the network reports with a number of at least 1, and contain this wallet creation exactly once. Only then does it store the credential as approved, set the connection, emit `WalletConnected`, and save the session. Funding with `autoFund` follows.
 
 With `autoSubmit = false`, `createWallet` returns the signed transaction or the relayer payload and leaves the kit's connection and session as they are. It emits no `WalletConnected`, and the credential stays stored with `deploymentStatus = PENDING`. To deploy the wallet, take one of two ways:
 
@@ -429,11 +439,11 @@ suspend fun deployPendingCredential(
 ): DeployPendingResult
 ```
 
-The credential must already exist in storage with a valid `publicKey` and `contractId`, from a prior `createWallet(autoSubmit = false)` call or a failed deployment. The stored `contractId` must equal the address the kit derives from the credential ID, the configured deployer, and the network passphrase. Otherwise the call throws `CredentialException.Invalid` (3003) before it builds the transaction. Configure the deployer and the network that `createWallet` used for this credential, or delete the credential and create a new wallet.
+The credential must already exist in storage, from a prior `createWallet(autoSubmit = false)` call or a failed deployment. It must be an unapproved record without context rule ID, with a valid uncompressed P-256 `publicKey`. Its `contractId` must be empty or the address the kit derives from the credential ID, the configured deployer, and the network passphrase. Otherwise the call throws `CredentialException.Invalid` (3003) before it builds the transaction. For a differing address, configure the deployer and the network that `createWallet` used for this credential, or delete the credential and create a new wallet.
 
 The call builds and signs a new deployment from the stored credential. It installs the `policies` you pass, or the configured `defaultPolicies` when you pass none, so repeat the `policies` of the `createWallet` call.
 
-`deployPendingCredential` connects as `createWallet` does (see [autoSubmit vs autoFund](#autosubmit-vs-autofund)): with `autoSubmit = true` after the confirmation, with `autoSubmit = false` not at all. A build-only call leaves a `FAILED` credential `FAILED`; once the network confirms your own submission, `connectWallet` with its credential ID connects it (see [Contract lookup order](#contract-lookup-order-for-connectwallet)). With `autoSubmit = true`, the call tries to delete the credential as its last step.
+`deployPendingCredential` connects as `createWallet` does (see [autoSubmit vs autoFund](#autosubmit-vs-autofund)): with `autoSubmit = true` after the confirmation, with `autoSubmit = false` not at all. A build-only call leaves a `FAILED` credential `FAILED`; once the network confirms your own submission, `connectWallet` with its credential ID connects it (see [Contract lookup order](#contract-lookup-order-for-connectwallet)). The credential record stays in storage.
 
 ### Failures
 
@@ -447,15 +457,15 @@ With `autoSubmit = true`, both methods throw `TransactionException.SubmissionFai
 - The relayer or the RPC returns no transaction hash or an empty one.
 - The RPC answers the send with `TRY_AGAIN_LATER` or `ERROR`. The message names the status and, when the RPC returns it, the result XDR.
 - The transaction fails on-chain.
-- The transaction confirmed under the returned hash is unavailable, has another hash, or does not contain the built wallet creation exactly once.
+- The transaction confirmed under the returned hash names no ledger number of at least 1, is unavailable, has another hash, or does not contain the built wallet creation exactly once. The credential then stays `PENDING`. A relayer may report a fee bump by its own hash or by its inner transaction's hash; both are accepted.
 
 With either `autoSubmit` value, both methods throw 5003 when the deployer holds no secret key and `deployerSigner` is not set: `createWallet` before the passkey prompt, `deployPendingCredential` before it builds the transaction. A failing `deployerSigner` throws `TransactionException.SigningFailed`; see [Deployer key on a backend](#deployer-key-on-a-backend).
 
-They throw `TransactionException.Timeout` (5004) when the network does not confirm the deployment within 10 status polls, 2 seconds apart. A poll that fails on the network counts as one of them. Unless the kit refuses the route before it sends, the method then tries to record the outcome on the credential. A confirmation that times out, or a confirmed transaction that fails the check, marks it `PENDING`, because the network may still create the wallet. Other failures mark it `FAILED`. The `PENDING` record and an on-chain failure store the transaction hash in `deploymentTransactionHash`. When that write fails, the original exception reaches the caller; a call canceled during the write ends with `CancellationException`. The kit keeps its previous connection and session in these cases.
+They throw `TransactionException.Timeout` (5004) when the network does not confirm the deployment within 10 status polls, 2 seconds apart. A poll that fails on the network counts as one of them. The method stores the transaction hash in `deploymentTransactionHash` as soon as it knows it. The network may still create the wallet after a failed send request to the RPC. The same holds after a confirmation that times out or a confirmed transaction that fails the check, so these leave the credential `PENDING`. A refusal before the transaction reaches the network, a relayer that gives no answer or no hash, and an on-chain failure mark it `FAILED`. They do so only when no contract exists at its address; otherwise the credential stays unchanged. A deployer refusal that `deployPendingCredential` finds before it builds the transaction leaves the credential unchanged. When a status write fails, the original exception reaches the caller; a call canceled during the write ends with `CancellationException`. The kit keeps its previous connection and session in these cases.
 
-Once the SDK has confirmed and checked the creation, the kit holds the new connection. A later error, such as a failed session write, leaves that connection and the credential status as they are. A funding error with `autoFund` is in `fundResult`, and the call tries to delete the credential. With `autoSubmit = true` and `autoFund = true` both methods read the instance entry of the new wallet and check its code. A refusal throws `WalletException.CodeNotAccepted`, disconnects the kit from the new wallet, and removes its session. See [Code identity](#code-identity).
+Once the SDK has confirmed and checked the creation, it stores the credential as approved, and the kit holds the new connection. A later error, such as a failed session write, leaves that connection and the credential status as they are. A funding error with `autoFund` is in `fundResult`; the credential stays approved. With `autoSubmit = true` and `autoFund = true` both methods read the instance entry of the new wallet and check its code. A refusal throws `WalletException.CodeNotAccepted`, disconnects the kit from the new wallet, and removes its session. See [Code identity](#code-identity).
 
-A call canceled before it starts shows no passkey prompt and reads or stores no credential. If the passkey prompt returns after the app cancels the call, `createWallet` saves the credential as `PENDING` before it throws. A call canceled later does not mark the credential `FAILED`, connect the kit, or delete the credential. A connection the call has already made stays, unless the code check refuses the wallet. A credential update that has already started may complete, and a submitted transaction stays submitted.
+A call canceled before it starts shows no passkey prompt and reads or stores no credential. If the passkey prompt returns after the app cancels the call, `createWallet` saves the credential as `PENDING` before it throws. A call canceled later does not mark the credential `FAILED` or connect the kit. A call canceled before the approval does not approve the credential. A connection the call has already made stays, unless the code check refuses the wallet. A credential update that has already started may complete, and a submitted transaction stays submitted.
 
 ### WebAuthn provider required
 
@@ -503,13 +513,13 @@ data class ConnectWalletOptions(
 | (default) | Silent session restore | Session or `null` |
 | `prompt = true` | Restore session, else WebAuthn | Non-null on success |
 | `fresh = true` | Skip session, always WebAuthn | Non-null on success |
-| `credentialId` [+ `contractId`] | Direct connect, skip session and WebAuthn | Non-null on success; throws `WalletException.NotFound` if the contract does not exist on-chain |
+| `credentialId` [+ `contractId`] | Skip session restore; WebAuthn unless the record approves the wallet or marks a passkey added on this device; `fresh = true` always prompts | Non-null on success; throws `WalletException.NotFound` if no contract exists there, and `ProvenanceUnverified`, `OwnershipUnverified` or `IndexerBehind` when the wallet cannot be verified |
 
-On a successful direct connect, `connectWithCredentials` **removes** the matching `StoredCredential` from local storage right after verifying the contract exists on-chain, because the credential is now considered committed (see [Credential lifecycle](#credential-lifecycle)). Apps that cache credentials locally for display should not rely on storage lookups after a direct connect — use the indexer or re-read `ParsedContextRule.signers`.
+A verified connect keeps the passkey's `StoredCredential` and stores it as approved (`DEPLOYED` with `birthWasmHash`). Only `deleteCredential` and `clearAll` remove a credential (see [Credential lifecycle](#credential-lifecycle)).
 
 ### ConnectWalletResult
 
-A sealed type with two arms. `Connected` means a single contract was resolved (the kit's connected state has been set, a session has been saved). `Ambiguous` means the indexer reported multiple contracts where the passkey is registered as a signer; the connected state has NOT been set, and the caller must let the user pick a contract and reconnect with the chosen `contractId`.
+A sealed type with two arms. `Connected` means a single contract was resolved and verified (the kit's connected state has been set, and a session has been saved). When the passkey's stored credential approves another wallet, that credential stays unchanged and no session is saved. `Ambiguous` means several addresses derived from the passkey hold a contract, unverified. The connected state has NOT been set, and the caller must let the user pick a contract and reconnect with the chosen `contractId`. That connect verifies the wallet and prompts for the passkey.
 
 ```kotlin
 sealed class ConnectWalletResult {
@@ -523,12 +533,12 @@ sealed class ConnectWalletResult {
 
     data class Ambiguous(
         override val credentialId: String,
-        val candidates: List<String>   // contract addresses
+        val candidates: List<String>   // derived addresses that hold a contract; unverified
     ) : ConnectWalletResult()
 }
 ```
 
-`Ambiguous` is by-construction unreachable when `contractId` is supplied to `ConnectWalletOptions` — the cascade is bypassed in that case and the result is always `Connected`.
+`Ambiguous` is unreachable when `contractId` is supplied to `ConnectWalletOptions`: with a `contractId`, the result on success is `Connected`. That contract must be an address derived from the passkey or the contract its record names.
 
 ### Phase 1: silent restore at app launch
 
@@ -547,7 +557,9 @@ when (val restored = kit.walletOperations.connectWallet()) {
 }
 ```
 
-A session restore does not throw for a wallet whose code is not accepted. It clears that session and continues as without one: `connectWallet()` returns `null`, and with `prompt = true` it goes on to the WebAuthn prompt. A connection the kit holds to another wallet stays.
+A silent restore reconnects without a prompt only when the session's credential has a record that approves the session's wallet or marks a passkey added on this device. It still checks the wallet's code, the build stored with the record (`birthWasmHash`) against `acceptedBirthWasmHashes`, and the context rule. An expired session, a session without such a record (before any network read), and a restore refused with `CodeNotAccepted`, `ProvenanceUnverified`, `OwnershipUnverified` or `NotFound` end the session. The kit clears the stored session and ends a connection made with that session's credential and contract, but only while that connection has not changed since the restore began. When the connection or the stored session changed meanwhile, nothing is cleared or emitted. The kit emits `SessionExpired` for an expired session, then `WalletDisconnected` when it ended a connection. Then `connectWallet()` returns `null`, and with `prompt = true` it goes on to the WebAuthn prompt. A failed clear throws the `StorageException`; the connection stays and no event is emitted. A connection the kit holds to another wallet stays.
+
+A connect with a prompt or explicit IDs throws `WalletException.ProvenanceUnverified` when it cannot verify the wallet's creation; `reason` names why, and `reason.isPermanent` whether checking again can succeed. It throws `OwnershipUnverified` when it cannot verify that the passkey controls the wallet, and `CodeNotAccepted` for code outside `acceptedWasmHashes`. These three end the kit's connection to that contract and remove its session. `IndexerBehind` is temporary: retry later.
 
 An unreadable wallet lookup response throws `IllegalArgumentException`. RPC and transport errors propagate as their original types. The stored session stays on these lookup failures.
 
@@ -589,18 +601,18 @@ val fresh = kit.walletOperations.connectWallet(
 
 ### Direct connect with known credentials
 
-No WebAuthn ceremony, no session check. Useful after a user picks a wallet from a list in the indexer:
+Skips the session restore. The call prompts for the passkey unless the record approves the wallet or marks a passkey added on this device, and always when `fresh = true` is set. The `contractId` must be an address derived from the passkey or the contract its record names. Another address, such as an indexer candidate off those, throws `WalletException.ProvenanceUnverified` (`NOT_DERIVED_ADDRESS`) before any request; a malformed one throws `ValidationException.InvalidAddress`.
 
 ```kotlin
 val contractId = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
 val direct = kit.walletOperations.connectWallet(
     OZWalletOperations.ConnectWalletOptions(
-        credentialId = "abc123_...",   // Base64URL, from indexer
+        credentialId = "Xk3vR8pLq2Tz0bNcY7mWdA",   // Base64URL, no padding
         contractId   = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
     )
 )
-// Always Connected on success; throws WalletException.NotFound if the
-// contract does not exist on-chain.
+// Connected on success. Throws WalletException.NotFound without a contract there, and
+// ProvenanceUnverified, OwnershipUnverified or IndexerBehind when the wallet cannot be verified.
 ```
 
 ```kotlin
@@ -610,31 +622,38 @@ val direct = kit.walletOperations.connectWallet(
 
 ### Contract lookup order for connectWallet
 
-When `credentialId` is provided (or after WebAuthn), the SDK resolves the contract address in this order:
+When `credentialId` is provided (or after WebAuthn), the SDK resolves and verifies the wallet:
 
-1. **Local storage**. A stored credential has the status `PENDING` or `FAILED`
-   (see [Credential lifecycle](#credential-lifecycle)). The stored `contractId`
-   is used directly; the on-chain verification and the code check of every
-   connect apply to it. A `FAILED` entry without a `contractId`, or whose
-   contract is not on-chain, throws `WalletException.NotFound` with a message
-   that suggests `deployPendingCredential()` or `deleteCredential()`.
-2. **Deterministic address derivation** from the configured deployer. The
-   derived address is verified on-chain via `getContractData`. If no
-   contract exists at the derived address, the cascade falls through to
-   the indexer (the passkey was added as a signer to an existing wallet
-   rather than deploying its own under our deployer). RPC / network errors
-   during verification propagate as their original types.
-3. **Indexer fallback** (if configured). Looks up contracts where the
-   passkey is registered as a signer (sourced from on-chain
-   `signer_registered` events, emitted both at deploy time and on
-   `add_signer`).
-   - 0 contracts → throw `WalletException.NotFound`.
-   - 1 contract → verify on-chain and return `Connected`.
-   - N > 1 contracts → return `ConnectWalletResult.Ambiguous(credentialId, candidates)`. Connection state is NOT set; the caller must let the user pick.
+1. **Named or stored contract**. The target is the `contractId` option, else
+   the contract the passkey's stored record names. A `contractId` must be an
+   address derived from the passkey or that record's contract; another
+   throws `WalletException.ProvenanceUnverified` (`NOT_DERIVED_ADDRESS`)
+   before any request.
+2. **Derived addresses**. Without either, the SDK reads the passkey's derived
+   addresses, one for the configured deployer and one for each
+   `acceptedDeployers` entry. None holding a contract throws
+   `WalletException.NotFound`, one is the target, and several return
+   `ConnectWalletResult.Ambiguous(credentialId, candidates)` with those
+   addresses, unverified; connection state is NOT set. A passkey added to
+   another wallet connects after `confirmPasskeySigner` on this device. RPC /
+   network errors propagate as their original types.
+3. **Verification**. The SDK checks the target's code and the passkey's
+   context rule (rule 0 for the creating passkey), which must be unexpired
+   and hold the passkey's signer exactly once. When the record approves the
+   wallet or marks a passkey added on this device, the SDK checks the build
+   stored with it (`birthWasmHash`) against `acceptedBirthWasmHashes`.
+   Otherwise it verifies the wallet's creation, with this passkey as its
+   single constructor signer, and a passkey assertion. It reads the creation
+   by the stored transaction hash or the creation transaction the indexer
+   names, from the RPC, then from Horizon (`horizonUrl`). An assertion from a prompt or `fresh = true` is always
+   verified. A `FAILED` record whose contract is not on-chain throws
+   `WalletException.NotFound` with a message that suggests
+   `deployPendingCredential()` or `deleteCredential()`.
+4. **Record**. A verified connect stores the record as approved and saves the
+   session. When the passkey's approved record names another wallet, that
+   record stays and the connect saves no session.
 
-When the explicit `contractId` is supplied (direct connect or session restore), the cascade is bypassed and only the on-chain verification runs.
-
-Every connect checks the code of the contract with the instance entry the on-chain verification read, so the check adds no RPC request. A refusal throws `WalletException.CodeNotAccepted` before the kit connects and before a stored credential is deleted. It removes the stored session when that session names the refused contract, and disconnects the kit and emits `WalletDisconnected` only when the kit is connected to that contract. See [Code identity](#code-identity).
+Every connect checks the code of the contract with the instance entry the on-chain verification read, so the check adds no RPC request. A refusal throws `WalletException.CodeNotAccepted` before the kit connects. It removes the stored session when that session names the refused contract, and disconnects the kit and emits `WalletDisconnected` only when the kit is connected to that contract. See [Code identity](#code-identity).
 
 ### Headless connect (no passkey)
 
@@ -673,7 +692,7 @@ Throws `ValidationException.InvalidAddress` if `contractId` is not a valid C-add
 
 ## Standalone Passkey Authentication
 
-`authenticatePasskey` runs a WebAuthn ceremony without connecting the kit. Use it when you need a signature first and want to discover contracts later (e.g., via an indexer), or for multi-signer authorization.
+`authenticatePasskey` runs a WebAuthn ceremony without connecting the kit. Use it to sign a challenge of your own and for multi-signer authorization. The result is no proof for `connectWallet`, which runs its own assertion; to connect with one prompt, call `connectWallet(ConnectWalletOptions(prompt = true))`.
 
 ```kotlin
 // Member of OZWalletOperations. Call via `kit.walletOperations.authenticatePasskey(...)`.
@@ -691,26 +710,12 @@ data class AuthenticatePasskeyResult(
 )
 ```
 
-Typical flow:
+To connect a wallet, call `connectWallet` with `prompt` set. It restores a session without a prompt when it can and prompts otherwise, then verifies the wallet and the passkey. It returns `Ambiguous` only when no stored credential names the wallet and several derived addresses hold one. Those candidates are unverified; the connect with the chosen one prompts again unless this device approved that wallet or added the passkey to it:
 
 ```kotlin
-val contractId = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
-// 1. Authenticate
-val auth = kit.walletOperations.authenticatePasskey()
-
-// 2. Look up contracts via indexer
-val response = kit.indexerClient?.lookupByCredentialId(auth.credentialId)
-val first = response?.contracts?.firstOrNull()
-
-// 3. Connect to the chosen contract
-if (first != null) {
-    val result = kit.walletOperations.connectWallet(
-        OZWalletOperations.ConnectWalletOptions(
-            credentialId = auth.credentialId,
-            contractId   = first.contractId
-        )
-    )
-}
+val result = kit.walletOperations.connectWallet(
+    OZWalletOperations.ConnectWalletOptions(prompt = true)
+)
 ```
 
 ---
@@ -1128,45 +1133,52 @@ data class StoredCredential(
     val transports: List<String>? = null,    // "usb" | "nfc" | "ble" | "internal" | "hybrid"
     val deviceType: String? = null,          // "singleDevice" | "multiDevice"
     val backedUp: Boolean? = null,
-    val deploymentTransactionHash: String? = null // last deployment hash, set with the outcome
+    val deploymentTransactionHash: String? = null, // creation or addition hash, stored as soon as known
+    val contextRuleId: UInt? = null,  // rule holding an added or confirmed passkey; null for the creating one
+    val birthWasmHash: String? = null // build the wallet was created with; set once this device verified it
 )
 ```
 
 ```kotlin
-enum class CredentialDeploymentStatus { PENDING, FAILED }
-// Note: no SUCCESS status. See Credential lifecycle for when a credential leaves storage.
+enum class CredentialDeploymentStatus { PENDING, FAILED, DEPLOYED, OCCUPIED }
+// DEPLOYED: this device verified the wallet; the record holds birthWasmHash.
+// OCCUPIED: the address holds a wallet created with a build, deployer, constructor signer or
+//           policy map the config does not accept.
 ```
 
 ### Credential lifecycle
 
 ```text
-pending --[createWallet or deployPendingCredential, autoSubmit = true, confirmed]--> deleted from storage
-pending --[build, send or on-chain failure]--> failed (deploymentError set)
-pending, failed --[confirmation timeout, or confirmed transaction fails the check]--> pending (deploymentTransactionHash set)
-pending --[sync discovers contract on-chain]--> deleted from storage
-failed  --[deployPendingCredential, autoSubmit = true, confirmed]--> deleted from storage
-pending, failed --[connectWallet finds the contract on-chain with accepted code]--> deleted from storage
-failed  --[deleteCredential]--> deleted from storage
+pending  --[confirmed creation, verified connect, or the signer of an added passkey found]--> deployed (approved)
+pending  --[failure before sending, or on-chain failure at an empty address or without the added signer]--> failed
+pending  --[sent creation or addition with unknown outcome]--> pending (deploymentTransactionHash set)
+pending  --[sync finds a creation the config does not accept at the address]--> occupied (deploymentError set)
+occupied --[sync verifies the creation]--> pending
+failed   --[sync verifies the creation]--> pending
+failed   --[the signer of an added passkey found]--> deployed
+any      --[confirmPasskeySigner]--> deployed
+any      --[deleteCredential, when the passkey does not control its wallet]--> deleted from storage
 ```
 
-`createWallet` must store the new credential: when that write fails, the call throws before it builds the transaction. Recording a deployment outcome, and deleting the credential within a deployment, `connectWallet`, or `sync`, are best effort. A `FAILED` credential can therefore belong to a deployed wallet, and a deployed wallet can keep its credential. A transaction you submit yourself changes nothing in storage: the credential keeps its status until a `connectWallet` call for its credential ID, or `sync`, finds the wallet on-chain. Reconnection is via sessions (short-term) or the indexer (long-term). The public key stays on-chain as part of the context rule signers.
+`createWallet` must store the new credential: when that write fails, the call throws before it builds the transaction. Recording a failed or unknown deployment outcome is best effort, so a `FAILED` credential can belong to a deployed wallet. A transaction you submit yourself changes nothing in storage: the credential keeps its status until a `connectWallet` call for its credential ID, or `sync`, verifies the wallet. Reconnection is via sessions (short-term) or a passkey connect, which finds the wallet at the passkey's derived addresses and verifies it. The public key stays on-chain as part of the context rule signers.
 
 ### Common operations
 
 ```kotlin
 val contractId = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
-// Save or upsert (no deployment metadata; overwrites existing by ID)
+// Save or replace (no deployment metadata). Throws CredentialException.AlreadyExists for an
+// approved record. The ID must be base64url (stored unpadded), the key a P-256 point on the curve.
 // publicKey65: the 65-byte uncompressed secp256r1 public key from the passkey registration
 val cred: StoredCredential = kit.credentialManager.saveCredential(
-    credentialId = "abc123_...",
+    credentialId = "Xk3vR8pLq2Tz0bNcY7mWdA",
     publicKey    = publicKey65,
     nickname     = "MacBook Touch ID",
     contractId   = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
 )
 
 // Lookup. Read a credential from createWallet or deployPendingCredential with autoSubmit = false
-// by its ID, before connectWallet connects its wallet and tries to remove it from storage.
-val found: StoredCredential? = kit.credentialManager.getCredential("abc123_...")
+// by its ID.
+val found: StoredCredential? = kit.credentialManager.getCredential("Xk3vR8pLq2Tz0bNcY7mWdA")
 val all:   List<StoredCredential> = kit.credentialManager.getAllCredentials()
 val byContract: List<StoredCredential> =
     kit.credentialManager.getCredentialsByContract("CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC")
@@ -1176,10 +1188,13 @@ val forCurrent: List<StoredCredential> = kit.credentialManager.getForConnectedWa
 val pending:    List<StoredCredential> = kit.credentialManager.getPendingCredentials()
 
 // Update
-kit.credentialManager.updateNickname("abc123_...", "MacBook Pro Touch ID")
+kit.credentialManager.updateNickname("Xk3vR8pLq2Tz0bNcY7mWdA", "MacBook Pro Touch ID")
 
-// Delete (refuses if contract is already deployed on-chain)
-kit.credentialManager.deleteCredential("abc123_...")
+// Delete. Refuses with CredentialException.Invalid (cause: the check's error) while the passkey
+// controls its wallet, or when the check throws anything but ProvenanceUnverified with a
+// permanent reason (reason.isPermanent).
+// An unreadable record throws StorageException.ReadFailed; clearAll() removes it.
+kit.credentialManager.deleteCredential("Xk3vR8pLq2Tz0bNcY7mWdA")
 
 // Bulk clear (irreversible)
 kit.credentialManager.clearAll()
@@ -1190,17 +1205,35 @@ kit.credentialManager.clearAll()
 `sync` and `syncAll` reconcile local storage against the chain. Essential for apps that may be killed mid-deployment:
 
 ```kotlin
-val deployed: Boolean = kit.credentialManager.sync("abc123_...")
-// true  -> contract exists on-chain; credential deleted from storage
-// false -> contract not yet on-chain; credential remains
+val deployed: Boolean = kit.credentialManager.sync("Xk3vR8pLq2Tz0bNcY7mWdA")
+// true  -> the passkey controls its wallet: for the creating passkey, an approved record's rule 0
+//          holds it or an unapproved record's creation verifies (an OCCUPIED or FAILED record
+//          then returns to PENDING); for an added passkey, its stored rule holds it, which
+//          approves the record
+// false -> otherwise; sync may mark the record OCCUPIED or FAILED. The record stays.
+// Throws ProvenanceUnverified, IndexerBehind, SimulationFailed or ValidationException; the
+// record stays unchanged.
 
 val summary: SyncResult = kit.credentialManager.syncAll()
 println("Deployed: ${summary.deployed}, pending: ${summary.pending}, failed: ${summary.failed}")
+// A credential whose sync throws is ERROR in summary.outcomes, with its error in summary.errors,
+// and is counted in no count.
 ```
 
 ```kotlin
-data class SyncResult(val deployed: Int, val pending: Int, val failed: Int)
+data class SyncResult(
+    val deployed: Int,
+    val pending: Int,
+    val failed: Int,
+    val occupied: Int = 0,
+    val signerAbsent: Int = 0,
+    val notApplicable: Int = 0,
+    val outcomes: Map<String, CredentialSyncOutcome> = emptyMap(),
+    val errors: Map<String, Exception> = emptyMap()
+)
 ```
+
+`occupied` counts credentials whose address holds a wallet created outside the accepted configuration. `signerAbsent` counts approved credentials whose context rule does not hold the passkey or has expired, or whose wallet is absent. `notApplicable` counts credentials without a context rule ID whose contract is no derived address of the passkey.
 
 ### Storage adapter
 
@@ -1462,7 +1495,7 @@ val n = kit.events.listenerCount("WalletConnected")
 
 ## Indexer
 
-`OZIndexerClient` queries an off-chain index of smart-account contracts keyed by credential ID and signer address. Use it for "Connect Wallet" discovery (find a user's contracts by passkey) and for fetching on-chain state without iterating context rules by hand.
+`OZIndexerClient` queries an off-chain index of smart-account contracts keyed by credential ID and signer address. Use it to list the wallets that hold a passkey and to fetch on-chain state without iterating context rules by hand. Lookup results are unverified candidates; the kit itself uses the indexer's creation claim to verify a wallet this device has not approved.
 
 `kit.indexerClient` is populated when `config.indexerUrl` is set, **or** when `OZIndexerClient.DEFAULT_INDEXER_URLS` has a default URL for `config.networkPassphrase` (testnet and mainnet are covered). It is `null` only for custom networks with no explicit `indexerUrl`.
 
@@ -1508,7 +1541,7 @@ val response = kit.indexerClient?.lookupByCredentialId(auth.credentialId)
 response?.contracts?.forEach { println("${it.contractId} (${it.contextRuleCount} rules)") }
 ```
 
-Throws `ValidationException.InvalidInput` if `credentialId` is not valid Base64URL, `IndexerException.RequestFailed` on HTTP errors, `IndexerException.Timeout` on timeout.
+Throws `ValidationException.InvalidInput` if `credentialId` is not valid Base64URL, `IndexerException.RequestFailed` on HTTP errors and for an answer that is not a valid schema-2 answer, `IndexerException.Timeout` on timeout.
 
 ### lookupByAddress
 
@@ -1564,7 +1597,8 @@ suspend fun isHealthy(): Boolean
 
 ```kotlin
 if (kit.indexerClient?.isHealthy() != true) {
-    // Fall back to deterministic derivation + on-chain verification
+    // The kit always derives the wallet address. Without a reachable indexer, the first connect
+    // to a wallet this device has not approved throws IndexerException or ProvenanceUnverified.
 }
 ```
 
@@ -1573,9 +1607,14 @@ if (kit.indexerClient?.isHealthy() != true) {
 ```kotlin
 @Serializable
 data class CredentialLookupResponse(
-    val credentialId: String,                           // Base64URL
-    val contracts: List<IndexedContractSummary>,
-    val count: Int
+    val credentialId: String,                           // hex, as the indexer answered
+    val contracts: List<IndexedContractSummary>,        // unverified candidates
+    val count: Int,
+    val schema: Int,                                    // 2
+    val complete: Boolean,
+    @SerialName("indexed_through_ledger")
+    val indexedThroughLedger: Long,
+    val incompleteReasons: List<String>? = null
 )
 
 @Serializable
@@ -1737,7 +1776,7 @@ val config = OZSmartAccountConfig(
 )
 ```
 
-Tradeoff: clients that do not know the deployer keypair cannot derive addresses locally. Run an indexer for discovery.
+A passkey connect looks for a wallet only at the addresses derived from the configured deployer and from each entry of `acceptedDeployers`. Deriving them needs only the deployer's address. When you change the deployer, list the earlier one in `acceptedDeployers` so its wallets stay reachable. The indexer serves the verification of a wallet's creation.
 
 ### Deployer key on a backend
 
@@ -1848,7 +1887,7 @@ Testnet examples throughout this file assume `Network.TESTNET.networkPassphrase`
 - Set `autoFund = false` on `createWallet(...)` and `deployPendingCredential(...)`. `autoFund` runs [fundWallet](#fundwallet), which works only on testnet: on mainnet the call returns the deployed wallet unfunded, with the error in `fundResult`. Fund mainnet wallets out-of-band.
 - Replace the default deployer with a custom `deployerKeypair` (see Custom deployer above), or with a `deployerSigner` to keep its secret key on your backend. If you keep the default deployer, configure a relayer; the kit never lets it source or pay a transaction.
 - Use a mainnet relayer you operate or contractually trust. Every sponsored transaction costs real XLM; plan the operational budget.
-- Evaluate the default mainnet indexer. `OZIndexerClient.DEFAULT_INDEXER_URLS` ships with a mainnet entry (a Mercury-hosted `mercurydata.app` endpoint). The default works, but it is a third-party dependency in your data path — for production wallets with privacy or availability requirements, set `indexerUrl` to your own deployment or leave `indexerUrl = null` and rely on deterministic address derivation.
+- Evaluate the default mainnet indexer. `OZIndexerClient.DEFAULT_INDEXER_URLS` ships with a mainnet entry (a Mercury-hosted `mercurydata.app` endpoint). The default works, but it is a third-party dependency in your data path. For production wallets with privacy or availability requirements, set `indexerUrl` to your own deployment. `indexerUrl = null` uses the network default. Without any indexer, a passkey connect needs a stored creation transaction hash for a wallet that this device neither approved nor added the passkey to. The connect verifies that transaction through the RPC and Horizon. Without a stored hash it throws `ProvenanceUnverified` with `CREATION_HASH_UNKNOWN`. With a hash that neither the RPC nor Horizon holds, it throws `CREATION_HISTORY_UNAVAILABLE`.
 - Replace any testnet-only contract addresses (WASM hash, WebAuthn verifier, policy contracts) with the corresponding mainnet values. Cross-check against the network passphrase before deploying.
 - Shorten `signatureExpirationLedgers` from the default 720 (~1 h) for high-value flows — see the Configuration table.
 - Audit the `storage` adapter — `InMemoryStorageAdapter` will silently lose credentials on process exit, permanently locking users out of mainnet funds.
@@ -1876,7 +1915,7 @@ sealed class SmartAccountException(
 | Base | Codes | Variants |
 |------|-------|----------|
 | `ConfigurationException` | 1001-1002 | `InvalidConfig`, `MissingConfig` |
-| `WalletException` | 2001-2005 | `NotConnected`, `AlreadyExists`, `NotFound`, `HeadlessConnection`, `CodeNotAccepted` |
+| `WalletException` | 2001-2008 | `NotConnected`, `AlreadyExists`, `NotFound`, `HeadlessConnection`, `CodeNotAccepted`, `ProvenanceUnverified`, `OwnershipUnverified`, `IndexerBehind` |
 | `CredentialException` | 3001-3004 | `NotFound`, `AlreadyExists`, `Invalid`, `DeploymentFailed` |
 | `WebAuthnException` | 4001-4004 | `RegistrationFailed`, `AuthenticationFailed`, `NotSupported`, `Cancelled` |
 | `TransactionException` | 5001-5004 | `SimulationFailed`, `SigningFailed`, `SubmissionFailed`, `Timeout` |

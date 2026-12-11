@@ -115,9 +115,10 @@ data class WebAuthnRegistrationResult(
 // WRONG: result.publicKey.size == 33  — that would be the compressed point form
 // CORRECT: result.publicKey.size == 65 && result.publicKey[0] == 0x04.toByte()
 
-// Providers must return the 65-byte uncompressed key. The SDK's COSE/SPKI
-// extraction fallback applies only during createWallet; addNewPasskeySigner
-// validates publicKey strictly (65 bytes, 0x04 prefix).
+// The first key source given decides, and an empty publicKey counts as absent: a raw
+// 65-byte point or a P-256 SPKI in publicKey, else the ES256 P-256 COSE key of
+// attestationObject. There is no fallback, and the point must lie on the curve.
+// createWallet, addNewPasskeySigner and the built-in providers read keys this way.
 ```
 
 ### `WebAuthnAuthenticationResult`
@@ -183,7 +184,7 @@ interface StorageAdapter {
 
 `update` applies a partial `StoredCredentialUpdate`: non-null fields overwrite, null fields are left unchanged. There is no way to set a previously set field back to null via `update` — call `save` with a full replacement credential if you need that.
 
-`getSession()` returns null when no session exists **and also when the stored session is expired** (the adapter clears expired sessions on read). After app restart, always check the return value.
+The built-in adapters' `getSession()` returns the stored session, an expired one included. A session restore of `connectWallet` clears an expired session. Code that calls `getSession()` itself checks `isExpired`.
 
 ### `InMemoryStorageAdapter`
 
@@ -910,8 +911,7 @@ class JdbcStorageAdapter(private val db: MyDatabase) : StorageAdapter {
     }
 
     override suspend fun getSession(): StoredSession? = mutex.withLock {
-        val s = db.loadSession() ?: return@withLock null
-        if (s.isExpired) { db.deleteSession(); null } else s
+        db.loadSession()
     }
 
     // ... getByContract, getAll, delete, clear, saveSession, clearSession follow the same pattern
@@ -921,7 +921,8 @@ class JdbcStorageAdapter(private val db: MyDatabase) : StorageAdapter {
 Key contracts to satisfy:
 
 - **Thread safety** — multiple coroutines may hit the adapter concurrently. Use `Mutex`, per-row locking, or an ACID store.
-- **Expired-session read** — `getSession()` must return null when `StoredSession.isExpired` is true, and should clear the stored row.
+- **Session read**: `getSession()` returns the stored session, an expired one included, and never clears it on read. The kit clears an expired session and emits `SessionExpired`. It ends a connection made with that session only while the connection has not changed since the restore began, and then emits `WalletDisconnected`. An adapter that returns null for an expired session leaves that connection in place, and the kit emits no event.
+- **Record fields**: store and return `contextRuleId`, `birthWasmHash` and every `deploymentStatus` value unchanged; otherwise this device's approval of the wallet is lost.
 - **`update` partial semantics** — apply non-null fields only via `StoredCredential.applyUpdate(updates)`; do not overwrite existing values with null.
 - **Exceptions** — wrap underlying errors in `StorageException.ReadFailed` / `WriteFailed` and throw `CredentialException.NotFound` for unknown IDs in `update`.
 
@@ -942,16 +943,16 @@ Most developers use the platform adapters above. Reasons to implement your own:
 
 | Field | Requirement |
 |-------|-------------|
-| `WebAuthnRegistrationResult.publicKey` | 65 bytes, uncompressed secp256r1 (`0x04 \|\| X (32) \|\| Y (32)`). The COSE/SPKI extraction fallback (`SmartAccountUtils.extractPublicKeyFromRegistration`) applies only during `createWallet`; `addNewPasskeySigner` requires the 65-byte form. |
+| `WebAuthnRegistrationResult.publicKey` | 65 bytes, uncompressed secp256r1 (`0x04 \|\| X (32) \|\| Y (32)`), or a P-256 SubjectPublicKeyInfo. `createWallet`, `addNewPasskeySigner` and the built-in providers read it with `SmartAccountUtils.extractPublicKeyFromRegistration`: the first source given decides, an empty `publicKey` counts as absent, and the point must lie on the curve. |
 | `WebAuthnRegistrationResult.credentialId` | Raw bytes. The SDK Base64URL-encodes on its own for storage. |
-| `WebAuthnRegistrationResult.attestationObject` | Raw CBOR object as delivered by the authenticator. Used by SDK fallback extraction strategies. |
+| `WebAuthnRegistrationResult.attestationObject` | Raw CBOR object as delivered by the authenticator. Read only when `publicKey` is empty; its COSE key must then be an ES256 key on P-256. |
 | `WebAuthnAuthenticationResult.signature` | DER-encoded ECDSA P-256 signature. The SDK normalizes via `SmartAccountUtils.normalizeSignature` to 64-byte compact `r \|\| s` with low-S. Do **not** pre-normalize. |
 | `WebAuthnAuthenticationResult.authenticatorData` | ≥ 37 bytes (`rpIdHash(32) + flags(1) + signCount(4) + ...`). The UV flag (bit 2) must be set — the verifier rejects with contract error #3117 otherwise. |
 | `WebAuthnAuthenticationResult.clientDataJSON` | Must embed the SDK-provided `challenge` parameter as base64url-encoded **without** padding, per WebAuthn spec. |
 
 ```kotlin
 // WRONG: returning compressed secp256r1 (33 bytes) or only raw X||Y (64 bytes)
-// CORRECT: always 65 bytes starting with 0x04 — or let the SDK extract from attestationObject
+// CORRECT: 65 bytes starting with 0x04 or a P-256 SPKI, or an empty publicKey with the key in attestationObject
 
 // WRONG: normalizing the DER signature to compact form in the provider
 //   — the SDK calls SmartAccountUtils.normalizeSignature itself; double-normalization breaks

@@ -76,7 +76,7 @@ Infrastructure clients:
 +------------------+  +------------------+  +-----------------------+
 ```
 
-`OZSmartAccountConfig` requires four parameters: the Soroban RPC URL, the network passphrase, the smart account WASM hash (hex), and the WebAuthn verifier contract address. Optional parameters include a relayer URL (for fee sponsoring), an indexer URL (for credential-to-contract lookup), a custom deployer keypair, and the platform adapters (WebAuthnProvider, StorageAdapter, ExternalWalletAdapter).
+`OZSmartAccountConfig` requires four parameters: the Soroban RPC URL, the network passphrase, the smart account WASM hash (hex), and the WebAuthn verifier contract address. Optional parameters include a relayer URL (for fee sponsoring), an indexer URL (for verifying a wallet's creation), a custom deployer keypair, and the platform adapters (WebAuthnProvider, StorageAdapter, ExternalWalletAdapter).
 
 `OZSmartAccountKit` stores configuration and connection state, and routes operations to seven sub-managers. Each sub-manager references the kit's Soroban server, relayer, and storage.
 
@@ -86,7 +86,7 @@ Infrastructure clients:
 
 `ExternalWalletAdapter` is an interface for connecting external Stellar wallets as delegated signers in multi-signer workflows if needed. The interface is platform-agnostic; the existing reference implementation in the TypeScript kit wraps the Stellar Wallets Kit for browser extension wallets. The KMP SDK defines the interface but leaves concrete implementations to the application developer.
 
-The KMP SDK provides three infrastructure clients: `SorobanServer` for Soroban RPC calls, `OZRelayerClient` for fee-sponsored transaction submission, and `OZIndexerClient` for credential-to-contract address lookup. The indexer is optional. The relayer is optional only with a funded custom deployer keypair.
+The KMP SDK provides three infrastructure clients: `SorobanServer` for Soroban RPC calls, `OZRelayerClient` for fee-sponsored transaction submission, and `OZIndexerClient` for reading the creation transaction the indexer names for a wallet. A device's first connect to a wallet whose creation transaction it has not stored needs the indexer. Without an indexer URL, the kit uses the default of testnet and mainnet. The relayer is optional only with a funded custom deployer keypair.
 
 ### 4. Platform integration
 
@@ -107,7 +107,7 @@ Both WebAuthnProvider and StorageAdapter are defined as interfaces, so developer
 
 ### 5. Feature scope
 
-**Wallet lifecycle**: Create wallets with WebAuthn registration, deploy the smart account contract, fund via Friendbot (testnet). Connect to existing wallets via session restore or fresh WebAuthn authentication. When connecting, the SDK resolves the credential to a contract address. It derives the address from the credential ID and the configured deployer, default or custom; an Indexer is needed only when no contract exists there, for example when the passkey was added as a signer to another wallet. Disconnect clears in-memory state but keeps stored credentials.
+**Wallet lifecycle**: Create wallets with WebAuthn registration, deploy the smart account contract, fund via Friendbot (testnet). Connect to existing wallets via session restore or fresh WebAuthn authentication. When connecting, the SDK resolves the credential to a contract address. It derives the addresses from the credential ID and the configured deployer, default or custom, and each deployer in `acceptedDeployers`. A passkey added as a signer to another wallet connects on a device after `confirmPasskeySigner` there. Each connect verifies the wallet's code and the passkey's context rule. Unless the device already verified the wallet's creation and the passkey, it also verifies the creation and a passkey assertion; `fresh = true` always asks for an assertion. Disconnect clears in-memory state but keeps stored credentials.
 
 **Token transfers and contract calls**: Transfer tokens through the smart account contract. Submit arbitrary Soroban contract invocations. Route transactions through a relayer for fee sponsoring, or with a custom deployer directly via Soroban RPC.
 
