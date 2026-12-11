@@ -462,8 +462,11 @@ interface StorageAdapter {
     /**
      * Retrieves the current session, an expired one included.
      *
-     * The kit clears an expired session and emits [SmartAccountEvent.SessionExpired]. An adapter
-     * that returns null for an expired session works, but the kit then emits no such event.
+     * A session restore clears an expired session, ends a connection made with it, and emits
+     * [SmartAccountEvent.SessionExpired], then [SmartAccountEvent.WalletDisconnected] when it
+     * ended a connection. An adapter therefore returns the stored session, an expired one
+     * included, and never clears it on read. Returning null for an expired session hides the
+     * expiry: a connection made with that session stays and the kit emits no event.
      *
      * @return The session, or null if no session is stored
      * @throws StorageException.ReadFailed if reading fails

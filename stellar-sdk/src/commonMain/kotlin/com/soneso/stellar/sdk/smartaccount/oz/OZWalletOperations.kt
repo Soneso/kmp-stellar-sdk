@@ -288,15 +288,15 @@ data class AuthenticatePasskeyResult(
  *
  * // Connect to existing wallet (returns null if no session and prompt = false)
  * val connected = walletOps.connectWallet()
- * if (connected != null) {
+ * if (connected is ConnectWalletResult.Connected) {
  *     println("Connected: ${connected.contractId}")
  * } else {
  *     println("No active session found")
  * }
  *
  * // Connect with WebAuthn prompt fallback if no session
- * val prompted = walletOps.connectWallet(ConnectWalletOptions(prompt = true))
- * println("Connected: ${prompted?.contractId}")
+ * val prompted = walletOps.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
+ * if (prompted is ConnectWalletResult.Connected) println("Connected: ${prompted.contractId}")
  * ```
  *
  * @property kit Reference to the parent OZSmartAccountKit instance

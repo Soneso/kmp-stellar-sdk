@@ -37,7 +37,7 @@ import kotlinx.coroutines.sync.withLock
  * with WebAuthn/passkey authentication. It provides a high-level interface for:
  *
  * - Creating new smart account wallets with biometric authentication
- * - Connecting to existing wallets via credential discovery
+ * - Connecting to existing wallets with a passkey or a saved session
  * - Managing wallet sessions and credentials
  * - Submitting transactions with WebAuthn signatures
  * - Interacting with signers, policies, and context rules
@@ -46,7 +46,7 @@ import kotlinx.coroutines.sync.withLock
  * - Storage adapter for credential persistence
  * - Soroban RPC server for blockchain interaction
  * - Relayer client for fee-sponsored transactions (optional)
- * - Indexer client for credential-to-contract discovery (optional)
+ * - Indexer client for the creation claims of wallets (optional)
  *
  * Example usage:
  * ```kotlin
@@ -67,7 +67,7 @@ import kotlinx.coroutines.sync.withLock
  *
  * // Silent session check (returns null if no valid session)
  * val existing = kit.walletOperations.connectWallet()
- * if (existing != null) {
+ * if (existing is ConnectWalletResult.Connected) {
  *     println("Connected to: ${existing.contractId}")
  * }
  *
@@ -75,13 +75,13 @@ import kotlinx.coroutines.sync.withLock
  * val connected = kit.walletOperations.connectWallet(
  *     OZWalletOperations.ConnectWalletOptions(prompt = true)
  * )
- * println("Connected to: ${connected?.contractId}")
+ * if (connected is ConnectWalletResult.Connected) println("Connected to: ${connected.contractId}")
  *
  * // Explicit connect with fresh WebAuthn prompt (skips session restore)
  * val fresh = kit.walletOperations.connectWallet(
  *     OZWalletOperations.ConnectWalletOptions(fresh = true)
  * )
- * println("Authenticated and connected to: ${fresh?.contractId}")
+ * if (fresh is ConnectWalletResult.Connected) println("Authenticated and connected to: ${fresh.contractId}")
  *
  * // Disconnect
  * kit.disconnect()
@@ -113,8 +113,8 @@ class OZSmartAccountKit private constructor(
     val relayerClient: OZRelayerClient?,
 
     /**
-     * Optional indexer client for credential-to-contract discovery.
-     * Null when no indexer URL is configured.
+     * Optional indexer client for the creation claims of wallets.
+     * Null when no indexer URL is configured and the network has no default indexer.
      */
     val indexerClient: OZIndexerClient?,
 
@@ -641,7 +641,7 @@ class OZSmartAccountKit private constructor(
          * - Soroban RPC server connection
          * - Storage adapter (from config, defaults to in-memory)
          * - Relayer client (if relayerUrl is configured)
-         * - Indexer client (if indexerUrl is configured)
+         * - Indexer client (if indexerUrl is configured or the network has a default indexer)
          *
          * This factory method does not perform any network requests or load saved sessions.
          * Call the wallet operations' `connectWallet()` separately if you want to restore
