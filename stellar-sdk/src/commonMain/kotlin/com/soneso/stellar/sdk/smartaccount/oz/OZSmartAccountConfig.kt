@@ -165,10 +165,13 @@ data class OZSmartAccountConfig(
     val relayerUrl: String? = null,
 
     /**
-     * Optional indexer endpoint URL for credential-to-contract mapping.
+     * Optional indexer endpoint URL for the creation claims of wallets.
      *
-     * The indexer maps WebAuthn credential IDs to deployed smart account contract addresses,
-     * enabling "Connect Wallet" functionality where users can discover their wallets.
+     * A passkey connect and a credential sync read the indexer only for the creation claim of a
+     * wallet that this device has not confirmed. Such a wallet has neither this device's approval
+     * nor an addition marker, and its record holds no confirmed creation transaction. Without an
+     * indexer, its connect fails with [WalletException.ProvenanceUnverified]. Null uses the
+     * default indexer of testnet and mainnet.
      *
      * Example: "https://indexer.example.com"
      */
@@ -722,7 +725,7 @@ data class OZSmartAccountConfig(
         /**
          * Sets the indexer URL.
          *
-         * @param value The indexer endpoint URL (null to disable)
+         * @param value The indexer endpoint URL (null for the default indexer of testnet and mainnet)
          * @return This builder for chaining
          */
         fun indexerUrl(value: String?): Builder {

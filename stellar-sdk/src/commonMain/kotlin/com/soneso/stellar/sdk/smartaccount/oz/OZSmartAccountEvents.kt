@@ -47,10 +47,16 @@ sealed class SmartAccountEvent {
     ) : SmartAccountEvent()
 
     /**
-     * Emitted when a wallet is disconnected.
+     * Emitted when the kit's connection to a wallet ends.
      *
-     * This event is fired when disconnect() is called. The session is cleared,
-     * but stored credentials remain for future reconnection.
+     * Fired by disconnect(), which clears the session and keeps the stored credentials, and by
+     * [OZCredentialManager.clearAll], which also removes the credentials. Also fired by a connect
+     * that refuses the connected wallet. A session restore that ends the stored session also ends
+     * a connection made with that session's credential and contract, then fires this event. When
+     * that connection changed after the restore began, the restore ends nothing and fires no
+     * event. A restore ends the stored session when the session is expired or lacks this device's
+     * approval or addition marker. It also ends it when the kit refuses the session's wallet or
+     * finds no wallet.
      *
      * @property contractId The smart account contract address that was disconnected
      */

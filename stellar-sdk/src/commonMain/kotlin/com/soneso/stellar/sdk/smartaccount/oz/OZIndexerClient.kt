@@ -239,7 +239,8 @@ data class HealthCheckResponse(
  * [kotlin.coroutines.cancellation.CancellationException].
  *
  * The indexer maps WebAuthn credential IDs and signer addresses to deployed smart account
- * contract addresses, enabling "Connect Wallet" discovery and contract exploration.
+ * contract addresses. The contracts a lookup returns stay unverified until a connect to one of
+ * them succeeds.
  *
  * Example usage:
  * ```kotlin
