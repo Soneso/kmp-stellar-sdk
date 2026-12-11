@@ -47,11 +47,11 @@ class FeeBumpTransactionBuilder(
     private var fee: Long? = null
 
     /**
-     * Sets the account that will pay for the increased fee.
+     * Sets the account that will pay the full fee of the fee bump transaction.
      *
-     * This account must have sufficient balance to cover the fee increase. The fee source
+     * This account must have sufficient balance to cover that fee. The fee source
      * can be the same as the inner transaction's source account, or a different account
-     * that is sponsoring the fee increase.
+     * that is sponsoring the fee.
      *
      * @param feeSource The account ID (G... or M... address)
      * @return This builder for method chaining

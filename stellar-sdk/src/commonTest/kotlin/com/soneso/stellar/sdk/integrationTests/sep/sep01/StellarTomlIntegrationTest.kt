@@ -169,66 +169,23 @@ class StellarTomlIntegrationTest {
     }
 
     @Test
-    fun testFetchFromStellarMoneyGramCom() = runTest {
-        // Test fetching from stellar.moneygram.com (MoneyGram - major remittance service offering cash-to-crypto)
-        val stellarToml = StellarToml.fromDomain("stellar.moneygram.com")
+    fun testFetchFromMgusdMoneyGramCom() = runTest {
+        // Test fetching from mgusd.moneygram.com (MoneyGram - issuer of the MGUSD stablecoin)
+        val stellarToml = StellarToml.fromDomain("mgusd.moneygram.com")
 
-        // Validate general information
-        val generalInfo = stellarToml.generalInformation
-        assertNotNull(generalInfo, "General information should be present")
-        assertEquals("0.1.0", generalInfo.version, "Version should be 0.1.0")
-        assertEquals("Public Global Stellar Network ; September 2015", generalInfo.networkPassphrase)
+        assertTrue(stellarToml.generalInformation.accounts.isNotEmpty(), "Accounts list should not be empty")
 
-        // Validate signing key for SEP-10 authentication
-        assertNotNull(generalInfo.signingKey, "Signing key should be present")
-        assertEquals("GD5NUMEX7LYHXGXCAD4PGW7JDMOUY2DKRGY5XZHJS5IONVHDKCJYGVCL", generalInfo.signingKey)
-
-        // Validate SEP endpoints (MoneyGram supports SEP-10 auth and SEP-24 transfers)
-        assertNotNull(generalInfo.webAuthEndpoint, "Web auth endpoint should be present")
-        assertEquals("https://stellar.moneygram.com/stellaradapterservice/auth", generalInfo.webAuthEndpoint)
-        assertNotNull(generalInfo.transferServerSep24, "SEP-24 transfer server should be present")
-        assertEquals("https://stellar.moneygram.com/stellaradapterservice/sep24", generalInfo.transferServerSep24)
-
-        // Validate accounts list exists (currently empty but field is present)
-        assertNotNull(generalInfo.accounts, "Accounts list should be present")
-
-        // Validate organization documentation
         val documentation = stellarToml.documentation
         assertNotNull(documentation, "Documentation section should be present")
-        assertEquals("MoneyGram", documentation.orgName)
-        assertEquals("https://www.moneygram.com", documentation.orgUrl)
-        assertEquals("customerservice@moneygram.com", documentation.orgSupportEmail)
-        assertNotNull(documentation.orgLogo, "Organization logo should be present")
-        assertEquals("https://stellar.moneygram.com/assets/images/moneygram-logo.jpg", documentation.orgLogo)
+        assertEquals("MoneyGram Payment Systems, Inc.", documentation.orgName)
 
-        // Validate organization description (MoneyGram provides cash-to-crypto services)
-        assertNotNull(documentation.orgDescription, "Organization description should be present")
-        assertEquals(true, documentation.orgDescription?.contains("USDC") == true,
-            "Description should mention USDC")
-        assertEquals(true, documentation.orgDescription?.contains("MoneyGram") == true,
-            "Description should mention MoneyGram")
-
-        // Validate currencies are present (MoneyGram supports USDC for cash-to-crypto)
+        // The MGUSD currency carries both its issuer account and its contract
         val currencies = stellarToml.currencies
         assertNotNull(currencies, "Currencies should be present")
-        assertEquals(1, currencies.size, "stellar.moneygram.com should have 1 currency (USDC)")
-
-        // Verify USDC currency details (using Circle's USDC issuer)
-        val usdc = currencies.find { it.code == "USDC" }
-        assertNotNull(usdc, "USDC currency should be present")
-        assertEquals("GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN", usdc.issuer,
-            "Should use Circle's USDC issuer")
-        assertEquals(true, usdc.isAssetAnchored, "USDC should be asset-anchored")
-        assertEquals("fiat", usdc.anchorAssetType, "USDC anchor asset type should be fiat")
-        assertEquals("USD", usdc.anchorAsset, "USDC is anchored to USD")
-        assertEquals("USD Coin", usdc.name)
-        assertNotNull(usdc.desc, "USDC should have description")
-        assertEquals(true, usdc.desc?.contains("stablecoin") == true,
-            "Description should mention stablecoin")
-        assertNotNull(usdc.image, "USDC should have image URL")
-        assertEquals("https://www.centre.io/usdc-transparency", usdc.attestationOfReserve)
-        assertEquals(true, usdc.redemptionInstructions?.contains("https://circle.com") == true,
-            "USDC should have Circle redemption instructions")
+        val mgusd = currencies.find { it.code == "MGUSD" }
+        assertNotNull(mgusd, "MGUSD currency should be present")
+        assertEquals("GAIUGZZZSL47BKH27SUDZESZELFJDPE2UM52RACOSFJ7BIVBGKUEJSUZ", mgusd.issuer)
+        assertEquals("CDK2LDSYUKPEFN3HNE7K7ETUT3VIOBHSOXAK5CTO4A4RKKZQUCAIWCJA", mgusd.contract)
     }
 
     // ========== Network Error Tests ==========

@@ -4,6 +4,7 @@ import com.soneso.stellar.sdk.horizon.HorizonServer
 import com.soneso.stellar.sdk.horizon.exceptions.BadRequestException
 import com.soneso.stellar.sdk.horizon.exceptions.BadResponseException
 import com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException
+import com.soneso.stellar.sdk.horizon.exceptions.RequestTimeoutException
 import com.soneso.stellar.sdk.horizon.exceptions.TooManyRequestsException
 import com.soneso.stellar.sdk.horizon.exceptions.UnknownResponseException
 import io.ktor.client.*
@@ -603,6 +604,28 @@ class RequestBuilderExecuteTest {
     }
 
     @Test
+    fun testExecuteGet_serverError500_throwsBadResponseWithBody() = runTest {
+        val server = HorizonServer(TEST_SERVER_URL, httpClient = createStatusMockClient("server exploded", HttpStatusCode.InternalServerError))
+        val exception = assertFailsWith<BadResponseException> {
+            server.accounts().execute()
+        }
+        assertEquals(500, exception.code)
+        assertEquals("server exploded", exception.body)
+        server.close()
+    }
+
+    @Test
+    fun testExecuteGet_gatewayTimeout504_throwsRequestTimeoutWithBody() = runTest {
+        val server = HorizonServer(TEST_SERVER_URL, httpClient = createStatusMockClient("gateway timeout", HttpStatusCode.GatewayTimeout))
+        val exception = assertFailsWith<RequestTimeoutException> {
+            server.accounts().execute()
+        }
+        assertEquals(504, exception.code)
+        assertEquals("gateway timeout", exception.body)
+        server.close()
+    }
+
+    @Test
     fun testExecuteGet_notFound404_throwsBadRequestWithBody() = runTest {
         val server = HorizonServer(
             TEST_SERVER_URL,
@@ -635,6 +658,28 @@ class RequestBuilderExecuteTest {
         }
         assertEquals(500, exception.code)
         assertEquals("health server error", exception.body)
+        server.close()
+    }
+
+    @Test
+    fun testHealthExecute_tooManyRequests429_throwsTooManyRequestsWithBody() = runTest {
+        val server = HorizonServer(TEST_SERVER_URL, httpClient = createStatusMockClient("health rate limit", HttpStatusCode.TooManyRequests))
+        val exception = assertFailsWith<TooManyRequestsException> {
+            server.health().execute()
+        }
+        assertEquals(429, exception.code)
+        assertEquals("health rate limit", exception.body)
+        server.close()
+    }
+
+    @Test
+    fun testHealthExecute_gatewayTimeout504_throwsRequestTimeoutWithBody() = runTest {
+        val server = HorizonServer(TEST_SERVER_URL, httpClient = createStatusMockClient("health gateway timeout", HttpStatusCode.GatewayTimeout))
+        val exception = assertFailsWith<RequestTimeoutException> {
+            server.health().execute()
+        }
+        assertEquals(504, exception.code)
+        assertEquals("health gateway timeout", exception.body)
         server.close()
     }
 

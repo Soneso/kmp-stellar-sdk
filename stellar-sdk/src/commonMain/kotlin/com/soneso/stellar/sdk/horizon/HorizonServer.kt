@@ -367,11 +367,11 @@ class HorizonServer(
      * @throws com.soneso.stellar.sdk.horizon.exceptions.AccountRequiresMemoException when a transaction is trying to submit an operation to an account which requires a memo
      * @throws com.soneso.stellar.sdk.horizon.exceptions.NetworkException All the exceptions below are subclasses of NetworkException
      * @throws com.soneso.stellar.sdk.horizon.exceptions.BadRequestException if the request fails due to a bad request (4xx)
-     * @throws com.soneso.stellar.sdk.horizon.exceptions.BadResponseException if the request fails due to a bad response from the server (5xx)
+     * @throws com.soneso.stellar.sdk.horizon.exceptions.BadResponseException if the request fails due to a bad response from the server (5xx other than 504)
      * @throws com.soneso.stellar.sdk.horizon.exceptions.TooManyRequestsException if the request fails due to too many requests sent to the server
-     * @throws com.soneso.stellar.sdk.horizon.exceptions.RequestTimeoutException when Horizon returns a Timeout or connection timeout occurred
+     * @throws com.soneso.stellar.sdk.horizon.exceptions.RequestTimeoutException when Horizon returns HTTP 504 (Gateway Timeout)
      * @throws com.soneso.stellar.sdk.horizon.exceptions.UnknownResponseException if the server returns an unknown status code
-     * @throws com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException when the request cannot be executed due to cancellation or connectivity problems
+     * @throws com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException when the request cannot be executed due to connectivity problems or a client-side timeout
      * @see <a href="https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0029.md">SEP-0029</a>
      */
     suspend fun submitTransaction(transactionEnvelopeXdr: String): com.soneso.stellar.sdk.horizon.responses.TransactionResponse {
@@ -393,11 +393,11 @@ class HorizonServer(
      * @throws com.soneso.stellar.sdk.horizon.exceptions.AccountRequiresMemoException when skipMemoRequiredCheck is false and a transaction is trying to submit an operation to an account which requires a memo
      * @throws com.soneso.stellar.sdk.horizon.exceptions.NetworkException All the exceptions below are subclasses of NetworkException
      * @throws com.soneso.stellar.sdk.horizon.exceptions.BadRequestException if the request fails due to a bad request (4xx)
-     * @throws com.soneso.stellar.sdk.horizon.exceptions.BadResponseException if the request fails due to a bad response from the server (5xx)
+     * @throws com.soneso.stellar.sdk.horizon.exceptions.BadResponseException if the request fails due to a bad response from the server (5xx other than 504)
      * @throws com.soneso.stellar.sdk.horizon.exceptions.TooManyRequestsException if the request fails due to too many requests sent to the server
-     * @throws com.soneso.stellar.sdk.horizon.exceptions.RequestTimeoutException when Horizon returns a Timeout or connection timeout occurred
+     * @throws com.soneso.stellar.sdk.horizon.exceptions.RequestTimeoutException when Horizon returns HTTP 504 (Gateway Timeout)
      * @throws com.soneso.stellar.sdk.horizon.exceptions.UnknownResponseException if the server returns an unknown status code
-     * @throws com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException when the request cannot be executed due to cancellation or connectivity problems
+     * @throws com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException when the request cannot be executed due to connectivity problems or a client-side timeout
      * @see <a href="https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0029.md">SEP-0029</a>
      */
     suspend fun submitTransaction(
@@ -434,11 +434,11 @@ class HorizonServer(
      * @throws com.soneso.stellar.sdk.horizon.exceptions.AccountRequiresMemoException when a transaction is trying to submit an operation to an account which requires a memo
      * @throws com.soneso.stellar.sdk.horizon.exceptions.NetworkException All the exceptions below are subclasses of NetworkException
      * @throws com.soneso.stellar.sdk.horizon.exceptions.BadRequestException if the request fails due to a bad request (4xx)
-     * @throws com.soneso.stellar.sdk.horizon.exceptions.BadResponseException if the request fails due to a bad response from the server (5xx)
+     * @throws com.soneso.stellar.sdk.horizon.exceptions.BadResponseException if the request fails due to a bad response from the server (5xx other than 504)
      * @throws com.soneso.stellar.sdk.horizon.exceptions.TooManyRequestsException if the request fails due to too many requests sent to the server
-     * @throws com.soneso.stellar.sdk.horizon.exceptions.RequestTimeoutException when Horizon returns a Timeout or connection timeout occurred
+     * @throws com.soneso.stellar.sdk.horizon.exceptions.RequestTimeoutException when Horizon returns HTTP 504 (Gateway Timeout)
      * @throws com.soneso.stellar.sdk.horizon.exceptions.UnknownResponseException if the server returns an unknown status code
-     * @throws com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException when the request cannot be executed due to cancellation or connectivity problems
+     * @throws com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException when the request cannot be executed due to connectivity problems or a client-side timeout
      * @see <a href="https://developers.stellar.org/docs/data/horizon/api-reference/submit-async-transaction">Submit a Transaction Asynchronously</a>
      * @see <a href="https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0029.md">SEP-0029</a>
      */
@@ -468,11 +468,11 @@ class HorizonServer(
      * @throws com.soneso.stellar.sdk.horizon.exceptions.AccountRequiresMemoException when skipMemoRequiredCheck is false and a transaction is trying to submit an operation to an account which requires a memo
      * @throws com.soneso.stellar.sdk.horizon.exceptions.NetworkException All the exceptions below are subclasses of NetworkException
      * @throws com.soneso.stellar.sdk.horizon.exceptions.BadRequestException if the request is truly malformed (cannot be parsed as valid response)
-     * @throws com.soneso.stellar.sdk.horizon.exceptions.BadResponseException if the request fails due to a bad response from the server (5xx)
+     * @throws com.soneso.stellar.sdk.horizon.exceptions.BadResponseException if the request fails due to a bad response from the server (5xx other than 504)
      * @throws com.soneso.stellar.sdk.horizon.exceptions.TooManyRequestsException if the request fails due to too many requests sent to the server
-     * @throws com.soneso.stellar.sdk.horizon.exceptions.RequestTimeoutException when Horizon returns a Timeout or connection timeout occurred
+     * @throws com.soneso.stellar.sdk.horizon.exceptions.RequestTimeoutException when Horizon returns HTTP 504 (Gateway Timeout)
      * @throws com.soneso.stellar.sdk.horizon.exceptions.UnknownResponseException if the server returns an unknown status code
-     * @throws com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException when the request cannot be executed due to cancellation or connectivity problems
+     * @throws com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException when the request cannot be executed due to connectivity problems or a client-side timeout
      * @see <a href="https://developers.stellar.org/docs/data/horizon/api-reference/submit-async-transaction">Submit a Transaction Asynchronously</a>
      * @see <a href="https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0029.md">SEP-0029</a>
      */
@@ -559,10 +559,6 @@ class HorizonServer(
                             code = statusCode,
                             body = body
                         )
-                        504 -> throw com.soneso.stellar.sdk.horizon.exceptions.RequestTimeoutException(
-                            code = statusCode,
-                            body = body
-                        )
                         else -> throw com.soneso.stellar.sdk.horizon.exceptions.BadRequestException(
                             code = statusCode,
                             body = body
@@ -572,10 +568,16 @@ class HorizonServer(
                 // 5xx errors
                 in 500..599 -> {
                     val body = readErrorBodyOrFallback("") { response.body<String>() }
-                    throw com.soneso.stellar.sdk.horizon.exceptions.BadResponseException(
-                        code = statusCode,
-                        body = body
-                    )
+                    when (statusCode) {
+                        504 -> throw com.soneso.stellar.sdk.horizon.exceptions.RequestTimeoutException(
+                            code = statusCode,
+                            body = body
+                        )
+                        else -> throw com.soneso.stellar.sdk.horizon.exceptions.BadResponseException(
+                            code = statusCode,
+                            body = body
+                        )
+                    }
                 }
                 // Unknown status codes
                 else -> {
@@ -609,11 +611,11 @@ class HorizonServer(
      * @return The response object of type T
      * @throws com.soneso.stellar.sdk.horizon.exceptions.NetworkException All the exceptions below are subclasses of NetworkException
      * @throws com.soneso.stellar.sdk.horizon.exceptions.BadRequestException If the request fails due to a bad request (4xx)
-     * @throws com.soneso.stellar.sdk.horizon.exceptions.BadResponseException If the request fails due to a bad response from the server (5xx)
+     * @throws com.soneso.stellar.sdk.horizon.exceptions.BadResponseException If the request fails due to a bad response from the server (5xx other than 504)
      * @throws com.soneso.stellar.sdk.horizon.exceptions.TooManyRequestsException If the request fails due to too many requests sent to the server
-     * @throws com.soneso.stellar.sdk.horizon.exceptions.RequestTimeoutException When Horizon returns a Timeout or connection timeout occurred
+     * @throws com.soneso.stellar.sdk.horizon.exceptions.RequestTimeoutException When Horizon returns HTTP 504 (Gateway Timeout)
      * @throws com.soneso.stellar.sdk.horizon.exceptions.UnknownResponseException If the server returns an unknown status code
-     * @throws com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException When the request cannot be executed due to cancellation or connectivity problems
+     * @throws com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException When the request cannot be executed due to connectivity problems or a client-side timeout
      */
     private suspend inline fun <reified T> executePostRequest(
         client: HttpClient,
@@ -634,10 +636,6 @@ class HorizonServer(
                             code = response.status.value,
                             body = body
                         )
-                        504 -> throw com.soneso.stellar.sdk.horizon.exceptions.RequestTimeoutException(
-                            code = response.status.value,
-                            body = body
-                        )
                         else -> throw com.soneso.stellar.sdk.horizon.exceptions.BadRequestException(
                             code = response.status.value,
                             body = body
@@ -646,10 +644,16 @@ class HorizonServer(
                 }
                 in 500..599 -> {
                     val body = readErrorBodyOrFallback("") { response.body<String>() }
-                    throw com.soneso.stellar.sdk.horizon.exceptions.BadResponseException(
-                        code = response.status.value,
-                        body = body
-                    )
+                    when (response.status.value) {
+                        504 -> throw com.soneso.stellar.sdk.horizon.exceptions.RequestTimeoutException(
+                            code = response.status.value,
+                            body = body
+                        )
+                        else -> throw com.soneso.stellar.sdk.horizon.exceptions.BadResponseException(
+                            code = response.status.value,
+                            body = body
+                        )
+                    }
                 }
                 else -> {
                     val body = readErrorBodyOrFallback("") { response.body<String>() }

@@ -135,11 +135,11 @@ class TradesRequestBuilder(
      * @return Page of trade responses
      * @throws NetworkException All the exceptions below are subclasses of NetworkException
      * @throws BadRequestException If the request fails due to a bad request (4xx)
-     * @throws BadResponseException If the request fails due to a bad response from the server (5xx)
+     * @throws BadResponseException If the request fails due to a bad response from the server (5xx other than 504)
      * @throws TooManyRequestsException If the request fails due to too many requests sent to the server
-     * @throws RequestTimeoutException When Horizon returns a Timeout or connection timeout occurred
+     * @throws RequestTimeoutException When Horizon returns HTTP 504 (Gateway Timeout)
      * @throws UnknownResponseException If the server returns an unknown status code
-     * @throws ConnectionErrorException When the request cannot be executed due to cancellation or connectivity problems
+     * @throws ConnectionErrorException When the request cannot be executed due to connectivity problems or a client-side timeout
      *
      * @see <a href="https://developers.stellar.org/api/resources/trades/list/">List All Trades</a>
      */

@@ -49,4 +49,18 @@ dependencies {
     // uses Kotlin 2.2.21 and compileSdk 35, so both artifacts stay on 1.6.12.
     implementation("com.reown:android-core:1.6.12")
     implementation("com.reown:sign:1.6.12")
+
+    // Reown 1.6.12 brings library versions with published advisories into the app. Each
+    // constraint raises one library to a patched release; remove it once Reown ships one itself.
+    constraints {
+        // Dependabot alerts 46, 53 to 56, 59, 69 to 75 and 77, all fixed in 2.18.11; Reown brings
+        // 2.14.2 through web3j crypto.
+        implementation("com.fasterxml.jackson.core:jackson-core:2.18.12")
+        implementation("com.fasterxml.jackson.core:jackson-databind:2.18.12")
+        // GHSA-574f-3g2m-x479, GHSA-p93r-85wp-75v3, GHSA-c3fc-8qff-9hwx, GHSA-9pwp-9qqc-pr26 and
+        // GHSA-qp49-qgx5-5m26; Reown brings 1.78.1. 1.85.2 is the version the SDK uses.
+        implementation("org.bouncycastle:bcprov-jdk18on:1.85.2")
+        // GHSA-269g-pwp5-87pp; Reown brings 4.12 through spongycastle prov.
+        implementation("junit:junit:4.13.2")
+    }
 }
