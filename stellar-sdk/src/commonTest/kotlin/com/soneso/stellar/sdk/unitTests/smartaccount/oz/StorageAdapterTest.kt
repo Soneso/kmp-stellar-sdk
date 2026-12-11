@@ -59,6 +59,35 @@ class StorageAdapterTest {
         assertEquals("b".repeat(64), storage.get(original.credentialId)?.deploymentTransactionHash)
     }
 
+    @Test
+    fun testInMemoryAdapter_storesAndReturnsCopies() = runTest {
+        val adapter = newAdapter()
+        val transports = mutableListOf("internal", "usb")
+        val passed = fullCredential().copy(transports = transports)
+        val expected = fullCredential()
+        adapter.save(passed)
+        passed.publicKey[1] = 0x7f
+        transports.add("nfc")
+        assertEquals(expected, adapter.get(expected.credentialId))
+        assertEquals(listOf(expected), adapter.getByContract(expected.contractId!!))
+        assertEquals(listOf(expected), adapter.getAll())
+
+        val reads: List<suspend () -> StoredCredential> = listOf(
+            { assertNotNull(adapter.get(expected.credentialId)) },
+            { adapter.getByContract(expected.contractId!!).single() },
+            { adapter.getAll().single() }
+        )
+        for (read in reads) {
+            read().publicKey[1] = 0x7f
+            assertEquals(expected, adapter.get(expected.credentialId))
+        }
+
+        val updated = mutableListOf("hybrid")
+        adapter.update(expected.credentialId, StoredCredentialUpdate(transports = updated))
+        updated.add("nfc")
+        assertEquals(listOf("hybrid"), adapter.get(expected.credentialId)?.transports)
+    }
+
     // MARK: - Test Data Helpers
 
     /**

@@ -484,7 +484,9 @@ interface StorageAdapter {
  * In-memory storage adapter for credentials and sessions.
  *
  * This implementation stores all data in memory and does not persist across application
- * restarts. It is thread-safe using mutex protection.
+ * restarts. It is thread-safe using mutex protection. It stores and returns copies of credential
+ * records, so a change to a record or its `publicKey` or `transports` after a call leaves the
+ * stored record unchanged.
  *
  * Use platform-specific implementations for persistent storage (e.g., SharedPreferences
  * on Android, UserDefaults on iOS, localStorage on Web).
@@ -506,19 +508,19 @@ class InMemoryStorageAdapter : StorageAdapter {
     private val mutex = Mutex()
 
     override suspend fun save(credential: StoredCredential): Unit = mutex.withLock {
-        credentials[credential.credentialId] = credential
+        credentials[credential.credentialId] = credential.copied()
     }
 
     override suspend fun get(credentialId: String): StoredCredential? = mutex.withLock {
-        credentials[credentialId]
+        credentials[credentialId]?.copied()
     }
 
     override suspend fun getByContract(contractId: String): List<StoredCredential> = mutex.withLock {
-        credentials.values.filter { it.contractId == contractId }
+        credentials.values.filter { it.contractId == contractId }.map { it.copied() }
     }
 
     override suspend fun getAll(): List<StoredCredential> = mutex.withLock {
-        credentials.values.toList()
+        credentials.values.map { it.copied() }
     }
 
     override suspend fun delete(credentialId: String): Unit = mutex.withLock {
@@ -530,7 +532,7 @@ class InMemoryStorageAdapter : StorageAdapter {
         val credential = credentials[credentialId]
             ?: throw CredentialException.notFound(credentialId)
 
-        credentials[credentialId] = credential.applyUpdate(updates)
+        credentials[credentialId] = credential.applyUpdate(updates).copied()
     }
 
     override suspend fun clear(): Unit = mutex.withLock {
@@ -547,6 +549,10 @@ class InMemoryStorageAdapter : StorageAdapter {
     override suspend fun clearSession(): Unit = mutex.withLock {
         session = null
     }
+
+    /** A copy that shares no mutable array or list with this record. */
+    private fun StoredCredential.copied(): StoredCredential =
+        copy(publicKey = publicKey.copyOf(), transports = transports?.toList())
 
     /**
      * All [InMemoryStorageAdapter] instances are considered equal.

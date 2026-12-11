@@ -171,6 +171,14 @@ class OZSmartAccountKit private constructor(
     private var _contractId: String? = null
 
     /**
+     * Raised by every write of the connection state, so a session restore can tell whether the
+     * connection it read is still the current one.
+     */
+    @Volatile
+    internal var connectionGeneration: Long = 0
+        private set
+
+    /**
      * Mutex for thread-safe state access.
      */
     private val stateLock = Mutex()
@@ -293,10 +301,14 @@ class OZSmartAccountKit private constructor(
      * @param contractId The smart account contract address (C-address)
      */
     internal suspend fun setConnectedState(credentialId: String?, contractId: String) {
-        stateLock.withLock {
-            _credentialId = credentialId
-            _contractId = contractId
-        }
+        stateLock.withLock { writeState(credentialId, contractId) }
+    }
+
+    /** Writes the connection state and raises [connectionGeneration]; the caller holds [stateLock]. */
+    private fun writeState(credentialId: String?, contractId: String?) {
+        _credentialId = credentialId
+        _contractId = contractId
+        connectionGeneration++
     }
 
     /**
@@ -340,10 +352,20 @@ class OZSmartAccountKit private constructor(
     /** Clears the in-memory connection and returns the contract it was connected to. */
     private suspend fun takeConnection(): String? = stateLock.withLock {
         val currentContractId = _contractId
-        _credentialId = null
-        _contractId = null
+        writeState(null, null)
         currentContractId
     }
+
+    /**
+     * Ends the in-memory connection when it is still the connection of [credentialId] and
+     * [contractId] at [generation], and returns whether it ended it. Emits nothing.
+     */
+    internal suspend fun endConnectionIf(generation: Long, credentialId: String, contractId: String): Boolean =
+        stateLock.withLock {
+            val current = connectionGeneration == generation && _credentialId == credentialId && _contractId == contractId
+            if (current) writeState(null, null)
+            current
+        }
 
     /**
      * Removes the stored session when it names this contract.
@@ -365,8 +387,7 @@ class OZSmartAccountKit private constructor(
     internal suspend fun dropRefusedWallet(contractId: String) {
         val disconnected = stateLock.withLock {
             if (_contractId == contractId) {
-                _credentialId = null
-                _contractId = null
+                writeState(null, null)
                 true
             } else {
                 false

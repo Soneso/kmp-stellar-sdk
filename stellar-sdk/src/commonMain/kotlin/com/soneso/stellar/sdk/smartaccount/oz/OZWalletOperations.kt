@@ -657,13 +657,18 @@ class OZWalletOperations internal constructor(
      * Connection flow:
      * 1. If credentialId/contractId provided: validate both, then connect with that passkey.
      * 2. If fresh = true: skip session, trigger WebAuthn authentication.
-     * 3. Otherwise, read the stored session. An expired session is cleared, then
-     *    [SmartAccountEvent.SessionExpired] is emitted. A valid session reconnects without a
-     *    prompt when the passkey's record is approved or marks an added passkey; without such a
-     *    record the session is cleared before any network read. A reconnect refused with
+     * 3. Otherwise, read the stored session. A valid session reconnects without a prompt when the
+     *    passkey's record is approved or marks an added passkey. An expired session, a session
+     *    without such a record (before any network read) and a reconnect refused with
      *    [WalletException.ProvenanceUnverified], [WalletException.OwnershipUnverified],
-     *    [WalletException.CodeNotAccepted] or [WalletException.NotFound] clears the session and
-     *    ends the connection to that contract. Other errors propagate and keep the session.
+     *    [WalletException.CodeNotAccepted] or [WalletException.NotFound] end the session: it is
+     *    cleared, a connection with its credential and contract ends, then
+     *    [SmartAccountEvent.SessionExpired] is emitted for an expired session and
+     *    [SmartAccountEvent.WalletDisconnected] when the connection ended. A connection that
+     *    replaced the restored one while the restore ran stays, as does a stored session replaced
+     *    before the restore reads it a second time; a session saved after that read can be
+     *    cleared. Other errors propagate without this cleanup. A failed storage call leaves the
+     *    stored session as the adapter left it.
      * 4. If no session was restored and prompt = false: return null.
      * 5. If no session was restored and prompt = true: trigger WebAuthn authentication.
      *
@@ -684,11 +689,14 @@ class OZWalletOperations internal constructor(
      * 5. Without an approved record or an added passkey's record, or with fresh = true, a passkey
      *    assertion over a fresh challenge must pass the configured WebAuthn verifier. Every
      *    assertion obtained during the connect is verified.
-     * 6. The record is saved as approved, then the session.
+     * 6. The record is saved as approved. When the connect saves a session, it saves it before it
+     *    connects the kit and emits [SmartAccountEvent.WalletConnected]; a cancellation that
+     *    arrives after the session write ends the call once the kit is connected and the event
+     *    emitted.
      *
-     * A connect that ends with [WalletException.ProvenanceUnverified],
+     * An explicit or prompted connect that ends with [WalletException.ProvenanceUnverified],
      * [WalletException.OwnershipUnverified] or [WalletException.CodeNotAccepted] ends the
-     * connection to that contract.
+     * connection to that contract; a restore ends it as step 3 describes.
      *
      * ## Connection Options
      *
@@ -752,6 +760,8 @@ class OZWalletOperations internal constructor(
      *   without credentialId, a malformed contractId or credentialId), or the passkey ceremony
      *   returned another credential than the requested one.
      * @throws StorageException.ReadFailed if the session or the credential record cannot be read.
+     * @throws StorageException if the session cannot be saved or a restore cannot clear it; the
+     *   kit keeps its previous connection and emits no event.
      * @throws com.soneso.stellar.sdk.rpc.exception.SorobanRpcException if a Soroban
      *   RPC call fails for transport / server reasons. RPC errors propagate as their
      *   original type rather than being laundered to NotFound, so callers
@@ -802,43 +812,64 @@ class OZWalletOperations internal constructor(
     }
 
     /**
-     * Reconnects the stored session without a prompt, or returns null after clearing a session
-     * that cannot reconnect so.
+     * Reconnects the stored session without a prompt, or returns null after ending a session that
+     * cannot reconnect so (see [endStaleSession]).
      */
     private suspend fun restoreSession(): ConnectWalletResult.Connected? {
-        val storage = kit.getStorage()
-        val session = storage.getSession() ?: return null
+        val generation = kit.connectionGeneration
+        val session = kit.getStorage().getSession() ?: return null
         if (session.isExpired) {
-            currentCoroutineContext().ensureActive()
-            storage.clearSession()
-            kit.events.emit(SmartAccountEvent.SessionExpired(contractId = session.contractId, credentialId = session.credentialId))
+            endStaleSession(session, generation, expired = true)
             return null
         }
         val credentialId = SmartAccountUtils.canonicalCredentialId(session.credentialId)
         val record = credentialManager.getCredential(credentialId)?.takeIf { it.contractId == session.contractId }
         if (record == null || !(record.isApproved || record.isAdditionMarker)) {
             // Without an approval the connect needs a passkey assertion, which a restore never prompts for.
-            currentCoroutineContext().ensureActive()
-            storage.clearSession()
+            endStaleSession(session, generation, expired = false)
             return null
         }
         val result = try {
-            connectPasskey(credentialId, session.contractId, fresh = false, assertion = null)
+            connectPasskey(credentialId, session.contractId, fresh = false, assertion = null, restoring = true)
         } catch (e: WalletException) {
             when (e) {
-                is WalletException.NotFound -> {
-                    currentCoroutineContext().ensureActive()
-                    kit.dropRefusedWallet(session.contractId)
-                }
-                // connectPasskey has already ended the connection to the refused wallet.
-                is WalletException.ProvenanceUnverified, is WalletException.OwnershipUnverified,
-                is WalletException.CodeNotAccepted -> Unit
+                is WalletException.NotFound, is WalletException.ProvenanceUnverified,
+                is WalletException.OwnershipUnverified, is WalletException.CodeNotAccepted ->
+                    endStaleSession(session, generation, expired = false)
                 else -> throw e
             }
             return null
         }
         // A named contract never yields the Ambiguous result.
         return (result as ConnectWalletResult.Connected).copy(restoredFromSession = true)
+    }
+
+    /**
+     * Clears the restored [session] and ends a connection with its credential and contract. Does
+     * nothing when the connection state changed since [generation] or the stored session, read a
+     * second time, is no longer [session]; a session saved after that second read can be cleared
+     * while its connection stays. Emits [SmartAccountEvent.SessionExpired] for an [expired]
+     * session, then [SmartAccountEvent.WalletDisconnected] when the connection ended.
+     *
+     * @throws StorageException when the session cannot be read or cleared; the connection then
+     *   stays, no event is emitted, and the stored session is as the adapter left it
+     */
+    private suspend fun endStaleSession(session: StoredSession, generation: Long, expired: Boolean) {
+        currentCoroutineContext().ensureActive()
+        // Once started, a cancellation must not separate the clear from the end of the connection.
+        withContext(NonCancellable) {
+            if (kit.connectionGeneration != generation) return@withContext
+            val storage = kit.getStorage()
+            val stored = storage.getSession()
+            if (kit.connectionGeneration != generation || stored != session) return@withContext
+            // No lock spans storage and state: a session saved after the read above is erased, its connection stays.
+            storage.clearSession()
+            val ended = kit.endConnectionIf(generation, session.credentialId, session.contractId)
+            if (expired) {
+                kit.events.emit(SmartAccountEvent.SessionExpired(contractId = session.contractId, credentialId = session.credentialId))
+            }
+            if (ended) kit.events.emit(SmartAccountEvent.WalletDisconnected(contractId = session.contractId))
+        }
     }
 
     /** A passkey assertion with the challenge it signs. */
@@ -860,13 +891,15 @@ class OZWalletOperations internal constructor(
     /**
      * Connects the passkey [credentialId] (canonical) to [namedContract], or to the contract its
      * record names or its derived addresses hold, after verifying the wallet and, when needed, a
-     * fresh assertion. A refusal for a contract ends the connection to it.
+     * fresh assertion. A refusal for a contract ends the connection to it, except when [restoring],
+     * where the session restore ends it.
      */
     private suspend fun connectPasskey(
         credentialId: String,
         namedContract: String?,
         fresh: Boolean,
-        assertion: ObtainedAssertion?
+        assertion: ObtainedAssertion?,
+        restoring: Boolean = false
     ): ConnectWalletResult {
         val credentialIdBytes = Util.base64urlDecode(credentialId)
         val record = credentialManager.getCredential(credentialId)
@@ -878,7 +911,8 @@ class OZWalletOperations internal constructor(
                     namedContract, WalletProvenanceReason.NOT_DERIVED_ADDRESS,
                     "it is not a derived address of passkey $credentialId. A passkey added to this wallet connects after " +
                         "confirmPasskeySigner(); a wallet of another deployer needs it in acceptedDeployers"
-                )
+                ),
+                restoring
             )
         }
         var discovered: InstanceRead? = null
@@ -917,7 +951,7 @@ class OZWalletOperations internal constructor(
         } catch (e: WalletException) {
             if (e is WalletException.ProvenanceUnverified || e is WalletException.OwnershipUnverified ||
                 e is WalletException.CodeNotAccepted
-            ) dropAndThrow(target, e)
+            ) dropAndThrow(target, e, restoring)
             throw e
         }
 
@@ -928,7 +962,10 @@ class OZWalletOperations internal constructor(
             connectAndSaveSession(credentialId, target, saveSession = false)
         } else {
             saveConnectedRecord(credentialId, target, counted, passkey)
-            connectAndSaveSession(credentialId, target)
+            currentCoroutineContext().ensureActive()
+            saveSession(credentialId = credentialId, contractId = target)
+            // With the session saved, the state and the event follow even when the caller cancels.
+            withContext(NonCancellable) { connect(credentialId, target) }
         }
         return ConnectWalletResult.Connected(credentialId = credentialId, contractId = target, restoredFromSession = false)
     }
@@ -1033,10 +1070,12 @@ class OZWalletOperations internal constructor(
         }
     }
 
-    /** Ends the connection to [contractId] and throws [error]. */
-    private suspend fun dropAndThrow(contractId: String, error: WalletException): Nothing {
-        currentCoroutineContext().ensureActive()
-        kit.dropRefusedWallet(contractId)
+    /** Ends the connection to [contractId] and throws [error]; inside a session restore ([restoring]) only throws. */
+    private suspend fun dropAndThrow(contractId: String, error: WalletException, restoring: Boolean = false): Nothing {
+        if (!restoring) {
+            currentCoroutineContext().ensureActive()
+            kit.dropRefusedWallet(contractId)
+        }
         throw error
     }
 
@@ -1587,14 +1626,17 @@ class OZWalletOperations internal constructor(
     private suspend fun connectAndSaveSession(credentialId: String, contractId: String, saveSession: Boolean = true) {
         // A cancelled call keeps the previous connection and session.
         currentCoroutineContext().ensureActive()
-        kit.setConnectedState(credentialId = credentialId, contractId = contractId)
-        kit.events.emit(
-            SmartAccountEvent.WalletConnected(contractId = contractId, credentialId = credentialId)
-        )
+        connect(credentialId, contractId)
         if (!saveSession) return
         // Event listeners may cancel the caller without throwing to the emitter.
         currentCoroutineContext().ensureActive()
         saveSession(credentialId = credentialId, contractId = contractId)
+    }
+
+    /** Sets the connected state and emits [SmartAccountEvent.WalletConnected]. */
+    private suspend fun connect(credentialId: String, contractId: String) {
+        kit.setConnectedState(credentialId = credentialId, contractId = contractId)
+        kit.events.emit(SmartAccountEvent.WalletConnected(contractId = contractId, credentialId = credentialId))
     }
 
     /**

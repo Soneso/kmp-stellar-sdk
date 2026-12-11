@@ -97,6 +97,17 @@ class OZBuildersTest {
         }
     }
 
+    @Test
+    fun createCreateContractContext_nonHexCharacter_throwsInvalidInput() {
+        val error = assertFailsWith<ValidationException.InvalidInput> {
+            OZBuilders.createCreateContractContextType("g".repeat(64))
+        }
+        assertEquals(
+            "Invalid input for wasmHash: WASM hash is not hex: Hex string must contain only the characters 0-9 and a-f, got: 'g'",
+            error.message
+        )
+    }
+
     // MARK: - createCreateContractContext (bytes)
 
     @Test
