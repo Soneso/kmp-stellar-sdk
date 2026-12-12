@@ -325,6 +325,19 @@ class RelayerClientTest {
     }
 
     @Test
+    fun testConstructor_urlWithoutHostThrows() {
+        for (url in listOf("https://", "https:///", "https:///path", "https://relayer.example.com:abc")) {
+            val ex = assertFailsWith<ConfigurationException.InvalidConfig>(url) { OZRelayerClient(relayerUrl = url) }
+            assertEquals("Invalid configuration: Relayer URL must include a host: $url", ex.message)
+        }
+    }
+
+    @Test
+    fun testConstructor_urlWithPortPathAndQuerySucceeds() {
+        OZRelayerClient(relayerUrl = "https://relayer.example.com:8443/v1?key=abc").close()
+    }
+
+    @Test
     fun testConstructor_customTimeoutIsAccepted() {
         val client = OZRelayerClient(
             relayerUrl = "https://relayer.example.com",

@@ -262,8 +262,8 @@ data class HealthCheckResponse(
  * @param indexerUrl The indexer endpoint URL (trailing slashes are stripped)
  * @param timeoutMs Request timeout in milliseconds
  * @param injectedClient Optional custom HTTP client for testing
- * @throws ConfigurationException.InvalidConfig if the URL is blank or does not use HTTPS
- *   (http://localhost is permitted for development).
+ * @throws ConfigurationException.InvalidConfig if the URL is blank, does not use HTTPS
+ *   (http://localhost is permitted for development), has no host, or cannot be parsed.
  */
 class OZIndexerClient(
     indexerUrl: String,
@@ -273,8 +273,7 @@ class OZIndexerClient(
     private val baseUrl: String
 
     init {
-        requireSecureEndpointUrl(indexerUrl, "Indexer")
-        baseUrl = indexerUrl.trimEnd('/')
+        baseUrl = requireSecureEndpointUrl(indexerUrl, "Indexer")
     }
 
     /**
