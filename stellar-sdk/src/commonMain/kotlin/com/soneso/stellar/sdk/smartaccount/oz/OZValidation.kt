@@ -31,6 +31,7 @@ import com.soneso.stellar.sdk.xdr.SorobanAuthorizedFunctionXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizedInvocationXdr
 import com.soneso.stellar.sdk.xdr.XdrReader
 import com.soneso.stellar.sdk.xdr.XdrWriter
+import io.ktor.http.parseUrl
 
 /**
  * Validates that the given string is a valid Stellar contract address (C...).
@@ -72,18 +73,28 @@ internal fun isLocalhostUrl(url: String): Boolean {
 }
 
 /**
- * Checks the URL of a service the kit reads from: not blank, and HTTPS or http://localhost for
- * development.
+ * Checks the URL of a service the kit talks to: not blank, HTTPS or http://localhost for
+ * development, and with a host once the trailing slashes are stripped.
  *
  * @param url The configured URL
  * @param name The service name the error message starts with, such as "Indexer"
- * @throws ConfigurationException.InvalidConfig if the URL is blank or uses another scheme
+ * @return The URL without trailing slashes
+ * @throws ConfigurationException.InvalidConfig if the URL is blank, uses another scheme, has no
+ *   host, or cannot be parsed
  */
-internal fun requireSecureEndpointUrl(url: String, name: String) {
+internal fun requireSecureEndpointUrl(url: String, name: String): String {
     if (url.isBlank()) throw ConfigurationException.invalidConfig("$name URL is required")
     if (!url.startsWith("https://") && !isLocalhostUrl(url)) throw ConfigurationException.invalidConfig(
         "$name URL must use HTTPS (or http://localhost for development): $url"
     )
+    val stripped = url.trimEnd('/')
+    // `https://` alone passes the scheme check but would fail only at the first request. The
+    // authority is checked first because ktor reads `https:///path` with the host "path".
+    val authority = stripped.substringAfter("://").takeWhile { it !in "/?#" }
+    if (authority.isEmpty() || parseUrl(stripped)?.host.isNullOrEmpty()) throw ConfigurationException.invalidConfig(
+        "$name URL must include a host: $url"
+    )
+    return stripped
 }
 
 internal fun requireStellarAddress(address: String, fieldName: String) {

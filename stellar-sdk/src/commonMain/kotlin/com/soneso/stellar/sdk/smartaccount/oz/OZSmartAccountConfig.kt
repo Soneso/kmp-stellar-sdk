@@ -82,7 +82,7 @@ import com.soneso.stellar.sdk.xdr.SCValXdr
  *   webauthnVerifierAddress is not a valid C-address, deployerSigner is set together with
  *   deployerKeypair, the deployerSigner address or an acceptedDeployers entry is not an account
  *   address, defaultPolicies or an accepted policy set is invalid, or a custom horizonUrl does
- *   not use HTTPS).
+ *   not use HTTPS, has no host, or cannot be parsed).
  */
 data class OZSmartAccountConfig(
     // Required Configuration
@@ -938,7 +938,8 @@ sealed interface OZHorizonUrl {
     data object Disabled : OZHorizonUrl
 
     /**
-     * The Horizon server at [url], which must use HTTPS (or http://localhost for development).
+     * The Horizon server at [url], which must use HTTPS (or http://localhost for development)
+     * and include a host.
      *
      * @property url The Horizon base URL
      */

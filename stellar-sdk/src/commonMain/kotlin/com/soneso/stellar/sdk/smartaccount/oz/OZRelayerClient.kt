@@ -134,8 +134,8 @@ internal enum class RelayerReach {
  * @param timeoutMs Default request timeout in milliseconds (default: 6 minutes for testnet retries)
  * @param injectedClient Optional pre-configured HTTP client, typically used for testing.
  *   The caller retains ownership and is responsible for closing it.
- * @throws ConfigurationException.InvalidConfig if relayerUrl is blank or does not use HTTPS
- *   (http://localhost is permitted for development)
+ * @throws ConfigurationException.InvalidConfig if relayerUrl is blank, does not use HTTPS
+ *   (http://localhost is permitted for development), has no host, or cannot be parsed
  */
 class OZRelayerClient(
     relayerUrl: String,
@@ -148,15 +148,7 @@ class OZRelayerClient(
     private val normalizedUrl: String
 
     init {
-        if (relayerUrl.isBlank()) {
-            throw ConfigurationException.invalidConfig("Relayer URL is required")
-        }
-        if (!relayerUrl.startsWith("https://") && !isLocalhostUrl(relayerUrl)) {
-            throw ConfigurationException.invalidConfig(
-                "Relayer URL must use HTTPS (or http://localhost for development): $relayerUrl"
-            )
-        }
-        normalizedUrl = relayerUrl.trimEnd('/')
+        normalizedUrl = requireSecureEndpointUrl(relayerUrl, "Relayer")
     }
 
     /**

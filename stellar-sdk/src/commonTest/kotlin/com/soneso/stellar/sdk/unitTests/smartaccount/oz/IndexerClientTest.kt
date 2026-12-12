@@ -182,6 +182,19 @@ class IndexerClientTest {
         }
     }
 
+    @Test
+    fun testConstructor_urlWithoutHostThrows() {
+        for (url in listOf("https://", "https:///", "https:///path", "https://indexer.example.com:abc")) {
+            val ex = assertFailsWith<ConfigurationException.InvalidConfig>(url) { OZIndexerClient(indexerUrl = url) }
+            assertEquals("Invalid configuration: Indexer URL must include a host: $url", ex.message)
+        }
+    }
+
+    @Test
+    fun testConstructor_urlWithPortPathAndQuerySucceeds() {
+        OZIndexerClient(indexerUrl = "https://indexer.example.com:8443/v1?key=abc").close()
+    }
+
     // MARK: - DEFAULT_INDEXER_URLS
 
     @Test

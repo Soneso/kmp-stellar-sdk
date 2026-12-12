@@ -1020,7 +1020,10 @@ class ConfigValidationTest {
 
     @Test
     fun testHorizonUrl_customUrlUsesTheIndexerUrlRule() {
-        for (url in listOf("https://history.example.com", "http://localhost", "http://localhost:8000/horizon")) {
+        for (url in listOf(
+            "https://history.example.com", "http://localhost", "http://localhost:8000/horizon",
+            "https://history.example.com:8443/horizon?key=abc", "https://[::1]:8443/horizon"
+        )) {
             assertEquals(url, validConfig().copy(horizonUrl = OZHorizonUrl.Custom(url)).effectiveHorizonUrl())
         }
         val refused = mapOf(
@@ -1028,7 +1031,12 @@ class ConfigValidationTest {
                 "for development): http://history.example.com",
             "http://localhost.evil.com" to "Invalid configuration: Horizon URL must use HTTPS (or http://localhost " +
                 "for development): http://localhost.evil.com",
-            " " to "Invalid configuration: Horizon URL is required"
+            " " to "Invalid configuration: Horizon URL is required",
+            "https://" to "Invalid configuration: Horizon URL must include a host: https://",
+            "https:///" to "Invalid configuration: Horizon URL must include a host: https:///",
+            "https:///path" to "Invalid configuration: Horizon URL must include a host: https:///path",
+            "https://history.example.com:abc" to "Invalid configuration: Horizon URL must include a host: " +
+                "https://history.example.com:abc"
         )
         for ((url, message) in refused) {
             val ex = assertFailsWith<ConfigurationException.InvalidConfig>(url) {
