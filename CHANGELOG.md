@@ -96,6 +96,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `InMemoryStorageAdapter`, the default storage, copies a credential record with its `publicKey` and `transports` on `save`, on `update` and on every read. A change an app makes to a record it passed or received leaves the stored record unchanged. In 1.20.0, the adapter stored and returned the app's objects.
 - `OZBuilders.createCreateContractContextType(wasmHashHex)` throws `ValidationException.InvalidInput` for a 64-character hash with a character outside 0-9, a-f and A-F. In 1.20.0, it threw `IllegalArgumentException`.
 - `OZIndexerClient`, `OZRelayerClient` and `OZSmartAccountConfig` with a custom `horizonUrl` throw `ConfigurationException.InvalidConfig` with "<Service> URL must include a host: <url>" when the URL has no host, such as `https://`, or cannot be parsed. In 1.20.0, such an indexer or relayer URL passed and the first request failed.
+- `AppleWebAuthnProvider` dismisses the passkey sheet when its `timeout` expires or the app cancels the coroutine that waits for the passkey, on iOS 16 and macOS 13 or later. On older systems, the sheet stays open and later results are ignored. On timeout, `register` throws `WebAuthnException.RegistrationFailed` and `authenticate` throws `WebAuthnException.AuthenticationFailed`. A cancellation of the caller, including the caller's own `withTimeout`, propagates as `CancellationException`.
 
 ## [1.20.0] - 2026-12-11
 

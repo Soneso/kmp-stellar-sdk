@@ -20,20 +20,25 @@ import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.usePinned
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import platform.AuthenticationServices.ASAuthorizationControllerDelegateProtocol
 import platform.AuthenticationServices.ASAuthorizationControllerPresentationContextProvidingProtocol
 import platform.AuthenticationServices.ASAuthorization
 import platform.AuthenticationServices.ASAuthorizationController
+import platform.AuthenticationServices.ASAuthorizationRequest
 import platform.AuthenticationServices.ASPresentationAnchor
 import platform.AuthenticationServices.ASAuthorizationPlatformPublicKeyCredentialAssertion
 import platform.AuthenticationServices.ASAuthorizationPlatformPublicKeyCredentialProvider
 import platform.AuthenticationServices.ASAuthorizationPlatformPublicKeyCredentialRegistration
 import platform.Foundation.NSData
 import platform.Foundation.NSError
+import platform.Foundation.NSSelectorFromString
 import platform.Foundation.create
 import platform.darwin.NSObject
+import platform.darwin.dispatch_async
+import platform.darwin.dispatch_get_main_queue
 import platform.posix.memcpy
+import kotlin.concurrent.AtomicInt
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -74,7 +79,11 @@ import kotlin.coroutines.resumeWithException
  *           credentials are registered. For iOS apps, this must be an associated domain.
  * @property rpName Human-readable name displayed during authentication prompts.
  * @property timeout Operation timeout in milliseconds. Defaults to
- *           [OZConstants.WEBAUTHN_TIMEOUT_MS] (60 seconds).
+ *           [OZConstants.WEBAUTHN_TIMEOUT_MS] (60 seconds). When it expires, the provider
+ *           throws [WebAuthnException.RegistrationFailed] or
+ *           [WebAuthnException.AuthenticationFailed]. On iOS 16 and macOS 13 or later, the
+ *           provider dismisses the passkey sheet. On older systems, the sheet stays open and
+ *           later results are ignored.
  */
 class AppleWebAuthnProvider(
     private val rpId: String,
@@ -83,15 +92,14 @@ class AppleWebAuthnProvider(
 ) : WebAuthnProvider {
 
     /**
-     * Strong reference to the active authorization delegate.
-     *
-     * ASAuthorizationController holds a weak reference to its delegate, so the delegate
-     * must be retained by the provider for the duration of the authorization operation.
-     * A local variable with @Suppress("UNUSED_VARIABLE") is not safe because the compiler
-     * may optimize it away. This property is set before performing requests and cleared
-     * in the delegate callbacks to avoid leaks.
+     * Creates the controller that presents a request. Tests replace it to observe
+     * presentation and cancellation without system UI.
      */
-    private var activeDelegate: AuthorizationDelegate? = null
+    internal var authorizationControllerFactory: (ASAuthorizationRequest) -> ASAuthorizationController =
+        { ASAuthorizationController(authorizationRequests = listOf(it)) }
+
+    /** Creates the state of each request. Tests replace it to check that a request released its references. */
+    internal var requestStateFactory: () -> AuthorizationRequestState = { AuthorizationRequestState() }
 
     /**
      * Optional presentation context provider for the authorization controller.
@@ -300,9 +308,12 @@ class AppleWebAuthnProvider(
      * coroutines using [suspendCancellableCoroutine]. The coroutine is resumed
      * when the delegate receives either a successful authorization or an error.
      *
-     * The operation is wrapped in [withTimeout] using the configured [timeout] value
-     * for consistency with other platform providers. If the timeout expires before the
-     * delegate receives a callback, a [WebAuthnException] is thrown.
+     * The operation is bounded by the configured [timeout]. When the timeout expires or the
+     * caller's coroutine is cancelled first, the provider stops waiting and ignores later
+     * delegate callbacks. On iOS 16 and macOS 13 or later, the provider dismisses the passkey
+     * sheet with `ASAuthorizationController.cancel()`. On older systems, the sheet stays open
+     * and later results are ignored. The provider's own timeout throws a [WebAuthnException];
+     * a cancellation of the caller, including the caller's own timeout, propagates unchanged.
      *
      * @param request The ASAuthorization request to perform
      * @param isRegistration True if this is a registration ceremony, false for authentication.
@@ -311,70 +322,57 @@ class AppleWebAuthnProvider(
      * @throws WebAuthnException.Cancelled if the user cancelled the operation
      * @throws WebAuthnException.NotSupported if passkeys are not supported
      * @throws WebAuthnException.RegistrationFailed or [WebAuthnException.AuthenticationFailed]
-     *         for other failures
+     *         on timeout and for other failures
      */
     @OptIn(BetaInteropApi::class)
     private suspend fun performAuthorizationRequest(
-        request: platform.AuthenticationServices.ASAuthorizationRequest,
+        request: ASAuthorizationRequest,
         isRegistration: Boolean
-    ): ASAuthorization = try {
-        withTimeout(timeout) {
-            suspendCancellableCoroutine { continuation ->
-                val delegate = AuthorizationDelegate(
-                    onSuccess = { authorization ->
-                        activeDelegate = null
-                        if (continuation.isActive) {
-                            continuation.resume(authorization)
-                        }
-                    },
-                    onError = { error ->
-                        activeDelegate = null
-                        if (continuation.isActive) {
-                            continuation.resumeWithException(
-                                mapAuthorizationError(error, isRegistration)
-                            )
-                        }
+    ): ASAuthorization = withTimeoutOrNull(timeout) {
+        suspendCancellableCoroutine { continuation ->
+            val state = requestStateFactory()
+            state.delegate = AuthorizationDelegate(
+                onSuccess = { authorization ->
+                    if (state.claim()) {
+                        state.release()
+                        continuation.resume(authorization)
                     }
-                )
-
-                // Store delegate as a class property to prevent deallocation.
-                // ASAuthorizationController holds a weak reference to its delegate,
-                // so a local variable is not sufficient -- the compiler may optimize it away.
-                activeDelegate = delegate
-
-                // ASAuthorizationController must be created and perform requests on
-                // the main thread. On macOS, performing requests from a background
-                // thread causes the system to reject the authorization sheet with
-                // error code 1004 ("Told not to present authorization sheet").
-                platform.darwin.dispatch_async(platform.darwin.dispatch_get_main_queue()) {
-                    val controller = ASAuthorizationController(
-                        authorizationRequests = listOf(request)
-                    )
-                    controller.delegate = delegate
-                    presentationContextProvider?.let {
-                        controller.presentationContextProvider = it
+                },
+                onError = { error ->
+                    if (state.claim()) {
+                        state.release()
+                        continuation.resumeWithException(mapAuthorizationError(error, isRegistration))
                     }
-                    controller.performRequests()
                 }
+            )
 
-                continuation.invokeOnCancellation {
-                    activeDelegate = null
-                    // ASAuthorizationController does not expose a cancel API.
-                    // The delegate will simply not be called if the coroutine is cancelled.
+            // ASAuthorizationController must be created and perform requests on
+            // the main thread. On macOS, performing requests from a background
+            // thread causes the system to reject the authorization sheet with
+            // error code 1004 ("Told not to present authorization sheet").
+            // Presentation and dismissal both run on the main queue, so a dismissal
+            // always sees the controller of a request that was presented.
+            dispatch_async(dispatch_get_main_queue()) {
+                if (state.isClaimed) return@dispatch_async
+                val controller = authorizationControllerFactory(request)
+                controller.delegate = state.delegate
+                presentationContextProvider?.let {
+                    controller.presentationContextProvider = it
+                }
+                state.controller = controller
+                controller.performRequests()
+            }
+
+            continuation.invokeOnCancellation {
+                if (state.claim()) {
+                    dispatch_async(dispatch_get_main_queue()) { state.dismiss() }
                 }
             }
         }
-    } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-        activeDelegate = null
-        if (isRegistration) {
-            throw WebAuthnException.registrationFailed(
-                "WebAuthn operation timed out after ${timeout}ms"
-            )
-        } else {
-            throw WebAuthnException.authenticationFailed(
-                "WebAuthn operation timed out after ${timeout}ms"
-            )
-        }
+    } ?: throw if (isRegistration) {
+        WebAuthnException.registrationFailed("WebAuthn operation timed out after ${timeout}ms")
+    } else {
+        WebAuthnException.authenticationFailed("WebAuthn operation timed out after ${timeout}ms")
     }
 
     /**
@@ -478,6 +476,44 @@ private class AuthorizationDelegate(
         didCompleteWithError: NSError
     ) {
         onError(didCompleteWithError)
+    }
+}
+
+/**
+ * The state of one authorization request.
+ *
+ * The first of the delegate callback, the provider's timeout and the caller's cancellation
+ * claims the request; every later one is ignored. The controller holds its delegate weakly,
+ * so this state holds it until the request ends; the pending presentation block and the
+ * continuation's cancellation handler keep this state reachable. [controller], [release]
+ * and [dismiss] are used on the main queue only.
+ */
+internal class AuthorizationRequestState {
+    private val claimed = AtomicInt(0)
+    var delegate: ASAuthorizationControllerDelegateProtocol? = null
+    var controller: ASAuthorizationController? = null
+
+    val isClaimed: Boolean get() = claimed.value != 0
+
+    fun claim(): Boolean = claimed.compareAndSet(0, 1)
+
+    fun release() {
+        controller?.delegate = null
+        controller = null
+        delegate = null
+    }
+
+    /**
+     * Dismisses the sheet of a presented request, then releases it. `cancel()` exists from
+     * iOS 16 and macOS 13; on older systems the sheet stays open until the user closes it,
+     * and its result is ignored.
+     */
+    @OptIn(ExperimentalForeignApi::class)
+    fun dismiss() {
+        controller?.let {
+            if (it.respondsToSelector(NSSelectorFromString("cancel"))) it.cancel()
+        }
+        release()
     }
 }
 
