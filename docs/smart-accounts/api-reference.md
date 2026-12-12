@@ -69,7 +69,7 @@ Creates a new OZSmartAccountKit instance. Storage and external wallet adapters a
 
 **Returns**: Initialized OZSmartAccountKit instance
 
-**Throws**: `ConfigurationException` if `relayerUrl` or the resolved indexer URL is invalid (must be HTTPS or localhost). All other fields are validated earlier by the `OZSmartAccountConfig` constructor (or `OZSmartAccountConfig.builder(...).build()`).
+**Throws**: `ConfigurationException` if `relayerUrl` or the resolved indexer URL is invalid (must be HTTPS or localhost, with a host). All other fields are validated earlier by the `OZSmartAccountConfig` constructor (or `OZSmartAccountConfig.builder(...).build()`).
 
 ---
 
@@ -329,7 +329,7 @@ data class OZSmartAccountConfig(
 - `acceptedDeployers`: Account (`G...`) addresses of further deployers. A passkey connect finds a wallet at the address derived from the passkey and the configured deployer or one of these. List a deployer the app used before. Defaults to empty. An entry that is not an account address throws `ConfigurationException.InvalidConfig`.
 - `acceptedBirthWasmHashes`: The account builds a wallet may have been created with, as WASM hashes (64-character hex, any case). A passkey connect refuses a wallet created with another build. `null`, the default, accepts `accountWasmHash` alone. A hash listed only here needs no digest scheme; list it in `acceptedWasmHashes` too while wallets run that build. An empty list, an entry that is not 64 hex characters, or a list without `accountWasmHash` throws `ConfigurationException.InvalidConfig`.
 - `acceptedPolicySets`: Policy maps, in the form of `defaultPolicies`, that a wallet's constructor may have installed besides `defaultPolicies`. A device that verifies a wallet's creation refuses another map. List the earlier map when `defaultPolicies` changes. Defaults to empty. A set with more than 5 entries or a key that is not a contract address throws `ConfigurationException.InvalidConfig`.
-- `horizonUrl`: The Horizon server a device reads a wallet's creation transaction from when the RPC does not hold it. `OZHorizonUrl.NetworkDefault`, the default, is SDF's Horizon on testnet and mainnet, which keeps about one year of history. `OZHorizonUrl.Custom(url)` sets a full-history server for older wallets, and `OZHorizonUrl.Disabled` reads from the RPC only. A custom URL that is blank, or uses neither HTTPS nor `http://localhost`, throws `ConfigurationException.InvalidConfig`.
+- `horizonUrl`: The Horizon server a device reads a wallet's creation transaction from when the RPC does not hold it. `OZHorizonUrl.NetworkDefault`, the default, is SDF's Horizon on testnet and mainnet, which keeps about one year of history. `OZHorizonUrl.Custom(url)` sets a full-history server for older wallets, and `OZHorizonUrl.Disabled` reads from the RPC only. A custom URL that is blank, uses neither HTTPS nor `http://localhost`, or has no host throws `ConfigurationException.InvalidConfig`.
 
 ### Platform-Specific Providers
 
@@ -3258,11 +3258,11 @@ class OZIndexerClient(
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `indexerUrl` | `String` | Indexer service URL (must use HTTPS, or http://localhost for development) |
+| `indexerUrl` | `String` | Indexer service URL (must use HTTPS, or http://localhost for development, and include a host) |
 | `timeoutMs` | `Long` | Request timeout in milliseconds (default: `OZConstants.DEFAULT_INDEXER_TIMEOUT_MS`) |
 | `injectedClient` | `HttpClient?` | Optional custom HTTP client for testing (default: null). When supplied, it is not closed by `close()`. |
 
-**Throws**: `ConfigurationException.InvalidConfig` if `indexerUrl` is blank or not HTTPS (http://localhost permitted).
+**Throws**: `ConfigurationException.InvalidConfig` if `indexerUrl` is blank, not HTTPS (http://localhost permitted), or has no host.
 
 ### Factory Methods
 
@@ -3522,11 +3522,11 @@ class OZRelayerClient(
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `relayerUrl` | `String` | Relayer endpoint URL (must use HTTPS, or http://localhost for development) |
+| `relayerUrl` | `String` | Relayer endpoint URL (must use HTTPS, or http://localhost for development, and include a host) |
 | `timeoutMs` | `Long` | Default request timeout in milliseconds (default: 6 minutes for testnet retries) |
 | `injectedClient` | `HttpClient?` | Optional custom HTTP client for testing (default: null, the client creates and owns its own HTTP client). When supplied, it is not closed by `close()`. |
 
-**Throws**: `ConfigurationException.InvalidConfig` if `relayerUrl` is blank or not HTTPS (`http://localhost` is permitted for development).
+**Throws**: `ConfigurationException.InvalidConfig` if `relayerUrl` is blank, not HTTPS (`http://localhost` is permitted for development), or has no host.
 
 ### Methods
 

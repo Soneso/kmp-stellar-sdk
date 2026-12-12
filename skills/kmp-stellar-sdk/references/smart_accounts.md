@@ -1508,7 +1508,7 @@ val n = kit.events.listenerCount("WalletConnected")
 
 ```kotlin
 class OZIndexerClient(
-    indexerUrl: String,                                                     // https:// or http://localhost
+    indexerUrl: String,                                                     // https:// or http://localhost, with a host
     timeoutMs: Long = OZConstants.DEFAULT_INDEXER_TIMEOUT_MS                // 10_000
 )
 
@@ -1526,7 +1526,7 @@ val indexer = OZIndexerClient.forNetwork("Test SDF Network ; September 2015")
     ?: error("No default indexer URL for this network")
 ```
 
-Constructor throws `ConfigurationException.InvalidConfig` for a blank URL or a non-HTTPS URL (except `http://localhost`). `close()` releases the underlying HTTP client — the kit handles this automatically when used via `kit.indexerClient`.
+Constructor throws `ConfigurationException.InvalidConfig` for a blank URL, a non-HTTPS URL (except `http://localhost`), or a URL without a host. `close()` releases the underlying HTTP client; the kit handles this automatically when used through `kit.indexerClient`.
 
 ### lookupByCredentialId
 
