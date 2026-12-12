@@ -53,14 +53,6 @@ internal fun requireContractAddress(address: String, fieldName: String) {
 }
 
 /**
- * Validates that the given string is a valid Stellar address (G... account or C... contract).
- * Uses full StrKey validation including CRC16 checksum.
- *
- * @param address The address string to validate.
- * @param fieldName The field name used in the error message.
- * @throws ValidationException.InvalidAddress if the address is not a valid Stellar address.
- */
-/**
  * Checks if a URL is a valid localhost URL for development.
  *
  * Matches `http://localhost` exactly, or followed by `:` (port) or `/` (path).
@@ -97,6 +89,14 @@ internal fun requireSecureEndpointUrl(url: String, name: String): String {
     return stripped
 }
 
+/**
+ * Validates that the given string is a valid Stellar address (G... account or C... contract).
+ * Uses full StrKey validation including CRC16 checksum.
+ *
+ * @param address The address string to validate.
+ * @param fieldName The field name used in the error message.
+ * @throws ValidationException.InvalidAddress if the address is not a valid Stellar address.
+ */
 internal fun requireStellarAddress(address: String, fieldName: String) {
     if (!StrKey.isValidEd25519PublicKey(address) && !StrKey.isValidContract(address)) {
         throw ValidationException.invalidAddress(
