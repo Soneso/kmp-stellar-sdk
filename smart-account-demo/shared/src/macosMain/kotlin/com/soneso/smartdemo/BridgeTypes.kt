@@ -55,14 +55,10 @@ data class PolicyInfoBridge(
  *   - "delegated": the G-address of the Stellar account.
  *   - "ed25519": lowercase hex-encoded 32-byte public key.
  *   - "passkey": Base64URL-encoded credential ID (used to look up the full signer from context rules).
- * @property isPending True only for passkeys registered via the WebAuthn ceremony in the current
- *   editing session, i.e. a local pending credential exists and is cleaned up once the signer is
- *   added on-chain. False for reused passkeys and all other signer types.
  */
 data class SignerDescriptor(
     val type: String,
-    val value: String,
-    val isPending: Boolean
+    val value: String
 )
 
 /**

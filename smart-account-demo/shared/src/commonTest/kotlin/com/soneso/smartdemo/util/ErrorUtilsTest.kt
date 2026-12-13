@@ -2,6 +2,8 @@ package com.soneso.smartdemo.util
 
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
+import com.soneso.stellar.sdk.smartaccount.core.WalletException
+import com.soneso.stellar.sdk.smartaccount.core.WalletProvenanceReason
 import com.soneso.stellar.sdk.smartaccount.core.WebAuthnException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -130,6 +132,37 @@ class ErrorUtilsTest {
             WalletOperationError.FAILED,
             classifyWalletOperationError(IllegalStateException("Provider unavailable"), "User cancelled")
         )
+    }
+
+    @Test
+    fun transientProvenanceRefusalTellsUserToRetryAndKeepsReason() {
+        val sdkError = WalletException.provenanceUnverified(
+            "CABC", WalletProvenanceReason.INDEXER_TARGET_INCOMPLETE, "the indexer lists the wallet as incomplete."
+        )
+        val error = assertFailsWith<ConnectRetryLaterException> {
+            withConnectRetryHint { throw sdkError }
+        }
+        assertEquals(
+            "Cannot verify the creation of smart account CABC: the indexer lists the wallet as incomplete. " +
+                "This can change, so try again later.",
+            error.message
+        )
+        assertSame(sdkError, error.cause)
+    }
+
+    @Test
+    fun provenanceRefusalOutsideIndexerLagPassesThroughUnchanged() {
+        val failures = listOf(
+            // Not permanent, but waiting does not help: the configuration must accept the build.
+            WalletException.provenanceUnverified("CABC", WalletProvenanceReason.BIRTH_BUILD_NOT_ACCEPTED, "build"),
+            WalletException.provenanceUnverified("CABC", WalletProvenanceReason.CREATION_HASH_UNKNOWN, "no hash"),
+            WalletException.ProvenanceUnverified("no reason", contractId = "CABC", reason = null)
+        )
+        for (failure in failures) {
+            assertSame(failure, assertFailsWith<Throwable> {
+                withConnectRetryHint { throw failure }
+            })
+        }
     }
 
     @Test

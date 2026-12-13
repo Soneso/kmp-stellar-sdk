@@ -465,9 +465,8 @@ struct ApproveScreen: View {
         isLoading = true
         errorMessage = nil
 
-        // Auth signers are existing on-chain signers, so isPending is always false here.
         let descriptors = selected.map { signer in
-            SignerDescriptor(type: signer.type, value: signer.identifier, isPending: false)
+            SignerDescriptor(type: signer.type, value: signer.identifier)
         }
 
         // Determine if only the connected passkey was selected — use the simple path.

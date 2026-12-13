@@ -1010,8 +1010,7 @@ class MacOSBridge {
             EditSignerEntry(
                 signer = signer,
                 onChainId = null,
-                isOriginal = false,
-                isPending = desc.isPending
+                isOriginal = false
             )
         }
 
@@ -1413,14 +1412,14 @@ class MacOSBridge {
 
         val signerDescs = rule.signers.map { signer ->
             when (signer) {
-                is DelegatedSigner -> SignerDescriptor(type = "delegated", value = signer.address, isPending = false)
+                is DelegatedSigner -> SignerDescriptor(type = "delegated", value = signer.address)
                 is ExternalSigner -> {
                     val credId = SmartAccountBuilders.getCredentialIdStringFromSigner(signer)
                     if (credId != null) {
-                        SignerDescriptor(type = "passkey", value = credId, isPending = false)
+                        SignerDescriptor(type = "passkey", value = credId)
                     } else {
                         // Ed25519 signer: expose hex-encoded public key (full keyData).
-                        SignerDescriptor(type = "ed25519", value = signer.keyData.toHexString(), isPending = false)
+                        SignerDescriptor(type = "ed25519", value = signer.keyData.toHexString())
                     }
                 }
             }

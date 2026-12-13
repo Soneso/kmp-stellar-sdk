@@ -34,13 +34,11 @@ import kotlinx.coroutines.CancellationException
  * @property signer The signer object (DelegatedSigner or ExternalSigner).
  * @property onChainId The on-chain signer ID assigned by the contract, or null if newly added.
  * @property isOriginal True if this signer was loaded from the existing on-chain rule.
- * @property isPending True if this is a pending passkey credential (registered but not yet on-chain).
  */
 data class EditSignerEntry(
     val signer: SmartAccountSigner,
     val onChainId: UInt?,
-    val isOriginal: Boolean,
-    val isPending: Boolean = false
+    val isOriginal: Boolean
 )
 
 /**

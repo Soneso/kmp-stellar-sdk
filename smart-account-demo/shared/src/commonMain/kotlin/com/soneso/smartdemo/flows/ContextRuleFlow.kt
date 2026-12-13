@@ -7,7 +7,7 @@ package com.soneso.smartdemo.flows
  * - Loading rules: [loadContextRules], [loadParsedContextRule]
  * - Modifying rules: [addContextRule], [removeContextRule], [updateContextRuleName], [updateContextRuleValidUntil]
  * - Signer operations: [addDelegatedSignerToRule], [addEd25519SignerToRule], [addPasskeySignerToRule],
- *   [addNewPasskeySignerToRule], [removeSignerFromRule]
+ *   [removeSignerFromRule]
  * - Policy operations: [addPolicyToRule], [removePolicyFromRule]
  * - Policy reading: [readPolicyParams], [readPolicyParamsWithServer]
  * - Signer construction: [registerPasskeySigner], [buildDelegatedSigner], [buildEd25519Signer]
@@ -40,7 +40,6 @@ import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
 import com.soneso.stellar.sdk.smartaccount.core.ExternalSigner
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountBuilders
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
-import com.soneso.stellar.sdk.smartaccount.oz.AddPasskeySignerResult
 import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
 import com.soneso.stellar.sdk.smartaccount.oz.ParsedContextRule
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
@@ -504,52 +503,6 @@ suspend fun addPasskeySignerToRule(
         ActivityLogState.error("Failed to add passkey signer: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
     }
-}
-
-/**
- * Registers a new passkey via WebAuthn ceremony and adds it as a signer to a context rule.
- *
- * Delegates to [OZSignerManager.addNewPasskeySigner] which:
- * 1. Triggers the platform WebAuthn registration ceremony.
- * 2. Saves the credential locally as pending.
- * 3. Adds the passkey signer on-chain via `add_signer`.
- *
- * Returns the full [AddPasskeySignerResult] including credential ID and public key,
- * which the caller needs for pending credential cleanup.
- *
- * @param ruleId The context rule ID to add the signer to.
- * @param userName Display name for the passkey registration prompt.
- * @param selectedSigners Optional list of [SelectedSigner] for multi-signer authorization.
- *   When empty (default), uses single-signer auth with the connected passkey.
- * @return [AddPasskeySignerResult] with credential info and transaction result.
- */
-suspend fun addNewPasskeySignerToRule(
-    ruleId: UInt,
-    userName: String,
-    selectedSigners: List<SelectedSigner> = emptyList()
-): AddPasskeySignerResult {
-    val kit = DemoState.kit
-        ?: throw IllegalStateException("Kit not initialized")
-
-    ActivityLogState.info("Registering new passkey and adding to rule #$ruleId...")
-
-    val result = kit.signerManager.addNewPasskeySigner(
-        contextRuleId = ruleId,
-        userName = userName,
-        selectedSigners = selectedSigners
-    )
-
-    if (result.transactionResult.success) {
-        ActivityLogState.success(
-            "New passkey signer added to rule #$ruleId. Hash: ${result.transactionResult.hash ?: "N/A"}"
-        )
-    } else {
-        ActivityLogState.error(
-            "Failed to add new passkey signer: ${result.transactionResult.error ?: "Unknown error"}"
-        )
-    }
-
-    return result
 }
 
 /**

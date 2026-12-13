@@ -146,8 +146,7 @@ struct ContextRulesScreen: View {
                             "For Stellar account signers, enter the secret key to enable signing.",
                         onConfirm: { selected, secretKeys, ed25519Secrets in
                             showRemoveSignerPicker = false
-                            // Auth signers are existing on-chain signers, so isPending is always false here.
-                            let signerDescs = selected.map { SignerDescriptor(type: $0.type, value: $0.identifier, isPending: false) }
+                            let signerDescs = selected.map { SignerDescriptor(type: $0.type, value: $0.identifier) }
                             let capturedRule = rule
                             ruleToRemoveWithSigners = nil
                             Task {

@@ -1,6 +1,8 @@
 package com.soneso.smartdemo.util
 
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
+import com.soneso.stellar.sdk.smartaccount.core.WalletException
+import com.soneso.stellar.sdk.smartaccount.core.WalletProvenanceReason
 import com.soneso.stellar.sdk.smartaccount.core.WebAuthnException
 import kotlinx.coroutines.CancellationException
 
@@ -48,6 +50,31 @@ fun isUserCancellation(message: String): Boolean {
         (message.contains("user", ignoreCase = true) &&
             (message.contains("cancel", ignoreCase = true) ||
                 message.contains("abort", ignoreCase = true)))
+}
+
+/** A connect refusal that a later attempt can overcome; the SDK exception is its cause. */
+class ConnectRetryLaterException(message: String, cause: Throwable) : Exception(message, cause)
+
+/** Provenance reasons that come from an indexer answer the indexer replaces as it catches up. */
+val INDEXER_LAG_REASONS = setOf(
+    WalletProvenanceReason.INDEXER_TARGET_INCOMPLETE,
+    WalletProvenanceReason.INDEXER_REDUCER_ERRORS,
+    WalletProvenanceReason.INDEXER_MALFORMED
+)
+
+/**
+ * Tells the user to try again later when the SDK refuses a connect because the indexer's answer
+ * cannot verify the wallet's creation yet ([INDEXER_LAG_REASONS]). Other failures pass through;
+ * [WalletException.IndexerBehind] already says to connect again once the indexer has caught up.
+ */
+inline fun <T> withConnectRetryHint(block: () -> T): T {
+    try {
+        return block()
+    } catch (e: WalletException.ProvenanceUnverified) {
+        if (e.reason !in INDEXER_LAG_REASONS) throw e
+        val reason = (e.message ?: "Cannot verify the wallet's creation").trimEnd('.')
+        throw ConnectRetryLaterException("$reason. This can change, so try again later.", e)
+    }
 }
 
 /** Explains a rule-selection failure while preserving the SDK exception as its cause. */

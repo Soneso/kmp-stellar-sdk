@@ -12,6 +12,7 @@ package com.soneso.smartdemo.ui.screens
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.Checkbox
 import androidx.compose.foundation.layout.Column
@@ -51,6 +52,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -152,7 +156,7 @@ class WalletCreationScreen : Screen {
                     value = username,
                     onValueChange = { username = it },
                     label = { Text("Passkey Name") },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Passkey Name" },
                     enabled = !isLoading && createResult == null,
                     singleLine = true
                 )
@@ -221,18 +225,20 @@ class WalletCreationScreen : Screen {
 
                 // Auto-submit checkbox
                 if (createResult == null && !isLoading) {
+                    // One toggleable row gives the checkbox its text as accessible name.
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .toggleable(value = autoSubmit, role = Role.Checkbox, onValueChange = { autoSubmit = it }),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Checkbox(
                             checked = autoSubmit,
-                            onCheckedChange = { autoSubmit = it }
+                            onCheckedChange = null
                         )
                         Text(
                             text = "Auto-deploy after passkey registration",
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.clickable { autoSubmit = !autoSubmit }
+                            style = MaterialTheme.typography.bodyMedium
                         )
                     }
                 }

@@ -27,6 +27,7 @@ import com.soneso.smartdemo.util.fetchXlmBalance
 import com.soneso.smartdemo.util.formatStroopsAsXlm
 import com.soneso.smartdemo.util.isUserCancellation
 import com.soneso.smartdemo.util.refreshAllBalances
+import com.soneso.smartdemo.util.withConnectRetryHint
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectWalletResult
 import com.soneso.stellar.sdk.smartaccount.oz.DeployPendingResult
 import com.soneso.stellar.sdk.smartaccount.oz.OZWalletOperations
@@ -56,7 +57,7 @@ internal suspend fun connectWalletWithConnection(
     sdkCall: suspend () -> ConnectWalletResult?,
     readConnection: () -> Pair<String?, String?>
 ): ConnectWalletResult? = connectionFlowMutex.withLock {
-    val result = reconcileConnection(readConnection, sdkCall)
+    val result = withConnectRetryHint { reconcileConnection(readConnection, sdkCall) }
     if (result is ConnectWalletResult.Connected) refreshAllBalances(result.contractId)
     result
 }

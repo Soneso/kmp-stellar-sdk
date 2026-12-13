@@ -14,7 +14,6 @@ package com.soneso.smartdemo.flows
  * 6. Update modified policies (remove + re-add)
  * 7. Add new policies
  * 8. Update expiration (if changed)
- * 9. Cleanup pending passkey credentials
  *
  * All operations pass [selectedSigners] through to the SDK manager methods. When
  * [selectedSigners] is empty, the SDK uses single-signer auth with the connected
@@ -33,7 +32,6 @@ import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
 import com.soneso.stellar.sdk.smartaccount.core.ExternalSigner
-import com.soneso.stellar.sdk.smartaccount.core.SmartAccountBuilders
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountConstants
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
 import com.soneso.stellar.sdk.xdr.SCValXdr
@@ -56,6 +54,14 @@ suspend fun submitContextRuleEdits(
     diff: ContextRuleEditDiff,
     selectedSigners: List<SelectedSigner>,
     onProgress: (String) -> Unit
+): ContextRuleEditResult = submitContextRuleEdits(diff, selectedSigners, onProgress, ::addSignerByType)
+
+/** Runs [submitContextRuleEdits] with [addSigner] submitting each new signer. */
+internal suspend fun submitContextRuleEdits(
+    diff: ContextRuleEditDiff,
+    selectedSigners: List<SelectedSigner>,
+    onProgress: (String) -> Unit,
+    addSigner: suspend (ruleId: UInt, entry: EditSignerEntry, selectedSigners: List<SelectedSigner>) -> ContextRuleResult
 ): ContextRuleEditResult {
     if (diff.isEmpty) {
         return ContextRuleEditResult(
@@ -130,7 +136,7 @@ suspend fun submitContextRuleEdits(
         val stepName = "Adding signer ${index + 1} of ${diff.newSigners.size}"
         onProgress("$stepName...")
         try {
-            val result = addSignerByType(ruleId, signerEntry, selectedSigners)
+            val result = addSigner(ruleId, signerEntry, selectedSigners)
             if (!result.success) {
                 return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
             }
@@ -311,24 +317,6 @@ suspend fun submitContextRuleEdits(
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
-        }
-    }
-
-    // Step 9: Cleanup pending passkey credentials
-    // For each newly added passkey signer that was successfully added on-chain and has
-    // isPending == true, delete the pending credential to promote it to confirmed status.
-    for (signerEntry in diff.newSigners) {
-        if (!signerEntry.isPending) continue
-        val signer = signerEntry.signer
-        if (signer !is ExternalSigner) continue
-        val credentialId = SmartAccountBuilders.getCredentialIdStringFromSigner(signer) ?: continue
-        try {
-            kit.credentialManager.deleteCredential(credentialId)
-            ActivityLogState.info("Cleaned up pending credential: $credentialId")
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            // Credential cleanup is non-fatal; log and continue
-            ActivityLogState.info("Could not clean up pending credential $credentialId: ${e.message}")
         }
     }
 

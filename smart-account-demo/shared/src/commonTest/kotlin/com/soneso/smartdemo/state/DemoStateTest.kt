@@ -6,8 +6,10 @@ import com.soneso.smartdemo.flows.createWalletWithConnection
 import com.soneso.smartdemo.flows.deployPendingAndProvision
 import com.soneso.smartdemo.flows.disconnectWithConnection
 import com.soneso.smartdemo.flows.loadPendingCredentials
+import com.soneso.smartdemo.util.ConnectRetryLaterException
 import com.soneso.stellar.sdk.smartaccount.core.TransactionException
 import com.soneso.stellar.sdk.smartaccount.core.WalletException
+import com.soneso.stellar.sdk.smartaccount.core.WalletProvenanceReason
 import com.soneso.stellar.sdk.smartaccount.core.AuthDigestScheme
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectWalletResult
 import com.soneso.stellar.sdk.smartaccount.oz.CreateWalletResult
@@ -316,7 +318,8 @@ class DemoStateTest {
         val credential = StoredCredential(
             credentialId = "pending",
             publicKey = byteArrayOf(),
-            contractId = "CY",
+            // An empty contract ID is deployable: the SDK deploys to the derived address.
+            contractId = "",
             deploymentStatus = CredentialDeploymentStatus.PENDING,
             deploymentTransactionHash = "open-confirmation-hash"
         )
@@ -329,7 +332,7 @@ class DemoStateTest {
             val result = deployPendingAndProvision(pending.single().credentialId)
             assertFalse(result.success)
             assertFalse(result.deploymentConfirmed)
-            assertTrue(result.error.orEmpty().contains("missing publicKey"))
+            assertTrue(result.error.orEmpty().contains("Credential 'pending' holds an invalid publicKey"))
             assertEquals(listOf(credential), loadPendingCredentials())
         } finally {
             kit.close()
@@ -373,6 +376,23 @@ class DemoStateTest {
                 throw error
             }, connection::read)
         })
+        assertDisconnected()
+    }
+
+    @Test
+    fun transientProvenanceRefusalReconcilesAndTellsUserToRetry() = runTest {
+        connectedWithBalances()
+        val connection = Connection()
+        val error = WalletException.provenanceUnverified(
+            "CY", WalletProvenanceReason.INDEXER_TARGET_INCOMPLETE, "the indexer lists the wallet as incomplete"
+        )
+        val thrown = assertFailsWith<ConnectRetryLaterException> {
+            connectWalletWithConnection({
+                connection.set(null, null)
+                throw error
+            }, connection::read)
+        }
+        assertSame(error, thrown.cause)
         assertDisconnected()
     }
 

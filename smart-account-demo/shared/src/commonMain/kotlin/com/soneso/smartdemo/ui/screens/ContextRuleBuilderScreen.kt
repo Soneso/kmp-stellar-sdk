@@ -34,6 +34,7 @@ import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Button
@@ -67,6 +68,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -248,8 +252,7 @@ class ContextRuleBuilderScreen(
                 EditSignerEntry(
                     signer = signer,
                     onChainId = parsed.signerIds.getOrNull(i),
-                    isOriginal = true,
-                    isPending = false
+                    isOriginal = true
                 )
             }
             signerEntries = loadedSignerEntries
@@ -742,7 +745,7 @@ class ContextRuleBuilderScreen(
                         },
                         label = { Text("Rule Name") },
                         placeholder = { Text("e.g., DefaultRule, TokenTransfers") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Rule Name" },
                         singleLine = true,
                         enabled = !isSubmitting,
                         isError = fieldErrors.containsKey("ruleName"),
@@ -803,20 +806,28 @@ class ContextRuleBuilderScreen(
                             modifier = Modifier.padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            // One toggleable row gives the checkbox its text as accessible name.
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .toggleable(
+                                        value = hasExpiry,
+                                        enabled = !isSubmitting,
+                                        role = Role.Checkbox,
+                                        onValueChange = {
+                                            hasExpiry = it
+                                            expiryModified = true
+                                            if (!it) {
+                                                expiryLedger = ""
+                                                fieldErrors = fieldErrors - "expiryLedger"
+                                            }
+                                        }
+                                    ),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Checkbox(
                                     checked = hasExpiry,
-                                    onCheckedChange = {
-                                        hasExpiry = it
-                                        expiryModified = true
-                                        if (!it) {
-                                            expiryLedger = ""
-                                            fieldErrors = fieldErrors - "expiryLedger"
-                                        }
-                                    },
+                                    onCheckedChange = null,
                                     enabled = !isSubmitting
                                 )
                                 Text(
@@ -857,7 +868,7 @@ class ContextRuleBuilderScreen(
                                             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expiryDropdownExpanded) },
                                             modifier = Modifier
                                                 .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                                                .fillMaxWidth(),
+                                                .fillMaxWidth().semantics { contentDescription = "Time from now" },
                                             enabled = !isSubmitting,
                                             isError = fieldErrors.containsKey("expiryLedger"),
                                             colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
@@ -1501,6 +1512,7 @@ class ContextRuleBuilderScreen(
                     modifier = Modifier
                         .menuAnchor(MenuAnchorType.PrimaryNotEditable)
                         .fillMaxWidth()
+                        .semantics { contentDescription = "Context Type" }
                 )
                 ExposedDropdownMenu(
                     expanded = contextTypeExpanded,
@@ -1545,7 +1557,7 @@ class ContextRuleBuilderScreen(
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = contractDropdownExpanded) },
                         modifier = Modifier
                             .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                            .fillMaxWidth(),
+                            .fillMaxWidth().semantics { contentDescription = "Contract" },
                         isError = contractAddressError != null,
                         supportingText = if (contractAddressError != null) {
                             { Text(contractAddressError) }
@@ -1588,7 +1600,7 @@ class ContextRuleBuilderScreen(
                     onValueChange = onWasmHashChanged,
                     label = { Text("WASM Hash (hex)") },
                     placeholder = { Text("64 hex characters") },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "WASM Hash (hex)" },
                     singleLine = true,
                     enabled = enabled,
                     isError = wasmHashError != null,
@@ -1609,7 +1621,7 @@ class ContextRuleBuilderScreen(
                         onValueChange = onRefOwnerChanged,
                         label = { Text("Executable Owner (C...)") },
                         placeholder = { Text("Owner contract address") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Executable Owner (C...)" },
                         singleLine = true,
                         enabled = enabled,
                         isError = refOwnerError != null,
@@ -1622,7 +1634,7 @@ class ContextRuleBuilderScreen(
                         onValueChange = onRefTagChanged,
                         label = { Text("Executable Tag") },
                         placeholder = { Text("Tag the owner stores the code under") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Executable Tag" },
                         singleLine = true,
                         enabled = enabled
                     )

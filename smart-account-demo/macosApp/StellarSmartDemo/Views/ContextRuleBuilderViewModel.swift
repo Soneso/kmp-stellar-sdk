@@ -95,12 +95,9 @@ struct SignerItem: Identifiable {
     var onChainId: Int32? = nil
     /// True if this signer was loaded from the existing on-chain rule.
     var isOriginal: Bool = false
-    /// True only for passkeys registered via the WebAuthn ceremony in this session,
-    /// i.e. a local pending credential exists. Reused passkeys stay false.
-    var isPending: Bool = false
 
     var descriptor: SignerDescriptor {
-        SignerDescriptor(type: type, value: identifier, isPending: isPending)
+        SignerDescriptor(type: type, value: identifier)
     }
 }
 
@@ -625,8 +622,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
                     displayName: info.displayName.isEmpty
                         ? KotlinInterop.truncateAddress(credId, prefixLength: 8, suffixLength: 8)
                         : info.displayName,
-                    identifier: credId,
-                    isPending: true
+                    identifier: credId
                 ))
                 let newBridge = SignerInfoBridge(
                     type: "passkey",
@@ -687,8 +683,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
     /// Adds a signer chosen from the cross-rule reuse list (edit mode).
     ///
     /// Applies the same validation as the other add paths (duplicate detection, signer
-    /// cap). The entry is a reused on-chain signer, so it is added with `isPending`
-    /// false — no local pending credential exists for it.
+    /// cap).
     ///
     /// - Returns: `true` when the signer was added, `false` when validation rejected it.
     @discardableResult
@@ -701,8 +696,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         signers.append(SignerItem(
             type: signer.type,
             displayName: onChainSignerDisplay(signer),
-            identifier: signer.identifier,
-            isPending: false
+            identifier: signer.identifier
         ))
         signerWeights.removeAll()
         requestScrollToStagedSigners()
@@ -1195,10 +1189,8 @@ final class ContextRuleBuilderViewModel: ObservableObject {
             )
 
             // Build signer descriptors for multi-signer auth.
-            // isPending only describes newly registered passkeys in the edit diff;
-            // auth signers are existing on-chain signers, so it is always false here.
             let signerDescs = selectedSigners.map { info in
-                SignerDescriptor(type: info.type, value: info.identifier, isPending: false)
+                SignerDescriptor(type: info.type, value: info.identifier)
             }
 
             var stepCount = 0
@@ -1327,9 +1319,8 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         errorMessage = nil
 
         do {
-            // Auth signers are existing on-chain signers, so isPending is always false here.
             let signerDescs = selectedSigners.map { info in
-                SignerDescriptor(type: info.type, value: info.identifier, isPending: false)
+                SignerDescriptor(type: info.type, value: info.identifier)
             }
             try await performCreateSubmission(
                 bridge: bridge,

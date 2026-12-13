@@ -44,6 +44,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -292,7 +294,7 @@ fun PolicyManagementSection(
                             },
                             label = { Text("Threshold (required signers)") },
                             placeholder = { Text("e.g., 2") },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().semantics { contentDescription = newPolicyFieldName("Threshold (required signers)", selectedPolicyType) },
                             singleLine = true,
                             enabled = !isSubmitting,
                             isError = fieldErrors.containsKey("threshold"),
@@ -368,7 +370,7 @@ fun PolicyManagementSection(
                             },
                             label = { Text("Amount") },
                             placeholder = { Text("e.g., 100.0") },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().semantics { contentDescription = newPolicyFieldName("Amount", selectedPolicyType) },
                             singleLine = true,
                             enabled = !isSubmitting,
                             isError = fieldErrors.containsKey("spendingAmount"),
@@ -386,7 +388,7 @@ fun PolicyManagementSection(
                             },
                             label = { Text("Period (days)") },
                             placeholder = { Text("e.g., 1") },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().semantics { contentDescription = newPolicyFieldName("Period (days)", selectedPolicyType) },
                             singleLine = true,
                             enabled = !isSubmitting,
                             isError = fieldErrors.containsKey("spendingPeriod"),
@@ -475,7 +477,7 @@ fun PolicyManagementSection(
                             },
                             label = { Text("Weight Threshold") },
                             placeholder = { Text("e.g., 100") },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().semantics { contentDescription = newPolicyFieldName("Weight Threshold", selectedPolicyType) },
                             singleLine = true,
                             enabled = !isSubmitting,
                             isError = fieldErrors.containsKey("weightedThreshold"),
@@ -517,7 +519,7 @@ fun PolicyManagementSection(
                                             onFieldErrorsChanged(fieldErrors - "signerWeights")
                                         },
                                         label = { Text("Weight") },
-                                        modifier = Modifier.width(100.dp),
+                                        modifier = Modifier.width(100.dp).semantics { contentDescription = newPolicyFieldName("Weight for ${formatSignerForDisplay(signer).display}", selectedPolicyType) },
                                         singleLine = true,
                                         enabled = !isSubmitting
                                     )
@@ -630,6 +632,17 @@ fun PolicyManagementSection(
  * tracks modifications. When the user changes a parameter, the entry's [modified]
  * flag is set to true and the [scVal] is rebuilt.
  */
+/** Accessible name of a parameter field in the Add Policy form for [policy]. */
+internal fun newPolicyFieldName(field: String, policy: PolicyInfo): String = "$field, new ${policy.name} policy"
+
+/**
+ * Accessible name of a parameter field in the edit form of the attached policy [entry]. The
+ * on-chain policy ID keeps the name distinct from the Add Policy form and from other attached
+ * policies of the same kind.
+ */
+internal fun editPolicyFieldName(field: String, entry: EditPolicyEntry): String =
+    "$field, ${entry.info?.name?.let { "$it " }.orEmpty()}policy #${entry.onChainId}"
+
 @Composable
 internal fun EditPolicyParamsForm(
     entry: EditPolicyEntry,
@@ -695,7 +708,7 @@ internal fun EditPolicyParamsForm(
                             }
                         },
                         label = { Text("Threshold (required signers)") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = editPolicyFieldName("Threshold (required signers)", entry) },
                         singleLine = true,
                         enabled = !isSubmitting,
                         supportingText = {
@@ -728,7 +741,7 @@ internal fun EditPolicyParamsForm(
                             }
                         },
                         label = { Text("Amount") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = editPolicyFieldName("Amount", entry) },
                         singleLine = true,
                         enabled = !isSubmitting,
                         supportingText = {
@@ -746,7 +759,7 @@ internal fun EditPolicyParamsForm(
                             )
                         },
                         label = { Text("Period (days)") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = editPolicyFieldName("Period (days)", entry) },
                         singleLine = true,
                         enabled = !isSubmitting,
                         supportingText = {
@@ -773,7 +786,7 @@ internal fun EditPolicyParamsForm(
                             )
                         },
                         label = { Text("Weight Threshold") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = editPolicyFieldName("Weight Threshold", entry) },
                         singleLine = true,
                         enabled = !isSubmitting,
                         supportingText = {
@@ -826,7 +839,7 @@ internal fun EditPolicyParamsForm(
                                         )
                                     },
                                     label = { Text("Weight") },
-                                    modifier = Modifier.width(100.dp),
+                                    modifier = Modifier.width(100.dp).semantics { contentDescription = editPolicyFieldName("Weight for ${formatSignerForDisplay(signer).display}", entry) },
                                     singleLine = true,
                                     enabled = !isSubmitting
                                 )
@@ -955,6 +968,7 @@ internal fun PolicyTypeSelector(
             modifier = Modifier
                 .menuAnchor(MenuAnchorType.PrimaryNotEditable)
                 .fillMaxWidth()
+                .semantics { contentDescription = "Policy Type" }
         )
         ExposedDropdownMenu(
             expanded = expanded,

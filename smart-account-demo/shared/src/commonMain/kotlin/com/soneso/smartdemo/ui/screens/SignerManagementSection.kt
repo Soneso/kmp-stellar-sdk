@@ -47,6 +47,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -278,7 +280,7 @@ fun SignerManagementSection(
                         },
                         label = { Text("Stellar Address (G-address)") },
                         placeholder = { Text("GABC...") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Stellar Address (G-address)" },
                         singleLine = true,
                         enabled = !isSubmitting,
                         isError = fieldErrors.containsKey("delegatedAddress"),
@@ -387,7 +389,7 @@ fun SignerManagementSection(
                         },
                         label = { Text("Ed25519 Public Key (hex)") },
                         placeholder = { Text("64 hex characters") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Ed25519 Public Key (hex)" },
                         singleLine = true,
                         enabled = !isSubmitting,
                         isError = fieldErrors.containsKey("ed25519PublicKey"),
@@ -623,7 +625,7 @@ fun SignerManagementSection(
                                 onValueChange = onNewPasskeyNameChanged,
                                 label = { Text("Passkey Name") },
                                 placeholder = { Text("e.g., Recovery Key") },
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Passkey Name" },
                                 singleLine = true,
                                 enabled = !isRegistering && !isSubmitting
                             )
@@ -643,8 +645,7 @@ fun SignerManagementSection(
                                                     val newEntry = EditSignerEntry(
                                                         signer = newSigner,
                                                         onChainId = null,
-                                                        isOriginal = false,
-                                                        isPending = true
+                                                        isOriginal = false
                                                     )
                                                     onEditSignerEntriesChanged?.invoke(editSignerEntries + newEntry)
                                                     onSignersChanged((editSignerEntries + newEntry).map { it.signer })
@@ -722,6 +723,7 @@ internal fun SignerModeSelector(
             modifier = Modifier
                 .menuAnchor(MenuAnchorType.PrimaryNotEditable)
                 .fillMaxWidth()
+                .semantics { contentDescription = "Signer Type" }
         )
         ExposedDropdownMenu(
             expanded = expanded,
