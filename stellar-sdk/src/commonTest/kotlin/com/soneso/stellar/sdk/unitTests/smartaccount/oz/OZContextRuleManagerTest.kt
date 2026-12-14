@@ -1240,16 +1240,66 @@ class OZContextRuleManagerTest {
     }
 
     @Test
-    fun testResolveContextRuleIds_selectedSignersSubsetOfRule_throwsAndAsksForRuleIds() = runTest {
+    fun testResolveContextRuleIds_selectedSignersSubsetOfPolicyRule_picksThatRule() = runTest {
         val kit = OZSmartAccountKit.createWithServer(buildConfig(KeyPair.random()), buildNoRpcMockServer())
         kit.setConnectedState("test-credential-id", smartAccount)
 
-        // Neither rule has exactly the selected signers, and neither is a rule without policies
-        // whose signers were all selected, so no tier decides.
         val rules = listOf(
-            parsedRule(1u, ContextRuleType.Default, listOf(signerA, signerD)),
+            parsedRule(0u, ContextRuleType.Default, listOf(signerD)),
             parsedRule(
-                2u,
+                1u,
+                ContextRuleType.CallContract(contractX),
+                listOf(signerA, signerB, signerC),
+                policies = listOf(policyAddress)
+            )
+        )
+
+        assertEquals(
+            listOf(1u),
+            kit.contextRuleManager.resolveContextRuleIdsForEntry(
+                contractFnEntry(contractX), listOf(signerB, signerC), rules, latestLedger = null
+            )
+        )
+        assertEquals(
+            listOf(1u),
+            kit.contextRuleManager.resolveContextRuleIdsForEntry(
+                contractFnEntry(contractX), listOf(signerB), rules, latestLedger = null
+            ),
+            "The resolver chooses the rule without evaluating its policies"
+        )
+    }
+
+    @Test
+    fun testResolveContextRuleIds_selectedSignersSubsetOfRuleWithoutPolicies_throwsAndAsksForRuleIds() = runTest {
+        val kit = OZSmartAccountKit.createWithServer(buildConfig(KeyPair.random()), buildNoRpcMockServer())
+        kit.setConnectedState("test-credential-id", smartAccount)
+
+        val rules = listOf(
+            parsedRule(0u, ContextRuleType.Default, listOf(signerD)),
+            parsedRule(1u, ContextRuleType.CallContract(contractX), listOf(signerA, signerB, signerC))
+        )
+
+        val ex = assertFailsWith<ValidationException.InvalidInput> {
+            kit.contextRuleManager.resolveContextRuleIdsForEntry(
+                contractFnEntry(contractX), listOf(signerB, signerC), rules, latestLedger = null
+            )
+        }
+        assertEquals(
+            "Invalid input for contextRuleIds: Unable to resolve a unique context rule for ${ContextRuleType.CallContract(contractX)}. " +
+                "Pass the rule IDs through resolveContextRuleIds. Matched 2 rules: 0, 1.",
+            ex.message
+        )
+    }
+
+    @Test
+    fun testResolveContextRuleIds_noSelectedSigners_skipsTier3AndThrows() = runTest {
+        val kit = OZSmartAccountKit.createWithServer(buildConfig(KeyPair.random()), buildNoRpcMockServer())
+        kit.setConnectedState("test-credential-id", smartAccount)
+
+        val rules = listOf(
+            parsedRule(0u, ContextRuleType.Default, listOf(signerD)),
+            parsedRule(
+                1u,
                 ContextRuleType.CallContract(contractX),
                 listOf(signerA, signerB, signerC),
                 policies = listOf(policyAddress)
@@ -1258,17 +1308,75 @@ class OZContextRuleManagerTest {
 
         val ex = assertFailsWith<ValidationException.InvalidInput> {
             kit.contextRuleManager.resolveContextRuleIdsForEntry(
-                contractFnEntry(contractX),
-                listOf(signerA, signerB),
-                rules,
-                latestLedger = null
+                contractFnEntry(contractX), emptyList(), rules, latestLedger = null
             )
         }
         assertEquals(
             "Invalid input for contextRuleIds: Unable to resolve a unique context rule for ${ContextRuleType.CallContract(contractX)}. " +
-                "Pass the rule IDs through resolveContextRuleIds. Matched 2 rules: 1, 2.",
+                "Pass the rule IDs through resolveContextRuleIds. Matched 2 rules: 0, 1.",
             ex.message
         )
+    }
+
+    @Test
+    fun testResolveContextRuleIds_nestedEntry_resolvesEachContextInItsOwnTier() = runTest {
+        val kit = OZSmartAccountKit.createWithServer(buildConfig(KeyPair.random()), buildNoRpcMockServer())
+        kit.setConnectedState("test-credential-id", smartAccount)
+
+        val rules = listOf(
+            parsedRule(0u, ContextRuleType.Default, listOf(signerA, signerB, signerC), policies = listOf(policyAddress)),
+            parsedRule(1u, ContextRuleType.CallContract(contractX), listOf(signerA), policies = listOf(policyAddress)),
+            parsedRule(2u, ContextRuleType.CallContract(contractY), listOf(signerB)),
+            parsedRule(3u, ContextRuleType.CallContract(contractZ), listOf(signerA, signerB), policies = listOf(policyAddress))
+        )
+
+        val ids = kit.contextRuleManager.resolveContextRuleIdsForEntry(
+            contractFnEntry(contractY, contractX), listOf(signerA, signerB), rules, latestLedger = null
+        )
+
+        assertEquals(listOf(2u, 0u), ids)
+    }
+
+    @Test
+    fun testResolveContextRuleIds_tier3_seesOnlyRulesTheExpiryFilterKeeps() = runTest {
+        val kit = OZSmartAccountKit.createWithServer(buildConfig(KeyPair.random()), buildNoRpcMockServer())
+        kit.setConnectedState("test-credential-id", smartAccount)
+
+        val rules = listOf(
+            parsedRule(
+                1u,
+                ContextRuleType.CallContract(contractX),
+                listOf(signerA, signerB, signerC),
+                policies = listOf(policyAddress),
+                validUntil = 100u
+            ),
+            parsedRule(
+                2u,
+                ContextRuleType.CallContract(contractX),
+                listOf(signerA, signerB, signerC),
+                policies = listOf(contractY)
+            ),
+            parsedRule(3u, ContextRuleType.CallContract(contractX), listOf(signerD))
+        )
+
+        assertEquals(
+            listOf(2u),
+            kit.contextRuleManager.resolveContextRuleIdsForEntry(
+                contractFnEntry(contractX), listOf(signerA, signerB), rules, latestLedger = 101u
+            )
+        )
+        for (latestLedger in listOf(100u, null)) {
+            val ex = assertFailsWith<ValidationException.InvalidInput> {
+                kit.contextRuleManager.resolveContextRuleIdsForEntry(
+                    contractFnEntry(contractX), listOf(signerA, signerB), rules, latestLedger = latestLedger
+                )
+            }
+            assertEquals(
+                "Invalid input for contextRuleIds: Unable to resolve a unique context rule for ${ContextRuleType.CallContract(contractX)}. " +
+                    "Pass the rule IDs through resolveContextRuleIds. Matched 3 rules: 1, 2, 3.",
+                ex.message
+            )
+        }
     }
 
     @Test
@@ -1635,6 +1743,7 @@ class OZContextRuleManagerTest {
         val kit = OZSmartAccountKit.createWithServer(buildConfig(KeyPair.random()), buildNoRpcMockServer())
         kit.setConnectedState("test-credential-id", smartAccount)
 
+        // Rule 3 would qualify for tier 3, which does not run after a tier 2 tie.
         val rules = listOf(
             parsedRule(1u, ContextRuleType.CallContract(contractX), listOf(signerA)),
             parsedRule(2u, ContextRuleType.CallContract(contractX), listOf(signerB)),

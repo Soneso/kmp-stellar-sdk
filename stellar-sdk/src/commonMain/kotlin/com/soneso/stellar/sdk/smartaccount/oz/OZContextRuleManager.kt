@@ -867,13 +867,20 @@ class OZContextRuleManager internal constructor(
      * 3. If 1 candidate: use it, whatever its signers
      * 4. Tier 1, exact signer match: same signers and same count in both directions
      * 5. Tier 2, rule subset: all rule signers appear in selected signers, no policies
-     * 6. Within a tier, when its matches hold a rule whose context type is not
+     * 6. In tiers 1 and 2, when the matches hold a rule whose context type is not
      *    [ContextRuleType.Default], the Default rules are dropped from that tier's matches.
      *    A rule for the exact context is preferred over a Default rule that matches
      *    equally, so the policies of the specific rule are checked.
-     * 7. The first tier with exactly 1 remaining match decides. The preference holds per
-     *    tier: when the specific rules of tier 1 tie, tier 2 can still choose a Default rule.
-     * 8. Otherwise: throw an error. With several candidates it lists them and asks the
+     * 7. Tier 1 decides when exactly 1 match remains, tier 2 when tier 1 does not decide and
+     *    exactly 1 match remains. The preference holds per tier: when the specific rules of
+     *    tier 1 tie, tier 2 can still choose a Default rule. Two or more remaining tier 2
+     *    matches throw the error of step 9.
+     * 8. Tier 3, when tier 2 has no match and [selectedSigners] is not empty: the candidates
+     *    that have at least one policy and whose signers include every selected signer.
+     *    Exactly 1 such rule decides, whatever its context type; several, a specific and a
+     *    Default rule included, throw the error of step 9. The chosen rule's policies decide
+     *    on chain whether the selected signers suffice.
+     * 9. Otherwise: throw an error. With several candidates it lists them and asks the
      *    caller to pass the rule IDs. Without a candidate it names the rules step 1 dropped
      *    for the context.
      *
@@ -908,11 +915,7 @@ class OZContextRuleManager internal constructor(
             val exactSignerMatches = preferSpecificRules(candidates.filter { rule ->
                 if (rule.signers.size != selectedSigners.size) return@filter false
 
-                selectedSigners.all { selected ->
-                    rule.signers.any { ruleSigner ->
-                        SmartAccountBuilders.signersEqual(ruleSigner, selected)
-                    }
-                } && rule.signers.all { ruleSigner ->
+                everySelectedInRule(rule, selectedSigners) && rule.signers.all { ruleSigner ->
                     selectedSigners.any { selected ->
                         SmartAccountBuilders.signersEqual(ruleSigner, selected)
                     }
@@ -934,6 +937,17 @@ class OZContextRuleManager internal constructor(
             })
             if (signerSubsetMatches.size == 1) {
                 return@map signerSubsetMatches[0].id
+            }
+
+            // Tier 3: the rule has policies and its signers include every selected signer. A tie in
+            // tier 2 skips it, and so does an empty selection, which every rule would include.
+            if (signerSubsetMatches.isEmpty() && selectedSigners.isNotEmpty()) {
+                val selectedSubsetMatches = candidates.filter { rule ->
+                    rule.policies.isNotEmpty() && everySelectedInRule(rule, selectedSigners)
+                }
+                if (selectedSubsetMatches.size == 1) {
+                    return@map selectedSubsetMatches[0].id
+                }
             }
 
             if (candidates.isEmpty()) {
@@ -1060,16 +1074,25 @@ class OZContextRuleManager internal constructor(
     }
 
     /**
-     * Drops the Default rules from [matches], the matches of one tier, when they hold a rule
-     * for the exact context.
+     * Drops the Default rules from [matches], the matches of tier 1 or tier 2, when they
+     * hold a rule for the exact context.
      *
-     * Within a tier a rule for the exact context is preferred over a Default rule that matches
-     * equally, so the policies of the specific rule are checked. A later tier can still choose
-     * a Default rule.
+     * Within such a tier a rule for the exact context is preferred over a Default rule that
+     * matches equally, so the policies of the specific rule are checked. A later tier can
+     * still choose a Default rule. Tier 3 has no such preference.
      */
     private fun preferSpecificRules(matches: List<ParsedContextRule>): List<ParsedContextRule> {
         val specific = matches.filter { it.contextType !is ContextRuleType.Default }
         return specific.ifEmpty { matches }
+    }
+
+    /** Whether every signer in [selectedSigners] is one of the signers of [rule]; tiers 1 and 3 check it. */
+    private fun everySelectedInRule(rule: ParsedContextRule, selectedSigners: List<SmartAccountSigner>): Boolean {
+        return selectedSigners.all { selected ->
+            rule.signers.any { ruleSigner ->
+                SmartAccountBuilders.signersEqual(ruleSigner, selected)
+            }
+        }
     }
 
     // MARK: - Update Context Rule Name
