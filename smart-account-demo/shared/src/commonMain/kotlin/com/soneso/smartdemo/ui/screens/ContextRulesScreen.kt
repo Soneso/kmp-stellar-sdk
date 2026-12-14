@@ -62,22 +62,24 @@ import androidx.compose.ui.unit.dp
 import cafe.adriel.voyager.core.screen.Screen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
-import com.soneso.smartdemo.flows.buildSelectedSigners
-import com.soneso.smartdemo.flows.isSinglePasskeyTransfer
-import com.soneso.smartdemo.flows.loadAvailableSigners
+import com.soneso.smartdemo.flows.SignedSubmission
 import com.soneso.smartdemo.flows.loadContextRules
 import com.soneso.smartdemo.flows.removeContextRule
-import com.soneso.smartdemo.flows.withInProcessMultiSigner
+import com.soneso.smartdemo.flows.withSelectedSigners
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.ui.components.SignerIdentityChip
+import com.soneso.smartdemo.ui.components.SignerLoadErrorCard
 import com.soneso.smartdemo.ui.components.SignerPickerDialog
 import com.soneso.smartdemo.ui.components.signerChipColor
+import com.soneso.smartdemo.util.PASSKEY_CANCELLED_MESSAGE
+import com.soneso.smartdemo.util.describeAuthorizationFailure
 import com.soneso.smartdemo.util.formatContextType
 import com.soneso.smartdemo.util.isUserCancellation
 import com.soneso.smartdemo.util.truncateAddress
 import com.soneso.smartdemo.ui.pushOnce
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
+import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
 import com.soneso.stellar.sdk.smartaccount.oz.ParsedContextRule
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -99,13 +101,10 @@ class ContextRulesScreen : Screen {
         // UI expand/confirm state
         var expandedRuleId by remember { mutableStateOf<UInt?>(null) }
         var ruleToRemove by remember { mutableStateOf<ParsedContextRule?>(null) }
-        var isRemoving by remember { mutableStateOf(false) }
-
-        // Multi-signer state for rule removal
-        var availableSigners by remember { mutableStateOf<List<SmartAccountSigner>>(emptyList()) }
-        var signersLoaded by remember { mutableStateOf(false) }
-        var showRemoveSignerPicker by remember { mutableStateOf(false) }
-        var ruleToRemoveWithSigners by remember { mutableStateOf<ParsedContextRule?>(null) }
+        // A removal is busy from the confirming tap until it ends, so the rule actions are
+        // disabled before the signers load.
+        val removal = remember { SignedSubmission(scope) }
+        val isRemoving = removal.busy
 
         // Fetch rules on screen load
         LaunchedEffect(Unit) {
@@ -121,20 +120,6 @@ class ContextRulesScreen : Screen {
                     ActivityLogState.error("Failed to fetch context rules: $msg")
                 } finally {
                     isLoading = false
-                }
-            }
-        }
-
-        // Load available signers for multi-signer remove authorization
-        LaunchedEffect(DemoState.isConnected, DemoState.kit) {
-            if (DemoState.isConnected && DemoState.kit != null) {
-                try {
-                    val signerInfos = loadAvailableSigners()
-                    availableSigners = signerInfos.map { it.signer }
-                    signersLoaded = true
-                } catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    signersLoaded = true
                 }
             }
         }
@@ -163,42 +148,43 @@ class ContextRulesScreen : Screen {
                         onClick = {
                             val rule = ruleToRemove!!
                             ruleToRemove = null
-
-                            // Check if multi-signer authorization is needed
-                            val needsMultiSigner = signersLoaded &&
-                                availableSigners.size > 1 &&
-                                !isSinglePasskeyTransfer(availableSigners)
-
-                            if (needsMultiSigner) {
-                                ruleToRemoveWithSigners = rule
-                                showRemoveSignerPicker = true
-                            } else {
-                                // Single-signer path: remove directly
-                                scope.launch {
-                                    isRemoving = true
-                                    try {
-                                        val result = removeContextRule(rule.id)
-                                        if (result.success) {
-                                            isLoading = true
-                                            errorMessage = null
-                                            try {
-                                                rules = loadContextRules()
-                                            } catch (e: Throwable) {
-                                                if (e is CancellationException) throw e
-                                                errorMessage = "Failed to refresh rules: ${e.message ?: "Unknown error"}"
-                                            } finally {
-                                                isLoading = false
-                                            }
-                                        } else {
-                                            errorMessage = "Failed to remove rule: ${result.error ?: "Unknown error"}"
+                            val contractId = DemoState.contractId ?: return@TextButton
+                            removal.start(ContextRuleType.CallContract(contractId)) { selection ->
+                                try {
+                                    val result = withSelectedSigners(
+                                        selection,
+                                        single = { removeContextRule(rule.id) },
+                                        multi = { selected -> removeContextRule(rule.id, selected) }
+                                    )
+                                    if (result.success) {
+                                        isLoading = true
+                                        errorMessage = null
+                                        try {
+                                            rules = loadContextRules()
+                                        } catch (e: Throwable) {
+                                            if (e is CancellationException) throw e
+                                            errorMessage = "Failed to refresh rules: ${e.message ?: "Unknown error"}"
+                                        } finally {
+                                            isLoading = false
                                         }
-                                    } catch (e: Throwable) {
-                                        if (e is CancellationException) throw e
-                                        val msg = e.message ?: "Unknown error"
-                                        errorMessage = "Failed to remove rule: $msg"
+                                    } else {
+                                        val error = result.error ?: "Unknown error"
+                                        errorMessage = if (isUserCancellation(error)) {
+                                            PASSKEY_CANCELLED_MESSAGE
+                                        } else {
+                                            "Failed to remove rule: " +
+                                                describeAuthorizationFailure(error, DemoState.takeFailedPasskeyCredentialId())
+                                        }
+                                    }
+                                } catch (e: Throwable) {
+                                    if (e is CancellationException) throw e
+                                    val msg = e.message ?: "Unknown error"
+                                    if (isUserCancellation(msg)) {
+                                        errorMessage = "Passkey authentication cancelled"
+                                    } else {
+                                        errorMessage = "Failed to remove rule: " +
+                                            describeAuthorizationFailure(msg, DemoState.takeFailedPasskeyCredentialId())
                                         ActivityLogState.error("Failed to remove rule: $msg")
-                                    } finally {
-                                        isRemoving = false
                                     }
                                 }
                             }
@@ -215,69 +201,14 @@ class ContextRulesScreen : Screen {
             )
         }
 
-        // Signer picker for multi-signer rule removal
-        if (showRemoveSignerPicker && ruleToRemoveWithSigners != null) {
+        // Signer dialog of a running removal, shown when signers other than the connected
+        // passkey can authorize it.
+        removal.pickerRequest?.let { request ->
             SignerPickerDialog(
-                isOpen = true,
-                onDismiss = {
-                    showRemoveSignerPicker = false
-                    ruleToRemoveWithSigners = null
-                },
-                availableSigners = availableSigners,
-                activeCredentialId = DemoState.credentialId,
+                request = request,
                 title = "Select Signers",
                 description = "Choose which signers co-authorize removing this context rule. " +
-                    "For Stellar account signers, enter the secret key to enable signing.",
-                onConfirm = { selectedSigners, delegatedKeyPairs, ed25519Secrets ->
-                    showRemoveSignerPicker = false
-                    val rule = ruleToRemoveWithSigners!!
-                    ruleToRemoveWithSigners = null
-
-                    scope.launch {
-                        isRemoving = true
-                        try {
-                            val selected = if (isSinglePasskeyTransfer(selectedSigners)) {
-                                emptyList()
-                            } else {
-                                buildSelectedSigners(selectedSigners)
-                            }
-
-                            ActivityLogState.info(
-                                "Removing context rule #${rule.id} with multi-signer authorization " +
-                                    "(${if (selected.isEmpty()) "single-signer" else "${selected.size} signer(s)"})"
-                            )
-
-                            val result = withInProcessMultiSigner(delegatedKeyPairs, ed25519Secrets) {
-                                removeContextRule(rule.id, selected)
-                            }
-                            if (result.success) {
-                                isLoading = true
-                                errorMessage = null
-                                try {
-                                    rules = loadContextRules()
-                                } catch (e: Throwable) {
-                                    if (e is CancellationException) throw e
-                                    errorMessage = "Failed to refresh rules: ${e.message ?: "Unknown error"}"
-                                } finally {
-                                    isLoading = false
-                                }
-                            } else {
-                                errorMessage = "Failed to remove rule: ${result.error ?: "Unknown error"}"
-                            }
-                        } catch (e: Throwable) {
-                            if (e is CancellationException) throw e
-                            val msg = e.message ?: "Unknown error"
-                            if (isUserCancellation(msg)) {
-                                errorMessage = "Passkey authentication cancelled"
-                            } else {
-                                errorMessage = "Failed to remove rule: $msg"
-                                ActivityLogState.error("Failed to remove rule: $msg")
-                            }
-                        } finally {
-                            isRemoving = false
-                        }
-                    }
-                }
+                    "For Stellar account signers, enter the secret key to enable signing."
             )
         }
 
@@ -398,6 +329,10 @@ class ContextRulesScreen : Screen {
                             )
                         }
                     }
+                }
+
+                removal.loadError?.let { message ->
+                    SignerLoadErrorCard(message = message, onRetry = { removal.retry() })
                 }
 
                 // Not connected state

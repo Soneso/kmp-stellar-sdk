@@ -1,5 +1,7 @@
 package com.soneso.smartdemo.util
 
+import com.soneso.stellar.sdk.Util
+import com.soneso.stellar.sdk.smartaccount.core.ContractErrorCodes
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
 import com.soneso.stellar.sdk.smartaccount.core.WalletException
 import com.soneso.stellar.sdk.smartaccount.core.WalletProvenanceReason
@@ -92,4 +94,29 @@ inline fun <T> withReadableRuleErrors(block: () -> T): T {
             e
         )
     }
+}
+
+/** What the demo shows when the account refuses the signatures with UnvalidatedContext (#3002). */
+const val UNVALIDATED_CONTEXT_MESSAGE =
+    "The account did not accept the signatures. A rule without policies needs a signature from each " +
+        "of its signers, and a rule with policies needs the signatures its policies require."
+
+/** What the demo shows when the user cancels the passkey prompt. */
+const val PASSKEY_CANCELLED_MESSAGE = "Passkey authentication cancelled"
+
+/**
+ * Explains a failed operation that the smart account authorizes: a user's cancellation as
+ * [PASSKEY_CANCELLED_MESSAGE] without naming a passkey, the account's UnvalidatedContext refusal
+ * (#3002) in plain words, and otherwise [message], naming the passkey [failedCredentialId] when
+ * that passkey's prompt failed.
+ */
+fun describeAuthorizationFailure(message: String, failedCredentialId: ByteArray?): String {
+    if (isUserCancellation(message)) return PASSKEY_CANCELLED_MESSAGE
+    if (ContractErrorCodes.decodeFromMessage(message)?.code == ContractErrorCodes.UNVALIDATED_CONTEXT) {
+        return UNVALIDATED_CONTEXT_MESSAGE
+    }
+    if (failedCredentialId != null) {
+        return "Passkey ${Util.base64urlEncode(failedCredentialId).take(16)}... did not sign: $message"
+    }
+    return message
 }

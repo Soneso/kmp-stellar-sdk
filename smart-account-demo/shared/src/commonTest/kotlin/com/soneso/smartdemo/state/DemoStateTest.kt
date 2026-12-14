@@ -5,11 +5,18 @@ import com.soneso.smartdemo.flows.connectWalletWithConnection
 import com.soneso.smartdemo.flows.createWalletWithConnection
 import com.soneso.smartdemo.flows.deployPendingAndProvision
 import com.soneso.smartdemo.flows.disconnectWithConnection
+import com.soneso.smartdemo.flows.initializeKit
 import com.soneso.smartdemo.flows.loadPendingCredentials
+import com.soneso.smartdemo.token.DemoTokenResult
 import com.soneso.smartdemo.util.ConnectRetryLaterException
 import com.soneso.stellar.sdk.smartaccount.core.TransactionException
 import com.soneso.stellar.sdk.smartaccount.core.WalletException
 import com.soneso.stellar.sdk.smartaccount.core.WalletProvenanceReason
+import com.soneso.stellar.sdk.smartaccount.core.WebAuthnException
+import com.soneso.stellar.sdk.smartaccount.oz.AllowCredential
+import com.soneso.stellar.sdk.smartaccount.oz.WebAuthnAuthenticationResult
+import com.soneso.stellar.sdk.smartaccount.oz.WebAuthnProvider
+import com.soneso.stellar.sdk.smartaccount.oz.WebAuthnRegistrationResult
 import com.soneso.stellar.sdk.smartaccount.core.AuthDigestScheme
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectWalletResult
 import com.soneso.stellar.sdk.smartaccount.oz.CreateWalletResult
@@ -32,6 +39,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -226,6 +234,73 @@ class DemoStateTest {
         assertNull(result.demoTokenBalance)
         assertOneConfirmedError(result.laterStepError)
         assertTrue(ActivityLogState.entries.none { it.level == LogLevel.SUCCESS })
+    }
+
+    @Test
+    fun theKitSignsThroughTheStoredProviderSoAFailedPasskeyIsNamed() = runTest {
+        val credentialId = byteArrayOf(7, 7)
+        DemoState.setWebAuthnProvider(object : WebAuthnProvider {
+            override suspend fun register(challenge: ByteArray, userId: ByteArray, userName: String): WebAuthnRegistrationResult =
+                throw WebAuthnException.registrationFailed("not used")
+            override suspend fun authenticate(challenge: ByteArray, allowCredentials: List<AllowCredential>?): WebAuthnAuthenticationResult =
+                throw WebAuthnException.authenticationFailed("not allowed")
+        })
+        DemoState.setStorage(InMemoryStorageAdapter())
+        initializeKit()
+        val kit = assertNotNull(DemoState.kit)
+        try {
+            val provider = assertNotNull(kit.config.webauthnProvider)
+            assertSame(DemoState.webauthnProvider, provider)
+            assertFailsWith<WebAuthnException> { provider.authenticate(byteArrayOf(), listOf(AllowCredential(credentialId))) }
+            assertTrue(credentialId.contentEquals(DemoState.takeFailedPasskeyCredentialId()))
+        } finally {
+            kit.close()
+        }
+    }
+
+    @Test
+    fun creationShowsAFailedMintAndStaysSuccessful() = runTest {
+        val connection = Connection(null, null)
+        val result = createWalletWithConnection("new user", true, {}, {
+            connection.set("CY", "credY")
+            CreateWalletResult(
+                credentialId = "credY",
+                contractId = "CY",
+                publicKey = byteArrayOf(),
+                transactionHash = "deployment-hash",
+                nickname = "new user",
+                relayerPayload = RelayerDeploymentPayload("func", listOf("auth")),
+                fundResult = FundWalletResult(true)
+            )
+        }, connection::read, fetchBalance = { "10000.0" }, provisionDemo = { throw IllegalStateException("mint refused") })
+        assertConnected("CY", "credY")
+        assertEquals("deployment-hash", result.transactionHash)
+        assertEquals("10000.0", result.xlmBalance)
+        assertNull(result.laterStepError)
+        assertNull(result.demoTokenBalance)
+        assertEquals("DEMO mint failed: mint refused", result.demoMintError)
+    }
+
+    @Test
+    fun creationWithMintedDemoShowsNoMintFailure() = runTest {
+        val connection = Connection(null, null)
+        val result = createWalletWithConnection("new user", true, {}, {
+            connection.set("CY", "credY")
+            CreateWalletResult(
+                credentialId = "credY",
+                contractId = "CY",
+                publicKey = byteArrayOf(),
+                transactionHash = "deployment-hash",
+                nickname = "new user",
+                relayerPayload = RelayerDeploymentPayload("func", listOf("auth")),
+                fundResult = FundWalletResult(true)
+            )
+        }, connection::read, fetchBalance = { "10000.0" }, provisionDemo = { contract ->
+            DemoTokenResult(tokenContractId = "CTOKEN", amountMinted = 100_000_000_000L, alreadyExisted = true)
+                .also { assertEquals("CY", contract) }
+        })
+        assertEquals("10000.0", result.demoTokenBalance)
+        assertNull(result.demoMintError)
     }
 
     @Test

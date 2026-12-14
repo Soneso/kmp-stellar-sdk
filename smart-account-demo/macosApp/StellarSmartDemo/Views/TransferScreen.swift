@@ -50,15 +50,16 @@ struct TransferScreen: View {
 
     // MARK: - Signer state
 
-    @State private var availableSigners: [SignerInfoBridge] = []
-    @State private var signersLoaded = false
-    /// True when the signer fetch failed; distinguishes load-failed from loaded-empty
-    /// so the UI can warn that multi-signer routing is unavailable.
-    @State private var signerLoadFailed = false
+    /// The signers and the requirement loaded when the user submitted; the sheet shows them.
+    @State private var signerChoice: SignerChoiceBridge? = nil
+    /// Why the signers could not be loaded; nothing was submitted.
+    @State private var signerLoadError: String? = nil
 
     // MARK: - Signer picker
 
     @State private var showSignerPicker = false
+    /// Whether the signer sheet closed through its confirm button, which starts the submission.
+    @State private var signerPickerConfirmed = false
 
     // MARK: - Init
 
@@ -113,14 +114,14 @@ struct TransferScreen: View {
                 } else {
                     infoCard
                     balanceCard
-                    if signerLoadFailed {
-                        signerLoadWarning
-                    }
                     tokenPicker
                     recipientField
                     amountField
                     if let error = errorMessage {
                         ErrorCard(message: error)
+                    }
+                    if let loadError = signerLoadError {
+                        SignerLoadErrorCard(message: loadError, onRetry: handleTransferTap)
                     }
                     if txHash == nil {
                         transferButton
@@ -137,16 +138,21 @@ struct TransferScreen: View {
         }
         .background(Material3Colors.background)
         .navigationToolbar(title: "Transfer")
-        .task {
-            await loadSigners()
-        }
-        .sheet(isPresented: $showSignerPicker) {
+        .sheet(isPresented: $showSignerPicker, onDismiss: {
+            // Any close other than confirm, Escape included, submits nothing.
+            if !signerPickerConfirmed { isLoading = false }
+            signerPickerConfirmed = false
+        }) {
             SignerPickerSheet(
-                signers: availableSigners,
+                signers: KotlinInterop.toArray(signerChoice?.signers, as: SignerInfoBridge.self),
                 activeCredentialId: appState.credentialId,
                 description: "Choose which signers co-authorize this transfer. " +
                     "For Stellar account signers, enter the secret key to enable signing.",
+                requirementRuleName: signerChoice?.requirementRuleName,
+                requiredIds: signerChoice?.requiredIdentifiers ?? [],
+                preselectedIds: signerChoice?.preselectedIdentifiers ?? [],
                 onConfirm: { selected, secretKeys, ed25519Secrets in
+                    signerPickerConfirmed = true
                     showSignerPicker = false
                     performMultiSignerTransfer(
                         selected: selected,
@@ -154,9 +160,7 @@ struct TransferScreen: View {
                         ed25519Secrets: ed25519Secrets
                     )
                 },
-                onDismiss: {
-                    showSignerPicker = false
-                },
+                onDismiss: { showSignerPicker = false },
                 bridge: bridgeWrapper.bridge
             )
         }
@@ -271,17 +275,6 @@ struct TransferScreen: View {
         .onChange(of: amount) { _ in errorMessage = nil }
     }
 
-    // MARK: - Signer load warning
-
-    /// Non-blocking notice that the signer list could not be loaded. Single-signer
-    /// transfers keep working; only the multi-signer picker is unavailable.
-    private var signerLoadWarning: some View {
-        Text("Could not load signers — multi-signer operations unavailable")
-            .font(.footnote)
-            .foregroundColor(Material3Colors.badgeExpiryText)
-            .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
     // MARK: - Transfer button
 
     private var transferButton: some View {
@@ -381,34 +374,38 @@ struct TransferScreen: View {
 
     // MARK: - Actions
 
-    /// Loads the available signers. On failure, single-signer transfers stay usable;
-    /// the load-failed flag drives the multi-signer-unavailable warning.
-    private func loadSigners() async {
-        guard appState.isConnected else { return }
-        guard let result = await SignerSelectionSupport.loadAvailableSigners(bridge: bridgeWrapper.bridge) else { return }
-        await MainActor.run {
-            if !result.loadFailed {
-                availableSigners = result.signers
-            }
-            signersLoaded = true
-            signerLoadFailed = result.loadFailed
-        }
-    }
-
     /// Called when the Transfer button is tapped.
     ///
-    /// Routes to the single-signer path when there is at most one signer (or signers have not
-    /// yet been loaded), otherwise opens the signer picker sheet.
+    /// Disables the form at once, then loads the signers and the requirement of the
+    /// authorizing rule. The connected passkey alone signs without the sheet; any other
+    /// signer opens it. A failed load submits nothing and offers a retry.
     private func handleTransferTap() {
         guard !isLoading, isFormValid else { return }
-
-        if SignerSelectionSupport.usesSingleSignerPath(
-            signersLoaded: signersLoaded,
-            availableSigners: availableSigners
-        ) {
-            performSingleSignerTransfer()
-        } else {
-            showSignerPicker = true
+        isLoading = true
+        errorMessage = nil
+        signerLoadError = nil
+        let tokenContract = resolveTokenContract()
+        Task {
+            let load = await SignerSelectionSupport.loadSignerChoice(
+                bridge: bridgeWrapper.bridge,
+                contractAddress: tokenContract
+            )
+            await MainActor.run {
+                switch load {
+                case .loaded(let choice):
+                    if choice.connectedPasskeyOnly {
+                        performSingleSignerTransfer()
+                    } else {
+                        signerChoice = choice
+                        showSignerPicker = true
+                    }
+                case .failed(let message):
+                    signerLoadError = message
+                    isLoading = false
+                case nil:
+                    isLoading = false
+                }
+            }
         }
     }
 

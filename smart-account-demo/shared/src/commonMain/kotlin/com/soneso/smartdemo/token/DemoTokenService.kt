@@ -7,10 +7,16 @@ import com.soneso.stellar.sdk.FriendBot
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.contract.ContractClient
+import com.soneso.stellar.sdk.contract.exception.TransactionFailedException
 import com.soneso.stellar.sdk.crypto.getSha256Crypto
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.rpc.exception.AccountNotFoundException
 import com.soneso.stellar.sdk.scval.Scv
+import com.soneso.stellar.sdk.xdr.InvokeHostFunctionResultCodeXdr
+import com.soneso.stellar.sdk.xdr.OperationResultTrXdr
+import com.soneso.stellar.sdk.xdr.OperationResultXdr
+import com.soneso.stellar.sdk.xdr.TransactionResultResultXdr
+import com.soneso.stellar.sdk.xdr.TransactionResultXdr
 import kotlinx.coroutines.CancellationException
 
 /**
@@ -116,17 +122,20 @@ class DemoTokenService(
         )
 
         // Mint 10,000 DEMO (7 decimals: 10_000 * 10^7 = 100_000_000_000 stroops) to the recipient.
-        // The recipient is a smart account contract, so we pass it as a contract address.
+        // The recipient is a smart account contract, so we pass it as a contract address. Each
+        // invoke builds, simulates and submits a new transaction.
         try {
-            tokenClient.invoke<Unit>(
-                functionName = "mint",
-                arguments = mapOf(
-                    "to" to recipientContractId,
-                    "amount" to MINT_AMOUNT_STROOPS
-                ),
-                source = adminId,
-                signer = adminKeyPair
-            )
+            retryOnceOnRefundableFeeRefusal {
+                tokenClient.invoke<Unit>(
+                    functionName = "mint",
+                    arguments = mapOf(
+                        "to" to recipientContractId,
+                        "amount" to MINT_AMOUNT_STROOPS
+                    ),
+                    source = adminId,
+                    signer = adminKeyPair
+                )
+            }
         } finally {
             tokenClient.close()
         }
@@ -225,6 +234,49 @@ class DemoTokenService(
             )
         }
     }
+}
+
+/**
+ * Runs [mint] and runs it exactly once more when the network refused it with
+ * insufficient_refundable_fee ([isRefundableFeeRefusal]). Every demo wallet mints DEMO from one
+ * admin, so the token's state can change between a mint's simulation and its submission; a
+ * rebuilt and re-simulated mint then succeeds. Any other failure, a timeout included, and a second
+ * refusal propagate unchanged.
+ */
+internal suspend fun <T> retryOnceOnRefundableFeeRefusal(
+    isRefusal: (Throwable) -> Boolean = ::isRefundableFeeRefusal,
+    mint: suspend () -> T
+): T {
+    try {
+        return mint()
+    } catch (e: Exception) {
+        if (e is CancellationException || !isRefusal(e)) throw e
+    }
+    return mint()
+}
+
+/**
+ * True when [error] is a transaction that reached the ledger and failed because its single
+ * invoke-host-function operation ran out of refundable fee.
+ */
+internal fun isRefundableFeeRefusal(error: Throwable): Boolean = isRefundableFeeRefusal(transactionResult(error))
+
+/** The result of the transaction [error] reports as failed on the ledger, or null when it carries none. */
+private fun transactionResult(error: Throwable): TransactionResultXdr? {
+    if (error !is TransactionFailedException) return null
+    return try {
+        error.assembledTransaction?.getTransactionResponse?.parseResultXdr()
+    } catch (e: IllegalArgumentException) {
+        null
+    }
+}
+
+/** True when [result] holds one invoke-host-function operation refused with insufficient_refundable_fee. */
+internal fun isRefundableFeeRefusal(result: TransactionResultXdr?): Boolean {
+    val operations = (result?.result as? TransactionResultResultXdr.Results)?.value ?: return false
+    val operation = operations.singleOrNull() as? OperationResultXdr.Tr ?: return false
+    val invoke = operation.value as? OperationResultTrXdr.InvokeHostFunctionResult ?: return false
+    return invoke.value.discriminant == InvokeHostFunctionResultCodeXdr.INVOKE_HOST_FUNCTION_INSUFFICIENT_REFUNDABLE_FEE
 }
 
 /**

@@ -7,6 +7,7 @@ import com.soneso.smartdemo.config.DemoConfig
 import com.soneso.smartdemo.util.CoordinationClient
 import com.soneso.smartdemo.util.ExternalSignerManagerAdapter
 import com.soneso.smartdemo.util.HttpCoordinationClient
+import com.soneso.smartdemo.util.RecordingWebAuthnProvider
 import com.soneso.smartdemo.wallet.DemoEd25519Adapter
 import com.soneso.smartdemo.wallet.WalletConnector
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
@@ -42,7 +43,10 @@ object DemoState {
     var demoEd25519Adapter: DemoEd25519Adapter? = null
         private set
 
-    /** Platform-specific WebAuthn provider, set by platform entry points (MainActivity, AppDelegate, etc.). */
+    /**
+     * Platform-specific WebAuthn provider, set by platform entry points (MainActivity, AppDelegate,
+     * etc.), wrapped so a failed operation can name the passkey that did not sign.
+     */
     var webauthnProvider: WebAuthnProvider? = null
         private set
 
@@ -141,8 +145,15 @@ object DemoState {
     }
 
     fun setWebAuthnProvider(provider: WebAuthnProvider?) {
-        webauthnProvider = provider
+        webauthnProvider = provider?.let { RecordingWebAuthnProvider(it) }
     }
+
+    /**
+     * Returns the credential id of the passkey whose prompt failed in the last authentication,
+     * when that authentication asked for exactly one passkey, and forgets it.
+     */
+    fun takeFailedPasskeyCredentialId(): ByteArray? =
+        (webauthnProvider as? RecordingWebAuthnProvider)?.takeFailedCredentialId()
 
     fun setStorage(storageAdapter: StorageAdapter?) {
         storage = storageAdapter

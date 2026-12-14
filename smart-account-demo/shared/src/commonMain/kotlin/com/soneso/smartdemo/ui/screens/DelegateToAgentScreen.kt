@@ -32,14 +32,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -65,16 +61,25 @@ import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import com.soneso.smartdemo.config.DemoConfig
 import com.soneso.smartdemo.flows.DelegationResult
+import com.soneso.smartdemo.flows.SignedSubmission
+import com.soneso.smartdemo.flows.addContextRule
 import com.soneso.smartdemo.flows.delegateToAgent
 import com.soneso.smartdemo.flows.resolveSpendingLimitDecimals
 import com.soneso.smartdemo.flows.validateAgentPublicKey
 import com.soneso.smartdemo.flows.validateDelegationAmount
+import com.soneso.smartdemo.flows.withSelectedSigners
 import com.soneso.smartdemo.platform.getClipboard
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
+import com.soneso.smartdemo.ui.components.AnnouncedChoices
+import com.soneso.smartdemo.ui.components.AnnouncedOption
+import com.soneso.smartdemo.ui.components.SignerLoadErrorCard
+import com.soneso.smartdemo.ui.components.SignerPickerDialog
+import com.soneso.smartdemo.util.describeAuthorizationFailure
 import com.soneso.smartdemo.util.isValidContractAddress
 import com.soneso.smartdemo.util.truncateAddress
 import com.soneso.stellar.sdk.Util
+import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -130,8 +135,10 @@ class DelegateToAgentScreen : Screen {
         // decimals() is fetched.
         var tokenDecimals by remember { mutableStateOf(DemoConfig.DEMO_TOKEN_DECIMALS) }
 
-        // --- Operation state ---
-        var isSubmitting by remember { mutableStateOf(false) }
+        // --- Operation state. The delegation is busy from the tap until it ends, so the form is
+        // disabled before the signers that authorize the new rule load. ---
+        val submission = remember { SignedSubmission(scope) }
+        val isSubmitting = submission.busy
         var errorMessage by remember { mutableStateOf<String?>(null) }
         var result by remember { mutableStateOf<DelegationResult?>(null) }
         var resultPeriod by remember { mutableStateOf(DelegatePeriodOption.PER_DAY) }
@@ -285,7 +292,7 @@ class DelegateToAgentScreen : Screen {
                     )
 
                     // Spending-limit period
-                    EnumDropdown(
+                    EnumChoices(
                         label = "Spending Limit Period",
                         selectedLabel = period.label,
                         options = DelegatePeriodOption.entries.map { it.label },
@@ -294,7 +301,7 @@ class DelegateToAgentScreen : Screen {
                     )
 
                     // Rule expiry
-                    EnumDropdown(
+                    EnumChoices(
                         label = "Rule Expires In",
                         selectedLabel = expiry.label,
                         options = DelegateExpiryOption.entries.map { it.label },
@@ -320,64 +327,84 @@ class DelegateToAgentScreen : Screen {
                         }
                     }
 
-                    Button(
-                        onClick = {
-                            // Final validation pass before submit.
-                            val keyError = validateAgentPublicKey(agentKey)
-                                ?: if (agentKey.trim().isEmpty()) "Agent public key is required" else null
-                            val amtError = validateDelegationAmount(amount)
-                                ?: if (amount.trim().isEmpty()) "Spending limit is required" else null
-                            val trimmedToken = tokenContract.trim()
-                            val tokError = when {
-                                trimmedToken.isEmpty() -> "Token contract is required"
-                                !isValidContractAddress(trimmedToken) ->
-                                    "Must be a valid Stellar contract (C...) address"
-                                else -> null
-                            }
-                            if (keyError != null || amtError != null || tokError != null) {
-                                agentKeyError = keyError
-                                amountError = amtError
-                                tokenError = tokError
-                                return@Button
-                            }
+                    val canSubmitDelegation = isFormValid && !isSubmitting
+                    val submitDelegation: () -> Unit = submitDelegation@{
+                        // Final validation pass before submit.
+                        val keyError = validateAgentPublicKey(agentKey)
+                            ?: if (agentKey.trim().isEmpty()) "Agent public key is required" else null
+                        val amtError = validateDelegationAmount(amount)
+                            ?: if (amount.trim().isEmpty()) "Spending limit is required" else null
+                        val trimmedToken = tokenContract.trim()
+                        val tokError = when {
+                            trimmedToken.isEmpty() -> "Token contract is required"
+                            !isValidContractAddress(trimmedToken) ->
+                                "Must be a valid Stellar contract (C...) address"
+                            else -> null
+                        }
+                        if (keyError != null || amtError != null || tokError != null) {
+                            agentKeyError = keyError
+                            amountError = amtError
+                            tokenError = tokError
+                            return@submitDelegation
+                        }
 
-                            errorMessage = null
-                            isSubmitting = true
-                            val submitPeriod = period
-                            val submitExpiry = expiry
+                        errorMessage = null
+                        val submitPeriod = period
+                        val submitExpiry = expiry
+                        val submitAmount = amount.trim()
+                        val contractId = DemoState.contractId ?: return@submitDelegation
 
-                            scope.launch {
-                                try {
-                                    val submitted = delegateToAgent(
-                                        agentPublicKey = agentKey,
-                                        tokenContract = trimmedToken,
-                                        amount = amount.trim(),
-                                        periodLedgers = submitPeriod.ledgers,
-                                        validUntilOffsetLedgers = submitExpiry.offset
-                                    )
-                                    if (submitted.success) {
-                                        resultPeriod = submitPeriod
-                                        resultExpiry = submitExpiry
-                                        result = submitted
-                                    } else {
-                                        errorMessage = submitted.error ?: "Delegation failed."
+                        // The account's existing signers authorize the new rule.
+                        submission.start(ContextRuleType.CallContract(contractId)) { selection ->
+                            try {
+                                val submitted = delegateToAgent(
+                                    agentPublicKey = agentKey,
+                                    tokenContract = trimmedToken,
+                                    amount = submitAmount,
+                                    periodLedgers = submitPeriod.ledgers,
+                                    validUntilOffsetLedgers = submitExpiry.offset,
+                                    submitContextRule = { contextType, name, validUntil, signers, policies ->
+                                        withSelectedSigners(
+                                            selection,
+                                            single = { addContextRule(contextType, name, validUntil, signers, policies) },
+                                            multi = { selected ->
+                                                addContextRule(contextType, name, validUntil, signers, policies, selected)
+                                            }
+                                        )
                                     }
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Throwable) {
-                                    // delegateToAgent maps its own failures (including a
-                                    // passkey cancellation) to DelegationResult.error; this
-                                    // guards only against an unexpected throw escaping it.
-                                    val msg = e.message ?: "Unknown error"
-                                    ActivityLogState.error("Delegation failed: $msg")
-                                    errorMessage = msg
-                                } finally {
-                                    isSubmitting = false
+                                )
+                                if (submitted.success) {
+                                    resultPeriod = submitPeriod
+                                    resultExpiry = submitExpiry
+                                    result = submitted
+                                } else {
+                                    errorMessage = describeAuthorizationFailure(
+                                        submitted.error ?: "Delegation failed.",
+                                        DemoState.takeFailedPasskeyCredentialId()
+                                    )
                                 }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Throwable) {
+                                // delegateToAgent maps its own failures (including a
+                                // passkey cancellation) to DelegationResult.error; this
+                                // guards only against an unexpected throw escaping it.
+                                val msg = e.message ?: "Unknown error"
+                                ActivityLogState.error("Delegation failed: $msg")
+                                errorMessage = msg
                             }
-                        },
+                        }
+                    }
+
+                    submission.loadError?.let { message ->
+                        // Loads the signers again with the form as it is now, validated like the submit button.
+                        SignerLoadErrorCard(message = message, onRetry = submitDelegation, enabled = canSubmitDelegation)
+                    }
+
+                    Button(
+                        onClick = submitDelegation,
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = isFormValid && !isSubmitting
+                        enabled = canSubmitDelegation
                     ) {
                         if (isSubmitting) {
                             CircularProgressIndicator(
@@ -395,6 +422,17 @@ class DelegateToAgentScreen : Screen {
                     Spacer(modifier = Modifier.height(16.dp))
                 }
             }
+        }
+
+        // Signer dialog of a running delegation, shown when signers other than the connected
+        // passkey can authorize the new rule.
+        submission.pickerRequest?.let { request ->
+            SignerPickerDialog(
+                request = request,
+                title = "Select Signers",
+                description = "Choose which signers co-authorize the delegation rule. " +
+                    "For Stellar account signers, enter the secret key to enable signing."
+            )
         }
     }
 
@@ -576,46 +614,25 @@ class DelegateToAgentScreen : Screen {
         }
     }
 
-    @OptIn(ExperimentalMaterial3Api::class)
+    /**
+     * The options of [label] as radio buttons in the layout, the one whose text is
+     * [selectedLabel] chosen. A popup menu took the form out of the web build's accessibility
+     * tree; these options keep it there and carry their state in their accessible names.
+     */
     @Composable
-    private fun EnumDropdown(
+    private fun EnumChoices(
         label: String,
         selectedLabel: String,
         options: List<String>,
         enabled: Boolean,
         onSelect: (Int) -> Unit
     ) {
-        var expanded by remember { mutableStateOf(false) }
-        ExposedDropdownMenuBox(
-            expanded = expanded,
-            onExpandedChange = { if (enabled) expanded = it }
-        ) {
-            OutlinedTextField(
-                value = selectedLabel,
-                onValueChange = {},
-                readOnly = true,
-                enabled = enabled,
-                label = { Text(label) },
-                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-                modifier = Modifier
-                    .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                    .fillMaxWidth(),
-                colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
-            )
-            ExposedDropdownMenu(
-                expanded = expanded,
-                onDismissRequest = { expanded = false }
-            ) {
-                options.forEachIndexed { index, optionLabel ->
-                    DropdownMenuItem(
-                        text = { Text(optionLabel) },
-                        onClick = {
-                            onSelect(index)
-                            expanded = false
-                        }
-                    )
-                }
-            }
-        }
+        AnnouncedChoices(
+            label = label,
+            options = options.mapIndexed { index, text -> AnnouncedOption(index, text) },
+            selected = options.indexOf(selectedLabel),
+            enabled = enabled,
+            onSelect = onSelect
+        )
     }
 }

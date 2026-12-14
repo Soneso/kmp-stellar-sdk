@@ -27,15 +27,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -60,6 +55,8 @@ import com.soneso.smartdemo.flows.loadAvailablePasskeySigners
 import com.soneso.smartdemo.flows.registerPasskeySigner
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
+import com.soneso.smartdemo.ui.components.AnnouncedChoices
+import com.soneso.smartdemo.ui.components.AnnouncedOption
 import com.soneso.smartdemo.ui.components.SignerIdentityChip
 import com.soneso.smartdemo.ui.components.signerChipColor
 import com.soneso.smartdemo.util.formatSignerForDisplay
@@ -698,57 +695,22 @@ fun SignerManagementSection(
 // ============================================================================
 
 /**
- * Mode selector for adding different signer types.
+ * Signer type options for adding a signer. The options stay in the layout: a popup menu took the
+ * form out of the web build's accessibility tree.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SignerModeSelector(
     selectedMode: SignerAddMode,
     onModeSelected: (SignerAddMode) -> Unit,
     enabled: Boolean = true
 ) {
-    var expanded by remember { mutableStateOf(false) }
-
-    ExposedDropdownMenuBox(
-        expanded = expanded,
-        onExpandedChange = { if (enabled) expanded = it }
-    ) {
-        OutlinedTextField(
-            value = selectedMode.displayName,
-            onValueChange = {},
-            readOnly = true,
-            enabled = enabled,
-            label = { Text("Signer Type") },
-            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-            modifier = Modifier
-                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                .fillMaxWidth()
-                .semantics { contentDescription = "Signer Type" }
-        )
-        ExposedDropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false }
-        ) {
-            SignerAddMode.entries.forEach { mode ->
-                DropdownMenuItem(
-                    text = {
-                        Column {
-                            Text(mode.displayName, style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                mode.description,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    },
-                    onClick = {
-                        onModeSelected(mode)
-                        expanded = false
-                    }
-                )
-            }
-        }
-    }
+    AnnouncedChoices(
+        label = "Signer Type",
+        options = SignerAddMode.entries.map { AnnouncedOption(it, it.displayName, it.description) },
+        selected = selectedMode,
+        enabled = enabled,
+        onSelect = onModeSelected
+    )
 }
 
 /**
@@ -904,7 +866,7 @@ private fun isConnectedWalletSigner(
 // ============================================================================
 
 /**
- * Signer add mode options for the dropdown selector.
+ * Signer add mode options of the signer type selector.
  */
 enum class SignerAddMode(
     val displayName: String,

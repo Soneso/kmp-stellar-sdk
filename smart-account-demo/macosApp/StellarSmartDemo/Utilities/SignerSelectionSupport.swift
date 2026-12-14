@@ -11,53 +11,36 @@ import shared
 /// Shared helpers for the screens that run signer-authorized operations
 /// (Transfer, Approve, Context Rules, and the rule builder).
 ///
-/// Each of those screens loads the available signer list, routes between the
-/// single-signer and multi-signer submission paths, and interprets operation
-/// errors the same way. These helpers are the single home for that logic; the
+/// Each of those screens loads the signers and the requirement of the
+/// authorizing rule when the user submits, routes between the single-signer and
+/// multi-signer submission paths, and interprets operation errors the same way. These helpers are the single home for that logic; the
 /// screens keep their own `@State` and assign from the returned values.
 enum SignerSelectionSupport {
 
     // MARK: - Signer loading
 
-    /// Result of a signer-list fetch.
-    ///
-    /// `loadFailed` distinguishes load-failed from loaded-empty so the UI can
-    /// warn that multi-signer routing is unavailable while keeping
-    /// single-signer operations usable. On failure `signers` is empty and the
-    /// caller keeps its previous list.
-    struct SignerLoadResult {
-        let signers: [SignerInfoBridge]
-        let loadFailed: Bool
+    /// Outcome of loading the signers when the user submits.
+    enum SignerChoiceLoad {
+        /// The signers and the requirement of the authorizing rule as they are now.
+        case loaded(SignerChoiceBridge)
+        /// The load failed; nothing may be submitted.
+        case failed(String)
     }
 
-    /// Loads the available signers for the connected wallet.
+    /// Loads the signers and the requirement of the rule that authorizes a call on
+    /// `contractAddress`, from one read of the rules.
     ///
     /// Returns nil for coroutine cancellation so callers preserve their current UI state.
-    /// A fetch failure is reported via `SignerLoadResult.loadFailed`.
-    static func loadAvailableSigners(bridge: MacOSBridge) async -> SignerLoadResult? {
+    static func loadSignerChoice(bridge: MacOSBridge, contractAddress: String) async -> SignerChoiceLoad? {
         do {
-            let result = try await bridge.loadAvailableSigners()
-            return SignerLoadResult(
-                signers: KotlinInterop.toArray(result, as: SignerInfoBridge.self),
-                loadFailed: false
-            )
+            return .loaded(try await bridge.loadSignerChoice(contractAddress: contractAddress))
         } catch {
             guard KotlinInterop.operationError(error) != .cancelled else { return nil }
-            return SignerLoadResult(signers: [], loadFailed: true)
+            return .failed("The signers could not be loaded, so nothing was submitted: \(error.localizedDescription)")
         }
     }
 
     // MARK: - Submission routing
-
-    /// Returns true when an operation should use the single-signer path:
-    /// the signer list has not loaded (or failed to load), or at most one
-    /// signer is registered. Otherwise the multi-signer picker is shown.
-    static func usesSingleSignerPath(
-        signersLoaded: Bool,
-        availableSigners: [SignerInfoBridge]
-    ) -> Bool {
-        !signersLoaded || availableSigners.count <= 1
-    }
 
     /// Returns true when the picker selection is exactly the connected
     /// wallet's own passkey, in which case the simple single-passkey bridge
@@ -95,7 +78,7 @@ enum SignerSelectionSupport {
             displayMessage = "Passkey authentication cancelled"
             ActivityLogState.shared.info(message: "Passkey authentication cancelled")
         } else {
-            displayMessage = "\(failurePrefix) \(message)"
+            displayMessage = "\(failurePrefix) \(bridge.describeAuthorizationFailure(message: message))"
             ActivityLogState.shared.error(message: message)
         }
         appState.syncActivityLog(from: bridge)

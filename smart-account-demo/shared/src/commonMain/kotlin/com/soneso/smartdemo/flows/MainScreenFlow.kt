@@ -41,15 +41,13 @@ import kotlinx.coroutines.sync.withLock
  * The relayer enables fee-sponsored transactions so wallets do not need XLM for fees.
  * The indexer enables credential-to-contract lookup during wallet connection.
  *
- * @param webauthnProvider Platform WebAuthn implementation (Android, iOS/macOS, or Web).
- *   Null on platforms that have not yet provided their provider.
- * @param storage Platform storage adapter for persisting session state.
- *   Falls back to an in-memory adapter if null.
+ * The kit uses the providers the platform entry point stored in [DemoState]: the WebAuthn
+ * provider as [DemoState.setWebAuthnProvider] wrapped it, so a failed operation can name the
+ * passkey that did not sign, and the storage adapter, or an in-memory adapter when none is set.
  */
-suspend fun initializeKit(
-    webauthnProvider: WebAuthnProvider?,
-    storage: StorageAdapter?
-) {
+suspend fun initializeKit() {
+    val webauthnProvider = DemoState.webauthnProvider
+    val storage = DemoState.storage
     // Wallet (Freighter) custody adapter for SelectedSigner.Wallet signers that sign through a
     // connected external wallet. Supplied as the kit's wallet adapter via config.externalWallet;
     // the kit-owned manager (kit.externalSigners) routes wallet signing through it.

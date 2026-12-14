@@ -236,12 +236,16 @@ final class ContextRuleBuilderViewModel: ObservableObject {
     @Published var originalName: String = ""
     /// All signers from all on-chain rules for the "Reuse Signer" picker.
     @Published var allOnChainSigners: [SignerInfoBridge] = []
-    /// Available signers for the multi-signer picker.
-    @Published var availableSignersForPicker: [SignerInfoBridge] = []
-    @Published var signersForPickerLoaded: Bool = false
-    /// True when the picker signer fetch failed; distinguishes load-failed from
-    /// loaded-empty so the UI can warn that multi-signer routing is unavailable.
-    @Published var signersForPickerLoadFailed: Bool = false
+    /// The signers and the requirement of the authorizing rule, loaded when the user
+    /// submitted; the multi-signer sheet shows them.
+    @Published var signerChoice: SignerChoiceBridge? = nil
+    /// Why the signers could not be loaded at the last submit; nothing was submitted.
+    @Published var signerLoadError: String? = nil
+
+    /// The signers the multi-signer sheet offers.
+    var availableSignersForPicker: [SignerInfoBridge] {
+        KotlinInterop.toArray(signerChoice?.signers, as: SignerInfoBridge.self)
+    }
 
     // MARK: - Init
 
@@ -353,15 +357,6 @@ final class ContextRuleBuilderViewModel: ObservableObject {
                 guard KotlinInterop.operationError(error) != .cancelled else { throw error }
                 // Non-fatal: reuse picker will be empty.
             }
-
-            // Load available signers for multi-signer picker. On failure, single-signer
-            // editing stays usable; the load-failed flag drives the warning.
-            guard let pickerLoad = await SignerSelectionSupport.loadAvailableSigners(bridge: bridge) else { return }
-            if !pickerLoad.loadFailed {
-                availableSignersForPicker = pickerLoad.signers
-            }
-            signersForPickerLoaded = true
-            signersForPickerLoadFailed = pickerLoad.loadFailed
 
         } catch {
             guard KotlinInterop.operationError(error) != .cancelled else { return }
@@ -1087,6 +1082,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         guard validateForm() else { return }
         fieldErrors = [:]
         errorMessage = nil
+        signerLoadError = nil
         isSubmitting = true
         defer { isSubmitting = false }
         hasSubmitted = false
@@ -1101,7 +1097,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
             setSubmissionFailure(submissionErr.errorDescription)
         } catch {
             guard KotlinInterop.operationError(error) != .cancelled else { return }
-            setSubmissionFailure(error.localizedDescription)
+            setSubmissionFailure(bridge.describeAuthorizationFailure(message: error.localizedDescription))
         }
     }
 
@@ -1116,8 +1112,24 @@ final class ContextRuleBuilderViewModel: ObservableObject {
 
     // MARK: - Edit Submission (multi-signer aware)
 
-    /// Called from the submit button or after signer picker confirms.
+    /// Called after the signer picker confirms; a second confirm while the edit runs does nothing.
     func submitEditWithSigners(
+        bridge: MacOSBridge,
+        selectedSigners: [SignerInfoBridge],
+        delegatedSecretKeys: [String: String],
+        ed25519SecretKeys: [String: String]
+    ) async {
+        guard !isSubmitting else { return }
+        await runEdit(
+            bridge: bridge,
+            selectedSigners: selectedSigners,
+            delegatedSecretKeys: delegatedSecretKeys,
+            ed25519SecretKeys: ed25519SecretKeys
+        )
+    }
+
+    /// Submits the edit with `selectedSigners`, chosen for the requirement in `signerChoice`.
+    private func runEdit(
         bridge: MacOSBridge,
         selectedSigners: [SignerInfoBridge],
         delegatedSecretKeys: [String: String],
@@ -1197,6 +1209,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
             let result = try await bridge.submitContextRuleEdits(
                 editDiff: bridgeDiff,
                 signerDescriptors: signerDescs,
+                selectedFor: signerChoice?.requirement,
                 delegatedSecretKeys: delegatedSecretKeys,
                 ed25519SecretKeys: ed25519SecretKeys,
                 onProgress: { [weak self] msg in
@@ -1221,7 +1234,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
                 totalOperations: Int(result.totalOperations),
                 partialDueToAuthGuard: result.partialDueToAuthGuard,
                 authGuardMessage: result.authGuardMessage,
-                error: result.error,
+                error: result.error.map { bridge.describeAuthorizationFailure(message: $0) },
                 failedStep: result.failedStep,
                 transactionHashes: (result.transactionHashes as? [String]) ?? []
             )
@@ -1255,7 +1268,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
                 scrollTarget = Self.scrollAnchorEditResult
                 ActivityLogState.shared.info(message: "Edit cancelled by user")
             } else {
-                errorMessage = msg
+                errorMessage = bridge.describeAuthorizationFailure(message: msg)
                 scrollTarget = Self.scrollAnchorError
                 ActivityLogState.shared.error(message: "Edit failed: \(msg)")
             }
@@ -1264,27 +1277,39 @@ final class ContextRuleBuilderViewModel: ObservableObject {
 
     // MARK: - Private Submission Helpers
 
+    /// Loads the signers and the requirement of the rule that authorizes a call on the wallet.
+    /// Returns nil, with `signerLoadError` set on a failure, when nothing may be submitted.
+    private func loadSignerChoice(bridge: MacOSBridge) async -> SignerChoiceBridge? {
+        guard let contractId = bridge.getContractId() else { return nil }
+        switch await SignerSelectionSupport.loadSignerChoice(bridge: bridge, contractAddress: contractId) {
+        case .loaded(let choice):
+            return choice
+        case .failed(let message):
+            signerLoadError = message
+            return nil
+        case nil:
+            return nil
+        }
+    }
+
     private func submitEdit(bridge: MacOSBridge) async throws {
         guard let diff = computeEditDiff() else { return }
         if diff.isEmpty {
             throw SubmissionError.operationFailed("No changes to apply")
         }
 
-        // A context-rule edit is an admin operation authorized by the wallet's signer set
-        // (the SDK selects the authorizing rule), not by the signers of the rule being edited. Gate
-        // multi-signer routing on the same all-rules signer list the picker offers, matching
-        // the create path.
-        let isSinglePasskey = !(signersForPickerLoaded && availableSignersForPicker.count > 1)
-
-        if !isSinglePasskey {
-            // Multi-signer: show signer picker. Submission happens via submitEditWithSigners().
+        // A context-rule edit is an admin operation on the wallet, authorized by the rule the SDK
+        // selects for a call on the wallet, not by the signers of the rule being edited.
+        guard let choice = await loadSignerChoice(bridge: bridge) else { return }
+        signerChoice = choice
+        if !choice.connectedPasskeyOnly {
+            // Multi-signer: show the signer sheet. Submission happens via submitEditWithSigners().
             showSignerPicker = true
-            isSubmitting = false
             return
         }
 
         // Single-signer path: submit directly with empty signers list.
-        await submitEditWithSigners(
+        await runEdit(
             bridge: bridge,
             selectedSigners: [],
             delegatedSecretKeys: [:],
@@ -1293,13 +1318,11 @@ final class ContextRuleBuilderViewModel: ObservableObject {
     }
 
     private func submitCreate(bridge: MacOSBridge) async throws {
-        // Check if multi-signer authorization is needed.
-        let isSinglePasskey = !(signersForPickerLoaded && availableSignersForPicker.count > 1)
-
-        if !isSinglePasskey {
-            // Multi-signer: show signer picker. Submission happens via submitCreateWithSigners().
+        guard let choice = await loadSignerChoice(bridge: bridge) else { return }
+        if !choice.connectedPasskeyOnly {
+            // Multi-signer: show the signer sheet. Submission happens via submitCreateWithSigners().
+            signerChoice = choice
             showCreateSignerPicker = true
-            isSubmitting = false
             return
         }
 
@@ -1314,6 +1337,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         delegatedSecretKeys: [String: String],
         ed25519SecretKeys: [String: String]
     ) async {
+        guard !isSubmitting else { return }
         isSubmitting = true
         defer { isSubmitting = false }
         errorMessage = nil
@@ -1336,7 +1360,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
             if bridge.isUserCancellation(message: msg) {
                 setSubmissionFailure("Passkey authentication cancelled")
             } else {
-                setSubmissionFailure(msg)
+                setSubmissionFailure(bridge.describeAuthorizationFailure(message: msg))
             }
         }
     }
@@ -1399,13 +1423,14 @@ final class ContextRuleBuilderViewModel: ObservableObject {
             ed25519SecretKeys: ed25519Secrets
         )
 
+        let failure = result.error.map { bridge.describeAuthorizationFailure(message: $0) }
         submissionSuccess = result.success
         submissionTxHash = result.hash
-        submissionError = result.error
+        submissionError = failure
         hasSubmitted = true
 
         if !result.success {
-            throw SubmissionError.operationFailed(result.error ?? "Unknown error")
+            throw SubmissionError.operationFailed(failure ?? "Unknown error")
         }
     }
 

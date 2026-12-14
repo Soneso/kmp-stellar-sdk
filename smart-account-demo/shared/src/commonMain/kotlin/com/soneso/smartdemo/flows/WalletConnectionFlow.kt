@@ -43,6 +43,7 @@ import kotlinx.coroutines.sync.withLock
  * @property xlmBalance The XLM balance after deployment, formatted for display (e.g. "100.0").
  * @property demoTokenBalance The DEMO balance after minting, or null if minting failed.
  *   DEMO minting failure is non-fatal -- the wallet is still usable with XLM.
+ * @property demoMintError Why the DEMO mint failed after a successful deployment, or null.
  * @property error Failure message, including the confirmed-deployment message when a later step fails. Null on success.
  */
 data class DeployAndProvisionResult(
@@ -50,7 +51,8 @@ data class DeployAndProvisionResult(
     val deploymentConfirmed: Boolean,
     val xlmBalance: String,
     val demoTokenBalance: String?,
-    val error: String?
+    val error: String?,
+    val demoMintError: String? = null
 )
 
 internal suspend fun connectWalletWithConnection(
@@ -380,6 +382,7 @@ internal suspend fun deployPendingAndProvision(
     // Step 3: Deploy the DEMO token (idempotent) and mint 10,000 DEMO.
     // This is non-fatal -- wallet creation succeeds even if token minting fails.
     var demoTokenBalance: String? = null
+    var demoMintError: String? = null
     try {
         onProgress("Deploying demo token...")
         ActivityLogState.info("Deploying demo token...")
@@ -397,7 +400,8 @@ internal suspend fun deployPendingAndProvision(
         ActivityLogState.success("Minted 10,000 DEMO to wallet")
     } catch (e: Exception) {
         if (e is CancellationException) throw e
-        ActivityLogState.error("Demo token minting failed: ${e.message}")
+        demoMintError = demoMintFailure(e)
+        ActivityLogState.error(demoMintError)
     }
 
     DeployAndProvisionResult(
@@ -405,7 +409,8 @@ internal suspend fun deployPendingAndProvision(
         deploymentConfirmed = true,
         xlmBalance = xlmBalance,
         demoTokenBalance = demoTokenBalance,
-        error = null
+        error = null,
+        demoMintError = demoMintError
     )
 }
 

@@ -15,9 +15,10 @@ package com.soneso.smartdemo.flows
  * 7. Add new policies
  * 8. Update expiration (if changed)
  *
- * All operations pass [selectedSigners] through to the SDK manager methods. When
- * [selectedSigners] is empty, the SDK uses single-signer auth with the connected
- * passkey. When non-empty, the SDK routes through the multi-signer pipeline.
+ * All operations pass the selected signers through to the SDK manager methods. When
+ * they are empty, the SDK uses single-signer auth with the connected passkey. When
+ * non-empty, the SDK routes through the multi-signer pipeline. An applied step can change
+ * the rule that authorizes the next one; [EditSignerRefresh] then asks for a fresh selection.
  *
  * On any step failure, execution stops immediately and the result describes which step
  * failed and how many operations completed. The UI should reload the rule from chain
@@ -38,29 +39,49 @@ import com.soneso.stellar.sdk.xdr.SCValXdr
 import kotlinx.coroutines.CancellationException
 
 /**
+ * Keeps the signers of a multi-step edit current. An applied step can change the rule that
+ * authorizes the next one, for example a removed last policy or a signer added to it, so
+ * before each later step [load] reads the requirement again. When it differs from the one the
+ * signers were chosen for, [reselect] supplies a fresh selection, or null to stop the edit there.
+ *
+ * @property selectedFor The requirement the initial signers were chosen for.
+ * @property load Loads the signers and the requirement of the rule that authorizes the edit.
+ * @property reselect Asks for signers for the changed requirement.
+ */
+class EditSignerRefresh(
+    val selectedFor: SignerRequirement?,
+    val load: suspend () -> SignerChoice,
+    val reselect: suspend (SignerChoice) -> List<SelectedSigner>?
+)
+
+/**
  * Executes the full edit-mode submission flow for a context rule.
  *
  * Each step that modifies on-chain state is a separate Stellar transaction. The
- * [selectedSigners] list is passed through to every SDK manager call, allowing the
- * SDK to transparently handle single-signer or multi-signer authorization.
+ * selected signers are passed through to every SDK manager call, allowing the
+ * SDK to transparently handle single-signer or multi-signer authorization; [refresh]
+ * replaces them when an applied step changed the signers the next step needs.
  *
  * @param diff The computed diff from UI form state describing all changes to apply.
  * @param selectedSigners Signers chosen by the user for multi-signer auth.
  *   Empty list = single-signer mode (connected passkey signs directly).
+ * @param refresh Reloads the requirement before each later step, or null to keep [selectedSigners].
  * @param onProgress Callback for per-operation progress messages (UI updates).
  * @return [ContextRuleEditResult] with completion details, partial success info, or error.
  */
 suspend fun submitContextRuleEdits(
     diff: ContextRuleEditDiff,
     selectedSigners: List<SelectedSigner>,
+    refresh: EditSignerRefresh? = null,
     onProgress: (String) -> Unit
-): ContextRuleEditResult = submitContextRuleEdits(diff, selectedSigners, onProgress, ::addSignerByType)
+): ContextRuleEditResult = submitContextRuleEdits(diff, selectedSigners, onProgress, refresh, ::addSignerByType)
 
 /** Runs [submitContextRuleEdits] with [addSigner] submitting each new signer. */
 internal suspend fun submitContextRuleEdits(
     diff: ContextRuleEditDiff,
     selectedSigners: List<SelectedSigner>,
     onProgress: (String) -> Unit,
+    refresh: EditSignerRefresh? = null,
     addSigner: suspend (ruleId: UInt, entry: EditSignerEntry, selectedSigners: List<SelectedSigner>) -> ContextRuleResult
 ): ContextRuleEditResult {
     if (diff.isEmpty) {
@@ -89,14 +110,42 @@ internal suspend fun submitContextRuleEdits(
     val ruleId = diff.ruleId
     var completedOps = 0
     val txHashes = mutableListOf<String>()
+    var selected = selectedSigners
+    var requirement = refresh?.selectedFor
+
+    // Before a step that follows an applied one, the signers are checked against the
+    // requirement as it is now. Returns the result that stops the edit, or null to go on.
+    suspend fun refreshBefore(stepName: String): ContextRuleEditResult? {
+        if (refresh == null || completedOps == 0) return null
+        val choice = try {
+            refresh.load()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            return failureResult(
+                completedOps, diff.totalOperations, stepName,
+                "The signers could not be loaded: ${e.message ?: e}. Edit the rule again to apply the remaining changes.",
+                txHashes
+            )
+        }
+        if (sameRequiredSigners(choice.requirement, requirement)) return null
+        val fresh = refresh.reselect(choice) ?: return failureResult(
+            completedOps, diff.totalOperations, stepName,
+            "The earlier changes changed the signers this edit needs. Edit the rule again to apply the remaining changes.",
+            txHashes
+        )
+        selected = fresh
+        requirement = choice.requirement
+        return null
+    }
 
     // Step 1: Update name (if changed)
     if (diff.nameChanged) {
         val stepName = "Updating rule name"
+        refreshBefore(stepName)?.let { return it }
         onProgress("$stepName...")
         try {
             val newName = diff.newName ?: ""
-            val result = updateContextRuleName(ruleId, newName, selectedSigners)
+            val result = updateContextRuleName(ruleId, newName, selected)
             if (!result.success) {
                 return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
             }
@@ -114,12 +163,13 @@ internal suspend fun submitContextRuleEdits(
     // signer in the same edit does not hit the contract's duplicate-signer check (3007).
     for ((index, signerEntry) in diff.removedSigners.withIndex()) {
         val stepName = "Removing signer ${index + 1} of ${diff.removedSigners.size}"
+        refreshBefore(stepName)?.let { return it }
         onProgress("$stepName...")
         try {
             val signerId = signerEntry.onChainId
                 ?: throw IllegalStateException("Cannot remove signer without on-chain ID")
 
-            val result = removeSignerFromRule(ruleId, signerId, selectedSigners)
+            val result = removeSignerFromRule(ruleId, signerId, selected)
             if (!result.success) {
                 return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
             }
@@ -134,9 +184,10 @@ internal suspend fun submitContextRuleEdits(
     // Step 3: Add new signers (each is a separate transaction)
     for ((index, signerEntry) in diff.newSigners.withIndex()) {
         val stepName = "Adding signer ${index + 1} of ${diff.newSigners.size}"
+        refreshBefore(stepName)?.let { return it }
         onProgress("$stepName...")
         try {
-            val result = addSigner(ruleId, signerEntry, selectedSigners)
+            val result = addSigner(ruleId, signerEntry, selected)
             if (!result.success) {
                 return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
             }
@@ -177,12 +228,13 @@ internal suspend fun submitContextRuleEdits(
     // Step 5: Remove policies marked for deletion
     for ((index, policyEntry) in diff.removedPolicies.withIndex()) {
         val stepName = "Removing policy ${index + 1} of ${diff.removedPolicies.size}"
+        refreshBefore(stepName)?.let { return it }
         onProgress("$stepName...")
         try {
             val policyId = policyEntry.onChainId
                 ?: throw IllegalStateException("Cannot remove policy without on-chain ID")
 
-            val result = removePolicyFromRule(ruleId, policyId, selectedSigners)
+            val result = removePolicyFromRule(ruleId, policyId, selected)
             if (!result.success) {
                 return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
             }
@@ -200,6 +252,7 @@ internal suspend fun submitContextRuleEdits(
     // All other policy types use the remove + re-add path (2 transactions).
     for ((index, policyEntry) in diff.modifiedPolicies.withIndex()) {
         val stepName = "Updating policy ${index + 1} of ${diff.modifiedPolicies.size}"
+        refreshBefore(stepName)?.let { return it }
         try {
             val isSimpleThreshold = policyEntry.info?.type == "threshold"
 
@@ -229,7 +282,7 @@ internal suspend fun submitContextRuleEdits(
                     Address(smartAccountAddress).toSCVal()
                 )
 
-                val result = if (selectedSigners.isEmpty()) {
+                val result = if (selected.isEmpty()) {
                     withReadableRuleErrors {
                         kit.transactionOperations.executeAndSubmit(
                             target = policyEntry.address,
@@ -243,7 +296,7 @@ internal suspend fun submitContextRuleEdits(
                             target = policyEntry.address,
                             targetFn = "set_threshold",
                             targetArgs = targetArgs,
-                            selectedSigners = selectedSigners
+                            selectedSigners = selected
                         )
                     }
                 }
@@ -262,15 +315,16 @@ internal suspend fun submitContextRuleEdits(
                 val installParams = policyEntry.scVal
                     ?: throw IllegalStateException("Cannot re-add policy without install parameters")
 
-                val removeResult = removePolicyFromRule(ruleId, policyId, selectedSigners)
+                val removeResult = removePolicyFromRule(ruleId, policyId, selected)
                 if (!removeResult.success) {
                     return failureResult(completedOps, diff.totalOperations, "$stepName (remove)", removeResult.error, txHashes)
                 }
                 completedOps++
                 removeResult.hash?.let { txHashes.add(it) }
 
+                refreshBefore("$stepName (re-add)")?.let { return it }
                 onProgress("$stepName (adding new)...")
-                val addResult = addPolicyToRule(ruleId, policyEntry.address, installParams, selectedSigners)
+                val addResult = addPolicyToRule(ruleId, policyEntry.address, installParams, selected)
                 if (!addResult.success) {
                     return failureResult(completedOps, diff.totalOperations, "$stepName (re-add)", addResult.error, txHashes)
                 }
@@ -286,12 +340,13 @@ internal suspend fun submitContextRuleEdits(
     // Step 7: Add new policies (each is a separate transaction)
     for ((index, policyEntry) in diff.newPolicies.withIndex()) {
         val stepName = "Adding policy ${index + 1} of ${diff.newPolicies.size}"
+        refreshBefore(stepName)?.let { return it }
         onProgress("$stepName...")
         try {
             val installParams = policyEntry.scVal
                 ?: throw IllegalStateException("Cannot add policy without install parameters")
 
-            val result = addPolicyToRule(ruleId, policyEntry.address, installParams, selectedSigners)
+            val result = addPolicyToRule(ruleId, policyEntry.address, installParams, selected)
             if (!result.success) {
                 return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
             }
@@ -306,9 +361,10 @@ internal suspend fun submitContextRuleEdits(
     // Step 8: Update expiration (if changed)
     if (diff.expiryChanged) {
         val stepName = "Updating expiration"
+        refreshBefore(stepName)?.let { return it }
         onProgress("$stepName...")
         try {
-            val result = updateContextRuleValidUntil(ruleId, diff.newExpiry, selectedSigners)
+            val result = updateContextRuleValidUntil(ruleId, diff.newExpiry, selected)
             if (!result.success) {
                 return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
             }

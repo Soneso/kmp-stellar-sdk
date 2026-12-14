@@ -57,7 +57,14 @@ import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
 import com.soneso.stellar.sdk.smartaccount.core.ExternalSigner
 import com.soneso.smartdemo.config.DemoConfig
 import com.soneso.smartdemo.flows.Ed25519SignerIdentity
+import com.soneso.smartdemo.flows.PickedSigners
+import com.soneso.smartdemo.flows.SignerPickerRequest
+import com.soneso.smartdemo.flows.SignerRequirement
 import com.soneso.smartdemo.flows.VerificationResult
+import com.soneso.smartdemo.flows.canConfirmSignerSelection
+import com.soneso.smartdemo.flows.initialSignerSelection
+import com.soneso.smartdemo.flows.missingRequiredSigners
+import com.soneso.smartdemo.flows.signerLabel
 import com.soneso.smartdemo.flows.verifyDelegatedSecret
 import com.soneso.smartdemo.flows.verifyEd25519Seed
 import com.soneso.smartdemo.state.DemoState
@@ -68,7 +75,6 @@ import com.soneso.stellar.sdk.smartaccount.core.SmartAccountBuilders
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountConstants
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
 import com.soneso.smartdemo.wallet.WalletConnector
-import com.soneso.smartdemo.wallet.WalletConnection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -89,8 +95,8 @@ private sealed class DelegatedSignerAuth {
     /** Authorized via a manually-entered secret key. */
     data class SecretKey(val keyPair: KeyPair) : DelegatedSignerAuth()
 
-    /** Authorized via an externally connected wallet (e.g., Freighter). */
-    data class Wallet(val connection: WalletConnection) : DelegatedSignerAuth()
+    /** Authorized via an externally connected wallet (e.g., Freighter) for this address. */
+    object Wallet : DelegatedSignerAuth()
 }
 
 /**
@@ -109,6 +115,11 @@ private sealed class DelegatedSignerAuth {
  * @param activeCredentialId The Base64URL credential ID of the currently connected passkey, or null
  * @param title Dialog title text
  * @param description Explanatory text shown below the title
+ * @param requirement The signers the operation must carry because its authorizing rule has no
+ *        policies, or null. The dialog then preselects the required passkeys in
+ *        [storedCredentialIds] and the required Stellar account whose wallet is connected, lists
+ *        the required signers that are not selected, and keeps Confirm disabled until all are.
+ * @param storedCredentialIds Credential ids of the required passkeys this device stores
  * @param onConfirm Called with the selected signers when the user confirms. The second parameter
  *        is a map of delegated signer addresses to their KeyPairs for signers where a secret
  *        key was entered. The third parameter is a map of Ed25519 signer identities to their
@@ -122,6 +133,8 @@ fun SignerPickerDialog(
     activeCredentialId: String?,
     title: String = "Select Signers",
     description: String = "Choose which signers to use for this transaction.",
+    requirement: SignerRequirement? = null,
+    storedCredentialIds: Set<String> = emptySet(),
     onConfirm: (
         selectedSigners: List<SmartAccountSigner>,
         delegatedKeyPairs: Map<String, KeyPair>,
@@ -190,17 +203,21 @@ fun SignerPickerDialog(
         }
     }
 
-    // Auto-select active passkey and signers with stored auth on open
-    LaunchedEffect(isOpen, activeCredentialId, availableSigners) {
+    // Preselect the active passkey, the required signers the demo can sign with, and signers with
+    // stored auth on open
+    LaunchedEffect(isOpen, activeCredentialId, availableSigners, requirement, storedCredentialIds) {
         if (isOpen) {
-            // Auto-select the active passkey
-            if (activeCredentialId != null) {
-                val activePasskey = passkeySigners.find { signer ->
-                    SmartAccountBuilders.signerMatchesCredentialId(signer, activeCredentialId)
-                }
-                if (activePasskey != null) {
-                    selectedSignerKeys[activePasskey.uniqueKey] = true
-                }
+            val connectedWallet = walletConnector?.getConnectedAddress()
+            val initial = initialSignerSelection(
+                signers = availableSigners,
+                requirement = requirement,
+                storedCredentialIds = storedCredentialIds,
+                connectedCredentialId = activeCredentialId,
+                connectedWalletAddress = connectedWallet
+            )
+            for (key in initial) selectedSignerKeys[key] = true
+            delegatedSigners.find { it.address == connectedWallet && it.uniqueKey in initial }?.let { signer ->
+                delegatedSignerAuth[signer.address] = DelegatedSignerAuth.Wallet
             }
 
             // Auto-select delegated signers that already have auth stored
@@ -250,6 +267,8 @@ fun SignerPickerDialog(
     }
 
     val selectedCount = selectedSignerKeys.count { it.value }
+    val selectedKeys = selectedSignerKeys.filterValues { it }.keys
+    val missingRequired = missingRequiredSigners(requirement, selectedKeys)
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -389,8 +408,7 @@ fun SignerPickerDialog(
                                             }
 
                                             // Success
-                                            delegatedSignerAuth[signer.address] =
-                                                DelegatedSignerAuth.Wallet(connection)
+                                            delegatedSignerAuth[signer.address] = DelegatedSignerAuth.Wallet
                                             selectedSignerKeys[signer.uniqueKey] = true
                                         } catch (e: Throwable) {
                                             if (e is CancellationException) throw e
@@ -556,6 +574,10 @@ fun SignerPickerDialog(
                         Spacer(modifier = Modifier.height(16.dp))
                     }
 
+                    if (requirement != null && missingRequired.isNotEmpty()) {
+                        MissingRequiredSigners(ruleName = requirement.ruleName, signers = missingRequired)
+                    }
+
                     // Empty state
                     if (availableSigners.isEmpty()) {
                         Text(
@@ -571,6 +593,7 @@ fun SignerPickerDialog(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
                 DialogFooter(
                     selectedCount = selectedCount,
+                    canConfirm = canConfirmSignerSelection(requirement, selectedKeys),
                     onCancel = onDismiss,
                     onConfirm = {
                         val selected = availableSigners.filter { signer ->
@@ -591,6 +614,31 @@ fun SignerPickerDialog(
             }
         }
     }
+}
+
+/**
+ * Shows the signer dialog [request] of a [com.soneso.smartdemo.flows.SignedSubmission] and passes
+ * its answer back.
+ */
+@Composable
+fun SignerPickerDialog(
+    request: SignerPickerRequest,
+    title: String,
+    description: String
+) {
+    SignerPickerDialog(
+        isOpen = true,
+        onDismiss = request::dismiss,
+        availableSigners = request.choice.signers,
+        activeCredentialId = DemoState.credentialId,
+        title = title,
+        description = description,
+        requirement = request.choice.requirement,
+        storedCredentialIds = request.choice.storedCredentialIds,
+        onConfirm = { signers, keyPairs, ed25519Secrets ->
+            request.confirm(PickedSigners(signers, keyPairs, ed25519Secrets))
+        }
+    )
 }
 
 // ============================================================================
@@ -629,6 +677,7 @@ private fun DialogHeader(
 @Composable
 private fun DialogFooter(
     selectedCount: Int,
+    canConfirm: Boolean,
     onCancel: () -> Unit,
     onConfirm: () -> Unit
 ) {
@@ -645,9 +694,35 @@ private fun DialogFooter(
         Spacer(modifier = Modifier.width(8.dp))
         Button(
             onClick = onConfirm,
-            enabled = selectedCount > 0
+            enabled = canConfirm
         ) {
             Text("Confirm ($selectedCount selected)")
+        }
+    }
+}
+
+/** Lists the required signers that are not selected yet. */
+@Composable
+private fun MissingRequiredSigners(ruleName: String, signers: List<SmartAccountSigner>) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = MaterialTheme.shapes.small,
+        modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp)
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = "Rule \"$ruleName\" has no policies, so every one of its signers must sign. Also select:",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            signers.forEach { signer ->
+                Text(
+                    text = signerLabel(signer),
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
     }
 }

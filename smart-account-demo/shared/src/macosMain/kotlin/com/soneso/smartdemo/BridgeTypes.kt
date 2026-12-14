@@ -7,6 +7,8 @@
 
 package com.soneso.smartdemo
 
+import com.soneso.smartdemo.flows.SignerRequirement
+
 /**
  * Swift-friendly activity log entry.
  *
@@ -143,6 +145,29 @@ data class SignerInfoBridge(
     val canSign: Boolean,
     val keyData: String?,
     val verifierAddress: String?
+)
+
+/**
+ * The signers of the connected account and the requirement of the rule that authorizes an
+ * operation, loaded fresh for one submission.
+ *
+ * @property signers Every signer of the account's rules, each once.
+ * @property requirementRuleName Name of the policy-free authorizing rule whose signers must all
+ *   sign, or null when no such requirement is known.
+ * @property requiredIdentifiers [SignerInfoBridge.identifier] of every required signer.
+ * @property preselectedIdentifiers Signers the sheet selects when it opens: the connected passkey
+ *   and the required passkeys this device stores.
+ * @property connectedPasskeyOnly True when the connected passkey is the only signer, so the
+ *   operation signs without the sheet.
+ * @property requirement The requirement the sheet shows, passed back with the chosen signers.
+ */
+data class SignerChoiceBridge(
+    val signers: List<SignerInfoBridge>,
+    val requirementRuleName: String?,
+    val requiredIdentifiers: List<String>,
+    val preselectedIdentifiers: List<String>,
+    val connectedPasskeyOnly: Boolean,
+    val requirement: SignerRequirement?
 )
 
 /**

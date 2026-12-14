@@ -25,14 +25,9 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -55,6 +50,8 @@ import com.soneso.smartdemo.config.KNOWN_POLICIES
 import com.soneso.smartdemo.config.PolicyInfo
 import com.soneso.smartdemo.flows.EditPolicyEntry
 import com.soneso.smartdemo.state.ActivityLogState
+import com.soneso.smartdemo.ui.components.AnnouncedChoices
+import com.soneso.smartdemo.ui.components.AnnouncedOption
 import com.soneso.smartdemo.ui.components.SignerIdentityChip
 import com.soneso.smartdemo.util.buildSimpleThresholdScVal
 import com.soneso.smartdemo.util.buildSpendingLimitScVal
@@ -942,9 +939,9 @@ private fun updateWeightedThresholdEntry(
 // ============================================================================
 
 /**
- * Dropdown selector for policy type.
+ * Policy type options. The options stay in the layout: a popup menu took the form out of the web
+ * build's accessibility tree.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun PolicyTypeSelector(
     selectedPolicy: PolicyInfo?,
@@ -952,62 +949,21 @@ internal fun PolicyTypeSelector(
     availablePolicies: List<PolicyInfo>,
     enabled: Boolean = true
 ) {
-    var expanded by remember { mutableStateOf(false) }
-
-    ExposedDropdownMenuBox(
-        expanded = expanded,
-        onExpandedChange = { if (enabled) expanded = it }
-    ) {
-        OutlinedTextField(
-            value = selectedPolicy?.name ?: "Select policy type...",
-            onValueChange = {},
-            readOnly = true,
-            enabled = enabled,
-            label = { Text("Policy Type") },
-            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-            modifier = Modifier
-                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                .fillMaxWidth()
-                .semantics { contentDescription = "Policy Type" }
+    if (availablePolicies.isEmpty()) {
+        Text(
+            text = "All policy types already added",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        ExposedDropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false }
-        ) {
-            if (availablePolicies.isEmpty()) {
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            "All policy types already added",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    },
-                    onClick = { expanded = false },
-                    enabled = false
-                )
-            } else {
-                availablePolicies.forEach { policy ->
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text(policy.name, style = MaterialTheme.typography.bodyMedium)
-                                Text(
-                                    policy.description,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        },
-                        onClick = {
-                            onPolicySelected(policy)
-                            expanded = false
-                        }
-                    )
-                }
-            }
-        }
+        return
     }
+    AnnouncedChoices(
+        label = "Policy Type",
+        options = availablePolicies.map { AnnouncedOption(it, it.name, it.description) },
+        selected = selectedPolicy,
+        enabled = enabled,
+        onSelect = onPolicySelected
+    )
 }
 
 /**

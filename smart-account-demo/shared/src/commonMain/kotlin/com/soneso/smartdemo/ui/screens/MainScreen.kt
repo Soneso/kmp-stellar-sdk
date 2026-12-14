@@ -88,7 +88,7 @@ class MainScreen : Screen {
         LaunchedEffect(DemoState.webauthnProvider, DemoState.storage) {
             if (DemoState.kit == null && DemoState.webauthnProvider != null) {
                 try {
-                    initializeKit(DemoState.webauthnProvider, DemoState.storage)
+                    initializeKit()
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     ActivityLogState.error("Failed to initialize SDK: ${e.message}")
