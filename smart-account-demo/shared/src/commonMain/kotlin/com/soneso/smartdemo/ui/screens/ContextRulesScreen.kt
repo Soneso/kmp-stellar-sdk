@@ -55,6 +55,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -132,21 +134,21 @@ class ContextRulesScreen : Screen {
             }
         }
 
-        // Remove confirmation dialog
-        if (ruleToRemove != null) {
+        // Remove confirmation dialog, for the rule it was opened for.
+        ruleToRemove?.let { shownRule ->
             AlertDialog(
                 onDismissRequest = { ruleToRemove = null },
                 title = { Text("Remove Context Rule") },
                 text = {
                     Text(
-                        "Remove rule #${ruleToRemove!!.id} \"${ruleToRemove!!.name}\"? " +
+                        "Remove rule #${shownRule.id} \"${shownRule.name}\"? " +
                                 "This action requires smart account authorization and cannot be undone."
                     )
                 },
                 confirmButton = {
                     TextButton(
                         onClick = {
-                            val rule = ruleToRemove!!
+                            val rule = shownRule
                             ruleToRemove = null
                             val contractId = DemoState.contractId ?: return@TextButton
                             removal.start(ContextRuleType.CallContract(contractId)) { selection ->
@@ -525,7 +527,7 @@ class ContextRulesScreen : Screen {
                         }
                         Icon(
                             imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                            contentDescription = if (isExpanded) "Collapse" else "Expand",
+                            contentDescription = ruleActionName(if (isExpanded) "Collapse rule" else "Expand rule", rule),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -616,7 +618,9 @@ class ContextRulesScreen : Screen {
                                 OutlinedButton(
                                     onClick = onEdit,
                                     enabled = !isRemoving,
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .semantics { contentDescription = ruleActionName("Edit Rule", rule) }
                                 ) {
                                     Text("Edit Rule")
                                 }
@@ -627,7 +631,12 @@ class ContextRulesScreen : Screen {
                                         containerColor = MaterialTheme.colorScheme.error,
                                         contentColor = MaterialTheme.colorScheme.onError
                                     ),
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .semantics {
+                                            contentDescription =
+                                                ruleActionName(if (canRemove) "Remove Rule" else "Last Rule", rule)
+                                        }
                                 ) {
                                     Text(if (canRemove) "Remove Rule" else "Last Rule")
                                 }
@@ -735,3 +744,10 @@ class ContextRulesScreen : Screen {
         }
     }
 }
+
+/**
+ * The accessible name of a rule card's [action] control: the action, then the rule's id and name,
+ * so the controls of different rules differ.
+ */
+internal fun ruleActionName(action: String, rule: ParsedContextRule): String =
+    listOf(action, "#${rule.id}", rule.name).filter { it.isNotBlank() }.joinToString(" ")

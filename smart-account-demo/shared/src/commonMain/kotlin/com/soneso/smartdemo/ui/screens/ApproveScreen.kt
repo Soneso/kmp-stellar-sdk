@@ -48,6 +48,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -276,7 +278,7 @@ class ApproveScreen : Screen {
                     },
                     label = { Text("Spender Address") },
                     placeholder = { Text("G... or C...") },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Spender Address" },
                     enabled = !isLoading && txHash == null,
                     singleLine = true,
                     isError = trimmedSpender.isNotBlank() && spenderError != null,
@@ -298,7 +300,7 @@ class ApproveScreen : Screen {
                     },
                     label = { Text("Amount") },
                     placeholder = { Text("e.g. 10.0") },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Amount" },
                     enabled = !isLoading && txHash == null,
                     singleLine = true,
                     isError = amount.isNotBlank() && amountError != null,

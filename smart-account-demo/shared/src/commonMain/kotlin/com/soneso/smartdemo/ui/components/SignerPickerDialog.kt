@@ -1,6 +1,6 @@
 package com.soneso.smartdemo.ui.components
 
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -45,6 +45,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -164,8 +167,8 @@ fun SignerPickerDialog(
     var isValidatingKey by remember { mutableStateOf(false) }
     var secretKeyVisible by remember { mutableStateOf(false) }
 
-    // Ed25519 hex-secret input state — tracks which verifier address is currently open
-    var ed25519InputVerifierAddress by remember { mutableStateOf<String?>(null) }
+    // Ed25519 hex-secret input state: the key of the signer whose entry is open
+    var ed25519InputSignerKey by remember { mutableStateOf<String?>(null) }
     var ed25519HexValue by remember { mutableStateOf("") }
     var ed25519HexError by remember { mutableStateOf<String?>(null) }
     var isValidatingEd25519 by remember { mutableStateOf(false) }
@@ -242,7 +245,7 @@ fun SignerPickerDialog(
             secretKeyVisible = false
             ed25519HexValue = ""
             ed25519HexError = null
-            ed25519InputVerifierAddress = null
+            ed25519InputSignerKey = null
             ed25519SecretVisible = false
             walletErrors.clear()
             // Drop Ed25519 seeds from the local cache — nothing was registered anywhere.
@@ -499,10 +502,11 @@ fun SignerPickerDialog(
                             )
                             val isVerified = ed25519VerifiedSeeds.containsKey(identity)
                             val isSelected = selectedSignerKeys[signer.uniqueKey] == true
-                            val isEnteringHex = ed25519InputVerifierAddress == external.verifierAddress
+                            val isEnteringHex = ed25519InputSignerKey == secretEntryKey(signer)
                             val displayInfo = formatSignerForDisplay(signer)
 
                             Ed25519SignerRow(
+                                signer = signer,
                                 verifierAddress = external.verifierAddress,
                                 displayInfo = displayInfo.display,
                                 isVerified = isVerified,
@@ -515,7 +519,7 @@ fun SignerPickerDialog(
                                 },
                                 isEnteringHex = isEnteringHex,
                                 onEnterKeyClick = {
-                                    ed25519InputVerifierAddress = external.verifierAddress
+                                    ed25519InputSignerKey = secretEntryKey(signer)
                                     ed25519HexValue = ""
                                     ed25519HexError = null
                                     ed25519SecretVisible = false
@@ -536,7 +540,7 @@ fun SignerPickerDialog(
                                     secretVisible = ed25519SecretVisible,
                                     onToggleVisibility = { ed25519SecretVisible = !ed25519SecretVisible },
                                     onCancel = {
-                                        ed25519InputVerifierAddress = null
+                                        ed25519InputSignerKey = null
                                         ed25519HexValue = ""
                                         ed25519HexError = null
                                         ed25519SecretVisible = false
@@ -558,7 +562,7 @@ fun SignerPickerDialog(
                                                             ?: return@launch
                                                         ed25519VerifiedSeeds[identity] = seedBytes
                                                         selectedSignerKeys[signer.uniqueKey] = true
-                                                        ed25519InputVerifierAddress = null
+                                                        ed25519InputSignerKey = null
                                                         ed25519HexValue = ""
                                                         ed25519SecretVisible = false
                                                     }
@@ -688,7 +692,10 @@ private fun DialogFooter(
         horizontalArrangement = Arrangement.End,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        TextButton(onClick = onCancel) {
+        TextButton(
+            onClick = onCancel,
+            modifier = Modifier.semantics { contentDescription = SIGNER_SELECTION_CANCEL_NAME }
+        ) {
             Text("Cancel")
         }
         Spacer(modifier = Modifier.width(8.dp))
@@ -754,7 +761,8 @@ private fun PasskeySignerRow(
         modifier = Modifier
             .fillMaxWidth()
             .padding(bottom = 8.dp)
-            .clickable(onClick = onToggle),
+            .toggleable(value = isSelected, role = Role.Checkbox, onValueChange = { onToggle() })
+            .semantics { contentDescription = checkName("Passkey $credentialIdHint", isSelected) },
         colors = CardDefaults.cardColors(
             containerColor = if (isSelected) {
                 MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
@@ -771,7 +779,7 @@ private fun PasskeySignerRow(
         ) {
             Checkbox(
                 checked = isSelected,
-                onCheckedChange = { onToggle() }
+                onCheckedChange = null
             )
             Spacer(modifier = Modifier.width(8.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -857,7 +865,8 @@ private fun SignerRow(
         modifier = Modifier
             .fillMaxWidth()
             .padding(bottom = if (isEnteringKey) 0.dp else 8.dp)
-            .clickable(enabled = isEnabled, onClick = onToggle),
+            .toggleable(value = isSelected, enabled = isEnabled, role = Role.Checkbox, onValueChange = { onToggle() })
+            .semantics { contentDescription = checkName(primaryText, isSelected) },
         colors = CardDefaults.cardColors(
             containerColor = if (isSelected && isEnabled) {
                 MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
@@ -877,7 +886,7 @@ private fun SignerRow(
             ) {
                 Checkbox(
                     checked = isSelected,
-                    onCheckedChange = { onToggle() },
+                    onCheckedChange = null,
                     enabled = isEnabled
                 )
                 Spacer(modifier = Modifier.width(8.dp))
@@ -988,7 +997,9 @@ private fun DelegatedSignerRow(
                 ) {
                     OutlinedButton(
                         onClick = onEnterKeyClick,
-                        modifier = Modifier.height(32.dp),
+                        modifier = Modifier
+                            .height(32.dp)
+                            .semantics { contentDescription = signerActionName("Enter Key", signer) },
                         contentPadding = ButtonDefaults.ButtonWithIconContentPadding
                     ) {
                         Icon(
@@ -1007,7 +1018,9 @@ private fun DelegatedSignerRow(
                         OutlinedButton(
                             onClick = onConnectWalletClick,
                             enabled = !isAnotherWalletConnected,
-                            modifier = Modifier.height(32.dp),
+                            modifier = Modifier
+                                .height(32.dp)
+                                .semantics { contentDescription = signerActionName("Connect Freighter", signer) },
                             contentPadding = ButtonDefaults.ButtonWithIconContentPadding
                         ) {
                             Text(
@@ -1028,7 +1041,9 @@ private fun DelegatedSignerRow(
                 ) {
                     OutlinedButton(
                         onClick = onEnterKeyClick,
-                        modifier = Modifier.height(32.dp),
+                        modifier = Modifier
+                            .height(32.dp)
+                            .semantics { contentDescription = signerActionName("Enter Key", signer) },
                         contentPadding = ButtonDefaults.ButtonWithIconContentPadding,
                         enabled = false
                     ) {
@@ -1046,7 +1061,9 @@ private fun DelegatedSignerRow(
                     OutlinedButton(
                         onClick = {},
                         enabled = false,
-                        modifier = Modifier.height(32.dp),
+                        modifier = Modifier
+                            .height(32.dp)
+                            .semantics { contentDescription = signerActionName("Connecting...", signer) },
                         contentPadding = ButtonDefaults.ButtonWithIconContentPadding
                     ) {
                         CircularProgressIndicator(
@@ -1067,6 +1084,7 @@ private fun DelegatedSignerRow(
                 Spacer(modifier = Modifier.height(8.dp))
                 TextButton(
                     onClick = onDisconnectWalletClick,
+                    modifier = Modifier.semantics { contentDescription = signerActionName("Disconnect", signer) },
                     contentPadding = ButtonDefaults.TextButtonContentPadding
                 ) {
                     Text(
@@ -1090,6 +1108,26 @@ private fun DelegatedSignerRow(
     )
 }
 
+/** The accessible name of the dialog's Cancel button, distinct from a secret entry's Cancel. */
+internal const val SIGNER_SELECTION_CANCEL_NAME = "Cancel signer selection"
+
+/**
+ * The accessible name of an [action] control of the secret entry [entryName], such as
+ * "secret key for GAIH3U...QJZNSR": the visible text, then the entry it acts on, so the controls
+ * of two open entries differ.
+ */
+internal fun secretEntryActionName(action: String, entryName: String): String = "$action $entryName"
+
+/**
+ * The key of the signer whose secret entry is open. Each signer has its own entry, also when two
+ * Ed25519 signers share a verifier.
+ */
+internal fun secretEntryKey(signer: SmartAccountSigner): String = signer.uniqueKey
+
+/** The accessible name of a signer row's [action] button: the visible text, then the signer it acts for. */
+internal fun signerActionName(action: String, signer: SmartAccountSigner): String =
+    "$action for ${signerLabel(signer)}"
+
 /**
  * Shared card composable for collecting and verifying a signer secret.
  *
@@ -1098,7 +1136,8 @@ private fun DelegatedSignerRow(
  * warning footer. The caller supplies all text strings and callbacks; this composable owns
  * no state.
  *
- * @param headerText Text shown in the header row, typically including the truncated address.
+ * @param entryName What the entry collects, such as "secret key for GAIH3U...QJZNSR"; it starts
+ *   the header and ends the name of each control.
  * @param placeholder Placeholder shown inside the empty text field.
  * @param inputValue Current text field content.
  * @param onInputChange Called on every keystroke with the new raw value.
@@ -1112,7 +1151,7 @@ private fun DelegatedSignerRow(
  */
 @Composable
 private fun SignerSecretInputCard(
-    headerText: String,
+    entryName: String,
     placeholder: String,
     inputValue: String,
     onInputChange: (String) -> Unit,
@@ -1124,6 +1163,7 @@ private fun SignerSecretInputCard(
     onVerify: () -> Unit,
     onCancel: () -> Unit
 ) {
+    val headerText = entryName.replaceFirstChar { it.uppercase() }
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -1157,7 +1197,7 @@ private fun SignerSecretInputCard(
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
-                        contentDescription = "Cancel",
+                        contentDescription = secretEntryActionName("Close", entryName),
                         modifier = Modifier.size(16.dp),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1168,7 +1208,7 @@ private fun SignerSecretInputCard(
             OutlinedTextField(
                 value = inputValue,
                 onValueChange = onInputChange,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().semantics { contentDescription = headerText },
                 placeholder = { Text(placeholder) },
                 singleLine = true,
                 visualTransformation = if (isVisible) {
@@ -1184,7 +1224,7 @@ private fun SignerSecretInputCard(
                             } else {
                                 Icons.Default.Visibility
                             },
-                            contentDescription = if (isVisible) "Hide" else "Show",
+                            contentDescription = secretEntryActionName(if (isVisible) "Hide" else "Show", entryName),
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -1204,13 +1244,20 @@ private fun SignerSecretInputCard(
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                TextButton(onClick = onCancel) {
+                TextButton(
+                    onClick = onCancel,
+                    modifier = Modifier.semantics { contentDescription = secretEntryActionName("Cancel", entryName) }
+                ) {
                     Text("Cancel", style = MaterialTheme.typography.labelMedium)
                 }
                 Spacer(modifier = Modifier.width(8.dp))
                 Button(
                     onClick = onVerify,
-                    enabled = !isValidating && inputValue.trim().isNotEmpty()
+                    enabled = !isValidating && inputValue.trim().isNotEmpty(),
+                    modifier = Modifier.semantics {
+                        contentDescription =
+                            secretEntryActionName(if (isValidating) "Verifying..." else "Verify", entryName)
+                    }
                 ) {
                     if (isValidating) {
                         CircularProgressIndicator(
@@ -1258,7 +1305,7 @@ private fun SecretKeyInputForm(
     onSubmit: () -> Unit
 ) {
     SignerSecretInputCard(
-        headerText = "Secret key for ${truncateAddress(address, 6)}",
+        entryName = "secret key for ${truncateAddress(address, 6)}",
         placeholder = "S...",
         inputValue = secretKeyValue,
         onInputChange = onSecretKeyChange,
@@ -1285,7 +1332,7 @@ private fun Ed25519HexInputForm(
     onSubmit: () -> Unit
 ) {
     SignerSecretInputCard(
-        headerText = "Ed25519 secret for ${publicKey.toHexString().take(8)}...",
+        entryName = "Ed25519 secret for ${publicKey.toHexString().take(8)}...",
         placeholder = "64-character hex (32-byte seed)",
         inputValue = hexValue,
         onInputChange = onHexChange,
@@ -1307,6 +1354,7 @@ private fun Ed25519HexInputForm(
  */
 @Composable
 private fun Ed25519SignerRow(
+    signer: SmartAccountSigner,
     verifierAddress: String,
     displayInfo: String,
     isVerified: Boolean,
@@ -1360,7 +1408,9 @@ private fun Ed25519SignerRow(
                 Spacer(modifier = Modifier.height(8.dp))
                 OutlinedButton(
                     onClick = onEnterKeyClick,
-                    modifier = Modifier.height(32.dp),
+                    modifier = Modifier
+                        .height(32.dp)
+                        .semantics { contentDescription = signerActionName("Enter Secret", signer) },
                     contentPadding = ButtonDefaults.ButtonWithIconContentPadding
                 ) {
                     Icon(

@@ -53,6 +53,7 @@ import com.soneso.smartdemo.flows.buildDelegatedSigner
 import com.soneso.smartdemo.flows.buildEd25519Signer
 import com.soneso.smartdemo.flows.loadAvailablePasskeySigners
 import com.soneso.smartdemo.flows.registerPasskeySigner
+import com.soneso.smartdemo.flows.signerLabel
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.ui.components.AnnouncedChoices
@@ -748,7 +749,7 @@ internal fun SignerCard(
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
-                        contentDescription = "Remove signer",
+                        contentDescription = removeSignerName(signer),
                         tint = MaterialTheme.colorScheme.error,
                         modifier = Modifier.size(18.dp)
                     )
@@ -796,7 +797,7 @@ internal fun EditSignerCard(
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
-                        contentDescription = "Remove signer",
+                        contentDescription = removeSignerName(entry.signer),
                         tint = MaterialTheme.colorScheme.error,
                         modifier = Modifier.size(18.dp)
                     )
@@ -816,6 +817,9 @@ internal fun EditSignerCard(
 // ============================================================================
 // Helpers
 // ============================================================================
+
+/** The accessible name of the button that removes [signer], which names the signer. */
+internal fun removeSignerName(signer: SmartAccountSigner): String = "Remove signer ${signerLabel(signer)}"
 
 /**
  * Returns true if [newSigner] is already present in [signers] by identity,
