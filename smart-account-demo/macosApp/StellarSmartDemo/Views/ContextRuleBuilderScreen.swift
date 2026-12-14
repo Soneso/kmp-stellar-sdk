@@ -69,7 +69,7 @@ struct ContextRuleBuilderScreen: View {
                     if let loadError = viewModel.signerLoadError {
                         SignerLoadErrorCard(message: loadError, onRetry: {
                             Task { await viewModel.submit(bridge: bridgeWrapper.bridge) }
-                        })
+                        }, isEnabled: isSubmitEnabled)
                     }
 
                     // Edit mode result card.

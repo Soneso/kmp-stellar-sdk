@@ -79,6 +79,11 @@ struct ApproveScreen: View {
         return FormValidation.validateAmount(amount)
     }
 
+    /// Whether the approve can be submitted, from its button or from Try Again.
+    private var canApprove: Bool {
+        isFormValid && !isLoading && bridgeWrapper.isKitInitialized
+    }
+
     private var isFormValid: Bool {
         !spender.isEmpty &&
         !amount.isEmpty &&
@@ -108,7 +113,7 @@ struct ApproveScreen: View {
                         ErrorCard(message: error)
                     }
                     if let loadError = signerLoadError {
-                        SignerLoadErrorCard(message: loadError, onRetry: handleApproveTap)
+                        SignerLoadErrorCard(message: loadError, onRetry: handleApproveTap, isEnabled: canApprove)
                     }
                     if txHash == nil {
                         approveButton
@@ -262,7 +267,7 @@ struct ApproveScreen: View {
         LoadingButton(
             action: handleApproveTap,
             isLoading: isLoading,
-            isEnabled: isFormValid && !isLoading && bridgeWrapper.isKitInitialized,
+            isEnabled: canApprove,
             icon: "checkmark.seal",
             text: "Approve",
             loadingText: "Approving...",

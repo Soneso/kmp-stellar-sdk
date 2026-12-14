@@ -1295,7 +1295,10 @@ final class ContextRuleBuilderViewModel: ObservableObject {
     private func submitEdit(bridge: MacOSBridge) async throws {
         guard let diff = computeEditDiff() else { return }
         if diff.isEmpty {
-            throw SubmissionError.operationFailed("No changes to apply")
+            // Edit mode reports on the error card; the submission result card belongs to create mode.
+            errorMessage = "No changes to apply"
+            scrollTarget = Self.scrollAnchorError
+            return
         }
 
         // A context-rule edit is an admin operation on the wallet, authorized by the rule the SDK

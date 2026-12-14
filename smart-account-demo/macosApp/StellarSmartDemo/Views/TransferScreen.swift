@@ -93,6 +93,11 @@ struct TransferScreen: View {
         appState.demoTokenContractId != nil
     }
 
+    /// Whether the transfer can be submitted, from its button or from Try Again.
+    private var canTransfer: Bool {
+        isFormValid && !isLoading && bridgeWrapper.isKitInitialized
+    }
+
     private var isFormValid: Bool {
         !recipient.isEmpty &&
         !amount.isEmpty &&
@@ -121,7 +126,7 @@ struct TransferScreen: View {
                         ErrorCard(message: error)
                     }
                     if let loadError = signerLoadError {
-                        SignerLoadErrorCard(message: loadError, onRetry: handleTransferTap)
+                        SignerLoadErrorCard(message: loadError, onRetry: handleTransferTap, isEnabled: canTransfer)
                     }
                     if txHash == nil {
                         transferButton
@@ -281,7 +286,7 @@ struct TransferScreen: View {
         LoadingButton(
             action: handleTransferTap,
             isLoading: isLoading,
-            isEnabled: isFormValid && !isLoading && bridgeWrapper.isKitInitialized,
+            isEnabled: canTransfer,
             icon: "paperplane",
             text: "Transfer",
             loadingText: "Transferring...",
