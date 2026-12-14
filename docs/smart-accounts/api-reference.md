@@ -4730,7 +4730,7 @@ Without a callback, the SDK resolves one rule for each invocation context of the
 
 - The SDK leaves out every rule whose `validUntil` lies before the latest ledger. `listContextRules` still returns such rules, and a call that names one through the callback fails in the contract with 3002 `UnvalidatedContext`.
 - When exactly one rule for the context remains, the SDK uses it, whatever its signers.
-- With several rules for the context, two steps compare the rules with the signers that sign. First, a rule whose signers are exactly those signers. Second, a rule without policies whose signers are all among those signers. Within a step, a rule for the specific context (a contract call or a contract creation) is preferred over a Default rule. The first step that leaves exactly one rule decides.
+- With several rules for the context, three steps compare the rules with the signers that sign. First, a rule whose signers are exactly those signers. Second, a rule without policies whose signers are all among those signers. In these two steps, a rule for the specific context (a contract call or a contract creation) is preferred over a Default rule. The first of these two steps that leaves exactly one rule decides. Third, when the second step finds no rule and at least one signer signs, the SDK looks at the rules with policies, a Default rule included. It takes the one whose signers include every signer that signs. Its policies decide on chain whether those signers suffice.
 
 Rule matching fails in two ways, both with `ValidationException.InvalidInput`. The message names the context in the printed form of [ContextRuleType](#contextruletype).
 

@@ -38,7 +38,7 @@ Smart Account (C-address)
         +-- Policies: [WeightedThreshold(weights, 80u)]
 ```
 
-For each context of a transaction, the signature names one rule, and the contract checks only that rule. The rule must not have expired, and its `contextType` must match the invocation or be `Default`. The SDK chooses that rule. It prefers a specific rule over the `Default` rule when both qualify equally (see [ResolveContextRuleIds (advanced)](#resolvecontextruleids-advanced)). A rule without policies passes when all of its signers have signed. A rule with policies passes when each of its policies accepts the signers that signed. See the [onboarding guide](https://github.com/Soneso/kmp-stellar-sdk/blob/main/docs/smart-accounts/onboarding.md) for the full evaluation algorithm.
+For each context of a transaction, the signature names one rule, and the contract checks only that rule. The rule must not have expired, and its `contextType` must match the invocation or be `Default`. The SDK chooses that rule. It prefers a specific rule over the `Default` rule when both qualify equally in one of its first two steps (see [ResolveContextRuleIds (advanced)](#resolvecontextruleids-advanced)). A rule without policies passes when all of its signers have signed. A rule with policies passes when each of its policies accepts the signers that signed. See the [onboarding guide](https://github.com/Soneso/kmp-stellar-sdk/blob/main/docs/smart-accounts/onboarding.md) for the full evaluation algorithm.
 
 Typical use cases:
 
@@ -999,7 +999,7 @@ Without the callback, the SDK resolves one rule ID for each invocation context o
 
 - The SDK leaves out every rule whose `validUntil` lies before the latest ledger. `listContextRules` still returns such rules, and a call that names one through the callback fails in the contract with 3002 `UnvalidatedContext`.
 - When exactly one rule for the context remains, the SDK uses it, whatever its signers.
-- With several rules for the context, two steps compare the rules with the signers that sign. First, a rule whose signers are exactly those signers. Second, a rule without policies whose signers are all among those signers. Within a step, a rule for the specific context (`CallContract`, `CreateContract`, `CreateContractExternalRef`) is preferred over a `Default` rule. The first step that leaves exactly one rule decides.
+- With several rules for the context, three steps compare the rules with the signers that sign. First, a rule whose signers are exactly those signers. Second, a rule without policies whose signers are all among those signers. In these two steps, a rule for the specific context (`CallContract`, `CreateContract`, `CreateContractExternalRef`) is preferred over a `Default` rule. The first of these two steps that leaves exactly one rule decides. Third, when the second step finds no rule and at least one signer signs, the SDK looks at the rules with policies, a Default rule included. It takes the one whose signers include every signer that signs. Its policies decide on chain whether those signers suffice.
 
 `transfer`, `contractCall`, `adminContractCall`, `executeAndSubmit`, `submit`, and the multi-signer methods take the callback as the optional `resolveContextRuleIds` parameter, default `null`. The submitting methods of the signer, policy, and context rule managers take it too. Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution.
 
