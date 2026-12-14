@@ -346,6 +346,27 @@ class ExternalSignerManagerTest {
         assertEquals(1, manager.getAll().size)
     }
 
+    @Test
+    fun testRemove_whenCallerCancelled_clearsKeypairAndReportsCancellation() = runTest {
+        val manager = createManager()
+        val keypair = KeyPair.random()
+        val address = manager.addFromSecret(keypair.getSecretSeed()!!.concatToString())
+
+        assertTrue(manager.canSignFor(address))
+
+        assertCallerCancellation { cancel ->
+            cancel()
+            manager.remove(address)
+        }
+
+        assertFalse(
+            manager.canSignFor(address),
+            "remove must clear the in-memory keypair even when the caller is cancelled"
+        )
+        assertTrue(manager.getAll().isEmpty(), "getAll must be empty after cancelled remove")
+        assertFalse(manager.hasSigners(), "hasSigners must return false after cancelled remove")
+    }
+
     // MARK: - removeAll Tests
 
     @Test
@@ -374,6 +395,34 @@ class ExternalSignerManagerTest {
 
         // Should not throw
         manager.removeAll()
+    }
+
+    @Test
+    fun testRemoveAll_whenCallerCancelled_clearsInMemorySignersAndReportsCancellation() = runTest {
+        val manager = createManager()
+        val keypair = KeyPair.random()
+        val address = manager.addFromSecret(keypair.getSecretSeed()!!.concatToString())
+        val rawSeed = ByteArray(32) { (it + 11).toByte() }
+        val ed25519PublicKey = manager.addEd25519FromRawKey(rawSeed, VERIFIER_A)
+
+        assertTrue(manager.canSignFor(address))
+        assertTrue(manager.canSignEd25519For(VERIFIER_A, ed25519PublicKey))
+
+        assertCallerCancellation { cancel ->
+            cancel()
+            manager.removeAll()
+        }
+
+        assertFalse(
+            manager.canSignFor(address),
+            "removeAll must clear in-memory keypairs even when the caller is cancelled"
+        )
+        assertTrue(manager.getAll().isEmpty(), "getAll must be empty after cancelled removeAll")
+        assertFalse(manager.hasSigners(), "hasSigners must return false after cancelled removeAll")
+        assertFalse(
+            manager.canSignEd25519For(VERIFIER_A, ed25519PublicKey),
+            "removeAll must clear in-memory Ed25519 keys even when the caller is cancelled"
+        )
     }
 
     // MARK: - clearInMemorySigners Tests

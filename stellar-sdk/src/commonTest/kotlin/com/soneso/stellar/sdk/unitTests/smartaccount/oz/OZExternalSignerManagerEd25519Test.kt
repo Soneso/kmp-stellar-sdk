@@ -17,6 +17,7 @@ import com.soneso.stellar.sdk.smartaccount.oz.OZExternalEd25519SignerAdapter
 import com.soneso.stellar.sdk.smartaccount.oz.OZExternalSignerManager
 import com.soneso.stellar.sdk.smartaccount.oz.SignAuthEntryOptions
 import com.soneso.stellar.sdk.smartaccount.oz.SignAuthEntryResult
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -214,6 +215,27 @@ class OZExternalSignerManagerEd25519Test {
             manager.canSignEd25519For(VERIFIER_A, publicKey),
             "canSignEd25519For must return false after removeEd25519"
         )
+    }
+
+    @Test
+    fun test_removeEd25519_whenCallerCancelled_clearsRegistrationAndReportsCancellation() = runTest {
+        val manager = createManager()
+        val rawSeed = ByteArray(32) { (it + 12).toByte() }
+        val publicKey = manager.addEd25519FromRawKey(rawSeed, VERIFIER_A)
+
+        assertTrue(manager.canSignEd25519For(VERIFIER_A, publicKey))
+
+        assertCallerCancellation { cancel ->
+            cancel()
+            manager.removeEd25519(VERIFIER_A, publicKey)
+        }
+
+        assertFalse(
+            manager.canSignEd25519For(VERIFIER_A, publicKey),
+            "removeEd25519 must clear the in-memory Ed25519 key even when the caller is cancelled"
+        )
+        assertTrue(manager.getAll().isEmpty(), "getAll must be empty after cancelled removeEd25519")
+        assertFalse(manager.hasSigners(), "hasSigners must return false after cancelled removeEd25519")
     }
 
     // ========================================================================

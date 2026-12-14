@@ -528,6 +528,12 @@ class OZExternalSignerManager(
      * calls [ExternalWalletAdapter.disconnectByAddress] to clean up the adapter's
      * runtime state. Both types are cleaned up if present.
      *
+     * The in-memory keypair is removed even when the calling coroutine is already
+     * cancelled, so signing secrets are released on cancelled cleanup paths. The
+     * call still ends with [kotlin.coroutines.cancellation.CancellationException]
+     * afterwards, stopping before disconnecting the external wallet adapter when
+     * already cancelled.
+     *
      * @param address The G-address of the signer to remove
      *
      * Example:
@@ -536,18 +542,17 @@ class OZExternalSignerManager(
      * println("Signer removed")
      * ```
      */
-    suspend fun remove(address: String) = preserveCallerCancellation {
-        removeInternal(address)
-    }
-
-    private suspend fun removeInternal(address: String) {
-        // Remove from keypair signers
+    suspend fun remove(address: String) {
+        // Remove from keypair signers before checking cancellation so in-memory signing
+        // material is released even when the caller is cancelled.
         platformSynchronized(registryLock) {
             keypairSigners.remove(address)
         }
 
         // Disconnect from wallet adapter
-        walletAdapter?.disconnectByAddress(address)
+        preserveCallerCancellation {
+            walletAdapter?.disconnectByAddress(address)
+        }
     }
 
     /**
@@ -556,21 +561,27 @@ class OZExternalSignerManager(
      * Clears all keypair signers and all Ed25519 registrations from memory and
      * disconnects all external wallets.
      *
+     * All in-memory signing material is cleared even when the calling coroutine is
+     * already cancelled, so signing secrets are released on cancelled cleanup paths.
+     * The call still ends with [kotlin.coroutines.cancellation.CancellationException]
+     * afterwards, stopping before disconnecting external wallets when already
+     * cancelled.
+     *
      * Example:
      * ```kotlin
      * manager.removeAll()
      * println("All signers removed")
      * ```
      */
-    suspend fun removeAll() = preserveCallerCancellation {
-        removeAllInternal()
-    }
-
-    private suspend fun removeAllInternal() {
+    suspend fun removeAll() {
+        // Clear in-memory signing material before checking cancellation so secrets are
+        // released even when the caller is cancelled.
         clearInMemorySigners()
 
         // Disconnect all wallets
-        walletAdapter?.disconnect()
+        preserveCallerCancellation {
+            walletAdapter?.disconnect()
+        }
     }
 
     /**
@@ -757,11 +768,15 @@ class OZExternalSignerManager(
      * Clears the keypair stored under `(verifierAddress, publicKey)`. No-op when no keypair
      * is registered for that pair. The adapter is not affected by this call.
      *
+     * The in-memory keypair is removed even when the calling coroutine is already
+     * cancelled, so signing secrets are released on cancelled cleanup paths. The
+     * call still ends with [kotlin.coroutines.cancellation.CancellationException]
+     * afterwards.
+     *
      * @param verifierAddress The C-strkey of the Ed25519 verifier contract.
      * @param publicKey The 32-byte Ed25519 public key identifying the signer slot to remove.
      */
     suspend fun removeEd25519(verifierAddress: String, publicKey: ByteArray) {
-        currentCoroutineContext().ensureActive()
         val storeKey = Ed25519SignerKey(
             verifierAddress = verifierAddress,
             publicKeyHex = Util.bytesToHex(publicKey)
@@ -769,6 +784,7 @@ class OZExternalSignerManager(
         platformSynchronized(registryLock) {
             ed25519Signers.remove(storeKey)
         }
+        currentCoroutineContext().ensureActive()
     }
 
     // MARK: - Private Signing Helpers
