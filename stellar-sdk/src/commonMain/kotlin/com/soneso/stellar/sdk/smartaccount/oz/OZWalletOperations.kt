@@ -1094,10 +1094,13 @@ class OZWalletOperations internal constructor(
      *
      * @param challenge Optional challenge bytes to sign. If null, generates random 32 bytes.
      *                  Use this for specific transaction authorization flows.
-     * @param credentialIds Optional list of allowed credential IDs (Base64URL-encoded).
-     *                      If provided, only these credentials can be used for authentication.
+     * @param credentialIds Optional list of allowed credential IDs, Base64URL or standard Base64,
+     *                      padded or unpadded. If provided, only these credentials can be used
+     *                      for authentication.
      * @return AuthenticatePasskeyResult with credential ID, signature, and public key
      * @throws WebAuthnException if authentication fails or no provider configured
+     * @throws ValidationException.InvalidInput before the prompt if a credential ID is empty or not
+     *   valid Base64URL or standard Base64 (wrong padding, nonzero pad bits)
      * @throws ValidationException if signature normalization fails
      * @throws StorageException.ReadFailed if a stored credential cannot be read
      *
@@ -1129,14 +1132,15 @@ class OZWalletOperations internal constructor(
         val challengeData = challenge ?: secureRandomBytes(ASSERTION_CHALLENGE_SIZE)
 
         // STEP 3: Call WebAuthn authentication
-        // Decode base64url credential IDs and enrich with stored transport hints so the
+        // Decode the canonical credential IDs and enrich them with stored transport hints so the
         // OS/browser can route to the correct authenticator without an extra round-trip.
         // A credential without a record (a cross-device credential not yet in local storage)
         // gets null transports, so the browser uses its defaults.
         val allowCredentials = credentialIds?.map { credIdStr ->
+            val canonicalId = SmartAccountUtils.canonicalCredentialId(credIdStr)
             AllowCredential(
-                id = Util.base64urlDecode(credIdStr),
-                transports = credentialManager.getCredential(credIdStr)?.transports
+                id = Util.base64urlDecode(canonicalId),
+                transports = credentialManager.getCredential(canonicalId)?.transports
             )
         }
         val authenticationResult = promptPasskey(webauthnProvider, challengeData, allowCredentials)

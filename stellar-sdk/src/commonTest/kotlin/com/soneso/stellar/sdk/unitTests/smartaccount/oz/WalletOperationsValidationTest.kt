@@ -3398,6 +3398,28 @@ class WalletOperationsValidationTest {
             allowCredentials[1].transports,
             "a credential absent from local storage falls back to the platform defaults"
         )
+
+        // A standard-alphabet spelling names the same bytes and the same stored record
+        val standardBytes = byteArrayOf(0xFB.toByte(), 0xFF.toByte(), 0xFF.toByte())
+        kit.getStorage().save(
+            StoredCredential(
+                credentialId = Util.base64urlEncode(standardBytes),
+                publicKey = testPublicKey(),
+                contractId = validContractAddress,
+                transports = listOf("internal")
+            )
+        )
+        kit.walletOperations.authenticatePasskey(credentialIds = listOf("+///"))
+        val standard = assertNotNull(provider.lastAuthenticateAllowCredentials).single()
+        assertContentEquals(standardBytes, standard.id)
+        assertEquals(listOf("internal"), standard.transports)
+
+        // Padding that does not fill its group of four characters throws before the prompt
+        val prompts = provider.authenticateCallCount
+        assertFailsWith<ValidationException.InvalidInput> {
+            kit.walletOperations.authenticatePasskey(credentialIds = listOf("AA="))
+        }
+        assertEquals(prompts, provider.authenticateCallCount)
     }
 
     @Test
