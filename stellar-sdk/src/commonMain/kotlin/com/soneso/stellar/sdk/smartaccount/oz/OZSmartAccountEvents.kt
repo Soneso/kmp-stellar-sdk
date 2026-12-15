@@ -248,7 +248,8 @@ class SmartAccountEventEmitter {
      * Sets the error handler for listener errors.
      *
      * The error handler receives the event that was being dispatched and the
-     * exception thrown by the failing listener.
+     * exception thrown by the failing listener. An error the handler throws is dropped; the
+     * later listeners still run.
      *
      * @param handler Error handler function, or null to disable
      */
@@ -418,7 +419,7 @@ class SmartAccountEventEmitter {
      * list is snapshotted under the lock, then listeners are invoked outside the lock.
      *
      * Listener errors are caught and optionally passed to the error handler to prevent
-     * one failing listener from affecting others.
+     * one failing listener from affecting others. An error the handler throws is dropped.
      *
      * This is an internal method called by the kit's operation modules.
      *
@@ -439,7 +440,11 @@ class SmartAccountEventEmitter {
             } catch (err: Throwable) {
                 // Call error handler if provided, otherwise silently catch
                 // to prevent one failing listener from affecting others
-                errorHandler?.invoke(event, err)
+                try {
+                    errorHandler?.invoke(event, err)
+                } catch (_: Throwable) {
+                    // A failing handler must not stop the later listeners or reach the emitting call.
+                }
             }
         }
     }

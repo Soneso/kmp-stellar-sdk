@@ -60,8 +60,9 @@ import kotlinx.coroutines.ensureActive
  *
  * Note: For most use cases, prefer the convenience methods on [OZPolicyManager]
  * (`addSimpleThreshold`, `addWeightedThreshold`, `addSpendingLimit`) which handle
- * parameter encoding internally. Use these sealed class variants directly only when
- * calling [OZPolicyManager.addPolicy] with custom parameters.
+ * parameter encoding internally. Use these sealed class variants directly, through [toScVal],
+ * when calling [OZPolicyManager.addPolicy] or passing the policies of
+ * [OZContextRuleManager.addContextRule].
  */
 sealed class PolicyInstallParams {
 
@@ -457,7 +458,8 @@ class OZPolicyManager internal constructor(
      * - Spending limit must be greater than zero
      * - Period ledgers must be greater than zero
      *
-     * @param contextRuleId The context rule ID to add the policy to (0 for Default rule)
+     * @param contextRuleId The ID of a CallContract context rule; the spending limit policy
+     *   refuses every other rule type, the Default rule included (contract error 3227)
      * @param policyAddress The policy contract address (C-address)
      * @param spendingLimit Maximum amount per period as a positive decimal string
      *   (e.g., "100" or "10.5") with up to [decimals] fractional digits. Converted to
@@ -482,9 +484,9 @@ class OZPolicyManager internal constructor(
      *
      * Example:
      * ```kotlin
-     * // Create a spending limit (1000 XLM per day)
+     * // Create a spending limit (1000 XLM per day) on a CallContract rule for the XLM contract
      * val result = policyManager.addSpendingLimit(
-     *     contextRuleId = 0u,
+     *     contextRuleId = xlmTransferRuleId,
      *     policyAddress = "CBCD1234...",
      *     spendingLimit = "1000",
      *     periodLedgers = Util.LEDGERS_PER_DAY.toUInt()

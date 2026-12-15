@@ -72,12 +72,12 @@ import kotlin.coroutines.resumeWithException
  * (ASAuthorizationControllerPresentationContextProviding) to specify the window in which
  * to present the authorization sheet. On iOS this is handled automatically. On macOS,
  * callers should set the presentationContextProvider on the controller via a platform-specific
- * integration point (e.g., a SwiftUI bridge or AppKit delegate). A future API revision may
- * accept an optional presentation context parameter.
+ * integration point (e.g., a SwiftUI bridge or AppKit delegate).
  *
  * @property rpId The WebAuthn Relying Party identifier. Must match the domain where
  *           credentials are registered. For iOS apps, this must be an associated domain.
- * @property rpName Human-readable name displayed during authentication prompts.
+ * @property rpName Human-readable name of the relying party. Apple's passkey requests take only
+ *           the relying party ID; `rpName` is not sent.
  * @property timeout Operation timeout in milliseconds. Defaults to
  *           [OZConstants.WEBAUTHN_TIMEOUT_MS] (60 seconds). When it expires, the provider
  *           throws [WebAuthnException.RegistrationFailed] or

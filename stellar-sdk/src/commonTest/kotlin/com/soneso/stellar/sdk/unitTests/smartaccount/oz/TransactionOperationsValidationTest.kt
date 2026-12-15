@@ -63,6 +63,8 @@ import com.soneso.stellar.sdk.smartaccount.core.SubmissionMethod
 import com.soneso.stellar.sdk.smartaccount.core.TransactionException
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
 import com.soneso.stellar.sdk.smartaccount.core.WalletException
+import com.soneso.stellar.sdk.smartaccount.core.WebAuthnException
+import com.soneso.stellar.sdk.smartaccount.oz.AllowCredential
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectedWallet
 import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
 import com.soneso.stellar.sdk.smartaccount.oz.ExternalWalletAdapter
@@ -139,6 +141,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.reflect.KClass
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -150,6 +153,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /**
@@ -2314,6 +2318,38 @@ class TransactionOperationsValidationTest {
     }
 
     @Test
+    fun contractCall_passkeyProviderFailure_wrapsOnlyAPlainError() = runTest {
+        val sorobanData = buildMinimalSorobanData().toXdrBase64()
+        val simulateAuth = simulateAuthResponseJson(listOf(buildAuthEntry(validContractAddress2).toXdrBase64()), sorobanData)
+        val countZero = simulateValueResponseJson(SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64(), sorobanData)
+        val plain = IllegalStateException("provider failed")
+        for (failure in listOf(plain, WebAuthnException.cancelled(), CancellationException("provider cancelled"))) {
+            val provider = object : WebAuthnProvider {
+                override suspend fun register(challenge: ByteArray, userId: ByteArray, userName: String):
+                    WebAuthnRegistrationResult = error("register must not be reached")
+                override suspend fun authenticate(challenge: ByteArray, allowCredentials: List<AllowCredential>?):
+                    WebAuthnAuthenticationResult = throw failure
+            }
+            val kit = createSigningKit(
+                deployer = KeyPair.random(),
+                responses = listOf(simulateAuth, walletInstanceResponse(), countZero),
+                webauthnProvider = provider,
+                withStoredCredential = true
+            )
+            val error = runCatching {
+                kit.transactionOperations.contractCall(validContractAddress, "increment", resolveContextRuleIds = { _, _ -> listOf(0u) })
+            }.exceptionOrNull()
+            if (failure === plain) {
+                assertIs<WebAuthnException.AuthenticationFailed>(error)
+                assertSame(plain, error.cause)
+            } else {
+                assertSame(failure, error)
+            }
+            kit.close()
+        }
+    }
+
+    @Test
     fun contractCall_credentialIdNotBase64Url_throwsCredentialInvalid() = runTest {
         val deployer = KeyPair.random()
         val sorobanData = buildMinimalSorobanData().toXdrBase64()
@@ -3021,7 +3057,8 @@ class TransactionOperationsValidationTest {
     private suspend fun createSubmissionKit(
         deployer: KeyPair,
         sendResponse: String,
-        pollResponse: String? = null
+        pollResponse: String? = null,
+        onRequest: ((index: Int, body: String) -> Unit)? = null
     ): OZSmartAccountKit {
         val accountJson = ledgerEntriesResponseJson(buildAccountEntryXdr(deployer).toXdrBase64())
         val simulateNoAuth = simulateAuthResponseJson(emptyList(), buildMinimalSorobanData().toXdrBase64())
@@ -3030,7 +3067,8 @@ class TransactionOperationsValidationTest {
             responses = listOf(simulateNoAuth, accountJson, simulateNoAuth, sendResponse),
             trailingResponse = pollResponse,
             webauthnProvider = passkeyProvider(),
-            withStoredCredential = true
+            withStoredCredential = true,
+            onRequest = onRequest
         )
     }
 
@@ -3059,20 +3097,28 @@ class TransactionOperationsValidationTest {
     }
 
     @Test
-    fun executeAndSubmit_networkRejectsWithoutDetail_returnsDefaultRejectionMessage() = runTest {
-        val kit = createSubmissionKit(
-            deployer = KeyPair.random(),
-            sendResponse = sendTransactionResponseJson(status = "ERROR")
-        )
+    fun executeAndSubmit_networkRejectsWithoutHash_returnsSentTransactionHash() = runTest {
+        for ((status, message) in listOf(
+            "ERROR" to "Transaction rejected by network",
+            "TRY_AGAIN_LATER" to "Network is congested. Try again later."
+        )) for (rpcHash in listOf(null, "")) {
+            var sendBody: String? = null
+            val kit = createSubmissionKit(
+                deployer = KeyPair.random(),
+                sendResponse = sendTransactionResponseJson(status = status, hash = rpcHash),
+                onRequest = { _, body -> if (rpcMethodOf(body) == "sendTransaction") sendBody = body }
+            )
 
-        val result = kit.transactionOperations.executeAndSubmit(
-            target = validContractAddress,
-            targetFn = "increment"
-        )
+            val result = kit.transactionOperations.executeAndSubmit(
+                target = validContractAddress,
+                targetFn = "increment"
+            )
 
-        assertFalse(result.success)
-        assertEquals("", result.hash, "A rejection without a hash reports an empty hash")
-        assertEquals("Transaction rejected by network", result.error)
+            assertFalse(result.success)
+            assertEquals(submittedTransaction(assertNotNull(sendBody)).hashHex(), result.hash, "$status, RPC hash $rpcHash")
+            assertEquals(message, result.error)
+            kit.close()
+        }
     }
 
     @Test

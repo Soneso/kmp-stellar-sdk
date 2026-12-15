@@ -20,6 +20,7 @@ import com.soneso.stellar.sdk.unitTests.smartaccount.buildConfig
 import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.smartaccount.oz.*
 import kotlinx.coroutines.test.runTest
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
@@ -61,6 +62,17 @@ class MultiSignerManagerTest {
             }
             kit.close()
         }
+    }
+
+    @Test
+    fun testPasskeyProviderCancellation_passesThroughUnchanged() = runTest {
+        val cancellation = CancellationException("provider cancelled")
+        val provider = object : WebAuthnProvider by MockWebAuthnProvider() {
+            override suspend fun authenticate(challenge: ByteArray, allowCredentials: List<AllowCredential>?): WebAuthnAuthenticationResult = throw cancellation
+        }
+        val kit = cancellationSigningKit(InMemoryStorageAdapter(), provider) {}
+        assertSame(cancellation, assertFailsWith<CancellationException> { submitCancellationSigning(kit, true) })
+        kit.close()
     }
 
 

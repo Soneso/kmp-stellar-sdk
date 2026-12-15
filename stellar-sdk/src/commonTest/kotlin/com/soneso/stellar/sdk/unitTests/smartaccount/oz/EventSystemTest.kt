@@ -173,6 +173,19 @@ class EventSystemTest {
         assertTrue(!handlerCalled)
     }
 
+    @Test
+    fun testSetErrorHandler_throwingHandler_isDroppedAndLaterListenersRun() {
+        val emitter = SmartAccountEventEmitter()
+        var secondListenerCalled = false
+        emitter.addListener { _ -> throw RuntimeException("listener failure") }
+        emitter.addListener { _ -> secondListenerCalled = true }
+        emitter.setErrorHandler { _, _ -> throw IllegalStateException("handler failure") }
+
+        emitter.emit(SmartAccountEvent.WalletDisconnected(contractId = "C"))
+
+        assertTrue(secondListenerCalled, "A listener after the failing one must still run")
+    }
+
     // MARK: - listenerCount Tests
 
     @Test

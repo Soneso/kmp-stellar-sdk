@@ -167,6 +167,23 @@ class WalletOperationsValidationTest {
         }
     }
 
+    @Test
+    fun testAuthentication_providerCancellation_passesThroughUnchanged() = runTest {
+        for (connect in listOf(false, true)) {
+            val cancellation = CancellationException("provider cancelled")
+            val provider = object : WebAuthnProvider by authenticatingProvider() {
+                override suspend fun authenticate(challenge: ByteArray, allowCredentials: List<AllowCredential>?): WebAuthnAuthenticationResult = throw cancellation
+            }
+            val kit = mockKit(buildNoRpcMockServer(), provider)
+            val caught = assertFailsWith<CancellationException> {
+                if (connect) kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
+                else kit.walletOperations.authenticatePasskey()
+            }
+            assertSame(cancellation, caught)
+            kit.close()
+        }
+    }
+
 
     /** A kit with an approved record and a connected session for the passkey's wallet at the derived address. */
     private suspend fun approvedConnection(server: SorobanServer, storage: StorageAdapter, provider: WebAuthnProvider? = null): Pair<OZSmartAccountKit, StoredSession> {

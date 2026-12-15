@@ -35,6 +35,7 @@ import com.soneso.stellar.sdk.xdr.Uint32Xdr
 import com.soneso.stellar.sdk.xdr.XdrWriter
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Specifies a signer to participate in a multi-signature operation.
@@ -788,12 +789,7 @@ class OZMultiSignerManager internal constructor(
         }
 
         for (walletSigner in selectedSigners.filterIsInstance<SelectedSigner.Wallet>()) {
-            val canSign = try {
-                kit.externalSigners.canSignFor(walletSigner.address)
-            } catch (e: Exception) {
-                false
-            }
-            if (!canSign) {
+            if (!kit.externalSigners.canSignFor(walletSigner.address)) {
                 throw ValidationException.invalidInput(
                     "selectedSigners",
                     "No signer available for address: ${SecretSeedRedaction.keyPositionText(walletSigner.address)}. " +
@@ -880,6 +876,8 @@ class OZMultiSignerManager internal constructor(
             webauthnProvider.authenticate(authDigest, allowCredentials)
         } catch (e: WebAuthnException) {
             throw e
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             throw WebAuthnException.authenticationFailed(
                 "WebAuthn authentication failed for passkey signer " +
@@ -927,6 +925,7 @@ class OZMultiSignerManager internal constructor(
             authDigest = authDigest
         )
 
+        // BouncyCastle on the JVM throws for a public key that is not a point on the curve.
         val isValid = try {
             KeyPair.fromPublicKey(signer.publicKey).verify(authDigest, rawSignature)
         } catch (e: Exception) {

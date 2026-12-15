@@ -16,6 +16,7 @@ import com.soneso.stellar.sdk.crypto.getSha256Crypto
 import com.soneso.stellar.sdk.platformSynchronized
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlin.coroutines.cancellation.CancellationException
 
 // MARK: - Ed25519 Adapter Interface
 
@@ -75,6 +76,9 @@ interface OZExternalEd25519SignerAdapter {
      */
     suspend fun signAuthDigest(authDigest: ByteArray, publicKey: ByteArray): ByteArray
 }
+
+/** Size in bytes of the SHA-256 auth digest an Ed25519 signer signs. */
+private const val AUTH_DIGEST_SIZE = 32
 
 // MARK: - Ed25519 Storage Key
 
@@ -292,6 +296,8 @@ class OZExternalSignerManager(
      *
      * @param address The Stellar G-address to check
      * @return True if a keypair or connected wallet can sign for this address
+     * @throws TransactionException.SigningFailed if the wallet adapter throws, with its exception
+     *   as cause; a cancellation passes through
      *
      * Example:
      * ```kotlin
@@ -312,11 +318,7 @@ class OZExternalSignerManager(
         if (hasKeypair) return true
 
         // Check wallet adapter
-        if (walletAdapter?.canSignFor(address) == true) {
-            return true
-        }
-
-        return false
+        return walletAdapter != null && walletCanSignFor(walletAdapter, address)
     }
 
     /**
@@ -460,7 +462,9 @@ class OZExternalSignerManager(
      * @param authEntry Base64-encoded HashIdPreimage XDR to sign
      * @return The signing result containing the base64-encoded signature and signer address
      * @throws SignerException.NotFound if no signer is available for the address
-     * @throws TransactionException.SigningFailed if the signing operation fails
+     * @throws TransactionException.SigningFailed if the signing operation fails, or with the
+     *   adapter's exception as cause if a call to the wallet adapter throws; a cancellation passes
+     *   through
      *
      * Example:
      * ```kotlin
@@ -494,19 +498,14 @@ class OZExternalSignerManager(
         }
 
         // Try wallet adapter
-        if (walletAdapter != null && walletAdapter.canSignFor(address)) {
-            val result = try {
+        if (walletAdapter != null && walletCanSignFor(walletAdapter, address)) {
+            val result = adapterCall("External wallet signing failed for ${SecretSeedRedaction.keyPositionText(address)}") {
                 walletAdapter.signAuthEntry(
                     authEntry,
                     SignAuthEntryOptions(
                         networkPassphrase = networkPassphrase,
                         address = address
                     )
-                )
-            } catch (e: Exception) {
-                throw TransactionException.signingFailed(
-                    "External wallet signing failed for ${SecretSeedRedaction.keyPositionText(address)}: ${e.message}",
-                    e
                 )
             }
 
@@ -669,10 +668,12 @@ class OZExternalSignerManager(
      * @param verifierAddress The C-strkey of the Ed25519 verifier contract.
      * @param publicKey The 32-byte Ed25519 public key identifying the signer slot.
      * @return `true` when a signing source is available for this signer.
+     * @throws TransactionException.SigningFailed if the adapter throws, with its exception as
+     *   cause; a cancellation passes through
      */
     fun canSignEd25519For(verifierAddress: String, publicKey: ByteArray): Boolean {
         val adapter = ed25519Adapter
-        if (adapter != null && adapter.canSignFor(verifierAddress, publicKey)) {
+        if (adapter != null && ed25519AdapterCanSignFor(adapter, verifierAddress, publicKey)) {
             return true
         }
         val storeKey = Ed25519SignerKey(
@@ -697,14 +698,18 @@ class OZExternalSignerManager(
      * adapters that may call back into the manager.
      *
      * This method does not check whether the entry changes the smart account; the signing pipelines
-     * of the kit make that check.
+     * of the kit make that check. It does not verify the signature; the multi-signer submission
+     * does.
      *
      * @param verifierAddress The C-strkey of the Ed25519 verifier contract.
      * @param publicKey The 32-byte Ed25519 public key identifying the signer slot.
      * @param authDigest The 32-byte auth digest to sign.
      * @return The 64-byte raw Ed25519 signature over [authDigest].
-     * @throws ValidationException.InvalidInput when no signing source is registered.
-     * @throws TransactionException.SigningFailed when the adapter or in-memory keypair fails.
+     * @throws ValidationException.InvalidInput when [authDigest] is not 32 bytes, checked before
+     *   the adapter is called, or when no signing source is registered.
+     * @throws TransactionException.SigningFailed when the in-memory keypair fails, when the
+     *   adapter returns a signature that is not 64 bytes, or with the adapter's exception as cause
+     *   when an adapter call throws; a cancellation passes through.
      */
     suspend fun signEd25519AuthDigest(
         verifierAddress: String,
@@ -719,18 +724,26 @@ class OZExternalSignerManager(
         publicKey: ByteArray,
         authDigest: ByteArray
     ): ByteArray {
+        if (authDigest.size != AUTH_DIGEST_SIZE) {
+            throw ValidationException.invalidInput(
+                "authDigest",
+                "Auth digest must be exactly $AUTH_DIGEST_SIZE bytes, got ${authDigest.size}"
+            )
+        }
         val adapter = ed25519Adapter
 
-        if (adapter != null && adapter.canSignFor(verifierAddress, publicKey)) {
+        if (adapter != null && ed25519AdapterCanSignFor(adapter, verifierAddress, publicKey)) {
             // The registry lock is NOT held during the adapter await — the adapter may take
             // several seconds (e.g. user confirmation on a hardware device) and may itself call
             // back into this manager. Holding the lock across the suspend point would deadlock.
-            val rawSignature: ByteArray = try {
+            val verifier = SecretSeedRedaction.keyPositionText(verifierAddress)
+            val rawSignature = adapterCall("Ed25519 adapter signing failed for verifier $verifier") {
                 adapter.signAuthDigest(authDigest, publicKey)
-            } catch (e: Exception) {
+            }
+            if (rawSignature.size != SmartAccountConstants.ED25519_SIGNATURE_SIZE) {
                 throw TransactionException.signingFailed(
-                    "Ed25519 adapter signing failed for verifier ${SecretSeedRedaction.keyPositionText(verifierAddress)}: ${e.message}",
-                    e
+                    "Ed25519 adapter signature for verifier $verifier must be exactly " +
+                        "${SmartAccountConstants.ED25519_SIGNATURE_SIZE} bytes, got ${rawSignature.size}"
                 )
             }
             return rawSignature
@@ -788,6 +801,33 @@ class OZExternalSignerManager(
     }
 
     // MARK: - Private Signing Helpers
+
+    private fun walletCanSignFor(adapter: ExternalWalletAdapter, address: String): Boolean =
+        adapterCall("External wallet canSignFor failed for ${SecretSeedRedaction.keyPositionText(address)}") {
+            adapter.canSignFor(address)
+        }
+
+    private fun ed25519AdapterCanSignFor(
+        adapter: OZExternalEd25519SignerAdapter,
+        verifierAddress: String,
+        publicKey: ByteArray
+    ): Boolean = adapterCall(
+        "Ed25519 adapter canSignFor failed for verifier ${SecretSeedRedaction.keyPositionText(verifierAddress)}"
+    ) {
+        adapter.canSignFor(verifierAddress, publicKey)
+    }
+
+    /**
+     * Runs a call of an adapter. An exception it throws becomes [TransactionException.SigningFailed]
+     * with [failure], its message and the exception as cause; a cancellation passes through.
+     */
+    private inline fun <T> adapterCall(failure: String, call: () -> T): T = try {
+        call()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        throw TransactionException.signingFailed("$failure: ${e.message}", e)
+    }
 
     /**
      * Signs an auth entry preimage with an Ed25519 keypair.

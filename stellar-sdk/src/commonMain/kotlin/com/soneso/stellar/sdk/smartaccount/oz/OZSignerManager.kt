@@ -144,10 +144,10 @@ class OZSignerManager internal constructor(
      * 5. Once the network reports the transaction, reads the rule: the record is approved when
      *    the rule holds the new signer, and failed when it does not after a failed transaction
      *
-     * The on-chain addition requires authorization from an existing signer on the
-     * specified context rule. The user will be prompted for biometric authentication
-     * twice: once for the new passkey registration and once for the existing signer
-     * to authorize the on-chain transaction.
+     * The wallet authorizes the change through one of its context rules, which automatic
+     * resolution or `resolveContextRuleIds` selects; it need not be the rule the change edits.
+     * Without [selectedSigners], the user is prompted twice: once for the new passkey
+     * registration and once for the connected passkey to authorize the on-chain transaction.
      *
      * A transaction refused before it reached the network marks the record failed and returns a
      * failed result; retry it with [addPasskey] and the stored key. When the outcome of a sent
@@ -478,9 +478,10 @@ class OZSignerManager internal constructor(
      * context rule on the smart account contract. The public key must be an uncompressed
      * secp256r1 key (65 bytes starting with 0x04), and the credential ID must be non-empty.
      *
-     * The transaction requires authorization from an existing signer on the specified
-     * context rule. The user will be prompted for biometric authentication if the current
-     * passkey is the authorizing signer.
+     * The wallet authorizes the change through one of its context rules, which automatic
+     * resolution or `resolveContextRuleIds` selects; it need not be the rule the change edits.
+     * The user will be prompted for biometric authentication if the current passkey is the
+     * authorizing signer.
      *
      * Contract call: `smart_account.add_signer(context_rule_id, signer)` — returns a u32 signer ID.
      * The assigned ID is available via [ParsedContextRule.signerIds] after fetching the context rule.
@@ -569,8 +570,8 @@ class OZSignerManager internal constructor(
      * Delegated signers authorize transactions using the native Soroban authorization
      * mechanism, which calls `require_auth_for_args()` on the signer's address.
      *
-     * The transaction requires authorization from an existing signer on the specified
-     * context rule.
+     * The wallet authorizes the change through one of its context rules, which automatic
+     * resolution or `resolveContextRuleIds` selects; it need not be the rule the change edits.
      *
      * Contract call: `smart_account.add_signer(context_rule_id, signer)` — returns a u32 signer ID.
      * The assigned ID is available via [ParsedContextRule.signerIds] after fetching the context rule.
@@ -640,8 +641,8 @@ class OZSignerManager internal constructor(
      * Ed25519 signers use the traditional Stellar signing algorithm. The verifier contract
      * validates signatures against the provided public key.
      *
-     * The transaction requires authorization from an existing signer on the specified
-     * context rule.
+     * The wallet authorizes the change through one of its context rules, which automatic
+     * resolution or `resolveContextRuleIds` selects; it need not be the rule the change edits.
      *
      * Contract call: `smart_account.add_signer(context_rule_id, signer)` — returns a u32 signer ID.
      * The assigned ID is available via [ParsedContextRule.signerIds] after fetching the context rule.
@@ -705,8 +706,8 @@ class OZSignerManager internal constructor(
      * account contract. The signer ID is assigned by the contract when the signer is added
      * and is available via [ParsedContextRule.signerIds] after fetching the context rule.
      *
-     * The transaction requires authorization from an existing signer on the specified
-     * context rule.
+     * The wallet authorizes the change through one of its context rules, which automatic
+     * resolution or `resolveContextRuleIds` selects; it need not be the rule the change edits.
      *
      * IMPORTANT: You cannot remove the last signer from a context rule unless the rule
      * has policies that provide authorization. The contract will throw error 3004

@@ -19,12 +19,14 @@ import com.soneso.stellar.sdk.smartaccount.oz.SignAuthEntryOptions
 import com.soneso.stellar.sdk.smartaccount.oz.SignAuthEntryResult
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import kotlinx.coroutines.test.runTest
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 // ---------------------------------------------------------------------------
@@ -69,6 +71,25 @@ private class NeverSignAdapter : OZExternalEd25519SignerAdapter {
 
     override suspend fun signAuthDigest(authDigest: ByteArray, publicKey: ByteArray): ByteArray =
         throw UnsupportedOperationException("NeverSignAdapter.signAuthDigest must never be called")
+}
+
+/** Adapter whose answer and signature the test sets; [calls] counts both methods. */
+private class ScriptedAdapter(
+    private val canSign: () -> Boolean = { true },
+    private val signature: () -> ByteArray = { ByteArray(64) }
+) : OZExternalEd25519SignerAdapter {
+    var calls = 0
+        private set
+
+    override fun canSignFor(verifierAddress: String, publicKey: ByteArray): Boolean {
+        calls++
+        return canSign()
+    }
+
+    override suspend fun signAuthDigest(authDigest: ByteArray, publicKey: ByteArray): ByteArray {
+        calls++
+        return signature()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -327,6 +348,51 @@ class OZExternalSignerManagerEd25519Test {
             assertTrue(error.message?.contains(seed) == false)
             assertTrue(error.message?.contains("a secret seed (S...)") == true)
         }
+    }
+
+    @Test
+    fun test_signEd25519AuthDigest_digestNot32Bytes_throwsInvalidInputBeforeTheAdapter() = runTest {
+        for (size in listOf(31, 33)) {
+            val adapter = ScriptedAdapter()
+            val error = assertFailsWith<ValidationException.InvalidInput> {
+                createManager(adapter).signEd25519AuthDigest(VERIFIER_A, ByteArray(32), ByteArray(size))
+            }
+            assertTrue(error.message.contains("authDigest") && error.message.contains("got $size"), error.message)
+            assertEquals(0, adapter.calls, "digest of $size bytes")
+
+            val inMemory = createManager()
+            val publicKey = inMemory.addEd25519FromRawKey(ByteArray(32) { (it + 5).toByte() }, VERIFIER_A)
+            assertFailsWith<ValidationException.InvalidInput> {
+                inMemory.signEd25519AuthDigest(VERIFIER_A, publicKey, ByteArray(size))
+            }
+        }
+    }
+
+    @Test
+    fun test_signEd25519AuthDigest_adapterSignatureNot64Bytes_throwsSigningFailed() = runTest {
+        for (size in listOf(63, 65)) {
+            val manager = createManager(ScriptedAdapter(signature = { ByteArray(size) }))
+            val error = assertFailsWith<TransactionException.SigningFailed> {
+                manager.signEd25519AuthDigest(VERIFIER_A, ByteArray(32), ByteArray(32))
+            }
+            assertTrue(error.message.contains("got $size"), error.message)
+        }
+    }
+
+    @Test
+    fun test_signEd25519AuthDigest_adapterFailure_becomesSigningFailedWithCause() = runTest {
+        val failure = IllegalStateException("device unreachable")
+        val error = assertFailsWith<TransactionException.SigningFailed> {
+            createManager(ScriptedAdapter(canSign = { throw failure }))
+                .signEd25519AuthDigest(VERIFIER_A, ByteArray(32), ByteArray(32))
+        }
+        assertSame(failure, error.cause)
+
+        val cancellation = CancellationException("adapter cancelled")
+        assertSame(cancellation, assertFailsWith<CancellationException> {
+            createManager(ScriptedAdapter(signature = { throw cancellation }))
+                .signEd25519AuthDigest(VERIFIER_A, ByteArray(32), ByteArray(32))
+        })
     }
 
     // ========================================================================

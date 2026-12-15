@@ -1065,6 +1065,8 @@ class OZWalletOperations internal constructor(
             provider.authenticate(challenge = challenge, allowCredentials = allowCredentials)
         } catch (e: WebAuthnException) {
             throw e
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             throw WebAuthnException.authenticationFailed("WebAuthn authentication failed: ${e.message}", e)
         }

@@ -19,6 +19,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /**
@@ -599,6 +600,22 @@ class ExternalSignerManagerTest {
             adapter.signAuthEntryCallCount,
             "The adapter must not be asked to sign for an address it cannot sign for"
         )
+    }
+
+    @Test
+    fun testWalletAdapterCanSignForThrows_wrappedInSigningFailedWithCause() = runTest {
+        val failure = IllegalStateException("wallet extension unreachable")
+        val adapter = object : ExternalWalletAdapter by RecordingWalletAdapter() {
+            override fun canSignFor(address: String): Boolean = throw failure
+        }
+        val manager = createManager(walletAdapter = adapter)
+
+        for (call in listOf<suspend () -> Unit>(
+            { manager.canSignFor(OTHER_WALLET_ADDRESS) },
+            { manager.signAuthEntry(address = OTHER_WALLET_ADDRESS, authEntry = "AAAA") }
+        )) {
+            assertSame(failure, assertFailsWith<TransactionException.SigningFailed> { call() }.cause)
+        }
     }
 
     @Test

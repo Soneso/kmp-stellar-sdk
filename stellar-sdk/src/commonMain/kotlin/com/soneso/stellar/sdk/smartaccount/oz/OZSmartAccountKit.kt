@@ -649,7 +649,9 @@ class OZSmartAccountKit private constructor(
          *
          * @param config The configuration for smart account operations
          * @return A new OZSmartAccountKit instance
-         * @throws ConfigurationException if the configuration is invalid or required fields are missing
+         * @throws ConfigurationException.InvalidConfig if [OZSmartAccountConfig.relayerUrl] or the
+         *   indexer URL the config resolves to is blank, does not use HTTPS (http://localhost is
+         *   permitted for development), has no host, or cannot be parsed
          *
          * Example:
          * ```kotlin

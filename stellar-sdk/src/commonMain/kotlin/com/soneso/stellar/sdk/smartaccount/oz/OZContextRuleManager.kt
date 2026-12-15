@@ -311,7 +311,7 @@ class OZContextRuleManager internal constructor(
      *     validUntil = 12345678u,
      *     signers = listOf(webAuthnSigner, delegatedSigner),
      *     policies = mapOf(
-     *         thresholdPolicyAddress to Scv.toU32(2u),
+     *         thresholdPolicyAddress to PolicyInstallParams.SimpleThreshold(2u).toScVal(),
      *         spendingLimitPolicyAddress to limitScVal
      *     )
      * )

@@ -69,10 +69,19 @@ import kotlinx.coroutines.currentCoroutineContext
  * }
  * ```
  *
- * @property success Whether the transaction was successful
- * @property hash The transaction hash if submission succeeded
- * @property ledger The ledger number where the transaction was confirmed
- * @property error Error message if the transaction failed
+ * A simulation failure before submission throws [TransactionException.SimulationFailed] and
+ * returns no result; a simulation failure the relayer reports returns `success == false`.
+ *
+ * @property success `true` when the network reports the transaction successful. `false` when it
+ *   failed on-chain, when the RPC or the relayer refused it, or when its outcome is unknown
+ *   because confirmation timed out or the relayer accepted it without a hash.
+ * @property hash The transaction hash when the SDK knows one: the hash of a transaction the
+ *   network reports, the hash of a transaction the RPC refused, or the hash of a transaction whose
+ *   outcome is unknown. Null when no hash is known, as after a relayer refusal.
+ * @property ledger The ledger of a transaction the network reports, successful or failed;
+ *   otherwise null.
+ * @property error Null on success. For a transaction that failed on-chain, its result XDR or
+ *   "Transaction failed on-chain"; otherwise the reason of the refusal or of the unknown outcome.
  */
 data class TransactionResult(
     val success: Boolean,
@@ -802,10 +811,18 @@ class OZTransactionOperations internal constructor(
                 // without an extra discovery step. null transports is the correct fallback when the
                 // credential is not in local storage (e.g. cross-device credential).
                 currentCoroutineContext().ensureActive()
-                val authResult = webauthnProvider.authenticate(
-                    authDigest,
-                    allowCredentials = listOf(AllowCredential(id = credIdBytes, transports = stored?.transports))
-                )
+                val authResult = try {
+                    webauthnProvider.authenticate(
+                        authDigest,
+                        allowCredentials = listOf(AllowCredential(id = credIdBytes, transports = stored?.transports))
+                    )
+                } catch (e: WebAuthnException) {
+                    throw e
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw WebAuthnException.authenticationFailed("WebAuthn authentication failed: ${e.message}", e)
+                }
 
                 // (h) Normalize DER signature to compact format with low-S
                 val compactSig = SmartAccountUtils.normalizeSignature(authResult.signature)
@@ -1672,16 +1689,19 @@ class OZTransactionOperations internal constructor(
             return pollForConfirmation(hash)
         }
 
-        observer.onSending(transaction.hashHex())
+        val builtHash = transaction.hashHex()
+        observer.onSending(builtHash)
         val sendResult = kit.sorobanServer.sendTransaction(transaction)
         observer.onSubmittedHash(sendResult.hash)
+        // A refusal without a hash still names the transaction this device built and sent.
+        val refusedHash = sendResult.hash?.takeIf { it.isNotEmpty() } ?: builtHash
         when (sendResult.status) {
             SendTransactionStatus.ERROR -> return SubmissionOutcome.NotSent(
                 TransactionException.SubmissionFailed(sendResult.errorResultXdr ?: "Transaction rejected by network"),
-                sendResult.hash ?: ""
+                refusedHash
             )
             SendTransactionStatus.TRY_AGAIN_LATER -> return SubmissionOutcome.NotSent(
-                TransactionException.SubmissionFailed("Network is congested. Try again later."), sendResult.hash ?: ""
+                TransactionException.SubmissionFailed("Network is congested. Try again later."), refusedHash
             )
             // A PENDING or DUPLICATE transaction is queued; polling finds its outcome.
             else -> Unit
