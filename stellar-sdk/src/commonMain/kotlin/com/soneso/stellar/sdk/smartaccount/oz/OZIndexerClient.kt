@@ -305,7 +305,7 @@ class OZIndexerClient(
         private val POSITIVE_INTEGER = Regex("[1-9][0-9]*")
         private val NON_NEGATIVE_INTEGER = Regex("0|[1-9][0-9]*")
 
-        /** Candidate fields smart-account-kit reads as JSON booleans only. */
+        /** Candidate fields read as JSON booleans only. */
         private val CANDIDATE_BOOLEANS = listOf("incomplete", "derived_address", "collision")
 
         /**
@@ -387,10 +387,12 @@ class OZIndexerClient(
      * the requested credential ID, a count equal to the number of contracts, and reason lists
      * from the schema's closed sets. The listed contracts are unverified candidates.
      *
-     * @param credentialId The credential ID to look up (base64url-encoded, no padding).
-     *                     Will be converted to hex for the API call.
+     * @param credentialId The credential ID to look up: base64url or standard base64, padded or
+     *                     unpadded. Will be converted to hex for the API call.
      * @return A response containing the credential ID, matching contracts, and count.
-     * @throws ValidationException.InvalidInput if the credential ID is not valid base64url.
+     * @throws ValidationException.InvalidInput before any request if the credential ID is empty,
+     *   carries padding that does not fill its last group of four characters, or is not base64url
+     *   or base64.
      * @throws IndexerException.RequestFailed if the request fails or the answer is not a valid
      *   schema-2 answer.
      * @throws IndexerException.Timeout if the request times out.
@@ -407,7 +409,7 @@ class OZIndexerClient(
      */
     internal suspend fun lookupSchema2(credentialId: String): CredentialLookupResponse {
         currentCoroutineContext().ensureActive()
-        val hexCredentialId = base64UrlToHex(credentialId)
+        val hexCredentialId = Util.bytesToHex(Util.base64urlDecode(SmartAccountUtils.canonicalCredentialId(credentialId)))
         val body: String = performRequest("$baseUrl/api/lookup/$hexCredentialId")
         val response = try {
             val answer = Json.parseToJsonElement(body) as? JsonObject ?: throw InvalidIndexerAnswer("the answer is no JSON object")
@@ -578,10 +580,10 @@ class OZIndexerClient(
     }
 
     /**
-     * Checks the top-level fields whose JSON type smart-account-kit checks strictly: `schema` is
-     * the number 2, `complete` a boolean, and `indexed_through_ledger` and `count` integers,
-     * given as numbers or, as Postgres returns big integers, as strings. A candidate's
-     * `incomplete`, `derived_address` and `collision` are booleans when present.
+     * Checks the JSON types of the top-level fields: `schema` is the number 2, `complete` a
+     * boolean, and `indexed_through_ledger` and `count` integers, given as numbers or, as Postgres
+     * returns big integers, as strings. A candidate's `incomplete`, `derived_address` and
+     * `collision` are booleans when present.
      */
     private fun requireSchema2Primitives(answer: JsonObject) {
         fun invalid(field: String): Nothing = throw InvalidIndexerAnswer("$field is ${answer[field]}")
@@ -604,7 +606,7 @@ class OZIndexerClient(
     private fun isIntegerLiteral(value: JsonElement?, pattern: Regex): Boolean =
         value is JsonPrimitive && value !is JsonNull && pattern.matches(value.content) && value.content.toLongOrNull() != null
 
-    /** Checks the schema-2 rules of the smart-account-kit `lookupByCredentialId`. */
+    /** Checks the schema-2 rules of a `lookupByCredentialId` answer. */
     private fun requireSchema2(response: CredentialLookupResponse, hexCredentialId: String) {
         fun invalid(reason: String): Nothing = throw InvalidIndexerAnswer(reason)
         if (response.credentialId.lowercase().removePrefix("0x") != hexCredentialId) {
@@ -630,28 +632,6 @@ class OZIndexerClient(
 
     private fun isReasonList(reasons: List<String>, allowed: Set<String>): Boolean =
         reasons.isNotEmpty() && reasons.all { it in allowed }
-
-    /**
-     * Converts a base64url-encoded string to hex encoding.
-     *
-     * The SDK stores credential IDs in base64url format (RFC 4648, no padding).
-     * The indexer API expects hex encoding (no 0x prefix).
-     *
-     * @param base64url The base64url-encoded string (no padding)
-     * @return The hex-encoded string (lowercase, no 0x prefix)
-     * @throws ValidationException.InvalidInput if the input is not valid base64url
-     */
-    private fun base64UrlToHex(base64url: String): String {
-        val bytes = try {
-            Util.base64urlDecode(base64url)
-        } catch (e: IllegalArgumentException) {
-            throw ValidationException.InvalidInput(
-                "Failed to decode base64url credential ID: $base64url"
-            )
-        }
-
-        return Util.bytesToHex(bytes)
-    }
 }
 
 /** An indexer answer that is not a valid schema-2 answer. */
@@ -670,9 +650,9 @@ private fun normalizedHash(value: String?): String? =
     value?.lowercase()?.removePrefix("0x")?.takeIf { HASH_HEX.matches(it) }
 
 /**
- * Takes the creation claim of [target] from a schema-2 [lookup], checking the target's candidate
- * as smart-account-kit checks each candidate. Other candidates and an index behind
- * [latestLedger] do not block, since only the target's own creation is used.
+ * Takes the creation claim of [target] from a schema-2 [lookup], checking the target's candidate.
+ * Other candidates and an index behind [latestLedger] do not block, since only the target's own
+ * creation is used.
  *
  * @throws WalletException.ProvenanceUnverified for reducer errors, an incomplete answer that
  *   neither a lag nor an incomplete candidate explains, a missing, duplicate or incomplete target,

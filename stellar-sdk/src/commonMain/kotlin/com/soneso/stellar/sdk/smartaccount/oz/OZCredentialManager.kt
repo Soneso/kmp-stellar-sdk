@@ -82,10 +82,12 @@ class OZCredentialManager internal constructor(
      *
      * Validation:
      * - Public key must be an uncompressed secp256r1 key on the curve (65 bytes, 0x04 prefix)
-     * - Credential ID must be non-empty base64url; it is stored in its unpadded form
+     * - Credential ID must be non-empty Base64URL or standard Base64, padded or unpadded; it is
+     *   stored in its unpadded Base64URL form
      * - Credential ID must be unique (no existing credential with same ID)
      *
-     * @param credentialId The Base64URL-encoded credential ID (must be unique and non-empty)
+     * @param credentialId The credential ID, Base64URL or standard Base64, padded or unpadded
+     *   (must be unique and non-empty)
      * @param publicKey The uncompressed secp256r1 public key (65 bytes, 0x04 prefix)
      * @param contractId The smart account contract address (C-address)
      * @param nickname Optional user-friendly display name for the credential
@@ -93,7 +95,8 @@ class OZCredentialManager internal constructor(
      * @param deviceType Authenticator device type ("singleDevice" or "multiDevice")
      * @param backedUp Whether the passkey is backed up or synced
      * @return The newly created credential
-     * @throws ValidationException.InvalidInput if validation fails
+     * @throws ValidationException.InvalidInput if credentialId is empty or not valid Base64URL or
+     *   standard Base64 (wrong padding, nonzero pad bits), or publicKey is not a valid key
      * @throws CredentialException.AlreadyExists if a credential with the same ID exists
      * @throws StorageException.WriteFailed if saving fails
      *
@@ -177,17 +180,19 @@ class OZCredentialManager internal constructor(
      * [CredentialDeploymentStatus.DEPLOYED] and a [StoredCredential.birthWasmHash] holds this
      * device's verification of its wallet, which a public writer does not overwrite.
      *
-     * Validates that credentialId is non-empty base64url, stored in its unpadded form, and that
+     * Validates that credentialId is non-empty Base64URL or standard Base64, padded or unpadded,
+     * stored in its unpadded Base64URL form, and that
      * publicKey is an uncompressed secp256r1 key on the curve. A null [contractId] is stored as an
      * empty string.
      *
-     * @param credentialId The Base64URL-encoded credential ID (must not be empty)
+     * @param credentialId The credential ID, Base64URL or standard Base64, padded or unpadded
+     *   (must not be empty)
      * @param publicKey The uncompressed secp256r1 public key (65 bytes, 0x04 prefix)
      * @param nickname Optional user-friendly name for the credential
      * @param contractId Optional smart account contract address (C-address). Null is stored as empty string.
      * @return The saved credential
-     * @throws ValidationException.InvalidInput if credentialId is not base64url or publicKey is
-     *   not a valid key
+     * @throws ValidationException.InvalidInput if credentialId is empty or not valid Base64URL or
+     *   standard Base64 (wrong padding, nonzero pad bits), or publicKey is not a valid key
      * @throws CredentialException.AlreadyExists if the stored record of the credential is approved
      * @throws StorageException.WriteFailed if saving fails
      *
@@ -265,7 +270,8 @@ class OZCredentialManager internal constructor(
      *
      * @param credentialId The ID of the credential to sync
      * @return true if the passkey controls the wallet as described above, false otherwise
-     * @throws ValidationException.InvalidInput if credentialId is empty or not base64url
+     * @throws ValidationException.InvalidInput if credentialId is empty or not valid Base64URL or
+     *   standard Base64 (wrong padding, nonzero pad bits)
      * @throws CredentialException.NotFound if the credential does not exist in storage
      * @throws StorageException.ReadFailed if reading the credential fails
      * @throws WalletException.ProvenanceUnverified if the wallet's creation cannot be verified
@@ -454,7 +460,8 @@ class OZCredentialManager internal constructor(
      * unverifiable, so checking again cannot change the result.
      *
      * @param credentialId The ID of the credential to delete
-     * @throws ValidationException.InvalidInput if credentialId is empty or not base64url
+     * @throws ValidationException.InvalidInput if credentialId is empty or not valid Base64URL or
+     *   standard Base64 (wrong padding, nonzero pad bits)
      * @throws CredentialException.NotFound if the credential does not exist
      * @throws CredentialException.Invalid if the passkey controls its wallet or the check fails;
      *   the check's error is the cause
@@ -510,7 +517,8 @@ class OZCredentialManager internal constructor(
      *
      * @param credentialId The credential ID to look up
      * @return The stored credential, or null if not found
-     * @throws ValidationException.InvalidInput if credentialId is empty or not base64url
+     * @throws ValidationException.InvalidInput if credentialId is empty or not valid Base64URL or
+     *   standard Base64 (wrong padding, nonzero pad bits)
      * @throws StorageException.ReadFailed if reading fails
      *
      * Example:
@@ -697,7 +705,8 @@ class OZCredentialManager internal constructor(
      *
      * @param credentialId The credential ID to update
      * @param nickname The new nickname (null to clear)
-     * @throws ValidationException.InvalidInput if credentialId is empty or not base64url
+     * @throws ValidationException.InvalidInput if credentialId is empty or not valid Base64URL or
+     *   standard Base64 (wrong padding, nonzero pad bits)
      * @throws CredentialException.NotFound if the credential does not exist
      * @throws StorageException.WriteFailed if the update fails
      *

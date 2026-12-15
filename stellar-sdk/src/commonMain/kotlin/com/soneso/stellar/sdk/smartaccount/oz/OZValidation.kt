@@ -183,8 +183,7 @@ private suspend fun requireValidSignerFields(signers: List<SignerScValFields>, w
 }
 
 /**
- * Refuses a signer [address] of the muxed contract type (W...), which the smart-account-kit
- * cannot convert to a strkey and refuses; every other address type passes.
+ * Refuses a signer [address] of the muxed contract type (W...); every other address type passes.
  */
 private fun requireConvertibleSignerAddress(address: String, field: String) {
     if (Address(address).addressType == Address.AddressType.MUXED_CONTRACT) {
@@ -424,10 +423,8 @@ private val SIGNER_ADDING_FUNCTIONS: Map<SCSymbolXdr, Pair<Int, Boolean>> = mapO
  * `OZSignerManager.addDelegated` or `OZContextRuleManager.addContextRule` refuses. The rules
  * apply to the fields of each signer value, without the checks of [DelegatedSigner] and
  * [ExternalSigner]: an External signer with empty key data or with a verifier that is no
- * contract passes, as the contract accepts it (the smart-account-kit accepts an account or a
- * contract as verifier and refuses the other address types), while a muxed contract
- * address (W...) fails as the kit refuses it. A call without the signer argument is left to the
- * contract, which rejects it.
+ * contract passes, as the contract accepts it, while a muxed contract address (W...) fails.
+ * A call without the signer argument is left to the contract, which rejects it.
  *
  * @param entry The smart account authorization entry about to be signed.
  * @param walletContractId The smart account (C-address) whose entries are signed.

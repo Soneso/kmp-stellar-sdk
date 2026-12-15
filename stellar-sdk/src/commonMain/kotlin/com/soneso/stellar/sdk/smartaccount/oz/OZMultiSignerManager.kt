@@ -35,7 +35,6 @@ import com.soneso.stellar.sdk.xdr.Uint32Xdr
 import com.soneso.stellar.sdk.xdr.XdrWriter
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Specifies a signer to participate in a multi-signature operation.
@@ -870,28 +869,13 @@ class OZMultiSignerManager internal constructor(
             listOf(AllowCredential(id = idBytes, transports = signer.transports))
         }
 
-        // Cancellation from a prior signer or context-rule resolver must not open a passkey prompt.
-        currentCoroutineContext().ensureActive()
-        val authResult = try {
-            webauthnProvider.authenticate(authDigest, allowCredentials)
-        } catch (e: WebAuthnException) {
-            throw e
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            throw WebAuthnException.authenticationFailed(
-                "WebAuthn authentication failed for passkey signer " +
-                    "${signerIndex + 1}/$totalSigners: ${e.message}",
-                e
-            )
-        }
-
-        val compactSig = SmartAccountUtils.normalizeSignature(authResult.signature)
-        val webAuthnSig = WebAuthnSignature(
-            authenticatorData = authResult.authenticatorData,
-            clientData = authResult.clientDataJSON,
-            signature = compactSig
+        val authResult = promptPasskey(
+            webauthnProvider,
+            authDigest,
+            allowCredentials,
+            failurePrefix = "WebAuthn authentication failed for passkey signer ${signerIndex + 1}/$totalSigners"
         )
+        val webAuthnSig = authResult.toWebAuthnSignature()
 
         // keyData is guaranteed non-null — validated during mapToSmartAccountSigners.
         val passkeySigner = ExternalSigner(

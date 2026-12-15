@@ -7,6 +7,12 @@
 
 package com.soneso.stellar.sdk.smartaccount.oz
 import com.soneso.stellar.sdk.Util
+import com.soneso.stellar.sdk.smartaccount.core.SmartAccountUtils
+import com.soneso.stellar.sdk.smartaccount.core.WebAuthnException
+import com.soneso.stellar.sdk.smartaccount.core.WebAuthnSignature
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * A credential descriptor pairing a credential ID with optional transport hints.
@@ -261,3 +267,41 @@ interface WebAuthnProvider {
         allowCredentials: List<AllowCredential>? = null
     ): WebAuthnAuthenticationResult
 }
+
+/**
+ * Opens the passkey prompt of [provider] for [challenge]. A cancelled caller opens no prompt.
+ *
+ * @param failurePrefix The start of the message of an error the provider throws outside [WebAuthnException]
+ * @throws WebAuthnException.AuthenticationFailed wrapping any error of the provider that is neither a
+ *   [WebAuthnException] nor a cancellation
+ */
+internal suspend fun promptPasskey(
+    provider: WebAuthnProvider,
+    challenge: ByteArray,
+    allowCredentials: List<AllowCredential>?,
+    failurePrefix: String = "WebAuthn authentication failed"
+): WebAuthnAuthenticationResult {
+    currentCoroutineContext().ensureActive()
+    return try {
+        provider.authenticate(challenge, allowCredentials)
+    } catch (e: WebAuthnException) {
+        throw e
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        throw WebAuthnException.authenticationFailed("$failurePrefix: ${e.message}", e)
+    }
+}
+
+/**
+ * The signature this assertion carries, in the form the WebAuthn verifier checks: the DER
+ * signature normalized to compact low-S form, with the authenticator data and the client data.
+ *
+ * @throws com.soneso.stellar.sdk.smartaccount.core.ValidationException.InvalidInput if the
+ *   signature is not strict DER
+ */
+internal fun WebAuthnAuthenticationResult.toWebAuthnSignature(): WebAuthnSignature = WebAuthnSignature(
+    authenticatorData = authenticatorData,
+    clientData = clientDataJSON,
+    signature = SmartAccountUtils.normalizeSignature(signature)
+)

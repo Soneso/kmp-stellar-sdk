@@ -7,6 +7,7 @@
 
 package com.soneso.stellar.sdk.smartaccount.core
 
+import com.soneso.stellar.sdk.SecretSeedRedaction
 import com.soneso.stellar.sdk.rpc.exception.SimulationFailureDetails
 import com.soneso.stellar.sdk.rpc.responses.EventSnapshot
 import com.soneso.stellar.sdk.rpc.responses.ReportedContractError
@@ -647,14 +648,15 @@ sealed class CredentialException(
 
     companion object {
         /**
-         * Creates a credential not found error.
+         * Creates a credential not found error. The message names [credentialId]; one whose
+         * trimmed text starts with `S` or `s` is described instead, since it may be a secret seed.
          *
          * @param credentialId The ID of the credential that was not found
          * @param cause Optional underlying cause
          * @return NotFound exception instance
          */
         fun notFound(credentialId: String, cause: Throwable? = null) =
-            NotFound("Credential not found: $credentialId", cause)
+            NotFound("Credential not found: ${SecretSeedRedaction.keyPositionText(credentialId)}", cause)
 
         /**
          * Creates a credential already exists error.

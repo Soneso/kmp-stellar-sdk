@@ -399,12 +399,14 @@ class OZSignerManager internal constructor(
      * passkey created that other wallet, its next connect there reads the creation history; when
      * it was added there, it needs a new confirmation.
      *
-     * @param credentialId The Base64URL-encoded credential ID of the passkey to confirm
+     * @param credentialId The credential ID of the passkey to confirm: Base64URL or standard Base64,
+     *   padded or unpadded
      * @param contextRuleId The context rule that holds the passkey, or null to scan the rules
      * @return The saved record
-     * @throws ValidationException.InvalidInput if [credentialId] is not base64url, the passkey
-     *   created the connected wallet (it connects without a confirmation), several distinct signers
-     *   carry its credential ID, the signer has another verifier, or its key is invalid
+     * @throws ValidationException.InvalidInput if [credentialId] is empty or not valid Base64URL or
+     *   standard Base64 (wrong padding, nonzero pad bits), the passkey created the connected
+     *   wallet (it connects without a confirmation), several distinct signers carry its credential
+     *   ID, the signer has another verifier, or its key is invalid
      * @throws WalletException.NotConnected if no wallet is connected
      * @throws WalletException.HeadlessConnection if the kit is connected without a passkey
      * @throws WalletException.OwnershipUnverified if this device holds no approved record of the

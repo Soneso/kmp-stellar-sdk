@@ -329,23 +329,28 @@ object SmartAccountUtils {
     // ========================================================================
 
     /**
-     * Returns the canonical form of a base64url credential ID: the decoded bytes encoded again
-     * as unpadded base64url, so a padded and an unpadded spelling name the same credential.
+     * Returns the canonical form of a credential ID: the decoded bytes encoded again as unpadded
+     * base64url, so the padded and unpadded spellings in the base64url and the standard base64
+     * alphabet name the same credential.
      *
-     * @throws ValidationException.InvalidInput if [credentialId] is empty or not base64url
+     * @throws ValidationException.InvalidInput if [credentialId] is empty, carries padding that
+     *   does not fill its last group of four characters, or is not base64 or base64url
      */
     internal fun canonicalCredentialId(credentialId: String): String {
         if (credentialId.isEmpty()) {
             throw ValidationException.invalidInput("credentialId", "Credential ID cannot be empty")
         }
+        fun notBase64url(cause: Throwable?) = ValidationException.invalidInput(
+            "credentialId",
+            "Credential ID is not base64url: ${SecretSeedRedaction.keyPositionText(credentialId)}",
+            cause
+        )
+        // Util.base64urlDecode completes short padding, so "AA=" would decode as "AA==".
+        if (credentialId.endsWith('=') && credentialId.length % 4 != 0) throw notBase64url(null)
         val bytes = try {
-            Util.base64urlDecode(credentialId)
+            Util.base64urlDecode(credentialId.replace('+', '-').replace('/', '_'))
         } catch (e: IllegalArgumentException) {
-            throw ValidationException.invalidInput(
-                "credentialId",
-                "Credential ID is not base64url: ${SecretSeedRedaction.keyPositionText(credentialId)}",
-                e
-            )
+            throw notBase64url(e)
         }
         return Util.base64urlEncode(bytes)
     }

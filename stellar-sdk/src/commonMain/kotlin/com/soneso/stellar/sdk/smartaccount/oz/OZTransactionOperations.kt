@@ -810,31 +810,16 @@ class OZTransactionOperations internal constructor(
                 // Transport hints from storage allow the OS/browser to route to the correct authenticator
                 // without an extra discovery step. null transports is the correct fallback when the
                 // credential is not in local storage (e.g. cross-device credential).
-                currentCoroutineContext().ensureActive()
-                val authResult = try {
-                    webauthnProvider.authenticate(
-                        authDigest,
-                        allowCredentials = listOf(AllowCredential(id = credIdBytes, transports = stored?.transports))
-                    )
-                } catch (e: WebAuthnException) {
-                    throw e
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    throw WebAuthnException.authenticationFailed("WebAuthn authentication failed: ${e.message}", e)
-                }
-
-                // (h) Normalize DER signature to compact format with low-S
-                val compactSig = SmartAccountUtils.normalizeSignature(authResult.signature)
-
-                // (i) Build WebAuthn signature
-                val webAuthnSig = WebAuthnSignature(
-                    authenticatorData = authResult.authenticatorData,
-                    clientData = authResult.clientDataJSON,
-                    signature = compactSig
+                val authResult = promptPasskey(
+                    webauthnProvider,
+                    authDigest,
+                    listOf(AllowCredential(id = credIdBytes, transports = stored?.transports))
                 )
 
-                // (j) Attach the signature and context rule IDs to the auth entry
+                // (h) Normalize the DER signature to compact low-S form and build the WebAuthn signature
+                val webAuthnSig = authResult.toWebAuthnSignature()
+
+                // (i) Attach the signature and context rule IDs to the auth entry
                 val signedEntry = SmartAccountAuth.signAuthEntry(
                     entry = entry,
                     signer = signer,

@@ -266,6 +266,16 @@ class SmartAccountBuildersTest {
         val credentialIdStr = Util.base64urlEncode(credBytes)
         val signer = webAuthnSigner(credentialId = credBytes)
         assertTrue(SmartAccountBuilders.signerMatchesCredentialId(signer, credentialIdStr))
+
+        // Both alphabets name the same bytes; padding is accepted only where it fills the last group.
+        val urlSigner = webAuthnSigner(credentialId = byteArrayOf(0xFB.toByte(), 0xFF.toByte(), 0xFF.toByte()))
+        assertTrue(SmartAccountBuilders.signerMatchesCredentialId(urlSigner, "+///"))
+        assertTrue(SmartAccountBuilders.signerMatchesCredentialId(urlSigner, "-___"))
+        assertFalse(SmartAccountBuilders.signerMatchesCredentialId(urlSigner, "-___="))
+        val zeroSigner = webAuthnSigner(credentialId = byteArrayOf(0x00))
+        assertTrue(SmartAccountBuilders.signerMatchesCredentialId(zeroSigner, "AA"))
+        assertTrue(SmartAccountBuilders.signerMatchesCredentialId(zeroSigner, "AA=="))
+        assertFalse(SmartAccountBuilders.signerMatchesCredentialId(zeroSigner, "AA="))
     }
 
     @Test
@@ -297,6 +307,7 @@ class SmartAccountBuildersTest {
         val signer = webAuthnSigner()
         // An empty string cannot match a non-empty encoded credential ID
         assertFalse(SmartAccountBuilders.signerMatchesCredentialId(signer, ""))
+        assertFalse(SmartAccountBuilders.signerMatchesCredentialId(signer, "===="))
     }
 
     // ========================================================================

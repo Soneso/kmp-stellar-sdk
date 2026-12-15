@@ -372,8 +372,7 @@ class OZSmartAccountKit private constructor(
      */
     private suspend fun removeSessionIfFor(contractId: String) {
         // The comparison keeps the session of another wallet. A connect that saves its session
-        // between the read and the clear still loses it; smart-account-kit clears without a
-        // comparison.
+        // between the read and the clear still loses it.
         val stored = storage.getSession()
         if (stored?.contractId == contractId) storage.clearSession()
     }

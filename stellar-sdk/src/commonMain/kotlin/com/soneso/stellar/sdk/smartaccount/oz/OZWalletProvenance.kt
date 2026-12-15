@@ -323,11 +323,7 @@ internal class OZWalletProvenance(private val kit: OZSmartAccountKit) {
         challenge: ByteArray,
         assertion: WebAuthnAuthenticationResult
     ) {
-        val signature = WebAuthnSignature(
-            authenticatorData = assertion.authenticatorData,
-            clientData = assertion.clientDataJSON,
-            signature = SmartAccountUtils.normalizeSignature(assertion.signature)
-        )
+        val signature = assertion.toWebAuthnSignature()
         val call = HostFunctionXdr.InvokeContract(
             InvokeContractArgsXdr(
                 contractAddress = Address(kit.config.webauthnVerifierAddress).toSCAddress(),

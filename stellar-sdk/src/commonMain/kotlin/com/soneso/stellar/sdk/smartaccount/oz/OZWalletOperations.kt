@@ -611,7 +611,8 @@ class OZWalletOperations internal constructor(
      * connectWallet(ConnectWalletOptions(credentialId = "abc123..."))
      * ```
      *
-     * @property credentialId Connect directly using this credential ID (Base64URL-encoded).
+     * @property credentialId Connect directly using this credential ID (Base64URL or standard
+     *                        Base64, padded or unpadded).
      *                        When provided alone, the contract is the one the stored record
      *                        names, or the contract at the passkey's derived addresses. Prompts
      *                        for the passkey unless the record is approved or marks an added
@@ -805,7 +806,7 @@ class OZWalletOperations internal constructor(
 
         val provider = requireWebAuthnProvider("connectWallet")
         val challenge = secureRandomBytes(ASSERTION_CHALLENGE_SIZE)
-        val result = authenticateWith(provider, challenge, allowCredentials = null)
+        val result = promptPasskey(provider, challenge, allowCredentials = null)
         return connectPasskey(
             Util.base64urlEncode(result.credentialId), namedContract = null, fresh = false, ObtainedAssertion(challenge, result)
         )
@@ -1042,7 +1043,7 @@ class OZWalletOperations internal constructor(
     ): ObtainedAssertion {
         val provider = requireWebAuthnProvider(method)
         val challenge = secureRandomBytes(ASSERTION_CHALLENGE_SIZE)
-        val result = authenticateWith(provider, challenge, listOf(AllowCredential(credentialIdBytes, transports)))
+        val result = promptPasskey(provider, challenge, listOf(AllowCredential(credentialIdBytes, transports)))
         if (!result.credentialId.contentEquals(credentialIdBytes)) throw ValidationException.invalidInput(
             "credentialId", "The passkey ceremony returned another credential than the requested $credentialId"
         )
@@ -1053,24 +1054,6 @@ class OZWalletOperations internal constructor(
         ?: throw WebAuthnException.notSupported(
             "No WebAuthnProvider configured. Set webauthnProvider in config before calling $method()."
         )
-
-    private suspend fun authenticateWith(
-        provider: WebAuthnProvider,
-        challenge: ByteArray,
-        allowCredentials: List<AllowCredential>?
-    ): WebAuthnAuthenticationResult {
-        // A cancelled lookup must not open a passkey prompt.
-        currentCoroutineContext().ensureActive()
-        return try {
-            provider.authenticate(challenge = challenge, allowCredentials = allowCredentials)
-        } catch (e: WebAuthnException) {
-            throw e
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            throw WebAuthnException.authenticationFailed("WebAuthn authentication failed: ${e.message}", e)
-        }
-    }
 
     /** Ends the connection to [contractId] and throws [error]; inside a session restore ([restoring]) only throws. */
     private suspend fun dropAndThrow(contractId: String, error: WalletException, restoring: Boolean = false): Nothing {
@@ -1156,38 +1139,13 @@ class OZWalletOperations internal constructor(
                 transports = credentialManager.getCredential(credIdStr)?.transports
             )
         }
-        val authenticationResult = authenticateWith(webauthnProvider, challengeData, allowCredentials)
+        val authenticationResult = promptPasskey(webauthnProvider, challengeData, allowCredentials)
 
         // STEP 4: Base64URL-encode credential ID
         val credentialIdBase64url = Util.base64urlEncode(authenticationResult.credentialId)
 
-        // STEP 5: Normalize signature (DER to compact, low-S)
-        val normalizedSignature = try {
-            SmartAccountUtils.normalizeSignature(authenticationResult.signature)
-        } catch (e: ValidationException) {
-            throw e
-        } catch (e: Exception) {
-            throw ValidationException.invalidInput(
-                "signature",
-                "Failed to normalize WebAuthn signature: ${e.message}"
-            )
-        }
-
-        // STEP 6: Build WebAuthnSignature
-        val webAuthnSignature = try {
-            WebAuthnSignature(
-                authenticatorData = authenticationResult.authenticatorData,
-                clientData = authenticationResult.clientDataJSON,
-                signature = normalizedSignature
-            )
-        } catch (e: ValidationException) {
-            throw e
-        } catch (e: Exception) {
-            throw ValidationException.invalidInput(
-                "signature",
-                "Failed to build WebAuthn signature: ${e.message}"
-            )
-        }
+        // STEPS 5 and 6: Normalize the signature (DER to compact, low-S) and build the WebAuthnSignature
+        val webAuthnSignature = authenticationResult.toWebAuthnSignature()
 
         // STEP 7: Look up the stored credential for the public key; empty when none is stored
         val publicKey = credentialManager.getCredential(credentialId = credentialIdBase64url)?.publicKey ?: ByteArray(0)
@@ -1439,7 +1397,7 @@ class OZWalletOperations internal constructor(
      * Funding failures are returned in [DeployPendingResult.fundResult]; the record stays
      * approved and the connection and session remain available. Cancellation propagates.
      *
-     * @param credentialId The credential ID (Base64URL-encoded, no padding) to deploy
+     * @param credentialId The credential ID (Base64URL or standard Base64, padded or unpadded) to deploy
      * @param autoSubmit Whether to automatically submit the deploy transaction (default: true)
      * @param autoFund Whether to automatically fund the wallet after deployment (default: false)
      * @param nativeTokenContract Contract address for the native token (required if autoFund is true)
