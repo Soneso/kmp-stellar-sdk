@@ -418,12 +418,10 @@ docs/
 │   ├── README.md                  # Smart account overview
 │   ├── api-reference.md           # Smart accounts API reference
 │   ├── onboarding.md              # Smart accounts: developer onboarding
-│   ├── scf/                       # Smart account architecture
-│   │   └── oz-sm-architecture.md  # Smart account support for the KMP Stellar SDK
-│   ├── webauthn-android.md        # WebAuthn setup: Android
-│   ├── webauthn-ios.md            # WebAuthn setup: iOS
-│   ├── webauthn-macos.md          # WebAuthn setup: macOS
-│   └── webauthn-web.md            # WebAuthn setup: web (browser)
+│   ├── trust-and-deployment.md    # Smart accounts: trust and production deployment
+│   ├── webauthn-android.md        # Passkeys on Android
+│   ├── webauthn-apple.md          # Passkeys on iOS and macOS
+│   └── webauthn-web.md            # Passkeys in the browser
 ├── platforms/                     # Platform guides
 │   ├── README.md                  # Platform overview
 │   ├── ios.md                     # iOS + iPadOS

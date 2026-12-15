@@ -1,102 +1,75 @@
-# WebAuthn Setup: Android
+# Passkeys on Android
 
-Platform-specific guide for configuring WebAuthn passkey authentication in Android applications using the KMP Stellar SDK Smart Account Kit.
+This guide sets up passkeys for the Smart Account Kit in an Android app. It links the app to your domain, creates the passkey provider and the storage, and initializes the kit.
 
-Code examples assume a `suspend` calling context and these imports:
+Code examples assume a `suspend` calling context and the imports of the [SDK guide](README.md#before-you-start).
 
-```kotlin
-import com.soneso.stellar.sdk.*
-import com.soneso.stellar.sdk.smartaccount.core.*
-import com.soneso.stellar.sdk.smartaccount.oz.*
-```
+## Requirements
 
-## Prerequisites
+- Android 9 (API 28) or later for passkeys; the storage adapter runs from API 24
+- A domain you control, served over HTTPS
+- A passkey provider on the device, such as Google Password Manager through Google Play services
 
-- Android API 28+ (Android 9.0 Pie) for `AndroidWebAuthnProvider` (passkey authentication)
-- Android API 24+ for `AndroidStorageAdapter` (credential persistence)
-- A domain you control for Digital Asset Links
+The SDK brings the Credential Manager (`androidx.credentials`, with its Play services backend) and the encrypted storage library (`androidx.security:security-crypto`) as dependencies. Your build needs no further entries.
 
-## Gradle Dependencies
+## Link your app to your domain
 
-The SDK brings the Credential Manager (`androidx.credentials`, including the Play Services backend used on devices without a native FIDO2 provider) and encrypted-storage (`androidx.security:security-crypto`) dependencies transitively — no additions to your build are required. Add them explicitly only if your own code calls those APIs directly.
+A passkey belongs to a relying party, identified by a domain (the `rpId`). Android creates and uses passkeys for a domain only in an app that the domain names in its Digital Asset Links file.
 
-## Digital Asset Links
+1. Get the SHA-256 fingerprint of each signing certificate of the app:
 
-WebAuthn on Android requires Digital Asset Links (DAL) to associate your app with your domain. The `rpId` you pass to `AndroidWebAuthnProvider` must match the domain hosting the `assetlinks.json` file.
+   ```bash
+   # Debug keystore
+   keytool -list -v -keystore ~/.android/debug.keystore -alias androiddebugkey -storepass android
 
-### 1. Get Your App's SHA-256 Fingerprint
+   # Release keystore
+   keytool -list -v -keystore your-release.keystore -alias your-alias
+   ```
 
-```bash
-# Debug keystore
-keytool -list -v -keystore ~/.android/debug.keystore -alias androiddebugkey -storepass android
+   Copy the `SHA256` value in its colon-separated form, for example `14:6D:E9:...`.
 
-# Release keystore
-keytool -list -v -keystore your-release.keystore -alias your-alias
-```
+2. Serve this file at `https://your-domain.com/.well-known/assetlinks.json` with `Content-Type: application/json`:
 
-Copy the SHA-256 fingerprint from the output (e.g., `14:6D:E9:...`) as-is — `assetlinks.json` uses the colon-separated form.
+   ```json
+   [
+     {
+       "relation": ["delegate_permission/common.get_login_creds"],
+       "target": {
+         "namespace": "android_app",
+         "package_name": "com.example.yourapp",
+         "sha256_cert_fingerprints": [
+           "14:6D:E9:83:C5:73:06:50:D8:EE:B9:95:2F:34:FC:64:16:A0:83:42:E6:1D:BE:A8:8A:04:96:B2:3F:CF:44:E5"
+         ]
+       }
+     }
+   ]
+   ```
 
-### 2. Host assetlinks.json
+   List the fingerprint of every certificate that signs a build you test, debug included.
 
-Create a file at `https://your-domain.com/.well-known/assetlinks.json`:
+3. Check the file with Google's statement list API:
 
-```json
-[
-  {
-    "relation": ["delegate_permission/common.get_login_creds"],
-    "target": {
-      "namespace": "android_app",
-      "package_name": "com.example.yourapp",
-      "sha256_cert_fingerprints": [
-        "14:6D:E9:83:C5:73:06:50:D8:EE:B9:95:2F:34:FC:64:16:A0:83:42:E6:1D:BE:A8:8A:04:96:B2:3F:CF:44:E5"
-      ]
-    }
-  }
-]
-```
+   ```text
+   https://digitalassetlinks.googleapis.com/v1/statements:list?source.web.site=https://your-domain.com&relation=delegate_permission/common.get_login_creds
+   ```
 
-Serve this file with `Content-Type: application/json` over HTTPS.
+## Create the passkey provider
 
-### 3. Verify
+`AndroidWebAuthnProvider` creates and uses passkeys through the Credential Manager. Pass it the Activity that shows the passkey prompts; the Credential Manager anchors its dialogs to that Activity's window.
 
-Open `https://your-domain.com/.well-known/assetlinks.json` in a browser to confirm the file is accessible. Google provides a verification tool at `https://digitalassetlinks.googleapis.com/v1/statements:list?source.web.site=https://your-domain.com&relation=delegate_permission/common.get_login_creds`.
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `context` | required | The Activity |
+| `rpId` | required | Your domain, as in `assetlinks.json` |
+| `rpName` | required | Name shown in the passkey prompt |
+| `timeout` | `60000` | Prompt timeout in milliseconds, passed to the Credential Manager as a hint |
+| `authenticatorAttachment` | `null` | `"platform"` for the device's own screen lock, `"cross-platform"` for security keys, `null` for both |
 
-## WebAuthn Provider
+On a device before API 28, the constructor throws `WebAuthnException.NotSupported`.
 
-`AndroidWebAuthnProvider` wraps the AndroidX Credential Manager API for passkey creation and assertion.
+## Choose the storage
 
-**Constructor parameters:**
-
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `context` | `Context` | Yes | - | Activity context (must be an Activity, not Application) |
-| `rpId` | `String` | Yes | - | Relying party domain (must match your DAL domain) |
-| `rpName` | `String` | Yes | - | Display name shown during passkey prompts |
-| `timeout` | `Long` | No | 60000 | Timeout in milliseconds |
-| `authenticatorAttachment` | `String?` | No | `null` | `"platform"`, `"cross-platform"`, or `null` (both) |
-
-```kotlin
-import com.soneso.stellar.sdk.smartaccount.AndroidWebAuthnProvider
-
-// In an Activity
-val webauthnProvider = AndroidWebAuthnProvider(
-    context = this,
-    rpId = "your-domain.com",
-    rpName = "My Stellar Wallet"
-)
-```
-
-> The `context` must be an Activity context. The Credential Manager displays authentication dialogs anchored to the Activity window.
-
-## Storage Adapter
-
-`AndroidStorageAdapter` persists credentials and sessions using EncryptedSharedPreferences (AES-256-GCM encryption backed by the Android Keystore).
-
-**Constructor parameters:**
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `context` | `Context` | Yes | Application context (use `applicationContext`) |
+The kit stores a record per passkey (credential ID, public key, wallet address) and the current session. The records hold no secret key. `AndroidStorageAdapter` keeps them in `EncryptedSharedPreferences`, encrypted with a key in the Android Keystore. Pass it the application context:
 
 ```kotlin
 import com.soneso.stellar.sdk.smartaccount.AndroidStorageAdapter
@@ -104,65 +77,50 @@ import com.soneso.stellar.sdk.smartaccount.AndroidStorageAdapter
 val storage = AndroidStorageAdapter(applicationContext)
 ```
 
-> Use `applicationContext` for the storage adapter to avoid lifecycle issues. Use the Activity context for the WebAuthn provider.
+The records stay on the device. Google Password Manager syncs the user's passkeys to their other devices, but not the kit's records; another device verifies the wallet on its first connect, as [Device approval](trust-and-deployment.md#device-approval) explains.
 
-## Full Kit Initialization
+## Initialize the kit
+
+This configuration runs on testnet with the values of [Network values](README.md#network-values):
 
 ```kotlin
+import android.app.Activity
 import com.soneso.stellar.sdk.smartaccount.AndroidStorageAdapter
 import com.soneso.stellar.sdk.smartaccount.AndroidWebAuthnProvider
-import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
-import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
 
-// In an Activity or coroutine scope
-val webauthnProvider = AndroidWebAuthnProvider(
-    context = this,
-    rpId = "your-domain.com",
-    rpName = "My Stellar Wallet"
-)
-
-val storage = AndroidStorageAdapter(applicationContext)
-
-val config = OZSmartAccountConfig(
-    rpcUrl = "https://soroban-testnet.stellar.org",
-    networkPassphrase = "Test SDF Network ; September 2015",
-    accountWasmHash = "your-wasm-hash-hex",
-    webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5",
-    webauthnProvider = webauthnProvider,
-    storage = storage
-)
-
-val kit = OZSmartAccountKit.create(config)
+fun createKit(activity: Activity): OZSmartAccountKit {
+    val config = OZSmartAccountConfig(
+        rpcUrl = "https://soroban-testnet.stellar.org",
+        networkPassphrase = Network.TESTNET.networkPassphrase,
+        accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1",
+        webauthnVerifierAddress = "CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY",
+        relayerUrl = "https://smart-account-relayer-proxy-next.soneso.workers.dev",
+        webauthnProvider = AndroidWebAuthnProvider(
+            context = activity,
+            rpId = "your-domain.com",
+            rpName = "My Stellar Wallet"
+        ),
+        storage = AndroidStorageAdapter(activity.applicationContext)
+    )
+    return OZSmartAccountKit.create(config)
+}
 ```
-
-The hash in `accountWasmHash` needs a digest scheme from the built-in table or from `authDigestSchemes`, as [Code Identity](README.md#code-identity) explains.
 
 ## Troubleshooting
 
-### Credential Manager throws "No provider found"
+**`WebAuthnException.Cancelled`.** The user closed the passkey dialog. Let the user try again.
 
-The device lacks a FIDO2 provider. The Play Services Credential Manager backend ships with the SDK; ensure Google Play Services is up to date on the device.
+**`RegistrationFailed` or `AuthenticationFailed` that names the domain or the app.** Android did not accept the app for the `rpId`. Check that:
+- the `rpId` is the domain that serves `assetlinks.json`;
+- the file lists the package name and the fingerprint of the certificate that signed this build;
+- the file is served over HTTPS with `Content-Type: application/json` and without redirects.
 
-### SecurityException or domain mismatch
+**`RegistrationFailed` or `AuthenticationFailed` with a provider configuration error as cause.** The cause, a `CreateCredentialProviderConfigurationException` or `GetCredentialProviderConfigurationException`, means that the Credential Manager reached no usable passkey provider. Read the cause's message. Check that the app's build keeps the SDK's provider dependency `androidx.credentials:credentials-play-services-auth`, and that Google Play services is enabled and up to date on the device. A device without a signed-in Google account has no Google Password Manager; sign in to one.
 
-The `rpId` does not match the domain in your `assetlinks.json`, or the signing certificate fingerprint does not match. Verify:
-- The `rpId` matches the domain hosting `assetlinks.json`
-- The SHA-256 fingerprint in `assetlinks.json` matches your signing key
-- The `assetlinks.json` is served over HTTPS with correct Content-Type
+**`AuthenticationFailed` when no passkey is offered.** No passkey provider on the device holds a passkey for this `rpId`. A passkey from another device appears after the user's provider, such as Google Password Manager, synced it, and only when it was created for this `rpId`.
 
-### Attestation failure on emulators
+**`WebAuthnException.NotSupported`.** The device runs Android 8.1 or earlier.
 
-Android emulators may not have hardware-backed authenticators. Passkeys on emulators require:
-- A "Google APIs" system image with Google Play Services
-- A Google account signed in on the emulator
-- Network access to reach the RP domain for `assetlinks.json` verification
+**Emulator.** Passkeys on an emulator need a system image with Google Play and a Google account signed in on the emulator. Every device, emulated or physical, needs a passkey provider and network access to the domain that serves `assetlinks.json`.
 
-Alternatively, test on a physical device with biometric hardware.
-
-### WebAuthnException.NotSupported
-
-Thrown when `Build.VERSION.SDK_INT < 28`. Credential Manager requires Android 9.0 Pie. Check the API level before constructing the provider, or catch the exception and show a fallback UI.
-
-### EncryptedSharedPreferences initialization failure
-
-`AndroidStorageAdapter` throws `StorageException.WriteFailed` if the Android Keystore is unavailable. This can occur on rooted devices or devices without hardware-backed keystore support. Handle the exception and consider falling back to `InMemoryStorageAdapter` for testing.
+**`StorageException.WriteFailed` from `AndroidStorageAdapter`.** The constructor throws it when the encrypted storage cannot be set up, for example when the Android Keystore is unavailable; a save throws it when the write fails.

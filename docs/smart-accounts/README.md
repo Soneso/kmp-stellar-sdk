@@ -1,6 +1,6 @@
 # Smart Account Kit
 
-The Smart Account Kit provides passkey-authenticated smart accounts on Stellar using OpenZeppelin's Soroban contracts. Users authenticate with biometrics (Face ID, fingerprint, security keys) instead of managing secret keys. The SDK handles wallet creation, contract deployment, transaction signing, signer management, and policy enforcement across all KMP targets.
+The Smart Account Kit creates and operates passkey-protected smart accounts on Stellar. A smart account is a Soroban contract, built from OpenZeppelin's smart account contracts, that holds the user's assets and decides who may authorize what. Users approve transactions with a passkey (Face ID, fingerprint, or a security key) instead of a secret key. The kit runs on every KMP target: Android, iOS, macOS, the browser, and the JVM.
 
 > [!CAUTION]
 > This SDK's smart-account support, its smart-account demo app, and the relayer proxy that the demo app uses have not received an independent third-party security audit.
@@ -14,565 +14,376 @@ The Smart Account Kit provides passkey-authenticated smart accounts on Stellar u
 > You use this software and related services at your own risk.
 > It comes without warranty under the [Apache License 2.0](../../LICENSE). See also [SECURITY.md](../../SECURITY.md).
 
-New to smart accounts? Start with the [onboarding guide](onboarding.md) for background on how smart accounts, passkeys, and the on-chain contracts work.
+New to smart accounts? The [onboarding guide](onboarding.md) explains signers, context rules, policies, and the services the kit uses. This page shows how to use the kit; [Trust and deployment](trust-and-deployment.md) covers what to settle before you ship.
 
-Code examples assume a `suspend` calling context and these imports:
+## Before you start
+
+You need five things:
+
+- **A supported platform.** Android API 24 or later, and API 28 for passkeys; iOS 16 or macOS 13 for passkeys; a JVM with Java 17 or later; or a browser through Kotlin/JS.
+- **A passkey provider and persistent storage for your platform.** Each platform page sets up both: [Android](webauthn-android.md), [iOS and macOS](webauthn-apple.md), [browser](webauthn-web.md). Use the same relying party ID (`rpId`, your domain) on every platform of your app, so that one passkey works on all of them.
+- **The network's contract values**: the hash of the smart account code and the address of the WebAuthn verifier contract. See [Network values](#network-values).
+- **A submission route.** The kit's default deployer only signs, so wallet creation and every wallet transaction go through a relayer, a service that submits transactions and pays their fees. The other route is a funded deployer account of your own. See [Relayer](onboarding.md#relayer).
+- **An app that can call suspend functions.** The kit's operations are `suspend` functions; only `OZSmartAccountKit.create` and `close` are plain functions.
+
+The examples on this page use these imports:
 
 ```kotlin
 import com.soneso.stellar.sdk.*
 import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.smartaccount.oz.*
-import com.soneso.stellar.sdk.scval.Scv
 ```
 
-## Overview
+## Quick start
 
-A smart account is a Soroban contract that replaces traditional Stellar key management with programmable authorization. Each smart account supports:
-
-- **Passkey authentication**: Users sign transactions with WebAuthn (secp256r1) instead of Ed25519 secret keys
-- **Multiple signers**: Combine passkeys, delegated Stellar accounts, and Ed25519 keys on a single account. All three signer types support full multi-signer signing through the `OZMultiSignerManager` pipeline.
-- **Context rules**: Define different authorization requirements for different operation types
-- **Policies**: Enforce authorization constraints such as spending limits and multi-signature thresholds, or add custom policy contracts
-- **Fee sponsoring**: Submit transactions through a relayer so users never pay gas fees
-- **Wallet discovery**: `connectWallet` finds a passkey's wallet at the addresses derived from the passkey. When this device has not verified the wallet yet, the kit verifies the creation transaction the indexer names. Indexer lookups list unverified candidates.
-- **Session management**: Silent reconnection without re-authentication for 7 days (configurable)
-
-The kit wraps the OpenZeppelin smart account contracts deployed on Soroban. The on-chain contract stores signers and policies; the SDK handles WebAuthn ceremonies, transaction assembly, authorization entry signing, and submission.
-
-## Architecture
-
-The kit is split into two layers: a protocol-agnostic `core/` layer (signer types, signature wrappers, the `WebAuthnProvider` interface, and crypto helpers usable by any Soroban `CustomAccountInterface` contract) and an OpenZeppelin-specific `oz/` layer (the kit, managers, relayer/indexer clients, and storage adapters).
-
-```text
-+-----------------------------------------------------------------------+
-|                         Your Application                              |
-+-----------------------------------------------------------------------+
-        |
-        v
-+-----------------------------------------------------------------------+
-|                       OZSmartAccountKit                               |
-|  Entry point. Created via OZSmartAccountKit.create(config).           |
-|  Provides sub-managers as properties:                                 |
-|                                                                       |
-|  +-----------------------+  +----------------------------+            |
-|  | walletOperations      |  | transactionOperations      |            |
-|  | (OZWalletOperations)  |  | (OZTransactionOperations)  |            |
-|  +-----------------------+  +----------------------------+            |
-|  +-----------------------+  +----------------------------+            |
-|  | signerManager         |  | contextRuleManager         |            |
-|  | (OZSignerManager)     |  | (OZContextRuleManager)     |            |
-|  +-----------------------+  +----------------------------+            |
-|  +-----------------------+  +----------------------------+            |
-|  | policyManager         |  | multiSignerManager         |            |
-|  | (OZPolicyManager)     |  | (OZMultiSignerManager)     |            |
-|  +-----------------------+  +----------------------------+            |
-|  +-----------------------+  +----------------------------+            |
-|  | credentialManager     |  | events                     |            |
-|  | (OZCredentialManager) |  | (SmartAccountEventEmitter) |            |
-|  +-----------------------+  +----------------------------+            |
-|  +--------------------------+                                         |
-|  | externalSigners          |                                         |
-|  | (OZExternalSignerManager)|                                         |
-|  +--------------------------+                                         |
-+-----------------------------------------------------------------------+
-        |                    |                      |
-        v                    v                      v
-+------------------+  +------------------+  +-----------------------+
-| WebAuthnProvider |  | StorageAdapter   |  | ExternalWalletAdapter |
-| (platform impl)  |  | (platform impl)  |  | (optional)            |
-+------------------+  +------------------+  +-----------------------+
-
-        OZSmartAccountKit also uses:
-
-+----------------+  +------------------+  +---------------------+
-| SorobanServer  |  | OZRelayerClient  |  | OZIndexerClient     |
-| (Soroban RPC)  |  | (fee sponsoring) |  | (credential lookup) |
-+----------------+  +------------------+  +---------------------+
-```
-
-**OZSmartAccountKit** is the single entry point. It holds configuration, connection state (`isConnected`, `isHeadless`, `credentialId`, `contractId`), and exposes all operations through sub-managers. Each sub-manager receives a reference to the kit and uses its Soroban server, relayer, indexer, and storage internally.
-
-**WebAuthnProvider** is a platform-specific interface you implement, or use the provided implementation. It triggers the OS-level biometric prompt and returns raw WebAuthn attestation/assertion data.
-
-**StorageAdapter** persists credentials and sessions. The SDK includes an in-memory adapter for testing and platform adapters for production: `KeychainStorageAdapter` and `UserDefaultsStorageAdapter` (Apple), `AndroidStorageAdapter`, `IndexedDBStorageAdapter` and `LocalStorageAdapter` (web). See the platform guides.
-
-**External signing** flows through one kit-owned `OZExternalSignerManager`, exposed as `kit.externalSigners` — the single front door for all external (non-passkey) signers. Supply adapters for external wallet signers (e.g. Freighter or WalletConnect) and for raw Ed25519 signers (e.g. an HSM or remote signing service) via configuration, or register in-memory keypairs at runtime. See the [demo app](../../smart-account-demo) for examples.
-
-## Quick Start
-
-This example creates a smart account, connects to it, and sends a token transfer. All class names, method names, and parameters shown here are from the actual SDK.
+This example runs on testnet with the values of [Network values](#network-values). It configures the kit, creates and funds a wallet, and sends 10 XLM.
 
 ```kotlin
-import com.soneso.stellar.sdk.Network
-import com.soneso.stellar.sdk.smartaccount.oz.*
-import com.soneso.stellar.sdk.smartaccount.core.*
+const val XLM_TESTNET = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC" // native XLM token contract
 
-suspend fun runQuickStart(webauthnProvider: WebAuthnProvider, storage: StorageAdapter) {
-    // Step 1: Configure the kit
-    //
-    // Required fields come from the OpenZeppelin deployment:
-    // - rpcUrl: Soroban RPC endpoint
-    // - networkPassphrase: Stellar network identifier
-    // - accountWasmHash: SHA-256 hash of the smart account WASM (64-char hex)
-    // - webauthnVerifierAddress: deployed WebAuthn verifier contract (C-address)
-    //
-    // Optional fields configure platform adapters and services.
-
+suspend fun quickStart(webauthnProvider: WebAuthnProvider, storage: StorageAdapter) {
     val config = OZSmartAccountConfig(
         rpcUrl = "https://soroban-testnet.stellar.org",
         networkPassphrase = Network.TESTNET.networkPassphrase,
-        accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1", // 64-char hex
-        webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5",
-        relayerUrl = "https://relayer.example.com",    // required with the shared default deployer
-        indexerUrl = "https://indexer.example.com",     // optional: enables credential lookup
-        webauthnProvider = webauthnProvider,             // optional: platform-specific passkey implementation
-        storage = storage,                               // optional: defaults to InMemoryStorageAdapter
-        externalWallet = null                            // optional: external signer (e.g. Freighter)
+        accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1",
+        webauthnVerifierAddress = "CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY",
+        relayerUrl = "https://smart-account-relayer-proxy-next.soneso.workers.dev",
+        webauthnProvider = webauthnProvider, // from your platform page
+        storage = storage                    // from your platform page
     )
-
-    // Step 2: Create the kit
-
     val kit = OZSmartAccountKit.create(config)
 
-    // Step 3: Create a new wallet
-    //
-    // Triggers a WebAuthn registration ceremony (biometric prompt), derives a
-    // deterministic contract address, deploys the smart account contract, and
-    // funds it via Friendbot (testnet).
-
+    // Creates a passkey (one biometric prompt), deploys the wallet through the relayer,
+    // connects the kit, and funds the wallet from Friendbot (testnet only).
     val wallet = kit.walletOperations.createWallet(
         userName = "Alice",
         autoSubmit = true,
         autoFund = true,
-        nativeTokenContract = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC" // native XLM SAC on testnet
+        nativeTokenContract = XLM_TESTNET
     )
+    println("Wallet ${wallet.contractId}, funded: ${wallet.fundResult?.success}")
 
-    // wallet.credentialId         -- Base64URL-encoded credential ID
-    // wallet.contractId           -- Stellar C-address of the deployed contract
-    // wallet.publicKey            -- 65-byte uncompressed secp256r1 public key
-    // wallet.transactionHash      -- deployment tx hash (set when autoSubmit = true)
-    // wallet.fundResult           -- funding outcome; a failed funding does not throw
-
-    // Step 4: Transfer tokens
-    //
-    // Triggers a WebAuthn authentication ceremony (biometric prompt) to sign the
-    // authorization entry. The relayer pays the fee.
-
+    // Signs with the passkey (one biometric prompt); the relayer pays the fee.
     val result = kit.transactionOperations.transfer(
-        tokenContract = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+        tokenContract = XLM_TESTNET,
         recipient = "GCZJM35NKGVK47BB4SPBDV25477PZYIYPVVG453LPYFNXLS3FGHDXOCM",
-        amount = "10"  // decimal amount (converted to the token's base units)
+        amount = "10"
     )
+    println(if (result.success) "Sent: ${result.hash}" else "Failed: ${result.error}")
 
-    if (result.success) {
-        println("Transfer succeeded. Hash: ${result.hash}")
-    } else {
-        println("Transfer failed: ${result.error}")
-    }
-
-    // Step 5: Disconnect when done
-    //
-    // Clears in-memory state and stored session.
-    // Credentials remain in storage for reconnection.
-
-    kit.disconnect()
-
-    // Call close() when finished with the kit entirely: it releases the HTTP
-    // clients and in-memory keys. Call disconnect() first if you also want to
-    // end the session.
-    kit.close()
+    kit.disconnect() // ends the session; the stored passkey record stays
+    kit.close()      // releases the HTTP clients and in-memory keys
 }
 ```
 
-### Reconnecting to an Existing Wallet
+`createWallet` returns a `CreateWalletResult` with the passkey's `credentialId`, the wallet address `contractId`, and the deployment `transactionHash`. A failed funding does not throw: `fundResult` reports it, and the wallet stays created and connected. The exception is `WalletException.CodeNotAccepted`, for a deployed wallet whose code the kit does not accept; the kit then disconnects.
 
-On app relaunch, use a two-phase connect pattern. Phase 1 silently restores the session without prompting the user. If no session exists, show a connect button and let the user trigger Phase 2. Both functions take a kit whose config sets `webauthnProvider` and a persistent `storage`.
+`transfer` takes a decimal amount and converts it with the token's decimals. It returns a `TransactionResult`: `success` is true only when the network confirmed the transaction as successful. Otherwise `error` holds the reason: the transaction was not sent, failed, or was not confirmed in time.
+
+The kit exposes its operations through these properties:
+
+| Property | Use it to |
+|----------|-----------|
+| `walletOperations` | create, deploy, and connect wallets |
+| `transactionOperations` | transfer tokens, call contracts, fund on testnet |
+| `signerManager` | add and remove signers |
+| `contextRuleManager` | add, read, and remove context rules |
+| `policyManager` | add and remove policies |
+| `multiSignerManager` | sign one operation with several signers |
+| `externalSigners` | register keys and adapters for non-passkey signers |
+| `credentialManager` | read and maintain the stored passkey records |
+| `events` | listen to connection and transaction events |
+
+The [API reference](api-reference.md) documents every method.
+
+## Reconnect at app start
+
+Reconnect in two steps. At app start, restore the saved session without a prompt. When there is none, show a Connect button that prompts for the passkey.
 
 ```kotlin
-// Phase 1: Silent restore at app launch (no biometric prompt)
-suspend fun restoreOnLaunch(kit: OZSmartAccountKit) {
-    when (val result = kit.walletOperations.connectWallet()) {
-        null -> {
-            // No saved session -- show a "Connect" button in the UI
-        }
-        is ConnectWalletResult.Connected -> {
-            println("Reconnected to ${result.contractId}")
-        }
-        is ConnectWalletResult.Ambiguous -> {
-            // Unreachable for the silent restore path
-        }
-    }
-}
+// At app start: no prompt.
+suspend fun restore(kit: OZSmartAccountKit): Boolean =
+    kit.walletOperations.connectWallet() is ConnectWalletResult.Connected
 
-// Phase 2: User taps "Connect" -- triggers WebAuthn if no session
-suspend fun connectOnTap(
+// When the user taps Connect: prompts for the passkey.
+suspend fun connect(
     kit: OZSmartAccountKit,
-    showContractPicker: suspend (candidates: List<String>) -> String // your picker UI
+    pickWallet: suspend (candidates: List<String>) -> String // your picker UI
 ) {
-    val result = kit.walletOperations.connectWallet(
-        OZWalletOperations.ConnectWalletOptions(prompt = true)
-    )
-    when (result) {
-        null -> { /* unreachable when prompt = true */ }
+    val options = OZWalletOperations.ConnectWalletOptions(prompt = true)
+    when (val result = kit.walletOperations.connectWallet(options)) {
         is ConnectWalletResult.Connected -> println("Connected to ${result.contractId}")
         is ConnectWalletResult.Ambiguous -> {
-            // Several addresses derived from this passkey hold a contract. They are
-            // unverified: show a picker and reconnect with the chosen address. That
-            // connect verifies the wallet and prompts for the passkey again.
-            val chosen = showContractPicker(result.candidates)
+            // Several addresses derived from this passkey hold a contract. The kit is not
+            // connected; connect with the address the user picks. That call prompts again.
+            val chosen = pickWallet(result.candidates)
             kit.walletOperations.connectWallet(
-                OZWalletOperations.ConnectWalletOptions(
-                    credentialId = result.credentialId,
-                    contractId = chosen
-                )
+                OZWalletOperations.ConnectWalletOptions(credentialId = result.credentialId, contractId = chosen)
             )
         }
+        null -> Unit // no saved session; returned only when prompt is false
     }
 }
 ```
 
-A wallet this device approved for a passkey is one whose stored credential of that passkey records that this device verified the passkey's place in that wallet. A confirmed creation by `createWallet` or `deployPendingCredential`, a verified passkey connect, `confirmPasskeySigner`, and `addNewPasskeySigner` or `sync` once the context rule holds the new signer store this. A silent restore reconnects only a session whose wallet this device approved, or to which this device added the session's passkey. It still checks the wallet's code, its stored build and its context rule. Any other session, and an expired one, ends before any network read. A restore refused with `CodeNotAccepted`, `ProvenanceUnverified`, `OwnershipUnverified` or `NotFound` ends the session too. The kit clears the session and ends a connection made with it, as [connectWallet](api-reference.md#connectwallet) describes. The call then returns `null`. When `prompt = true` is set, it prompts for the passkey instead. Other request errors, such as a transport error, are thrown and keep the session.
+A session lasts 7 days (`sessionExpiryMs`). The silent restore works only for a wallet this device has verified before; otherwise it ends the session and returns `null`, and the app prompts. [Device approval](trust-and-deployment.md#device-approval) explains when a device has verified a wallet and which errors a connect throws.
 
-A connect with a prompt or with a credential ID throws these errors when it cannot verify the wallet:
+Other connect options:
 
-- `WalletException.CodeNotAccepted`: the wallet runs code outside `acceptedWasmHashes`. See [Code Identity](#code-identity).
-- `WalletException.ProvenanceUnverified`: the kit cannot verify the wallet's creation. Its `reason` names why, and `reason.isPermanent` tells whether checking again can succeed.
-- `WalletException.OwnershipUnverified`: the kit cannot verify that the passkey controls the wallet.
-- `WalletException.IndexerBehind`: the indexer has not reached the wallet's creation yet. Retry later.
+| Option | Effect |
+|--------|--------|
+| `fresh = true` | Skips the session and always prompts, for example before a sensitive operation. |
+| `credentialId` | Connects with this passkey. Prompts unless this device has verified the wallet. |
+| `credentialId` and `contractId` | Connects this passkey to this wallet. The address must be derived from the passkey or be the wallet its stored record names. |
 
-The first three end the kit's connection to that contract and remove its stored session.
+## Handle errors
 
-Force fresh authentication when needed (e.g., before sensitive operations):
-
-```kotlin
-val connection = kit.walletOperations.connectWallet(
-    OZWalletOperations.ConnectWalletOptions(fresh = true)
-)
-```
-
-Connect with a known credential ID, and optionally the wallet's address. The call skips the session restore. It prompts for the passkey unless this device approved the wallet or added the passkey to it, and always when `fresh = true` is set. The `contractId` must be an address derived from the passkey or the contract its stored credential names. Another address throws `WalletException.ProvenanceUnverified` with reason `NOT_DERIVED_ADDRESS` before any request, and a malformed one throws `ValidationException.InvalidAddress`. With a `contractId`, the result on success is `Connected`:
-
-```kotlin
-val connection = kit.walletOperations.connectWallet(
-    OZWalletOperations.ConnectWalletOptions(
-        credentialId = "Xk3vR8pLq2Tz0bNcY7mWdA",
-        contractId = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
-    )
-)
-```
-
-#### Headless connection (no passkey)
-
-Backends and autonomous signers that have no passkey can attach to a smart account by contract address alone. `connectToContract()` runs no WebAuthn ceremony, holds no credential, and leaves `credentialId` null while setting `isHeadless` to `true`:
-
-```kotlin
-val contractId = kit.walletOperations.connectToContract("CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC")
-```
-
-A headless connection is operable only through the multi-signer / external-signer pipeline (calls with a non-empty `selectedSigners`). The single-passkey signing paths reject it with `WalletException.HeadlessConnection`. See [connectToContract](api-reference.md#connecttocontract) for the operating boundary and a signing example.
-
-`connectToContract()` refuses a smart account whose code is not in `acceptedWasmHashes` with `WalletException.CodeNotAccepted` before it connects, and the saved session of another wallet stays. See [Code Identity](#code-identity).
-
-### Retrying Failed Deployments
-
-When `createWallet(autoSubmit = false)` is used, or if a deployment fails after the credential is created, use `deployPendingCredential()` to build and submit a new deploy transaction from the stored credential. Pass it the `policies` you passed to `createWallet`. The credential must exist in local storage. To submit a deployment yourself, see [createWallet](api-reference.md#createwallet).
-
-```kotlin
-val result = kit.walletOperations.deployPendingCredential(
-    credentialId = wallet.credentialId,
-    autoSubmit = true
-)
-println("Deployed: ${result.contractId}, tx: ${result.transactionHash}")
-```
-
-### Managing Signers
-
-Add additional signers to a context rule so multiple parties can authorize transactions:
-
-```kotlin
-// Add a delegated Stellar account as a signer on the Default context rule (ID 0)
-val addResult = kit.signerManager.addDelegated(
-    contextRuleId = 0u,
-    address = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ"
-)
-
-// Add a new passkey signer (handles WebAuthn registration, credential storage,
-// and on-chain signer addition in one step)
-val passkeyResult = kit.signerManager.addNewPasskeySigner(
-    contextRuleId = 0u,
-    userName = "Alice backup device"
-)
-// passkeyResult.credentialId  -- Base64URL-encoded credential ID (no padding)
-// passkeyResult.publicKey     -- 65-byte uncompressed secp256r1 public key
-// passkeyResult.transactionResult -- on-chain submission result
-
-// Low-level alternative: add a passkey signer with pre-extracted cryptographic materials
-val lowLevelResult = kit.signerManager.addPasskey(
-    contextRuleId = 0u,
-    publicKey = otherPublicKey,       // 65-byte uncompressed secp256r1 key
-    credentialId = otherCredentialId  // raw credential ID bytes
-)
-
-// Remove a signer by its on-chain signer ID
-val removeResult = kit.signerManager.removeSigner(
-    contextRuleId = 0u,
-    signerId = 1u
-)
-```
-
-### Adding Policies
-
-Policies enforce constraints on context rules. Each context rule supports up to 5 policies. Built-in helpers cover the three OpenZeppelin policy contracts: `addSimpleThreshold`, `addWeightedThreshold`, and `addSpendingLimit`.
-
-```kotlin
-// Require 2-of-3 signers to authorize
-val thresholdResult = kit.policyManager.addSimpleThreshold(
-    contextRuleId = 0u,
-    policyAddress = "CAQCCIRDEQSSMJZIFEVCWLBNFYXTAMJSGM2DKNRXHA4TUOZ4HU7D7V6Z", // simple-threshold policy
-    threshold = 2u
-)
-
-// Limit spending to 1000 XLM per day
-val limitResult = kit.policyManager.addSpendingLimit(
-    contextRuleId = 0u,
-    policyAddress = "CAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAKAL", // spending-limit policy
-    spendingLimit = "1000",
-    periodLedgers = Util.LEDGERS_PER_DAY.toUInt()
-)
-```
-
-For custom policy contracts beyond the built-in types, use `addPolicy()` with policy-specific install parameters:
-
-```kotlin
-val result = kit.policyManager.addPolicy(
-    contextRuleId = 0u,
-    policyAddress = "CAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDBWBA", // custom policy contract
-    installParams = Scv.toMap(linkedMapOf(
-        Scv.toSymbol("my_param") to Scv.toUint32(42u)
-    ))
-)
-```
-
-### Multi-Signer Operations
-
-When a context rule requires multiple signers, use `kit.multiSignerManager` to coordinate signatures. `multiSignerTransfer()` handles token transfers; `multiSignerContractCall()` handles arbitrary external contract calls (e.g., governance votes, multisig swaps), authorized through the matching context rule; and `multiSignerExecuteAndSubmit()` routes a call through the smart account's `execute` entry point.
-
-All three signer kinds — passkey (`SelectedSigner.Passkey`), delegated wallet (`SelectedSigner.Wallet`), and Ed25519 external (`SelectedSigner.Ed25519`) — may be mixed in the same `selectedSigners` list. Wallet and Ed25519 signers resolve through the kit-owned `kit.externalSigners` manager: register an in-memory key at runtime (`kit.externalSigners.addFromSecret(...)` / `kit.externalSigners.addEd25519FromRawKey(...)`) or supply an adapter at kit construction (`externalWallet` / `externalEd25519Adapter`).
-
-See the [API Reference](api-reference.md#multi-signer-operations) for `SelectedSigner` types, custody models, and registration examples.
-
-### Error Handling
-
-Operations throw typed exceptions from the `SmartAccountException` hierarchy:
+Kit operations throw subclasses of `SmartAccountException`, grouped by area: `WebAuthnException`, `WalletException`, `TransactionException`, `ValidationException`, `SignerException`, `CredentialException`, `StorageException`, `SessionException`, `IndexerException`, and `ConfigurationException`.
 
 ```kotlin
 try {
-    val wallet = kit.walletOperations.createWallet(userName = "Alice", autoSubmit = true)
+    kit.walletOperations.createWallet(userName = "Alice", autoSubmit = true)
 } catch (e: SmartAccountException) {
     when (e) {
-        is WebAuthnException.Cancelled ->
-            println("User cancelled the biometric prompt")
-        is WebAuthnException.NotSupported ->
-            println("WebAuthn not configured: ${e.message}")
-        is TransactionException.SimulationFailed ->
-            println("Contract simulation failed: ${e.message}")
-        is TransactionException.SubmissionFailed ->
-            println("Transaction submission failed: ${e.message}")
-        is WalletException.NotFound ->
-            println("Wallet not found on-chain")
-        else ->
-            println("Error [${e.code.code}]: ${e.message}")
+        is WebAuthnException.Cancelled -> println("The user closed the passkey prompt")
+        is TransactionException.SimulationFailed -> println("The contract refused: ${e.message}")
+        is TransactionException.SubmissionFailed -> println("Not submitted: ${e.message}")
+        else -> println("Error ${e.code.code}: ${e.message}")
     }
 }
 ```
 
-When the app cancels the coroutine that runs `createWallet`, the call throws `CancellationException`, which this catch lets through. See [createWallet](api-reference.md#createwallet) for the state a canceled call leaves.
+When the app cancels the coroutine, the call throws `CancellationException`, which this `catch` lets through. The [API reference](api-reference.md#errors) lists every error and its code.
 
-## Configuration Reference
+## Add signers and a backup
 
-`OZSmartAccountConfig` holds all parameters. Four fields are required; the rest have defaults. The constructor validates inputs and throws `ConfigurationException` on invalid values.
+A wallet starts with one signer, the passkey that created it, on context rule 0 (the Default rule, which matches every operation). A rule without policies needs every one of its signers. A second signer added to rule 0 therefore makes every operation need both signers.
 
-### Required Fields
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `rpcUrl` | `String` | Soroban RPC endpoint URL (for example `https://soroban-testnet.stellar.org`). |
-| `networkPassphrase` | `String` | Stellar network passphrase. Use `Network.TESTNET.networkPassphrase` for testnet or `Network.PUBLIC.networkPassphrase` for mainnet. |
-| `accountWasmHash` | `String` | SHA-256 hash (64 hex characters) of the smart account contract WASM binary. Obtained after uploading the contract to the network. |
-| `webauthnVerifierAddress` | `String` | Contract address (C-address, 56 characters) of the deployed WebAuthn signature verifier. Must start with `C`. |
-
-### Optional Fields
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `deployerKeypair` | `KeyPair?` | `null` (uses default) | Keypair that deploys the contract and sources the wallet's RPC transactions. If `null` and `deployerSigner` is not set, the shared default deployer, which needs `relayerUrl`. See [How Wallet Deployment Works](#how-wallet-deployment-works). |
-| `sessionExpiryMs` | `Long` | `604800000` (7 days) | Session duration in milliseconds. Sessions enable reconnection without re-authentication. |
-| `signatureExpirationLedgers` | `Int` | `720` (~1 hour) | Auth entry expiration in ledgers (~5 seconds per ledger). Prevents replay attacks. |
-| `timeoutInSeconds` | `Int` | `30` | Sets each transaction's TimeBounds (`max_time = now + timeoutInSeconds`; `0` = no expiry), bounding how long a signed transaction stays valid for submission. Must be `>= 0`. |
-| `relayerUrl` | `String?` | `null` | Relayer endpoint for fee-sponsored transactions. When set, users do not pay gas fees. Required with the shared default deployer, see [Submission route](api-reference.md#submission-route). |
-| `indexerUrl` | `String?` | `null` | Indexer the kit reads a wallet's creation transaction from when it verifies a wallet this device has not approved. When `null`, falls back to the built-in per-network default (testnet/mainnet). |
-| `webauthnProvider` | `WebAuthnProvider?` | `null` | Platform-specific WebAuthn implementation. Required for `createWallet`, `connectWallet(prompt = true)`, `authenticatePasskey`, and any passkey-signing flow. |
-| `storage` | `StorageAdapter` | `InMemoryStorageAdapter()` | Credential and session persistence. Use a platform-specific adapter (Keychain, SharedPreferences, localStorage) in production. |
-| `externalWallet` | `ExternalWalletAdapter?` | `null` | Wallet adapter (e.g., Freighter, Lobstr) backing the adapter custody model for `SelectedSigner.Wallet` signers. The kit injects it into `kit.externalSigners`. |
-| `externalEd25519Adapter` | `OZExternalEd25519SignerAdapter?` | `null` | Ed25519 adapter (hardware wallet, HSM, remote signing service) backing the adapter custody model for `SelectedSigner.Ed25519` signers. The kit injects it into `kit.externalSigners`. |
-| `maxContextRuleScanId` | `UInt` | `50` | Upper bound on the context-rule IDs scanned when listing rules without an explicit scan limit. |
-| `authDigestSchemes` | `Map<String, AuthDigestScheme>` | `emptyMap()` | Account WASM hashes (64 hex characters) mapped to the digest their `__check_auth` checks. Entries override the built-in table. Every accepted hash needs a scheme from one of the two. See [Code Identity](#code-identity). |
-| `acceptedWasmHashes` | `List<String>?` | `null` (`accountWasmHash` alone) | WASM hashes (64 hex characters, any case) of the account builds the kit connects to. The list contains `accountWasmHash`. See [Code Identity](#code-identity). |
-| `deployerSigner` | `OZDeployerSigner?` | `null` | Your deployer account (`G...`) signs on your backend, so the app never holds its secret key. Needs `relayerUrl` with `autoSubmit = true`. Not with `deployerKeypair`. See [Deployer key on your backend](onboarding.md#deployer-key-on-your-backend). |
-| `acceptedDeployers` | `List<String>` | `emptyList()` | Account (`G...`) addresses of further deployers whose wallets a passkey connect finds. List a deployer the app used before. |
-| `acceptedBirthWasmHashes` | `List<String>?` | `null` (`accountWasmHash` alone) | WASM hashes of the builds a wallet may have been created with. A device refuses a wallet created with another build. The list contains `accountWasmHash`. See [Code Identity](#code-identity). |
-| `acceptedPolicySets` | `List<Map<String, SCValXdr>>` | `emptyList()` | Policy maps a wallet's creation may have installed beside `defaultPolicies`. A device that verifies a wallet's creation refuses another map. |
-| `horizonUrl` | `OZHorizonUrl` | `OZHorizonUrl.NetworkDefault` | Horizon server for a wallet's creation transaction when the RPC does not hold it. The default on testnet and mainnet keeps about one year; set a full-history server with `OZHorizonUrl.Custom` for older wallets. |
-
-### Builder Pattern
-
-For configuration with many optional fields, use the builder:
+To add a signer that can act alone, give it its own rule. In this example the backup is a delegated signer, a Stellar account that signs with its own key. Its rule holds only the backup, so the backup can authorize any operation on its own, including the recovery of a lost passkey. The connected passkey authorizes the creation of the rule:
 
 ```kotlin
-fun createConfig(storage: StorageAdapter, externalWallet: ExternalWalletAdapter) = OZSmartAccountConfig.builder(
-    rpcUrl = "https://soroban-testnet.stellar.org",
-    networkPassphrase = Network.TESTNET.networkPassphrase,
-    accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1", // 64-char hex
-    webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5"
+val backupAddress = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ" // an account the user controls
+
+val result = kit.contextRuleManager.addContextRule(
+    contextType = ContextRuleType.Default,
+    name = "backup",
+    signers = listOf(DelegatedSigner(backupAddress))
 )
-    .sessionExpiryMs(86_400_000L)  // 1 day
-    .relayerUrl("https://relayer.example.com")
-    .indexerUrl("https://indexer.example.com")
-    .signatureExpirationLedgers(1440)  // ~2 hours
-    .storage(storage)
-    .externalWallet(externalWallet)
-    .build()
+check(result.success) { result.error ?: "add_context_rule failed" }
 ```
 
-### Code Identity
+The backup can do everything the passkey can do, so keep its key as safe as the passkey. Keep the wallet address and the passkey's credential ID (`kit.credentialId`) with it: a [recovery](#recover-after-a-lost-passkey) on a new device needs both.
 
-A smart account is a contract, and the WASM hash in its instance entry names the code it runs. The kit signs with the digest scheme of that code and trusts its `__check_auth`, so an app pins the builds it knows. A connect to an existing wallet that runs other code is refused before the kit connects, and no signer is asked for such a wallet.
+### Rotate a passkey
 
-By default the kit accepts `accountWasmHash` alone. To connect to wallets that run more builds, list their hashes in `acceptedWasmHashes`. A passkey connect also checks the build a wallet was created with against `acceptedBirthWasmHashes`, whose default is `accountWasmHash` alone. Wallets created under an earlier `accountWasmHash` need that hash in `acceptedBirthWasmHashes`, and in `acceptedWasmHashes` while they run it. Each entry has 64 hex characters in any case, and both lists contain `accountWasmHash`:
+To move to a new passkey on the same device, add the new passkey first, connect with it, then remove the old one. After the first step, rule 0 holds two passkeys and needs both, so the backup rule authorizes the removal. The backup's key must be registered with the kit:
 
 ```kotlin
-val config = OZSmartAccountConfig(
-    rpcUrl = "https://soroban-testnet.stellar.org",
-    networkPassphrase = Network.TESTNET.networkPassphrase,
-    accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1", // new wallets
-    webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5",
-    acceptedWasmHashes = listOf(
-        "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1", // stellar-accounts 0.8.0
-        "203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f"  // stellar-accounts 0.7.3
-    ),
-    acceptedBirthWasmHashes = listOf(
-        "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1",
-        "203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f"
+suspend fun rotatePasskey(kit: OZSmartAccountKit, backupSecretSeed: String) {
+    val backup = SelectedSigner.Wallet(kit.externalSigners.addFromSecret(backupSecretSeed))
+    val oldCredentialId = checkNotNull(kit.credentialId)
+
+    // 1. Create the new passkey and add it to rule 0. The connected passkey authorizes.
+    val added = kit.signerManager.addNewPasskeySigner(contextRuleId = 0u, userName = "Alice, new passkey")
+    check(added.transactionResult.success) { added.transactionResult.error ?: "add_signer failed" }
+
+    // 2. Connect with the new passkey. This device stored its record in step 1.
+    kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(credentialId = added.credentialId))
+
+    // 3. Remove the old passkey. The backup authorizes.
+    val rule0 = kit.contextRuleManager.listContextRules().first { it.id == 0u }
+    val oldSigner = rule0.signers.first { SmartAccountBuilders.signerMatchesCredentialId(it, oldCredentialId) }
+    val removed = kit.signerManager.removeSigner(contextRuleId = 0u, signer = oldSigner, selectedSigners = listOf(backup))
+    check(removed.success) { removed.error ?: "remove_signer failed" }
+}
+```
+
+Always add before you remove. The contract refuses a change that leaves a rule without signers and policies.
+
+Instead of `addFromSecret`, the backup key can stay in a wallet app or a hardware signer behind `externalWallet`; see [Sign with several signers](#sign-with-several-signers).
+
+### Recover after a lost passkey
+
+On a new device, the backup adds a new passkey and removes the lost one. Your app needs the wallet address and the lost passkey's credential ID from its own records, because the new passkey cannot find the wallet:
+
+```kotlin
+suspend fun recover(
+    kit: OZSmartAccountKit,
+    walletAddress: String,
+    lostCredentialId: String,
+    backupSecretSeed: String
+) {
+    val backup = SelectedSigner.Wallet(kit.externalSigners.addFromSecret(backupSecretSeed))
+
+    // 1. Create a passkey on this device. secureRandomBytes is in com.soneso.stellar.sdk.
+    val registration = checkNotNull(kit.config.webauthnProvider).register(
+        challenge = secureRandomBytes(32),
+        userId = secureRandomBytes(32),
+        userName = "Alice, recovered"
+    )
+
+    // 2. Attach to the wallet by address, without a passkey.
+    kit.walletOperations.connectToContract(walletAddress)
+
+    // 3. Add the new passkey to rule 0, then remove the lost one. The backup authorizes both.
+    val added = kit.signerManager.addPasskey(
+        contextRuleId = 0u,
+        publicKey = registration.publicKey,
+        credentialId = registration.credentialId,
+        selectedSigners = listOf(backup)
+    )
+    check(added.success) { added.error ?: "add_signer failed" }
+    val rule0 = kit.contextRuleManager.listContextRules().first { it.id == 0u }
+    val lost = rule0.signers.first { SmartAccountBuilders.signerMatchesCredentialId(it, lostCredentialId) }
+    val removed = kit.signerManager.removeSigner(contextRuleId = 0u, signer = lost, selectedSigners = listOf(backup))
+    check(removed.success) { removed.error ?: "remove_signer failed" }
+}
+```
+
+Take `walletAddress` from your own records: `connectToContract` verifies neither the wallet's creation nor its signers. From then on, the recovered passkey signs on a `connectToContract` connection, as a `SelectedSigner.Passkey` entry of `selectedSigners`. It does not connect with `connectWallet`; [Which passkey connects where](trust-and-deployment.md#which-passkey-connects-where) explains why.
+
+## Limit what a signer can do
+
+A policy is a contract that adds a condition to a rule: a threshold of signers, or a spending limit. The OpenZeppelin stellar-accounts 0.8.0 release provides three policy contracts, each with a helper on `policyManager`:
+
+| Policy | Helper | Condition |
+|--------|--------|-----------|
+| Simple threshold | `addSimpleThreshold` | at least M of the rule's signers sign |
+| Weighted threshold | `addWeightedThreshold` | the weights of the signers who sign reach a threshold |
+| Spending limit | `addSpendingLimit` | transfers of one token stay under an amount per period |
+
+A spending limit works only on a rule for one token contract. This example gives a second key a rule for XLM transfers of at most 100 XLM per day. The rule is created with the policy in one call, which the connected passkey authorizes:
+
+```kotlin
+import com.ionspin.kotlin.bignum.integer.BigInteger
+
+val spendingLimitPolicy = "CC3CEYQAP6NPNFIYSWL5MVZRCPJZGWX4XO7WDEJOUVGO2FZX5OONYPA5" // testnet
+
+val result = kit.contextRuleManager.addContextRule(
+    contextType = ContextRuleType.CallContract(XLM_TESTNET),
+    name = "daily-xlm",
+    signers = listOf(DelegatedSigner("GDAT5HWTGIU4TSSZ4752OUC4SABDLTLZFRPZUJ3D6LKBNEPA7V2CIG54")),
+    policies = mapOf(
+        spendingLimitPolicy to PolicyInstallParams.SpendingLimit(
+            spendingLimit = BigInteger.fromLong(1_000_000_000L), // 100 XLM in stroops
+            periodLedgers = Util.LEDGERS_PER_DAY.toUInt()
+        ).toScVal()
     )
 )
 ```
 
-Every accepted hash needs a digest scheme, `accountWasmHash` included. The kit knows the scheme of three builds:
+Under this rule the key can call `transfer` on the XLM contract and nothing else. A policy limits only the rule it is installed on: keep the limited key off every other rule, or it can transfer without the limit. [Policy scope](onboarding.md#policy-scope) explains how the contract picks the rule.
 
-| WASM hash | Build | Digest scheme |
-|-----------|-------|---------------|
-| `1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a` | stellar-contracts 1e513890 | `AuthDigestScheme.LEGACY_CONCAT` |
-| `203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f` | stellar-accounts 0.7.3 | `AuthDigestScheme.LEGACY_CONCAT` |
-| `c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1` | stellar-accounts 0.8.0 | `AuthDigestScheme.PREIMAGE_V1` |
+The key then signs its transfers through the multi-signer methods, for example `multiSignerTransfer` with `selectedSigners = listOf(SelectedSigner.Wallet("GDAT5..."))`, once its key is registered as [Sign with several signers](#sign-with-several-signers) shows. For a custom policy contract, use `addPolicy` with the install parameters that contract defines.
 
-Map every other build, your own builds included, in `authDigestSchemes`: `LEGACY_CONCAT` for the stellar-accounts 0.7 digest, `PREIMAGE_V1` for the 0.8.0 digest. With the wrong scheme the contract rejects every authorization after the signers have signed. No hash signs with a default scheme. Construction throws `ConfigurationException.InvalidConfig` for an empty list, an entry that is not 64 hex characters, a list without `accountWasmHash`, and an accepted hash without a scheme.
+## Sign with several signers
 
-For a wallet that runs other code, a connect throws `WalletException.CodeNotAccepted`, and so does a signing operation with an authorization entry of that wallet. Do not retry: show the user that the wallet runs code the app does not know. If you upgraded the wallets on purpose, add the hash from `actualWasmHash` to `acceptedWasmHashes`, and map an own build in `authDigestSchemes`:
+`kit.multiSignerManager` signs one operation with several signers: `multiSignerTransfer`, `multiSignerContractCall`, and `multiSignerExecuteAndSubmit`. The managers that change signers, rules, and policies take the same `selectedSigners` parameter; there an empty list, the default, signs with the connected passkey alone. These three methods need at least one entry. A non-empty list signs with exactly the listed signers, so list the connected passkey too when it must sign. Each entry names one signer:
 
-```kotlin
-suspend fun connect(kit: OZSmartAccountKit) {
-    try {
-        kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
-    } catch (e: WalletException.CodeNotAccepted) {
-        // actualWasmHash is null when the account runs no WASM code.
-        println("Wallet ${e.contractId} runs code ${e.actualWasmHash} that this app does not know")
-    }
-}
-```
+| Signer | Entry | Signing key |
+|--------|-------|-------------|
+| Passkey | `SelectedSigner.Passkey` | the passkey on the device |
+| Stellar account | `SelectedSigner.Wallet(address)` | `kit.externalSigners.addFromSecret(...)` or the `externalWallet` adapter |
+| Ed25519 key | `SelectedSigner.Ed25519(verifierAddress, publicKey)` | `kit.externalSigners.addEd25519FromRawKey(...)` or the `externalEd25519Adapter` |
 
-## Testnet Contract Addresses
+The kit picks the context rule that matches the operation and the signers. When it cannot choose one rule, the call throws `ValidationException.InvalidInput`; name the rules through `resolveContextRuleIds`, as [Context rule resolution](api-reference.md#context-rule-resolution) describes. [Multi-signer operations](api-reference.md#multi-signer-operations) has the signatures and examples.
 
-The SDK needs two values that depend on the network: a WASM hash (`accountWasmHash`) for the uploaded smart account binary, and a verifier contract address (`webauthnVerifierAddress`). Both can change when contracts are upgraded, testnet is reset, or their TTL expires.
+## Deploy a wallet later
 
-Current testnet values are in `DemoConfig.kt` in the demo app:
-
-```text
-smart-account-demo/shared/src/commonMain/kotlin/com/soneso/smartdemo/config/DemoConfig.kt
-```
-
-### Uploading Your Own WASM
-
-If the testnet hash has expired or you need a custom contract, clone the [OpenZeppelin stellar-contracts](https://github.com/OpenZeppelin/stellar-contracts) repository and build/upload:
-
-```bash
-# Build the smart account WASM
-stellar contract build --package multisig-account-example
-
-# Upload to testnet and capture the returned hash
-stellar contract upload \
-  --network testnet \
-  --source <deployer-secret> \
-  --wasm target/wasm32v1-none/release/multisig_account_example.wasm
-```
-
-The command prints a hex string. Use it as `accountWasmHash` in your `OZSmartAccountConfig`. A hash outside the built-in table also needs its digest scheme in `authDigestSchemes`, as [Code Identity](#code-identity) explains.
-
-## How Wallet Deployment Works
-
-When `createWallet()` is called, the SDK builds and signs the deployment of a Soroban smart account contract. With `autoSubmit = true`, the SDK submits it; with the default `autoSubmit = false`, your app submits it. See [Deployer](onboarding.md#deployer) for the deployer's roles, and [createWallet](api-reference.md#createwallet) for the submission and its fees.
-
-## Deterministic Address Derivation
-
-Contract address derivation is deterministic: given the same deployer keypair, credential ID, and network passphrase, `SmartAccountUtils.deriveContractAddress()` always produces the same contract address. This enables wallet discovery without an indexer (derive the address, check if it exists on-chain), consistent address display across applications, and cross-implementation verification.
-
-### Default Deployer
-
-The SDK provides a default deployer derived from `SHA-256("openzeppelin-smart-account-kit")`. This default is suitable for testing and simple deployments. Other OpenZeppelin Smart Account SDK implementations use the same derivation, so all SDKs produce identical results from the same inputs.
+With `autoSubmit = false`, `createWallet` creates the passkey and returns the signed deployment without sending it: `signedTransactionXdr` with `deployerKeypair`, or `relayerPayload` for a relayer with the shared default deployer or `deployerSigner`. The kit keeps its current connection and session; once the deployment is confirmed, the app connects with `ConnectWalletOptions(credentialId = wallet.credentialId)`. When a deployment fails, `deployPendingCredential` builds and sends a new one from the stored passkey record:
 
 ```kotlin
-val deployer = OZSmartAccountConfig.createDefaultDeployer()
+val wallet = kit.walletOperations.createWallet(userName = "Alice", autoSubmit = false)
+// ... the deployment of wallet.signedTransactionXdr or wallet.relayerPayload fails ...
+val retry = kit.walletOperations.deployPendingCredential(credentialId = wallet.credentialId, autoSubmit = true)
+println("Deployed ${retry.contractId} in ${retry.transactionHash}")
 ```
 
-The default deployer's secret seed is publicly derivable, so the kit never lets it source or pay a transaction: it needs a relayer (see [Submission route](api-reference.md#submission-route)).
+Pass the same `policies` that you passed to `createWallet`. [createWallet](api-reference.md#createwallet) describes the states a deployment leaves behind.
 
-### Custom Deployers
+## Configuration reference
 
-Production wallet applications will typically use a custom deployer for attribution and traceability. The deployer signs the deployment transaction, so its public key is visible on-chain -- a custom deployer gives the wallet provider identity and allows distinguishing deployments by different providers.
+When it is constructed, `OZSmartAccountConfig` throws `ConfigurationException` for a blank required field, an invalid hash, address, policy map, or Horizon URL, and a refused field combination. It does not check the numeric fields. `OZSmartAccountKit.create` throws `ConfigurationException` for an invalid relayer or indexer URL. Relayer, indexer, and Horizon URLs must use HTTPS, or `http://localhost` during development.
 
-Set `deployerKeypair` in the config to use your own deployer:
+| Field | Default | Purpose |
+|-------|---------|---------|
+| `rpcUrl` | required | Soroban RPC endpoint. |
+| `networkPassphrase` | required | `Network.TESTNET.networkPassphrase` or `Network.PUBLIC.networkPassphrase`. |
+| `accountWasmHash` | required | Hash (64 hex characters) of the smart account code that new wallets run. |
+| `webauthnVerifierAddress` | required | Address (`C...`) of the WebAuthn verifier contract that checks passkey signatures. |
+| `relayerUrl` | `null` | Relayer that submits and pays the wallet's transactions. Needed with the default deployer and with `deployerSigner`. |
+| `deployerKeypair` | `null` | Your own deployer account, with its secret key. It sources and pays transactions sent through the RPC. `null` uses `deployerSigner` when set, otherwise the shared default deployer. |
+| `deployerSigner` | `null` | Your own deployer account, signed on your backend. Not together with `deployerKeypair`. See [Deployer key on your backend](trust-and-deployment.md#deployer-key-on-your-backend). |
+| `indexerUrl` | `null` | Indexer for a device's first connect to a wallet. `null` uses the default indexer of testnet and mainnet. |
+| `horizonUrl` | `OZHorizonUrl.NetworkDefault` | Horizon server for old creation transactions. See [Device approval](trust-and-deployment.md#device-approval). |
+| `webauthnProvider` | `null` | Passkey provider of your platform. Needed for every passkey prompt. |
+| `storage` | `InMemoryStorageAdapter()` | Where passkey records and the session persist. Use a platform adapter in an app. |
+| `sessionExpiryMs` | `604800000` (7 days) | How long a session restores without a prompt. |
+| `signatureExpirationLedgers` | `720` (about 1 hour) | How many ledgers a signature stays valid. |
+| `timeoutInSeconds` | `30` | How long a built transaction stays valid for submission. |
+| `externalWallet` | `null` | Adapter that signs for Stellar account signers (`SelectedSigner.Wallet`). |
+| `externalEd25519Adapter` | `null` | Adapter that signs for Ed25519 signers (`SelectedSigner.Ed25519`). |
+| `maxContextRuleScanId` | `50` | The kit reads rule IDs lower than this bound when it lists rules. Raise it for a wallet with many removed rules. |
+| `defaultPolicies` | empty | Policies installed on rule 0 of every new wallet. See [Policies](onboarding.md#policies). |
+| `acceptedWasmHashes` | `accountWasmHash` alone | Code the kit accepts in existing wallets. See [Code identity](trust-and-deployment.md#code-identity). |
+| `acceptedBirthWasmHashes` | `accountWasmHash` alone | Code a wallet may have been created with. |
+| `authDigestSchemes` | empty | Signature digest of code outside the built-in table. |
+| `acceptedDeployers` | empty | Earlier deployers whose wallets a passkey connect finds. See [Change the deployer](trust-and-deployment.md#change-the-deployer). |
+| `acceptedPolicySets` | empty | Earlier `defaultPolicies` maps that a wallet may have been created with. |
+| `useUpgradedAuth` | `true` | Authorization format of simulations and testnet funding. See [Compatibility flags](trust-and-deployment.md#compatibility-flags). |
+| `useUpgradedAuthForWalletSigners` | `true` | Authorization format for Stellar account signers. |
+
+For many optional fields, the builder reads better:
 
 ```kotlin
-fun createConfig(deployerKeypair: KeyPair) = OZSmartAccountConfig(
+val config = OZSmartAccountConfig.builder(
     rpcUrl = "https://soroban-testnet.stellar.org",
     networkPassphrase = Network.TESTNET.networkPassphrase,
-    accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1", // 64-char hex
-    webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5",
-    deployerKeypair = deployerKeypair // your funded deployer account
+    accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1",
+    webauthnVerifierAddress = "CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY"
 )
+    .relayerUrl("https://smart-account-relayer-proxy-next.soneso.workers.dev")
+    .webauthnProvider(webauthnProvider)
+    .storage(storage)
+    .sessionExpiryMs(86_400_000L) // 1 day
+    .build()
 ```
 
-To keep the deployer's secret key on your backend, set `deployerSigner` instead; see [Deployer key on your backend](onboarding.md#deployer-key-on-your-backend).
+## Network values
 
-A passkey connect looks for a wallet only at the addresses derived from the configured deployer and from each entry of `acceptedDeployers`. Deriving them needs only the deployer's address. When you change the deployer, list the earlier one in `acceptedDeployers` so its wallets stay reachable. A device's first connect to a wallet whose creation transaction it has not stored needs an indexer; testnet and mainnet have a default indexer.
+| Value | Config field | Testnet | Mainnet |
+|-------|--------------|---------|---------|
+| Smart account code (stellar-accounts 0.8.0) | `accountWasmHash` | `c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1` | the same hash |
+| WebAuthn verifier | `webauthnVerifierAddress` | `CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY` | `CB7HENHJ7NF34I5FFXQK7D5I3WWQRGB5O5XO77D3NXMT7LM7LOKRQ5YR` |
+| Ed25519 verifier | `verifierAddress` of `addEd25519` | `CAW2Z46INPO5VIJEILMYSSEOLBVJIIII5GOE3TN5EUURSRM2FJCF7AJ6` | `CBOOZV2BK5OETGL4Q4KGEBESPRLJFN7DOFWDT7OZGLD7EQEZUVOWUEMC` |
+| Relayer | `relayerUrl` | `https://smart-account-relayer-proxy-next.soneso.workers.dev` | your app sets it; see [Mainnet submission](trust-and-deployment.md#mainnet-submission) |
+| Native XLM token | `tokenContract` of `transfer` | `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC` | `CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA` |
+| Simple threshold policy | `policyAddress` | `CAZ2WFUDXGX265LOEARFEOYYUL6F4BYWXZLGUAWZNJY3MRFPNLSZVS4S` | `CA5YFFXY2ZKR3676EYNKEH6T7QEMWVGGPV7J2POZ27FNHCQGFKD6AIEN` |
+| Weighted threshold policy | `policyAddress` | `CDBYLFLUNPAYGE3AHZSMB4TFWECFCCHX6CJFMFO6HRPKK2W5PFU2LCKE` | `CD4U2LCISSOJ4JL3OKQDD7F732D67BG3CGHIOSTPWKUNLCYKE4G4MFOT` |
+| Spending limit policy | `policyAddress` | `CC3CEYQAP6NPNFIYSWL5MVZRCPJZGWX4XO7WDEJOUVGO2FZX5OONYPA5` | `CDB2CVES2QMAL73US4EEAM43B4V3MBEP4K6I2UM7XZ25O4GGQE5CY3UG` |
 
-## Contract Limits
+The testnet values are those of the KMP demo app, kept current in [DemoConfig.kt](../../smart-account-demo/shared/src/commonMain/kotlin/com/soneso/smartdemo/config/DemoConfig.kt); testnet resets can change them. The mainnet account code, verifiers, and policies come from the deployment records of the reference smart-account-kit: [stellar-accounts 0.8](https://github.com/stellar/smart-account-kit/blob/main/docs/deployments-stellar-accounts-0.8-2026-10-25.md) for the account code and the policies, and [Protocol 27](https://github.com/stellar/smart-account-kit/blob/main/docs/deployments-protocol-27-2026-07-09.md) for the verifiers.
 
-The OpenZeppelin smart account contract enforces these limits:
+## Support another smart-account contract
 
-| Limit | Value |
-|-------|-------|
-| Maximum signers per context rule | 15 |
-| Maximum policies per context rule | 5 |
+The library ships two layers. The kit on this page is the `oz` layer (`com.soneso.stellar.sdk.smartaccount.oz`): `OZSmartAccountKit` and its managers implement the OpenZeppelin smart account. An implementation for another smart account contract builds on the `core` layer (`com.soneso.stellar.sdk.smartaccount.core`), which holds:
 
-These limits are defined in `OZConstants` and validated client-side before submitting transactions.
+- `SmartAccountUtils`: signature normalization, public key extraction, deployment salt, and address derivation.
+- The error catalog: `SmartAccountException` and its codes in `SmartAccountErrorCode`.
+- The Soroban auth payload hashes `SmartAccountAuth.buildAuthPayloadHash` and `buildSourceAccountAuthPayloadHash`.
 
-## Sub-Pages
+The signer, signature, auth payload, and digest types in `core` follow the formats of the OpenZeppelin contracts. Use them only when your contract accepts those formats; otherwise define types for your contract. The passkey prompt `WebAuthnProvider` (package `oz`) and the platform providers (package `com.soneso.stellar.sdk.smartaccount`) work for any implementation.
 
-| Guide | Description |
-|-------|-------------|
-| [Onboarding Guide](onboarding.md) | Smart account concepts, passkeys, on-chain contract interface, end-to-end lifecycle |
-| [WebAuthn Setup: Android](webauthn-android.md) | Android Credential Manager integration, Digital Asset Links setup |
-| [WebAuthn Setup: iOS](webauthn-ios.md) | iOS AuthenticationServices integration, apple-app-site-association setup |
-| [WebAuthn Setup: macOS](webauthn-macos.md) | macOS AuthenticationServices integration, associated domains setup |
-| [WebAuthn Setup: Web](webauthn-web.md) | Browser WebAuthn API, localhost development setup |
-| [API Reference](api-reference.md) | Full API reference for all public classes and methods |
+`SmartAccountException` is `sealed`. Report errors with its concrete classes, built through the factories of their companions such as `ValidationException.invalidInput(field, reason)`, or with exception types of your own. `SmartAccountException.wrapError` wraps a foreign error in the class of an error code.
+
+## Guides
+
+| Guide | Contents |
+|-------|----------|
+| [Onboarding](onboarding.md) | Smart accounts, passkeys, signers, context rules, policies, the services, the lifecycle |
+| [Trust and deployment](trust-and-deployment.md) | Device approval, code identity, deployers, recovery limits, compatibility |
+| [Android](webauthn-android.md) | Digital Asset Links, Credential Manager provider, encrypted storage |
+| [iOS and macOS](webauthn-apple.md) | Associated domains, AuthenticationServices provider, Keychain storage |
+| [Browser](webauthn-web.md) | Relying party ID, browser provider, IndexedDB storage |
+| [API reference](api-reference.md) | Every public type and method |
+| [Demo app](../../smart-account-demo) | A testnet app for Android, iOS, macOS, and the browser, external-wallet signers included |
