@@ -2,6 +2,8 @@ package com.soneso.smartdemo.flows
 
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.LogLevel
+import com.soneso.stellar.sdk.smartaccount.oz.CredentialDeploymentStatus
+import com.soneso.stellar.sdk.smartaccount.oz.StoredCredential
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
@@ -69,5 +71,19 @@ class WalletConnectionFlowTest {
         val entry = ActivityLogState.entries.single()
         assertEquals(LogLevel.ERROR, entry.level)
         assertEquals("Delete failed: storage failed", entry.message)
+    }
+
+    @Test
+    fun occupiedRowOffersNoRetryDeploy() {
+        val credential = StoredCredential(
+            credentialId = "occupied",
+            publicKey = byteArrayOf(),
+            deploymentStatus = CredentialDeploymentStatus.OCCUPIED
+        )
+        assertFalse(showsRetryDeploy(credential, connectedCredentialId = null, isDeploying = false))
+        val pending = credential.copy(deploymentStatus = CredentialDeploymentStatus.PENDING)
+        assertTrue(showsRetryDeploy(pending, connectedCredentialId = null, isDeploying = false))
+        assertFalse(showsRetryDeploy(pending, connectedCredentialId = "occupied", isDeploying = false))
+        assertTrue(showsRetryDeploy(pending, connectedCredentialId = "occupied", isDeploying = true))
     }
 }

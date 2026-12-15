@@ -61,6 +61,7 @@ import com.soneso.smartdemo.flows.connectWithAddress
 import com.soneso.smartdemo.flows.manualConnect
 import com.soneso.smartdemo.flows.quickConnect
 import com.soneso.smartdemo.flows.deployPendingAndProvision
+import com.soneso.smartdemo.flows.showsRetryDeploy
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.ui.components.ContractPickerDialog
@@ -69,6 +70,7 @@ import com.soneso.smartdemo.util.classifyWalletOperationError
 import com.soneso.smartdemo.util.isValidContractAddress
 import com.soneso.smartdemo.util.runWalletOperation
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectWalletResult
+import com.soneso.stellar.sdk.smartaccount.oz.CredentialDeploymentStatus
 import com.soneso.stellar.sdk.smartaccount.oz.StoredCredential
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -452,13 +454,28 @@ class WalletConnectionScreen : Screen {
                                                 fontFamily = FontFamily.Monospace
                                             )
 
+                                            if (credential.deploymentStatus == CredentialDeploymentStatus.OCCUPIED) {
+                                                Spacer(modifier = Modifier.height(4.dp))
+                                                Text(
+                                                    text = "Address taken",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MaterialTheme.colorScheme.error
+                                                )
+                                                Text(
+                                                    text = "A wallet already at this passkey's address fails this app's " +
+                                                        "creation checks, so the passkey cannot be deployed there.",
+                                                    style = MaterialTheme.typography.bodySmall
+                                                )
+                                            }
+
                                             Spacer(modifier = Modifier.height(8.dp))
 
                                             Row(
                                                 modifier = Modifier.fillMaxWidth(),
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
-                                                if (isDeploying || credential.credentialId != DemoState.credentialId) {
+                                                if (showsRetryDeploy(credential, DemoState.credentialId, isDeploying)) {
                                                     Button(
                                                         onClick = {
                                                             if (activeConnection != null || pendingActionInProgress) return@Button

@@ -29,6 +29,7 @@ import com.soneso.smartdemo.util.isUserCancellation
 import com.soneso.smartdemo.util.refreshAllBalances
 import com.soneso.smartdemo.util.withConnectRetryHint
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectWalletResult
+import com.soneso.stellar.sdk.smartaccount.oz.CredentialDeploymentStatus
 import com.soneso.stellar.sdk.smartaccount.oz.DeployPendingResult
 import com.soneso.stellar.sdk.smartaccount.oz.OZWalletOperations
 import com.soneso.stellar.sdk.smartaccount.oz.StoredCredential
@@ -435,6 +436,17 @@ suspend fun loadPendingCredentials(): List<StoredCredential> {
     // contracts have not yet been confirmed on-chain.
     return kit.credentialManager.getPendingCredentials()
 }
+
+/**
+ * Whether a pending credential row offers Retry Deploy.
+ *
+ * Demo policy: an occupied address already holds a wallet that fails this app's creation
+ * checks, so the passkey cannot be deployed there and the row offers no retry. The connected
+ * credential offers none either, unless its own deployment is running.
+ */
+fun showsRetryDeploy(credential: StoredCredential, connectedCredentialId: String?, isDeploying: Boolean): Boolean =
+    credential.deploymentStatus != CredentialDeploymentStatus.OCCUPIED &&
+        (isDeploying || credential.credentialId != connectedCredentialId)
 
 /**
  * Deletes a pending credential from local storage.

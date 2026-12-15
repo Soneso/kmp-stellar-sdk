@@ -344,11 +344,28 @@ struct WalletConnectionScreen: View {
                     .foregroundColor(Material3Colors.onSurface)
             }
 
+            if credential.deploymentStatus == CredentialDeploymentStatus.occupied {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Address taken")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(Material3Colors.error)
+                    Text(
+                        "A wallet already at this passkey's address fails this app's " +
+                        "creation checks, so the passkey cannot be deployed there."
+                    )
+                    .font(.system(size: 12))
+                    .foregroundColor(Material3Colors.onSurface)
+                }
+            }
+
             // Action buttons
             let isDeploying = isPendingDeploying(credentialId: credential.credentialId)
             HStack(spacing: 8) {
-                if isDeploying
-                    || credential.credentialId != appState.credentialId {
+                if WalletConnectionFlowKt.showsRetryDeploy(
+                    credential: credential,
+                    connectedCredentialId: appState.credentialId,
+                    isDeploying: isDeploying
+                ) {
                     LoadingButton(
                         action: { performRetryDeploy(credential: credential) },
                         isLoading: isDeploying,
