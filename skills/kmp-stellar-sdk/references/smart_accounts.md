@@ -548,7 +548,7 @@ val kit = OZSmartAccountKit.create(config)
 
 when (val restored = kit.walletOperations.connectWallet()) {
     null -> {
-        // No saved session — show Connect button in UI.
+        // Nothing restored: show the Connect button in the UI.
     }
     is ConnectWalletResult.Connected -> {
         println("Reconnected to ${restored.contractId}")
@@ -557,7 +557,7 @@ when (val restored = kit.walletOperations.connectWallet()) {
 }
 ```
 
-A silent restore reconnects without a prompt only when the session's credential has a record that approves the session's wallet or marks a passkey added on this device. It still checks the wallet's code, the build stored with the record (`birthWasmHash`) against `acceptedBirthWasmHashes`, and the context rule. An expired session, a session without such a record (before any network read), and a restore refused with `CodeNotAccepted`, `ProvenanceUnverified`, `OwnershipUnverified` or `NotFound` end the session. The kit clears the stored session and ends a connection made with that session's credential and contract, but only while that connection has not changed since the restore began. When the connection or the stored session changed meanwhile, nothing is cleared or emitted. The kit emits `SessionExpired` for an expired session, then `WalletDisconnected` when it ended a connection. Then `connectWallet()` returns `null`, and with `prompt = true` it goes on to the WebAuthn prompt. A failed clear throws the `StorageException`; the connection stays and no event is emitted. A connection the kit holds to another wallet stays.
+A silent restore reconnects without a prompt only when the session's credential has a record that approves the session's wallet or marks a passkey added on this device. It still checks the wallet's code, the build stored with the record (`birthWasmHash`) against `acceptedBirthWasmHashes`, and the context rule. A session without such a record stays stored, even when it has expired, and the restore makes no network read. An expired session and a restore refused with `CodeNotAccepted`, `ProvenanceUnverified`, `OwnershipUnverified` or `NotFound` end the session: the kit clears it. Either way the kit ends a connection made with that session's credential and contract, but only while that connection has not changed since the restore began. When that connection changed meanwhile, or the session to clear was replaced, nothing is cleared or emitted. The kit emits `SessionExpired` for an expired session it clears, then `WalletDisconnected` when it ended a connection. Then `connectWallet()` returns `null`, and with `prompt = true` it goes on to the WebAuthn prompt. A failed clear throws the `StorageException`; the connection stays and no event is emitted. A connection the kit holds to another wallet stays.
 
 A connect with a prompt or explicit IDs throws `WalletException.ProvenanceUnverified` when it cannot verify the wallet's creation; `reason` names why, and `reason.isPermanent` whether checking again can succeed. It throws `OwnershipUnverified` when it cannot verify that the passkey controls the wallet, and `CodeNotAccepted` for code outside `acceptedWasmHashes`. These three end the kit's connection to that contract and remove its session. `IndexerBehind` is temporary: retry later.
 

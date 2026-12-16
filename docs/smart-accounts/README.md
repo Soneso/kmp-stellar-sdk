@@ -98,7 +98,7 @@ The [API reference](api-reference.md) documents every method.
 
 ## Reconnect at app start
 
-Reconnect in two steps. At app start, restore the saved session without a prompt. When there is none, show a Connect button that prompts for the passkey.
+Reconnect in two steps. At app start, restore the saved session without a prompt. When that returns `null`, show a Connect button that prompts for the passkey.
 
 ```kotlin
 // At app start: no prompt.
@@ -121,12 +121,12 @@ suspend fun connect(
                 OZWalletOperations.ConnectWalletOptions(credentialId = result.credentialId, contractId = chosen)
             )
         }
-        null -> Unit // no saved session; returned only when prompt is false
+        null -> Unit // returned only when prompt is false
     }
 }
 ```
 
-A session lasts 7 days (`sessionExpiryMs`). The silent restore works only for a wallet this device has verified before; otherwise it ends the session and returns `null`, and the app prompts. [Device approval](trust-and-deployment.md#device-approval) explains when a device has verified a wallet and which errors a connect throws.
+A session lasts 7 days (`sessionExpiryMs`). The silent restore works only for a wallet this device has verified before; for another wallet it keeps the session and returns `null`, and the app prompts. [Device approval](trust-and-deployment.md#device-approval) explains when a device has verified a wallet and which errors a connect throws.
 
 Other connect options:
 

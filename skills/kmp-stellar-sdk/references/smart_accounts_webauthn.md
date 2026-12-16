@@ -184,7 +184,7 @@ interface StorageAdapter {
 
 `update` applies a partial `StoredCredentialUpdate`: non-null fields overwrite, null fields are left unchanged. There is no way to set a previously set field back to null via `update` — call `save` with a full replacement credential if you need that.
 
-The built-in adapters' `getSession()` returns the stored session, an expired one included. A session restore of `connectWallet` clears an expired session. Code that calls `getSession()` itself checks `isExpired`.
+The built-in adapters' `getSession()` returns the stored session, an expired one included. A session restore of `connectWallet` clears an expired session of a wallet this device has verified. Code that calls `getSession()` itself checks `isExpired`.
 
 ### `InMemoryStorageAdapter`
 
@@ -921,7 +921,7 @@ class JdbcStorageAdapter(private val db: MyDatabase) : StorageAdapter {
 Key contracts to satisfy:
 
 - **Thread safety** — multiple coroutines may hit the adapter concurrently. Use `Mutex`, per-row locking, or an ACID store.
-- **Session read**: `getSession()` returns the stored session, an expired one included, and never clears it on read. The kit clears an expired session and emits `SessionExpired`. It ends a connection made with that session only while the connection has not changed since the restore began, and then emits `WalletDisconnected`. An adapter that returns null for an expired session leaves that connection in place, and the kit emits no event.
+- **Session read**: `getSession()` returns the stored session, an expired one included, and never clears it on read. The kit clears an expired session of a wallet this device has verified and emits `SessionExpired`. It ends a connection made with that session only while the connection has not changed since the restore began, and then emits `WalletDisconnected`. An adapter that returns null for an expired session leaves that connection in place, and the kit emits no event.
 - **Record fields**: store and return `contextRuleId`, `birthWasmHash` and every `deploymentStatus` value unchanged; otherwise this device's approval of the wallet is lost.
 - **`update` partial semantics** — apply non-null fields only via `StoredCredential.applyUpdate(updates)`; do not overwrite existing values with null.
 - **Exceptions** — wrap underlying errors in `StorageException.ReadFailed` / `WriteFailed` and throw `CredentialException.NotFound` for unknown IDs in `update`.

@@ -442,17 +442,18 @@ Restores a saved session, or connects a passkey to its wallet. `ConnectWalletOpt
 
 | Options | Behavior |
 |---|---|
-| Default | Restores the saved session without a prompt; returns `null` when there is none. |
-| `prompt = true` | Restores the session; without one, prompts for a passkey. |
+| Default | Restores the saved session without a prompt; returns `null` when none restores. |
+| `prompt = true` | Restores the session; when none restores, prompts for a passkey. |
 | `credentialId`, optionally `contractId` | Skips the session and connects this passkey. It prompts unless this device approved the wallet for the passkey or added the passkey to it. |
 | `fresh = true` | Skips the session and always prompts; takes priority over `prompt`. |
 
-A session restore succeeds without a prompt only when this device approved the session's wallet for its passkey, or added the passkey to it. It still checks the wallet's code, the build stored with the credential, and the passkey's context rule. The restore ends the session in these cases:
+A session restore succeeds without a prompt only when this device approved the session's wallet for its passkey, or added the passkey to it. It still checks the wallet's code, the build stored with the credential, and the passkey's context rule. The restore does not connect in these cases:
 
 | Case | Events | Then |
 |---|---|---|
-| The session has expired | `SessionExpired`, then `WalletDisconnected` when the kit was connected through it | Returns `null`, or prompts with `prompt = true` |
-| The session's wallet is not approved, or the restore fails with `CodeNotAccepted`, `ProvenanceUnverified`, `OwnershipUnverified`, or `NotFound` | `WalletDisconnected` when the kit was connected through it | Returns `null`, or prompts with `prompt = true` |
+| The session's wallet is not approved, even when the session has expired | `WalletDisconnected` when the kit was connected through it | Keeps the session; returns `null`, or prompts with `prompt = true` |
+| The session of an approved wallet has expired | `SessionExpired`, then `WalletDisconnected` when the kit was connected through it | Ends the session; returns `null`, or prompts with `prompt = true` |
+| The restore fails with `CodeNotAccepted`, `ProvenanceUnverified`, `OwnershipUnverified`, or `NotFound` | `WalletDisconnected` when the kit was connected through it | Ends the session; returns `null`, or prompts with `prompt = true` |
 
 The kit clears only a session and a connection that did not change while the restore ran. A failed clear throws its `StorageException`, keeps the connection, and emits nothing. Other errors, such as a transport error, reach the caller and keep the session.
 
@@ -1770,7 +1771,7 @@ sealed class SmartAccountEvent {
 | `HeadlessConnected` | `connectToContract` connects. |
 | `CredentialCreated` | `createWallet` or `addNewPasskeySigner` stores a new credential. |
 | `CredentialDeleted` | `deleteCredential` deletes a credential. |
-| `SessionExpired` | A restore finds the saved session expired. |
+| `SessionExpired` | A restore ends the expired session of an approved wallet. |
 | `TransactionSigned` | A single-signer method has signed; `credentialId` is `null` when the passkey signed no entry. |
 | `TransactionSubmitted` | The relayer or the RPC took a transaction of a signing method; `success` is its answer to the submission, not the result on chain. Deployments and `fundWallet` emit none. |
 
@@ -1851,7 +1852,7 @@ enum class SmartAccountErrorCode(val code: Int)
 | 10001 | `IndexerException.RequestFailed` | `INDEXER_REQUEST_FAILED` |
 | 10002 | `IndexerException.Timeout` | `INDEXER_TIMEOUT` |
 
-No kit call throws 3004, 9001, or 9002: a deployment fails with a `TransactionException`, and a restore ends an expired session as [connectWallet](#connectwallet) describes. `wrapError` and the exception factories can create them.
+No kit call throws 3004, 9001, or 9002: a deployment fails with a `TransactionException`, and a restore handles an expired session as [connectWallet](#connectwallet) describes. `wrapError` and the exception factories can create them.
 
 Each subclass takes `(message: String, cause: Throwable? = null)`; `WalletException.NotConnected`, `WebAuthnException.NotSupported`, `WebAuthnException.Cancelled`, `TransactionException.Timeout`, and `SessionException.Expired` also default `message`. [WalletException properties](#walletexception-properties) and [SimulationFailed](#simulationfailed) list the subclasses with more properties. The 3xxx codes of `CredentialException` also exist as contract error codes with other meanings; the exception type tells them apart ([ContractErrorCodes](#contracterrorcodes)).
 
@@ -2086,7 +2087,7 @@ An adapter of your own must:
 - Return every field of a `StoredCredential` as it was saved, `deploymentStatus`, `contextRuleId`, and `birthWasmHash` included; a record that loses them reads as unapproved.
 - Throw `StorageException.ReadFailed` for stored data it cannot decode, and never report such a record or session as absent.
 - In `save`, replace a credential with the same ID. In `update`, apply only the non-null fields, and throw `CredentialException.NotFound` for an unknown ID.
-- In `getSession`, return the stored session, an expired one included, without clearing it; the restore reports the expiry.
+- In `getSession`, return the stored session, an expired one included, without clearing it; the restore handles the expiry.
 - In `clear`, remove the credentials and the session.
 
 ### StoredCredential
