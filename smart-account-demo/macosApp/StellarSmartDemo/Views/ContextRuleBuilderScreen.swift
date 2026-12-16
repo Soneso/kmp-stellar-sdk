@@ -68,7 +68,7 @@ struct ContextRuleBuilderScreen: View {
 
                     if let loadError = viewModel.signerLoadError {
                         SignerLoadErrorCard(message: loadError, onRetry: {
-                            Task { await viewModel.submit(bridge: bridgeWrapper.bridge) }
+                            viewModel.start { await viewModel.submit(bridge: bridgeWrapper.bridge) }
                         }, isEnabled: isSubmitEnabled)
                     }
 
@@ -119,13 +119,14 @@ struct ContextRuleBuilderScreen: View {
                     preselectedIds: viewModel.signerChoice?.preselectedIdentifiers ?? [],
                     onConfirm: { selected, secretKeys, ed25519Secrets in
                         viewModel.showSignerPicker = false
-                        Task {
+                        viewModel.start {
                             await viewModel.submitEditWithSigners(
                                 bridge: bridgeWrapper.bridge,
                                 selectedSigners: selected,
                                 delegatedSecretKeys: secretKeys,
                                 ed25519SecretKeys: ed25519Secrets
                             )
+                            guard !Task.isCancelled else { return }
                             appState.sync(from: bridgeWrapper.bridge)
                         }
                     },
@@ -146,13 +147,14 @@ struct ContextRuleBuilderScreen: View {
                     preselectedIds: viewModel.signerChoice?.preselectedIdentifiers ?? [],
                     onConfirm: { selected, secretKeys, ed25519Secrets in
                         viewModel.showCreateSignerPicker = false
-                        Task {
+                        viewModel.start {
                             await viewModel.submitCreateWithSigners(
                                 bridge: bridgeWrapper.bridge,
                                 selectedSigners: selected,
                                 delegatedSecretKeys: secretKeys,
                                 ed25519SecretKeys: ed25519Secrets
                             )
+                            guard !Task.isCancelled else { return }
                             appState.sync(from: bridgeWrapper.bridge)
                         }
                     },
@@ -162,6 +164,7 @@ struct ContextRuleBuilderScreen: View {
                     bridge: bridgeWrapper.bridge
                 )
             }
+            .onDisappear { viewModel.cancelWork() }
             .onChange(of: viewModel.scrollTarget) { target in
                 guard let target else { return }
                 Task { @MainActor in
@@ -302,6 +305,8 @@ struct ContextRuleBuilderScreen: View {
                     .foregroundColor(Material3Colors.onErrorContainer)
             }
 
+            confirmationOffersSection(result.confirmationOffers)
+
             if result.success && !result.partialDueToAuthGuard {
                 LoadingButton(
                     action: {
@@ -320,6 +325,44 @@ struct ContextRuleBuilderScreen: View {
         .padding(16)
         .background(bgColor)
         .cornerRadius(8)
+    }
+
+    // MARK: - Passkey Confirmation Offers
+
+    /// One row per offered passkey: its name, the offer's sentence, the button, and the outcome
+    /// of a confirmation that did not succeed.
+    @ViewBuilder
+    private func confirmationOffersSection(_ offers: [PasskeyConfirmationOffer]) -> some View {
+        ForEach(offers, id: \.credentialId) { offer in
+            VStack(alignment: .leading, spacing: 4) {
+                Text(offer.label)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(Material3Colors.onSurface)
+                Text(offer.note)
+                    .font(.callout)
+                    .foregroundColor(Material3Colors.onSurfaceVariant)
+                LoadingButton(
+                    action: {
+                        viewModel.start {
+                            await viewModel.confirmOffer(offer, bridge: bridgeWrapper.bridge)
+                            guard !Task.isCancelled else { return }
+                            appState.syncActivityLog(from: bridgeWrapper.bridge)
+                        }
+                    },
+                    isLoading: viewModel.confirmingOfferId == offer.credentialId,
+                    isEnabled: viewModel.confirmingOfferId == nil,
+                    text: "Let this passkey connect on this device",
+                    loadingText: "Confirming...",
+                    style: .outlined
+                )
+                if let outcome = viewModel.offerOutcomes[offer.credentialId] {
+                    Text(outcome)
+                        .font(.callout)
+                        .foregroundColor(Material3Colors.error)
+                        .textSelection(.enabled)
+                }
+            }
+        }
     }
 
     // MARK: - Edit Mode Progress Card
@@ -391,6 +434,8 @@ struct ContextRuleBuilderScreen: View {
                     onCopy: { toastManager.show("Hash copied to clipboard") }
                 )
             }
+
+            confirmationOffersSection(viewModel.createOffers)
 
             LoadingButton(
                 action: {
@@ -500,7 +545,7 @@ struct ContextRuleBuilderScreen: View {
                             return
                         }
                     }
-                    Task { await viewModel.submit(bridge: bridgeWrapper.bridge) }
+                    viewModel.start { await viewModel.submit(bridge: bridgeWrapper.bridge) }
                 },
                 isLoading: viewModel.isSubmitting,
                 isEnabled: isSubmitEnabled,

@@ -1,106 +1,71 @@
-# Smart Account Demo App
+# Smart account demo app
 
-A Kotlin Multiplatform application for testing the Smart Account Kit SDK with WebAuthn passkey authentication on Stellar testnet. The app covers wallet creation, token transfers, multi-signer authorization, on-chain context rule management, and an agent-signer flow that delegates scoped, spend-capped authority to an autonomous agent.
+A Kotlin Multiplatform application for testing the Smart Account Kit SDK with WebAuthn passkey authentication on Stellar testnet. The app covers wallet creation, token transfers, multi-signer authorization, and on-chain context rule management. An agent-signer flow delegates scoped, spend-capped authority to an autonomous agent.
 
 The primary purpose of this app is to test and validate the SDK implementation across platforms. It is not intended as a production application template.
 
-Supported platforms: Android, iOS, macOS, and Web. Android, iOS, and Web use Compose Multiplatform for the UI. macOS uses a native SwiftUI implementation with a Kotlin bridge to shared business logic. Tested on macOS 26 (Tahoe), iOS 18, and Chrome.
+Supported platforms: Android, iOS, macOS, and Web. Android, iOS, and Web use Compose Multiplatform for the UI. macOS uses a SwiftUI app with a Kotlin bridge to the shared business logic.
 
 ## Features
 
-The demo includes 10 screens:
+The demo includes 10 screens. The macOS app has screens 1 to 8. Delegate to an Agent, the Approval Inbox, and the dashboard bell are in the Android, iOS, and web apps.
 
 ### 1. Main Dashboard
-Wallet status display with XLM and DEMO token balances, navigation to all other screens, an approval-inbox bell that badges pending agent escalations, activity log showing SDK operations in real time, balance refresh, and wallet disconnect.
+Shows wallet status with XLM and DEMO token balances and an approval-inbox bell that badges pending agent escalations. It also offers navigation to all screens, an activity log of SDK operations, balance refresh, and wallet disconnect.
 
 ### 2. Wallet Creation
-Collects a username, registers a passkey via the platform's WebAuthn provider, deploys a smart account contract to testnet, funds the wallet with XLM via Friendbot, and mints 10,000 DEMO tokens. Displays the credential ID, contract address, transaction hash, and initial balances on completion. When the mint fails, the wallet is still created and the result shows "DEMO mint failed:" with the reason in place of a DEMO balance. With auto-deploy disabled, creation registers the passkey and signs the deployment without connecting the new wallet: an existing connection is preserved and a disconnected app stays disconnected. Deploy the pending wallet from its creation result or Connect Wallet, Pending Deployments. A confirmed deployment with a later failure shows that error without a Deploy action.
+Collects a username, registers a passkey with the platform's WebAuthn provider, and deploys a smart account contract to testnet. It then funds the wallet with XLM from Friendbot and mints 10,000 DEMO tokens. Displays the credential ID, contract address, transaction hash, and initial balances on completion. When the mint fails, the wallet is still created and the result shows "DEMO mint failed:" with the reason in place of a DEMO balance. With "Auto-deploy after passkey registration" off, creation registers the passkey and signs the deployment without connecting. An existing connection is preserved and a disconnected app stays disconnected. Deploy the pending wallet from its creation result or Connect Wallet, Pending Deployments. A confirmed deployment with a later failure shows that error without a Deploy action.
 
 ### 3. Wallet Connection
-The kit connects only after creation is confirmed and the wallet runs an accepted build. Four connection strategies:
-- **Auto Connect** -- restores a saved session if one exists, otherwise authenticates with a passkey and resolves the contract address. Every connect, including restore, verifies deployment and accepted code.
-- **Connect via Indexer** -- authenticates with a passkey first, then looks up the associated contract address through the indexer service.
-- **Connect with Address** -- recovery flow where the user provides a known contract address and authenticates with a registered passkey; deployment and accepted code are verified.
-- **Retry Pending Deployment** -- deploys credentials from Pending Deployments where the passkey was registered but on-chain deployment did not complete; a confirmed wallet is connected even if subsequent funding fails.
+A passkey connects only to the wallet it created or one confirmed for it on this device. Every connect, including a restored session, checks that the wallet runs an accepted build (see [Configuration](#configuration)). The passkey's rule must be unexpired and hold it exactly once: rule 0 for the creating passkey, the recorded rule for an added one. A record on this device is this device's approval of a passkey for a wallet; a pending creation record grants none. With that approval a connect skips the wallet's creation history; without it, the SDK verifies that history. Four connection strategies:
+- **Auto Connect** -- restores a saved session if one exists, otherwise authenticates with a passkey and connects its wallet.
+- **Connect via Indexer** -- authenticates with a passkey first, then connects its wallet under the same rules.
+- **Connect with Address** -- connects a passkey to the contract address you enter. For a passkey added on another device, connect with a passkey that has a record here. Then use Confirm on this device in Account Signers.
+- **Retry Pending Deployment** -- deploys a credential from Pending Deployments whose passkey was registered but whose deployment did not complete. A confirmed wallet connects even if funding fails afterwards.
 
 ### 4. Transfer
-Send XLM or DEMO tokens from the connected smart account to any Stellar address. When the account has multiple signers (from context rules), a signer picker allows selecting which signers co-authorize the transaction. Supports both single-passkey and multi-signer transfer paths. Signing with a passkey signer triggers a WebAuthn authentication ceremony to sign the Soroban authorization entry.
+Send XLM or DEMO tokens from the connected smart account to a G or C address other than the wallet itself. When the account has multiple signers (from context rules), a signer picker allows selecting which signers co-authorize the transaction. Supports both single-passkey and multi-signer transfer paths. Signing with a passkey signer triggers a WebAuthn authentication ceremony to sign the Soroban authorization entry.
 
 ### 5. Context Rules
-Lists all on-chain authorization rules for the connected account. Each rule card shows its ID, name, context type (Default, CallContract, CreateContract), signers, policies, and expiry. Supports expanding rules for detail view, removing rules (with a safety check preventing removal of the last rule), and navigating to the rule builder for creating or editing rules.
+Lists the account's authorization rules with IDs 0 to 24. Each rule card shows its ID, name, context type (Default, CallContract, CreateContract, CreateContractExternalRef), signers, policies, and expiry. Supports expanding rules for details, removing rules (the last rule cannot be removed), and opening the rule builder to create or edit rules.
 
 ### 6. Context Rule Builder
-Form for creating or editing a context rule. Configure the context type, rule name, optional expiry (as a ledger offset converted to an absolute ledger number), signers (passkey, delegated G-address, raw Ed25519), and policy contracts (threshold, spending limit, weighted threshold) with their parameters. In edit mode, you can rename the rule, change its expiry, add or remove signers, and add, remove, or modify policies; each change is applied as a separate on-chain transaction.
+Form for creating or editing a context rule. Configure the context type, rule name, and optional expiry (a ledger offset converted to an absolute ledger). Add signers (passkey, delegated G-address, raw Ed25519) and policy contracts (threshold, spending limit, weighted threshold) with their parameters. In edit mode, you can rename the rule, change its expiry, add or remove signers, and add, remove, or change policies. Edits use separate transactions, and some policy changes take two; completed transactions remain after a failure. When an edit adds signers, it applies the name and signer changes and stops; edit the rule again to apply the policy and expiry changes. The result card offers to let each passkey registered in that submission connect on this device. Removing a passkey signer or its rule removes its record on this device unless the passkey can still connect.
 
 ### 7. Account Signers
-Displays all unique signers registered across all context rules. Each signer entry shows its type (passkey, delegated G-address, raw Ed25519), identifier, and the list of context rules it belongs to. Signers are deduplicated across rules using stable signer keys.
+Displays the unique signers of the rules Context Rules lists. Each shows its type (passkey, delegated G-address, raw Ed25519), identifier, and the rules it belongs to. An added passkey without a record on this device, such as one added on another device, gets "Confirm on this device" to connect here. The button needs a connection with a passkey that has a record here. It shows one passkey prompt and sends no transaction.
 
 ### 8. Approve
-Grants a SEP-41 token spending allowance that delegates spending authority over the smart account's tokens to another address. This screen demonstrates an arbitrary contract call: unlike Transfer (which uses the dedicated transfer helper), Approve invokes the token's `approve` function through the generic contract-call path, with both single-signer and multi-signer support.
+Grants an allowance on the DEMO token to another address and reads the allowance back. This screen demonstrates an arbitrary contract call with single-signer and multi-signer support. Unlike Transfer, which uses the dedicated transfer helper, Approve invokes the token's `approve` function through the generic contract-call path.
 
 ### 9. Delegate to an Agent
-Reached from the Context Rules screen. Creates an on-chain context rule that scopes a raw Ed25519 agent key to a single token contract with a spending cap and an expiry, so an autonomous agent can sign transfers within that scope without a passkey. The result card displays the agent key and exposes the scoped token contract and the transaction hash as copyable values for wiring the reference agent.
+Opens from Context Rules (Delegate to Agent). Creates an on-chain context rule that scopes a raw Ed25519 agent key to one token contract. The rule sets a spending cap per rolling ledger window and an expiry. The agent can then sign transfers within that scope without a passkey. The result card displays the agent public key and offers the token contract and transaction hash as copyable values.
 
 ### 10. Approval Inbox
-Reached from the bell on the Main Dashboard, which badges the count of pending escalations. When the agent attempts an over-cap call, the call is rejected on-chain and escalated to the coordination server; the inbox lists each pending request with its decoded call, and the user approves it (signing with the owner's passkey while the SDK selects the authorizing context rule) or rejects it. An approved request shows its on-chain transaction hash as a copyable value. Within a signer-matching tier, a specific rule takes precedence over a Default rule; a lone candidate is chosen whatever its signers. If the SDK cannot select one rule (error 7003), this transaction is not submitted and the inbox request stays pending.
+Reached from the bell on the Main Dashboard, which badges the count of pending escalations. When the agent attempts an over-cap call, the call is rejected and the agent escalates it to the coordination server. The inbox lists each pending request with its decoded call. The user approves it, signing with the owner's passkey while the SDK selects the authorizing rule, or rejects it. An approved request shows its on-chain transaction hash as a copyable value. If the SDK cannot select one authorizing rule (error 7003), nothing is submitted and the request stays pending. The inbox approves with the owner's passkey alone, so an authorizing rule without policies must have that passkey as its only signer. "Retry report" appears when the call succeeded but notifying the agent failed: it resends the report without repeating the call.
 
 ## Architecture
 
-```
-smart-account-demo/
-├── shared/                              # Shared KMP module
-│   └── src/
-│       ├── commonMain/kotlin/.../
-│       │   ├── App.kt                   # Compose app entry point
-│       │   ├── config/                  # DemoConfig, PolicyInfo, KNOWN_POLICIES, RECOGNIZED_POLICIES
-│       │   ├── flows/                   # Business logic
-│       │   ├── state/                   # DemoState, ActivityLogState
-│       │   ├── token/                   # DemoTokenService
-│       │   ├── util/                    # Helpers, context rule parsing, policy builders
-│       │   ├── ui/screens/              # Compose screens
-│       │   └── platform/               # Expect/actual (clipboard)
-│       ├── androidMain/                 # Android clipboard, platform init
-│       ├── iosMain/                     # iOS UIViewController, platform init
-│       ├── macosMain/                   # MacOSBridge (thick bridge to Swift)
-│       └── jsMain/                      # JS clipboard, platform init
-├── androidApp/                          # Android entry point (Compose)
-├── iosApp/                              # iOS entry point (SwiftUI wrapping Compose)
-├── macosApp/                            # macOS native SwiftUI app
-│   └── StellarSmartDemo/
-│       ├── Views/                       # Screens, sections, view model
-│       ├── Components/                  # Reusable UI components
-│       └── Utilities/                   # Helper files
-├── webApp/                              # Web entry point (Compose via Kotlin/JS)
-├── coordination-server/                 # Ktor JVM relay service (agent-signer flow)
-├── reference-agent/                     # Kotlin JVM reference agent (agent-signer flow)
-└── documentation/                       # agent-flow.md end-to-end runbook
-```
-
-**Shared module**: All business logic lives in `flows/`. State management uses `DemoState` (wallet connection, balances, kit instance) and `ActivityLogState` (operation log). Platform-specific code is limited to clipboard access, WebAuthn providers, and storage adapters.
-
-**macOS app**: Uses native SwiftUI instead of Compose. A Kotlin bridge in `macosMain` exposes the shared flow functions to Swift; the SwiftUI layer handles UI rendering while all SDK interaction goes through the bridge.
+SDK integration starts in `shared/src/commonMain/kotlin/com/soneso/smartdemo/flows/`; the macOS SwiftUI app reaches it through the Kotlin bridge in `shared/src/macosMain/`.
 
 ## Agent-signer flow
 
-The demo includes an end-to-end agent-signer flow: a user delegates a scoped, spend-capped Ed25519 authority to an autonomous agent (Delegate to an Agent), the agent signs calls within that scope, and an over-cap call is rejected on-chain and escalated to the user for approval (Approval Inbox). The subsystem is all-Kotlin, built from two Gradle modules:
+Two Kotlin Gradle modules support the agent-signer flow of screens 9 and 10:
 
-- `:smart-account-demo:coordination-server` -- a Ktor (CIO) JVM service that relays escalated calls between the agent and the app. Pure relay, no SDK dependency. Run with `./gradlew :smart-account-demo:coordination-server:run`.
-- `:smart-account-demo:reference-agent` -- a Kotlin JVM executable that connects to the smart account headlessly (`connectToContract`), attempts a token transfer, and escalates over-cap calls. Run with `./gradlew :smart-account-demo:reference-agent:run`.
+- `:smart-account-demo:coordination-server` -- a Ktor (CIO) JVM service that relays escalated calls between the agent and the app.
+- `:smart-account-demo:reference-agent` -- a Kotlin JVM executable that connects to the smart account headlessly (`connectToContract`), attempts a token transfer, and escalates over-cap calls.
 
-The agent-flow UI (Delegate to an Agent, Approval Inbox, and the badged bell) lives in the shared Compose module and is surfaced by the web, Android, and iOS shells; the native SwiftUI macOS app does not host these Compose screens. The web app is the recommended manual-test target -- passkeys work on `localhost` with no entitlement setup.
-
-See [documentation/agent-flow.md](documentation/agent-flow.md) for the end-to-end runbook.
+Configure and run both with the [end-to-end runbook](documentation/agent-flow.md).
 
 ## Prerequisites
 
-### All Platforms
-- JDK 17+
-- Kotlin 2.1+
-- Gradle 8.5+
+### All platforms
+- JDK 17+; the Gradle wrapper provides Gradle and Kotlin
+- The demo builds against the SDK source on branch `oz-hardening`, not a released version.
 
 ### Android
-- Android SDK with API 28+ (Android 9.0 Pie, required for Credential Manager passkey API)
-- Google Play Services on the device or emulator
+- Android SDK platform 35 to build; devices and emulators need API 28+ (Android 9, Credential Manager passkeys)
+- Google Play services on the device or emulator
 - See [ANDROID_SETUP.md](ANDROID_SETUP.md) for Digital Asset Links configuration
 
 ### iOS
@@ -113,11 +78,11 @@ See [documentation/agent-flow.md](documentation/agent-flow.md) for the end-to-en
 - Xcode 15.0+
 - xcodegen: `brew install xcodegen`
 - macOS 13.0+ (Ventura); Touch ID recommended (falls back to system password)
-- libsodium via Homebrew: `brew install libsodium`
+- libsodium from Homebrew: `brew install libsodium`
 
 ### Web
-- Modern browser with WebAuthn support (Chrome 67+, Firefox 60+, Safari 14+)
-- Node.js (for Vite dev server)
+- A browser with WebAuthn support
+- Node.js `^20.19.0 || >=22.12.0`; run `npm ci` in `smart-account-demo/webApp` once before the Vite tasks
 
 ## Building and Running
 
@@ -176,18 +141,18 @@ open StellarSmartDemo.xcodeproj
 
 In Xcode, select the StellarSmartDemo scheme, set destination to "My Mac", and run (Cmd+R).
 
-**Associated Domains developer mode** (required on macOS): macOS does not automatically bypass Associated Domains validation for debug builds. Without this, passkey operations fail with "Application is not associated with domain". Run once:
+**Associated Domains developer mode** (required on macOS): without it, passkey operations fail with "Application is not associated with domain". Run once:
 
 ```bash
 sudo swcutil developer-mode -e true
 ```
 
-The app must be launched from Xcode with the debugger attached for the `?mode=developer` entitlement to take effect. Running the built `.app` directly will not work. This step is not needed on iOS (simulators enable developer mode automatically).
+Launch the app from Xcode with the debugger attached so the `?mode=developer` entitlement takes effect; the built `.app` started directly does not get it.
 
 ### Web
 
 ```bash
-# Development server with Vite (hot reload)
+# Build once and start the Vite development server
 ./gradlew :smart-account-demo:webApp:viteDev
 
 # Production build
@@ -198,52 +163,43 @@ The app must be launched from Xcode with the debugger attached for the `?mode=de
 ./gradlew :smart-account-demo:webApp:vitePreview
 ```
 
-The web app uses `localhost` as the RP ID during development. No domain association is needed -- browsers treat `localhost` as a secure context for WebAuthn.
+`viteDev` builds the Kotlin code once; rerun it after a code change. The web app uses the page's hostname as the RP ID. Open it on `localhost`, not `127.0.0.1`, because an IP address cannot be an RP ID.
 
 ## Passkey / WebAuthn Configuration
 
-Passkeys are bound to a Relying Party (RP) ID. Each platform requires a domain association to link the app to the RP domain.
+Passkeys are bound to a Relying Party (RP) ID. The Android, iOS, and macOS apps require a domain association linking the app to the RP domain.
 
 | Platform | Association Mechanism | Dev Configuration |
 |----------|----------------------|-------------------|
 | Web | Automatic (current hostname) | Works on `localhost` out of the box |
 | Android | `assetlinks.json` at `/.well-known/` | Requires a hosted domain |
-| iOS | Associated Domains entitlement + `apple-app-site-association` | `?mode=developer` suffix for simulators |
+| iOS | Associated Domains entitlement + `apple-app-site-association` | `?mode=developer`: direct AASA fetch; needs development signing |
 | macOS | Associated Domains entitlement + `apple-app-site-association` | `?mode=developer` + `swcutil developer-mode -e true` |
-
-The demo defaults:
-- **RP ID**: `soneso.com` (configured in `DemoConfig.kt`)
-- **Associated Domains entitlement**: `webcredentials:soneso.com?mode=developer`
-- **apple-app-site-association**: hosted at `https://soneso.com/.well-known/apple-app-site-association`
 
 See [PASSKEY_SETUP.md](PASSKEY_SETUP.md) for full configuration details, including custom domain setup for production.
 
 ## Configuration
 
-All testnet configuration is centralized in `shared/src/commonMain/kotlin/com/soneso/smartdemo/config/DemoConfig.kt`:
+All testnet configuration lives in `shared/src/commonMain/kotlin/com/soneso/smartdemo/config/DemoConfig.kt`:
 
 | Setting | Description |
 |---------|-------------|
 | `RPC_URL` | Soroban RPC endpoint |
 | `NETWORK_PASSPHRASE` | Stellar testnet passphrase |
-| `ACCOUNT_WASM_HASH` | Smart account contract WASM hash (OZ stellar-contracts v0.8.0) |
-| `ACCEPTED_WASM_HASHES` | Current `c514d35e...` (v0.8.0, PREIMAGE_V1) and `86b49fe0...` (v0.7.0) |
-| `AUTH_DIGEST_SCHEMES` | Maps the v0.7.0 build to LEGACY_CONCAT; the SDK table supplies the current build's digest |
-| `WEBAUTHN_VERIFIER_ADDRESS` | On-chain WebAuthn (secp256r1) signature verifier contract |
-| `ED25519_VERIFIER_ADDRESS` | On-chain Ed25519 signature verifier contract |
-| `NATIVE_TOKEN_CONTRACT` | XLM Stellar Asset Contract (SAC) address on testnet |
-| `DEFAULT_RELAYER_URL` | Relayer proxy for fee-sponsored transaction submission |
-| `DEFAULT_INDEXER_URL` | Credential-to-contract address lookup service |
-| `DEFAULT_RP_ID` | WebAuthn Relying Party ID (`soneso.com`) |
+| `DEFAULT_RELAYER_URL` | Fee-sponsored submission: `https://smart-account-relayer-proxy-next.soneso.workers.dev`. Without it, deployments and wallet transactions cannot be sent (error 5003). |
+| `DEFAULT_INDEXER_URL` | Lookup: `https://testnet.mercurydata.app/rest/smart-account-indexer`; an empty string uses the SDK's default testnet indexer. |
+| `DEFAULT_RP_ID` | WebAuthn Relying Party ID (`soneso.com`) for Android, iOS, and macOS |
 | `RP_NAME` | Display name for passkey prompts |
-| `REOWN_PROJECT_ID` | Reown (WalletConnect) project ID for external-wallet connect. Empty by default; register a free project ID at [cloud.reown.com](https://cloud.reown.com) and set it. External-wallet connect is disabled (and its UI hidden) when unset. |
-| `MAX_CONTEXT_RULE_SCAN_ID` | Upper bound on rule-ID iteration when scanning the chain (default `25`) |
+| `REOWN_PROJECT_ID` | Reown project ID for external-wallet connect on Android and iOS; register one free at [cloud.reown.com](https://cloud.reown.com/). Empty by default, which hides wallet connection there; Freighter on the web works without it. |
+| `MAX_CONTEXT_RULE_SCAN_ID` | The SDK scans rule IDs from 0 up to one less than this value (default `25`: IDs 0 to 24) |
+| `COORDINATION_URL` | Coordination server of the agent-signer flow (`http://localhost:8787`). The Android emulator reaches the host as `10.0.2.2`, not `localhost`. |
+| `COORDINATION_TOKEN` | Its access token (default `dev-token-change-me`); start the coordination server with the same `--token` |
 
-DEMO token settings (`DEMO_TOKEN_*`) control the deterministic deployment and minting of a custom Soroban token used for testing transfers.
+`ACCEPTED_WASM_HASHES` lists the accepted builds, OpenZeppelin stellar-contracts v0.8.0 and v0.7.0, which the reference agent also accepts. A wallet with other code does not connect (`WalletException.CodeNotAccepted`, 2005).
 
-The app and reference agent accept those two account builds. The agent adds a configured `--account-wasm-hash` to its accepted list; a build outside the SDK table requires an entry in `AgentDefaults.AUTH_DIGEST_SCHEMES`. A refused build stops connection with `WalletException.CodeNotAccepted` (2005). Refusal during agent connection aborts the run; rule or code refusal during its scoped call returns `CallFailed`. Neither escalates.
+DEMO token settings (`DEMO_TOKEN_*`) deploy and mint the test token; its admin seed is public on purpose, since the demo runs on testnet only.
 
-Known policy contracts (threshold, spending limit, weighted threshold) are defined in `KNOWN_POLICIES` (the v0.8.0 deployments offered for new rules) and `RECOGNIZED_POLICIES` (those plus the v0.7.0 deployments that rules on v0.7.0 wallets use).
+The demo signs legacy `ADDRESS` authorization, not `ADDRESS_V2`, because its relayer cannot parse the newer format and external wallets may not sign it. Transactions still work.
 
 ## External Wallet Connection
 
@@ -256,46 +212,15 @@ The demo supports connecting an external Stellar wallet (Freighter) as a delegat
 | iOS | WalletConnect v2 (Reown) | Freighter Mobile on the same device |
 | macOS | Not available | Use secret key entry |
 
-Wallet connection buttons are hidden on simulators and emulators since WalletConnect requires the wallet app on a real device.
-
-### Preimage Type for Wallet Signers
-
-The demo asks external wallets to sign the legacy preimage by setting `OZSmartAccountConfig.useUpgradedAuthForWalletSigners = false` in `MainScreenFlow.kt`. Wallets confirmed to sign the address-bound CAP-71 preimage (`ENVELOPE_TYPE_SOROBAN_AUTHORIZATION_WITH_ADDRESS`) can drop the override and use the SDK default (`true`).
-
-### Credential Arm for the Relayer
-
-The relayer chain the demo submits through, OpenZeppelin Relayer Channels, parses the submitted auth XDR with a pre-protocol-27 schema and rejects `ADDRESS_V2` entries. `MainScreenFlow.kt` therefore also sets `OZSmartAccountConfig.useUpgradedAuth = false`. The kit then requests legacy entries from every simulation it runs and converts `fundWallet` source-account credentials to the legacy `ADDRESS` arm, which stays valid on-chain. Drop the override once the relayer parses protocol-27 XDR.
-
-### Reown Project ID
-
-Android and iOS use the [Reown](https://cloud.reown.com/) (WalletConnect v2) SDK. A project ID is required. Set `REOWN_PROJECT_ID` in `DemoConfig.kt`. Register for a free project ID at [cloud.reown.com](https://cloud.reown.com/).
+Simulators and emulators hide the wallet connection buttons, since WalletConnect needs the wallet app on a real device.
 
 ### iOS App Group
 
-The Reown SDK requires an App Group for relay session storage. The entitlement `group.com.soneso.stellar.smartdemo` is configured in `iosApp/StellarSmartDemo/StellarSmartDemo.entitlements`.
-
-To run on a physical iOS device, register this App Group in your Apple Developer account:
+The iOS app's entitlements include the App Group `group.com.soneso.stellar.smartdemo`, which Reown uses for session storage. To run on a physical iOS device, register this App Group in your Apple Developer account:
 
 1. Go to [developer.apple.com](https://developer.apple.com/account/resources/identifiers/list/applicationGroup) -> Certificates, Identifiers & Profiles -> Identifiers -> App Groups
 2. Click **+** and register `group.com.soneso.stellar.smartdemo`
 3. In Xcode, refresh the App Group capability (Signing & Capabilities -> App Groups -> refresh button)
-
-This is not needed for simulator builds (wallet connection is disabled on simulators).
-
-## Quick Reference
-
-| Task | Command |
-|------|---------|
-| Build Android APK | `./gradlew :smart-account-demo:androidApp:assembleDebug` |
-| Install on Android device | `./gradlew :smart-account-demo:androidApp:installDebug` |
-| Build iOS framework (simulator) | `./gradlew :smart-account-demo:shared:linkDebugFrameworkIosSimulatorArm64` |
-| Build iOS framework (device) | `./gradlew :smart-account-demo:shared:linkDebugFrameworkIosArm64` |
-| Build macOS framework | `./gradlew :smart-account-demo:shared:linkDebugFrameworkMacosArm64` |
-| Generate iOS Xcode project | `cd smart-account-demo/iosApp && xcodegen generate` |
-| Generate macOS Xcode project | `cd smart-account-demo/macosApp && xcodegen generate` |
-| Web dev server (Vite) | `./gradlew :smart-account-demo:webApp:viteDev` |
-| Web production build | `./gradlew :smart-account-demo:webApp:productionDist` |
-| Web production preview | `./gradlew :smart-account-demo:webApp:vitePreview` |
 
 ## License
 

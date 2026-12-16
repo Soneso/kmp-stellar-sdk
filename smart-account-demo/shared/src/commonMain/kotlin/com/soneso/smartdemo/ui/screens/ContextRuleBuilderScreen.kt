@@ -99,6 +99,7 @@ import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.ui.components.AnnouncedCheckboxRow
 import com.soneso.smartdemo.ui.components.AnnouncedChoices
 import com.soneso.smartdemo.ui.components.AnnouncedOption
+import com.soneso.smartdemo.ui.components.PasskeyConfirmationOffers
 import com.soneso.smartdemo.ui.components.SignerLoadErrorCard
 import com.soneso.smartdemo.ui.components.SignerPickerDialog
 import com.soneso.smartdemo.util.describeAuthorizationFailure
@@ -115,6 +116,7 @@ import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
 import com.soneso.stellar.sdk.smartaccount.oz.OZBuilders
 import com.soneso.stellar.sdk.smartaccount.oz.OZConstants
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -162,6 +164,8 @@ class ContextRuleBuilderScreen(
         var availablePasskeys by remember { mutableStateOf<List<ExternalSigner>>(emptyList()) }
         var passkeysLoaded by remember { mutableStateOf(false) }
         var newPasskeyName by remember { mutableStateOf("") }
+        // Unique keys of the passkeys this form registered, as opposed to ones picked from existing signers.
+        var registeredPasskeyKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
 
         // --- Policy management state (create mode) ---
         var policies by remember { mutableStateOf<List<PolicyEntry>>(emptyList()) }
@@ -282,7 +286,10 @@ class ContextRuleBuilderScreen(
             }
 
             // Load all signers from all on-chain rules for the "Reuse Signer" picker.
-            allOnChainSigners = loadAllOnChainSigners()
+            loadReuseSigners(onError = {
+                errorMessage = it
+                ActivityLogState.error(it)
+            })?.let { allOnChainSigners = it }
 
             ActivityLogState.info(
                 "Loaded rule #$ruleId for editing: " +
@@ -371,7 +378,7 @@ class ContextRuleBuilderScreen(
             }
             val newSigners = signerEntries.filter { entry ->
                 !entry.isOriginal
-            }
+            }.map { it.copy(registeredHere = it.signer.uniqueKey in registeredPasskeyKeys) }
             val removedPolicies = originalPolicyEntries.filter { orig ->
                 policyEntries.none { it.isOriginal && it.address == orig.address }
             }
@@ -559,6 +566,11 @@ class ContextRuleBuilderScreen(
                                 )
                             }
                             if (result.success) {
+                                PasskeyConfirmationOffers(result.confirmationOffers) { confirmed ->
+                                    submissionResult = submissionResult?.let {
+                                        it.copy(confirmationOffers = it.confirmationOffers - confirmed)
+                                    }
+                                }
                                 Button(
                                     onClick = { navigator.pop() },
                                     modifier = Modifier.fillMaxWidth()
@@ -670,6 +682,11 @@ class ContextRuleBuilderScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onErrorContainer
                                 )
+                            }
+                            PasskeyConfirmationOffers(result.confirmationOffers) { confirmed ->
+                                editResult = editResult?.let {
+                                    it.copy(confirmationOffers = it.confirmationOffers - confirmed)
+                                }
                             }
                             if (isFullSuccess) {
                                 Button(
@@ -901,6 +918,7 @@ class ContextRuleBuilderScreen(
                         },
                         existingSigners = allOnChainSigners,
                         connectedCredentialId = DemoState.credentialId,
+                        onPasskeyRegistered = { registeredPasskeyKeys = registeredPasskeyKeys + it.uniqueKey },
                         captionModifier = Modifier.bringIntoViewRequester(stagedSignersRequester)
                     )
 
@@ -1113,7 +1131,8 @@ class ContextRuleBuilderScreen(
                                                     if (e is CancellationException) throw e
                                                     errorMessage = "Failed to reload rule: ${e.message}"
                                                 } finally {
-                                                    isReloadingRule = false
+                                                    // A dismissed screen gets no write.
+                                                    if (isActive) isReloadingRule = false
                                                 }
                                             }
                                         },
@@ -1172,6 +1191,7 @@ class ContextRuleBuilderScreen(
                                     val flowPolicies = policies.map { policy ->
                                         FlowPolicyEntry(address = policy.address, scVal = policy.scVal)
                                     }
+                                    val registeredPasskeys = signers.filter { it.uniqueKey in registeredPasskeyKeys }
                                     val result = withSelectedSigners(
                                         selection,
                                         single = {
@@ -1180,7 +1200,8 @@ class ContextRuleBuilderScreen(
                                                 name = ruleName.trim(),
                                                 validUntil = validUntilVal,
                                                 signers = signers,
-                                                policies = flowPolicies
+                                                policies = flowPolicies,
+                                                registeredPasskeys = registeredPasskeys
                                             )
                                         },
                                         multi = { selected ->
@@ -1193,7 +1214,8 @@ class ContextRuleBuilderScreen(
                                                 validUntil = validUntilVal,
                                                 signers = signers,
                                                 policies = flowPolicies,
-                                                selectedSigners = selected
+                                                selectedSigners = selected,
+                                                registeredPasskeys = registeredPasskeys
                                             )
                                         }
                                     )
@@ -1599,6 +1621,22 @@ class ContextRuleBuilderScreen(
 
         return errors
     }
+}
+
+/**
+ * Loads the signers of the "Reuse Signer" picker after the edited rule loaded. A failure passes
+ * a message that names the reuse list to [onError] and returns null, so the rule stays editable;
+ * cancellation propagates without a message.
+ */
+internal suspend fun loadReuseSigners(
+    onError: (String) -> Unit,
+    load: suspend () -> List<SmartAccountSigner> = ::loadAllOnChainSigners
+): List<SmartAccountSigner>? = try {
+    load()
+} catch (e: Exception) {
+    if (e is CancellationException) throw e
+    onError("Failed to load the signers to reuse: ${e.message}")
+    null
 }
 
 // ============================================================================

@@ -84,6 +84,8 @@ import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
 import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
 import com.soneso.stellar.sdk.smartaccount.oz.ParsedContextRule
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class ContextRulesScreen : Screen {
@@ -155,8 +157,8 @@ class ContextRulesScreen : Screen {
                                 try {
                                     val result = withSelectedSigners(
                                         selection,
-                                        single = { removeContextRule(rule.id) },
-                                        multi = { selected -> removeContextRule(rule.id, selected) }
+                                        single = { removeContextRule(rule) },
+                                        multi = { selected -> removeContextRule(rule, selected) }
                                     )
                                     if (result.success) {
                                         isLoading = true
@@ -167,7 +169,8 @@ class ContextRulesScreen : Screen {
                                             if (e is CancellationException) throw e
                                             errorMessage = "Failed to refresh rules: ${e.message ?: "Unknown error"}"
                                         } finally {
-                                            isLoading = false
+                                            // A dismissed screen gets no write.
+                                            if (currentCoroutineContext().isActive) isLoading = false
                                         }
                                     } else {
                                         val error = result.error ?: "Unknown error"

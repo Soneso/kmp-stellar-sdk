@@ -17,7 +17,7 @@ import shared
 /// Expanding a card reveals the full signer and policy lists plus edit and remove actions.
 ///
 /// Rule loading and removal delegate to `MacOSBridge.loadContextRules()` and
-/// `MacOSBridge.removeContextRule(ruleId:)`. Removing the last rule is blocked by
+/// `MacOSBridge.removeContextRule(rule:)`. Removing the last rule is blocked by
 /// disabling the button and showing "Last Rule" text instead.
 struct ContextRulesScreen: View {
 
@@ -47,6 +47,8 @@ struct ContextRulesScreen: View {
     @State private var signerLoadError: String? = nil
     @State private var showRemoveSignerPicker = false
     @State private var ruleToRemoveWithSigners: ParsedContextRule? = nil
+    /// The running removal, cancelled when the screen disappears.
+    @State private var removeTask: Task<Void, Never>? = nil
     /// Whether the signer sheet closed through its confirm button, which starts the removal.
     @State private var removeSignerPickerConfirmed = false
 
@@ -105,6 +107,7 @@ struct ContextRulesScreen: View {
             .task {
                 await loadRules()
             }
+            .onDisappear { removeTask?.cancel() }
             .onChange(of: errorMessage) { newValue in
                 guard newValue != nil else { return }
                 Task { @MainActor in
@@ -159,7 +162,7 @@ struct ContextRulesScreen: View {
                             let signerDescs = selected.map { SignerDescriptor(type: $0.type, value: $0.identifier) }
                             let capturedRule = rule
                             ruleToRemoveWithSigners = nil
-                            Task {
+                            removeTask = Task {
                                 await performRemoveWithSigners(
                                     rule: capturedRule,
                                     signerDescs: signerDescs,
@@ -621,12 +624,14 @@ struct ContextRulesScreen: View {
         }
         do {
             let result = try await bridge.loadContextRules()
+            guard !Task.isCancelled else { return }
             let loaded = KotlinInterop.toArray(result, as: ParsedContextRule.self)
             await MainActor.run {
                 rules = loaded
                 isLoading = false
             }
         } catch {
+            guard !Task.isCancelled else { return }
             await MainActor.run {
                 defer { isLoading = false }
                 guard KotlinInterop.operationError(error) != .cancelled else { return }
@@ -644,11 +649,12 @@ struct ContextRulesScreen: View {
         errorMessage = nil
         signerLoadError = nil
         ruleToRemoveWithSigners = rule
-        Task {
+        removeTask = Task {
             let load = await SignerSelectionSupport.loadSignerChoice(
                 bridge: bridgeWrapper.bridge,
                 contractAddress: contractId
             )
+            guard !Task.isCancelled else { return }
             switch load {
             case .loaded(let choice):
                 if choice.connectedPasskeyOnly {
@@ -674,7 +680,8 @@ struct ContextRulesScreen: View {
         }
     }
 
-    /// Performs rule removal with optional multi-signer authorization.
+    /// Performs rule removal with optional multi-signer authorization. A cancelled task changes
+    /// nothing on the screen after the call.
     private func performRemoveWithSigners(
         rule: ParsedContextRule,
         signerDescs: [SignerDescriptor],
@@ -682,19 +689,23 @@ struct ContextRulesScreen: View {
         ed25519Secrets: [String: String]
     ) async {
         let bridge = bridgeWrapper.bridge
-        let ruleIdForBridge = Int32(bitPattern: rule.id)
         await MainActor.run {
             isRemoving = true
         }
         do {
-            let result = try await bridge.removeContextRule(
-                ruleId: ruleIdForBridge,
-                signerDescriptors: signerDescs,
-                delegatedSecretKeys: secretKeys,
-                ed25519SecretKeys: ed25519Secrets
-            )
+            let result = try await cancellableBridgeCall { cancellation in
+                try await bridge.removeContextRule(
+                    rule: rule,
+                    signerDescriptors: signerDescs,
+                    delegatedSecretKeys: secretKeys,
+                    ed25519SecretKeys: ed25519Secrets,
+                    cancellation: cancellation
+                )
+            }
+            guard !Task.isCancelled else { return }
             if result.success {
                 await loadRules(failureMessage: "Failed to refresh rules")
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     isRemoving = false
                 }
@@ -708,10 +719,10 @@ struct ContextRulesScreen: View {
                 }
             }
         } catch {
+            guard KotlinInterop.operationError(error) != .cancelled, !Task.isCancelled else { return }
             let msg = error.localizedDescription
             await MainActor.run {
                 defer { isRemoving = false }
-                guard KotlinInterop.operationError(error) != .cancelled else { return }
                 if bridge.isUserCancellation(message: msg) {
                     errorMessage = "Passkey authentication cancelled"
                 } else {

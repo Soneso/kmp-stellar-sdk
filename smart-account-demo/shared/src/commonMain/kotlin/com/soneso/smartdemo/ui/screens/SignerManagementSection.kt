@@ -87,6 +87,7 @@ import kotlinx.coroutines.launch
  * @param onEditSignerEntriesChanged Callback when edit entries change (edit mode).
  * @param existingSigners All signers from all on-chain rules for the reuse picker (edit mode).
  * @param connectedCredentialId Credential ID of the connected wallet's passkey (edit mode).
+ * @param onPasskeyRegistered Called with each passkey the form registers and stages.
  */
 @Composable
 fun SignerManagementSection(
@@ -119,6 +120,7 @@ fun SignerManagementSection(
     onEditSignerEntriesChanged: ((List<EditSignerEntry>) -> Unit)? = null,
     existingSigners: List<SmartAccountSigner> = emptyList(),
     connectedCredentialId: String? = null,
+    onPasskeyRegistered: (ExternalSigner) -> Unit = {},
     captionModifier: Modifier = Modifier
 ) {
     // --- Signer Header Card ---
@@ -536,17 +538,14 @@ fun SignerManagementSection(
                                         scope.launch {
                                             onIsLoadingPasskeysChanged(true)
                                             try {
-                                                val loaded = loadAvailablePasskeySigners(
-                                                    excludeCredentialId = connectedCredentialIdForLoad
-                                                )
+                                                val loaded = loadReusablePasskeys(fieldErrors, onFieldErrorsChanged) {
+                                                    loadAvailablePasskeySigners(excludeCredentialId = connectedCredentialIdForLoad)
+                                                } ?: return@launch
                                                 onAvailablePasskeysChanged(loaded)
                                                 onPasskeysLoadedChanged(true)
                                                 if (loaded.isEmpty()) {
                                                     ActivityLogState.info("No additional passkey signers found")
                                                 }
-                                            } catch (e: Throwable) {
-                                                if (e is CancellationException) throw e
-                                                ActivityLogState.error("Failed to load passkeys: ${e.message}")
                                             } finally {
                                                 onIsLoadingPasskeysChanged(false)
                                             }
@@ -651,6 +650,7 @@ fun SignerManagementSection(
                                                     onSignersChanged(signers + newSigner)
                                                 }
                                                 onFieldErrorsChanged(fieldErrors - "signers")
+                                                onPasskeyRegistered(newSigner)
                                                 // Also add to available list so it shows as "already added"
                                                 onAvailablePasskeysChanged(availablePasskeys + newSigner)
                                                 onPasskeysLoadedChanged(true)
@@ -688,6 +688,28 @@ fun SignerManagementSection(
                 }
             }
         }
+    }
+}
+
+/**
+ * Loads the passkeys the "Reuse Signer" button offers. Each attempt first clears the "signers"
+ * error of [fieldErrors]; a failure sets it, logs it and returns null. Cancellation propagates
+ * without an error.
+ */
+internal suspend fun loadReusablePasskeys(
+    fieldErrors: Map<String, String>,
+    onFieldErrorsChanged: (Map<String, String>) -> Unit,
+    load: suspend () -> List<ExternalSigner>
+): List<ExternalSigner>? {
+    onFieldErrorsChanged(fieldErrors - "signers")
+    return try {
+        load()
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        val message = "Failed to load passkeys: ${e.message}"
+        onFieldErrorsChanged(fieldErrors + ("signers" to message))
+        ActivityLogState.error(message)
+        null
     }
 }
 

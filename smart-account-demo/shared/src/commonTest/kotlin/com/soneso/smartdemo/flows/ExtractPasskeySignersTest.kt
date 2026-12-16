@@ -14,7 +14,12 @@ import com.soneso.stellar.sdk.smartaccount.core.SmartAccountBuilders
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
 import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
 import com.soneso.stellar.sdk.smartaccount.oz.ParsedContextRule
+import com.soneso.smartdemo.state.DemoState
+import com.soneso.stellar.sdk.smartaccount.core.WalletException
+import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
+import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
+import kotlin.test.assertFailsWith
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
@@ -154,5 +159,27 @@ class ExtractPasskeySignersTest {
         val result = extractPasskeySigners(rules)
 
         assertTrue(result.isEmpty())
+    }
+
+    /** Runs [block] with a kit that has no connected wallet, so every rule read fails. */
+    private suspend fun withUnconnectedKit(block: suspend () -> Unit) {
+        val kit = OZSmartAccountKit.create(buildDemoKitConfig())
+        try {
+            DemoState.setKitInstance(kit)
+            block()
+        } finally {
+            kit.close()
+            DemoState.reset()
+        }
+    }
+
+    @Test
+    fun aFailedRuleReadReachesEveryCallerInsteadOfAnEmptyList() = runTest {
+        withUnconnectedKit {
+            assertFailsWith<WalletException.NotConnected> { loadContextRules() }
+            assertFailsWith<WalletException.NotConnected> { loadAvailablePasskeySigners(excludeCredentialId = null) }
+            assertFailsWith<WalletException.NotConnected> { loadAllOnChainSigners() }
+            assertFailsWith<WalletException.NotConnected> { loadAccountSigners() }
+        }
     }
 }

@@ -74,15 +74,61 @@ suspend fun submitContextRuleEdits(
     selectedSigners: List<SelectedSigner>,
     refresh: EditSignerRefresh? = null,
     onProgress: (String) -> Unit
-): ContextRuleEditResult = submitContextRuleEdits(diff, selectedSigners, onProgress, refresh, ::addSignerByType)
+): ContextRuleEditResult = submitContextRuleEdits(diff, selectedSigners, onProgress, refresh, addSigner = ::addSignerByType)
 
-/** Runs [submitContextRuleEdits] with [addSigner] submitting each new signer. */
+/**
+ * Runs [submitContextRuleEdits] with [addSigner] submitting each new signer and [removeSigner]
+ * each removal. A failure thrown by a step ends the edit like a failed step. Every return deletes
+ * this device's records of the removed passkeys that no longer control the wallet and carries
+ * the passkeys the result card offers to let connect on this device. Cancellation propagates
+ * after the activity log received what [progress] kept until then.
+ */
 internal suspend fun submitContextRuleEdits(
     diff: ContextRuleEditDiff,
     selectedSigners: List<SelectedSigner>,
     onProgress: (String) -> Unit,
     refresh: EditSignerRefresh? = null,
+    removeSigner: suspend (ruleId: UInt, signerId: UInt, selectedSigners: List<SelectedSigner>) -> ContextRuleResult =
+        ::removeSignerFromRule,
+    passkeys: PasskeyConfirmationSource = kitPasskeyConfirmationSource(),
+    progress: ContextRuleEditProgress = ContextRuleEditProgress(),
     addSigner: suspend (ruleId: UInt, entry: EditSignerEntry, selectedSigners: List<SelectedSigner>) -> ContextRuleResult
+): ContextRuleEditResult = try {
+    val result = try {
+        applyContextRuleEdits(diff, selectedSigners, onProgress, refresh, addSigner, removeSigner, progress)
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        failureResult(
+            progress.completedOperations, diff.totalOperations, progress.currentStep ?: "Starting the edit",
+            e.message ?: e.toString(), progress.transactionHashes
+        )
+    }
+    deleteRemovedPasskeyRecords(progress.removed, passkeys) { progress.uncheckedDeletions += it }
+    progress.offers += offersForDeletedRecords(progress.uncheckedDeletions.toList(), diff.ruleId, passkeys)
+    progress.uncheckedDeletions.clear()
+    collectConfirmationOffers(progress.registeredAdded, NEW_PASSKEY_OFFER_NOTE, passkeys, progress.offers)
+    result.copy(
+        transactionHashes = progress.transactionHashes.toList(),
+        confirmationOffers = progress.offers.distinctBy { it.credentialId }
+    )
+} catch (e: CancellationException) {
+    ActivityLogState.info(progress.cancelledSummary(diff.ruleId, diff.totalOperations))
+    throw e
+}
+
+/**
+ * Applies the steps of [diff] in order and returns at the first failure, recording the completed
+ * operations, the signers whose removal succeeded and the registered passkeys whose addition
+ * succeeded in [progress].
+ */
+private suspend fun applyContextRuleEdits(
+    diff: ContextRuleEditDiff,
+    selectedSigners: List<SelectedSigner>,
+    onProgress: (String) -> Unit,
+    refresh: EditSignerRefresh?,
+    addSigner: suspend (ruleId: UInt, entry: EditSignerEntry, selectedSigners: List<SelectedSigner>) -> ContextRuleResult,
+    removeSigner: suspend (ruleId: UInt, signerId: UInt, selectedSigners: List<SelectedSigner>) -> ContextRuleResult,
+    progress: ContextRuleEditProgress
 ): ContextRuleEditResult {
     if (diff.isEmpty) {
         return ContextRuleEditResult(
@@ -108,28 +154,28 @@ internal suspend fun submitContextRuleEdits(
         )
 
     val ruleId = diff.ruleId
-    var completedOps = 0
-    val txHashes = mutableListOf<String>()
+    val txHashes = progress.transactionHashes
     var selected = selectedSigners
     var requirement = refresh?.selectedFor
 
     // Before a step that follows an applied one, the signers are checked against the
     // requirement as it is now. Returns the result that stops the edit, or null to go on.
     suspend fun refreshBefore(stepName: String): ContextRuleEditResult? {
-        if (refresh == null || completedOps == 0) return null
+        progress.currentStep = stepName
+        if (refresh == null || progress.completedOperations == 0) return null
         val choice = try {
             refresh.load()
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             return failureResult(
-                completedOps, diff.totalOperations, stepName,
+                progress.completedOperations, diff.totalOperations, stepName,
                 "The signers could not be loaded: ${e.message ?: e}. Edit the rule again to apply the remaining changes.",
                 txHashes
             )
         }
         if (sameRequiredSigners(choice.requirement, requirement)) return null
         val fresh = refresh.reselect(choice) ?: return failureResult(
-            completedOps, diff.totalOperations, stepName,
+            progress.completedOperations, diff.totalOperations, stepName,
             "The earlier changes changed the signers this edit needs. Edit the rule again to apply the remaining changes.",
             txHashes
         )
@@ -147,14 +193,14 @@ internal suspend fun submitContextRuleEdits(
             val newName = diff.newName ?: ""
             val result = updateContextRuleName(ruleId, newName, selected)
             if (!result.success) {
-                return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
+                return failureResult(progress.completedOperations, diff.totalOperations, stepName, result.error, txHashes)
             }
-            completedOps++
+            progress.completedOperations++
             result.hash?.let { txHashes.add(it) }
             ActivityLogState.info("Rule name updated successfully")
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
+            return failureResult(progress.completedOperations, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
 
@@ -169,15 +215,16 @@ internal suspend fun submitContextRuleEdits(
             val signerId = signerEntry.onChainId
                 ?: throw IllegalStateException("Cannot remove signer without on-chain ID")
 
-            val result = removeSignerFromRule(ruleId, signerId, selected)
+            val result = removeSigner(ruleId, signerId, selected)
             if (!result.success) {
-                return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
+                return failureResult(progress.completedOperations, diff.totalOperations, stepName, result.error, txHashes)
             }
-            completedOps++
+            progress.completedOperations++
             result.hash?.let { txHashes.add(it) }
+            progress.removed += signerEntry.signer
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
+            return failureResult(progress.completedOperations, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
 
@@ -189,13 +236,14 @@ internal suspend fun submitContextRuleEdits(
         try {
             val result = addSigner(ruleId, signerEntry, selected)
             if (!result.success) {
-                return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
+                return failureResult(progress.completedOperations, diff.totalOperations, stepName, result.error, txHashes)
             }
-            completedOps++
+            progress.completedOperations++
             result.hash?.let { txHashes.add(it) }
+            if (signerEntry.registeredHere) progress.registeredAdded += signerEntry.signer
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
+            return failureResult(progress.completedOperations, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
 
@@ -215,7 +263,7 @@ internal suspend fun submitContextRuleEdits(
         ActivityLogState.info(authGuardMsg)
         return ContextRuleEditResult(
             success = true,
-            completedOperations = completedOps,
+            completedOperations = progress.completedOperations,
             totalOperations = diff.totalOperations,
             partialDueToAuthGuard = true,
             authGuardMessage = authGuardMsg,
@@ -236,13 +284,13 @@ internal suspend fun submitContextRuleEdits(
 
             val result = removePolicyFromRule(ruleId, policyId, selected)
             if (!result.success) {
-                return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
+                return failureResult(progress.completedOperations, diff.totalOperations, stepName, result.error, txHashes)
             }
-            completedOps++
+            progress.completedOperations++
             result.hash?.let { txHashes.add(it) }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
+            return failureResult(progress.completedOperations, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
 
@@ -302,9 +350,9 @@ internal suspend fun submitContextRuleEdits(
                 }
 
                 if (!result.success) {
-                    return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
+                    return failureResult(progress.completedOperations, diff.totalOperations, stepName, result.error, txHashes)
                 }
-                completedOps++
+                progress.completedOperations++
                 result.hash?.let { txHashes.add(it) }
             } else {
                 // All other policy types: remove + re-add (2 transactions)
@@ -317,23 +365,23 @@ internal suspend fun submitContextRuleEdits(
 
                 val removeResult = removePolicyFromRule(ruleId, policyId, selected)
                 if (!removeResult.success) {
-                    return failureResult(completedOps, diff.totalOperations, "$stepName (remove)", removeResult.error, txHashes)
+                    return failureResult(progress.completedOperations, diff.totalOperations, "$stepName (remove)", removeResult.error, txHashes)
                 }
-                completedOps++
+                progress.completedOperations++
                 removeResult.hash?.let { txHashes.add(it) }
 
                 refreshBefore("$stepName (re-add)")?.let { return it }
                 onProgress("$stepName (adding new)...")
                 val addResult = addPolicyToRule(ruleId, policyEntry.address, installParams, selected)
                 if (!addResult.success) {
-                    return failureResult(completedOps, diff.totalOperations, "$stepName (re-add)", addResult.error, txHashes)
+                    return failureResult(progress.completedOperations, diff.totalOperations, "$stepName (re-add)", addResult.error, txHashes)
                 }
-                completedOps++
+                progress.completedOperations++
                 addResult.hash?.let { txHashes.add(it) }
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
+            return failureResult(progress.completedOperations, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
 
@@ -348,13 +396,13 @@ internal suspend fun submitContextRuleEdits(
 
             val result = addPolicyToRule(ruleId, policyEntry.address, installParams, selected)
             if (!result.success) {
-                return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
+                return failureResult(progress.completedOperations, diff.totalOperations, stepName, result.error, txHashes)
             }
-            completedOps++
+            progress.completedOperations++
             result.hash?.let { txHashes.add(it) }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
+            return failureResult(progress.completedOperations, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
 
@@ -366,21 +414,21 @@ internal suspend fun submitContextRuleEdits(
         try {
             val result = updateContextRuleValidUntil(ruleId, diff.newExpiry, selected)
             if (!result.success) {
-                return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
+                return failureResult(progress.completedOperations, diff.totalOperations, stepName, result.error, txHashes)
             }
-            completedOps++
+            progress.completedOperations++
             result.hash?.let { txHashes.add(it) }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
+            return failureResult(progress.completedOperations, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
 
-    ActivityLogState.success("All $completedOps edit operations completed successfully")
+    ActivityLogState.success("All ${progress.completedOperations} edit operations completed successfully")
 
     return ContextRuleEditResult(
         success = true,
-        completedOperations = completedOps,
+        completedOperations = progress.completedOperations,
         totalOperations = diff.totalOperations,
         partialDueToAuthGuard = false,
         authGuardMessage = null,

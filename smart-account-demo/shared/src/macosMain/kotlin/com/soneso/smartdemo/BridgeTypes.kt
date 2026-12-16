@@ -7,6 +7,7 @@
 
 package com.soneso.smartdemo
 
+import com.soneso.smartdemo.flows.PasskeyConfirmationOffer
 import com.soneso.smartdemo.flows.SignerRequirement
 
 /**
@@ -194,10 +195,13 @@ data class RuleMembershipBridge(
  *
  * @property signerInfo Classified signer display info.
  * @property ruleMemberships All context rules this signer appears in.
+ * @property needsConfirmation True for a passkey that connects to the wallet on this device only
+ *   after [MacOSBridge.confirmPasskeyOnThisDevice].
  */
 data class SignerEntryBridge(
     val signerInfo: SignerInfoBridge,
-    val ruleMemberships: List<RuleMembershipBridge>
+    val ruleMemberships: List<RuleMembershipBridge>,
+    val needsConfirmation: Boolean
 )
 
 /**
@@ -219,6 +223,8 @@ data class SignerEntryBridge(
  *   [modifiedPolicyDescriptors]).
  * @property expiryChanged True if the expiration was modified.
  * @property newExpiry The new absolute expiry ledger number, or null to remove expiry.
+ * @property registeredPasskeyIds Credential IDs of the new passkey signers the form registered,
+ *   as opposed to ones picked from existing signers.
  */
 data class ContextRuleEditDiffBridge(
     val ruleId: Int,
@@ -231,7 +237,8 @@ data class ContextRuleEditDiffBridge(
     val modifiedPolicyDescriptors: List<PolicyDescriptor>,
     val modifiedPolicyIds: List<Int>,
     val expiryChanged: Boolean,
-    val newExpiry: Int?
+    val newExpiry: Int?,
+    val registeredPasskeyIds: List<String>
 )
 
 /**
@@ -250,6 +257,7 @@ data class ContextRuleEditDiffBridge(
  * @property transactionHashes Hashes of the transactions submitted by the completed
  *   operations, in execution order (also populated for the operations that succeeded
  *   before a failure).
+ * @property confirmationOffers Passkeys the result card offers to let connect on this device.
  */
 data class ContextRuleEditResultBridge(
     val success: Boolean,
@@ -259,7 +267,8 @@ data class ContextRuleEditResultBridge(
     val authGuardMessage: String?,
     val error: String?,
     val failedStep: String?,
-    val transactionHashes: List<String>
+    val transactionHashes: List<String>,
+    val confirmationOffers: List<PasskeyConfirmationOffer>
 )
 
 /**
