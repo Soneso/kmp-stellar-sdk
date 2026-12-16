@@ -684,7 +684,7 @@ class SmartAccountKitTest {
 
     @Test
     fun testWalletOperations_connectWallet_withValidSession_noNetwork() = runTest {
-        // A session whose credential has no approved record ends before any network read.
+        // A session whose credential has no approved record stays stored, without any network read.
         val config = createTestConfig()
         val storage = InMemoryStorageAdapter()
         val kit = OZSmartAccountKit.create(config.copy(storage = storage))
@@ -699,7 +699,7 @@ class SmartAccountKitTest {
 
         val result = kit.walletOperations.connectWallet()
         assertNull(result)
-        assertNull(storage.getSession())
+        assertEquals(session, storage.getSession())
     }
 
     @Test
@@ -710,10 +710,11 @@ class SmartAccountKitTest {
         val storage = InMemoryStorageAdapter()
         val kit = OZSmartAccountKit.create(config.copy(storage = storage))
 
-        // Save an expired session
+        val contractId = "CBCD1234" + "A".repeat(48)
+        storage.save(StoredCredential("AQID", ByteArray(65), contractId, CredentialDeploymentStatus.DEPLOYED, birthWasmHash = TEST_ACCOUNT_WASM))
         val session = StoredSession(
-            credentialId = "test-credential-1",
-            contractId = "CBCD1234" + "A".repeat(48),
+            credentialId = "AQID",
+            contractId = contractId,
             connectedAt = Clock.System.now().toEpochMilliseconds() - 120000,
             expiresAt = Clock.System.now().toEpochMilliseconds() - 60000 // Expired
         )
@@ -721,6 +722,7 @@ class SmartAccountKitTest {
 
         val result = kit.walletOperations.connectWallet()
         assertNull(result)
+        assertNull(storage.getSession())
     }
 
     @Test
@@ -736,10 +738,11 @@ class SmartAccountKitTest {
         val storage = InMemoryStorageAdapter()
         val kit = OZSmartAccountKit.create(config.copy(storage = storage))
 
-        // Save an expired session
+        val contractId = "CBCD1234" + "A".repeat(48)
+        storage.save(StoredCredential("AQID", ByteArray(65), contractId, CredentialDeploymentStatus.DEPLOYED, birthWasmHash = TEST_ACCOUNT_WASM))
         val session = StoredSession(
-            credentialId = "test-credential-1",
-            contractId = "CBCD1234" + "A".repeat(48),
+            credentialId = "AQID",
+            contractId = contractId,
             connectedAt = Clock.System.now().toEpochMilliseconds() - 120000,
             expiresAt = Clock.System.now().toEpochMilliseconds() - 60000 // Expired
         )
@@ -2247,7 +2250,7 @@ class SmartAccountKitTest {
     @Test
     fun testConnectWallet_withOptionsAcceptsParameter() = runTest {
         // ConnectWalletOptions() with defaults (prompt=false, fresh=false) should work.
-        // A session without an approved record is cleared and the call returns null.
+        // A session without an approved record stays stored and the call returns null.
         val mockProvider = CancellableWebAuthnProvider()
         val config = createTestConfig(webauthnProvider = mockProvider)
         val storage = InMemoryStorageAdapter()
@@ -2265,7 +2268,7 @@ class SmartAccountKitTest {
             options = OZWalletOperations.ConnectWalletOptions()
         )
         assertNull(result)
-        assertNull(storage.getSession())
+        assertEquals(session, storage.getSession())
     }
 
     @Test

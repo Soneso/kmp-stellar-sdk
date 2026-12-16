@@ -202,15 +202,20 @@ class WalletOperationsValidationTest {
 
     @Test
     fun testConnectWallet_cancelledRecordRead_keepsSessionAndConnection() = runTest {
-        var cancel: () -> Unit = {}
-        val backing = InMemoryStorageAdapter()
-        val storage = object : StorageAdapter by backing {
-            override suspend fun get(credentialId: String): StoredCredential? = backing.get(credentialId).also { cancel() }
+        for (approved in listOf(true, false)) {
+            var cancel: () -> Unit = {}
+            val backing = InMemoryStorageAdapter()
+            val storage = object : StorageAdapter by backing {
+                override suspend fun get(credentialId: String): StoredCredential? = backing.get(credentialId).also { cancel() }
+            }
+            val (kit, session) = approvedConnection(buildNoRpcMockServer(), storage)
+            if (!approved) backing.save(StoredCredential(credentialIdB64, registrationPublicKey(), session.contractId))
+            val endings = recordEndings(kit)
+            assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.walletOperations.connectWallet() }
+            assertConnectionKept(kit, session)
+            assertTrue(endings.isEmpty(), "approved=$approved")
+            kit.close()
         }
-        val (kit, session) = approvedConnection(buildNoRpcMockServer(), storage)
-        assertCallerCancellation { cancelCall -> cancel = cancelCall; kit.walletOperations.connectWallet() }
-        assertConnectionKept(kit, session)
-        kit.close()
     }
 
     @Test
@@ -2565,9 +2570,10 @@ class WalletOperationsValidationTest {
     private fun explicit(contractId: String? = null, fresh: Boolean = false) =
         OZWalletOperations.ConnectWalletOptions(credentialId = credentialIdB64, contractId = contractId, fresh = fresh)
 
-    private suspend fun saveSessionFor(kit: OZSmartAccountKit, contractId: String): StoredSession {
+    private suspend fun saveSessionFor(kit: OZSmartAccountKit, contractId: String, expired: Boolean = false): StoredSession {
         val now = currentTimeMillis()
-        return StoredSession(credentialIdB64, contractId, now, now + 3_600_000L).also { kit.getStorage().saveSession(it) }
+        val expiresAt = if (expired) now - 1_000L else now + 3_600_000L
+        return StoredSession(credentialIdB64, contractId, now, expiresAt).also { kit.getStorage().saveSession(it) }
     }
 
     @Test
@@ -3025,30 +3031,51 @@ class WalletOperationsValidationTest {
     }
 
     @Test
-    fun testRestore_withoutApproval_clearsTheSessionBeforeAnyRead_orPrompts() = runTest {
-        for (prompt in listOf(false, true)) {
+    fun testRestore_withoutApproval_keepsTheSessionWithoutNetworkReads_orPrompts() = runTest {
+        for (expired in listOf(false, true)) for (prompt in listOf(false, true)) {
+            val case = "expired=$expired, prompt=$prompt"
             val (world, creation) = connectWorld()
             val provider = authenticatingProvider()
             val kit = connectKit(world, provider)
             kit.getStorage().save(StoredCredential(credentialIdB64, registrationPublicKey(), creation.contractId))
             kit.setConnectedState(credentialIdB64, creation.contractId)
-            saveSessionFor(kit, creation.contractId)
+            val session = saveSessionFor(kit, creation.contractId, expired)
             val endings = recordEndings(kit)
 
             val result = kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = prompt))
 
             if (prompt) {
-                assertEquals(1, provider.authenticateCallCount)
-                assertEquals(creation.contractId, assertIs<ConnectWalletResult.Connected>(result).contractId)
+                assertEquals(1, provider.authenticateCallCount, case)
+                assertEquals(creation.contractId, assertIs<ConnectWalletResult.Connected>(result).contractId, case)
+                val replaced = assertNotNull(kit.getStorage().getSession(), case)
+                assertEquals(replaced.connectedAt + kit.config.sessionExpiryMs, replaced.expiresAt, case)
             } else {
-                assertNull(result)
-                assertTrue(world.calls.isEmpty())
-                assertNull(kit.getStorage().getSession())
-                assertFalse(kit.isConnected)
-                assertEquals(listOf("disconnected ${creation.contractId}"), endings)
+                assertNull(result, case)
+                assertNull(kit.walletOperations.connectWallet(), case)
+                assertTrue(world.calls.isEmpty(), case)
+                assertEquals(session, kit.getStorage().getSession(), case)
+                assertFalse(kit.isConnected, case)
             }
+            assertEquals(listOf("disconnected ${creation.contractId}"), endings, case)
             kit.close()
         }
+    }
+
+    @Test
+    fun testRestore_keptSession_namesTheWalletAPromptCannotFind() = runTest {
+        val (world, creation) = connectWorld(KeyPair.random())
+        val kit = connectKit(world)
+        saveSessionFor(kit, creation.contractId)
+
+        assertFailsWith<WalletException.NotFound> {
+            kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true))
+        }
+        val contractId = assertNotNull(kit.getStorage().getSession()).contractId
+        assertEquals(creation.contractId, kit.walletOperations.connectToContract(contractId))
+
+        assertNull(kit.getStorage().getSession())
+        assertEquals(creation.contractId to null, kit.contractId to kit.credentialId)
+        kit.close()
     }
 
     @Test
@@ -3092,26 +3119,29 @@ class WalletOperationsValidationTest {
 
     @Test
     fun testRestore_staleEnd_keepsANewerConnection() = runTest {
-        val cases = listOf("other credential", "same credential", "same credential at the reread", "replaced session", "connected before")
+        val cases = listOf(
+            "other credential", "same credential", "same credential at the reread", "replaced session", "connected before", "unapproved record"
+        )
         for (case in cases) {
             val (world, creation) = connectWorld()
             val contract = creation.contractId
             world.rules[contract to 0u] = contextRuleScVal(emptyList())
             var reads = 0
+            val hookedRead = if (case == "unapproved record") 1 else 2
             var sessionReads = 0
-            var onSecondRecordRead: suspend () -> Unit = {}
+            var onHookedRecordRead: suspend () -> Unit = {}
             var onSessionReread: suspend () -> Unit = {}
             val backing = InMemoryStorageAdapter()
             val storage = object : StorageAdapter by backing {
                 override suspend fun get(credentialId: String): StoredCredential? =
                     // Each record read also looks up the padded spelling of the ID; only the canonical one counts.
-                    backing.get(credentialId).also { if (credentialId == credentialIdB64 && ++reads == 2) onSecondRecordRead() }
+                    backing.get(credentialId).also { if (credentialId == credentialIdB64 && ++reads == hookedRead) onHookedRecordRead() }
 
                 override suspend fun getSession(): StoredSession? =
                     backing.getSession().also { if (++sessionReads == 2) onSessionReread() }
             }
             val kit = connectKit(world, storage = storage)
-            backing.save(approvedRecord(contract))
+            backing.save(if (case == "unapproved record") StoredCredential(credentialIdB64, registrationPublicKey(), contract) else approvedRecord(contract))
             val keptCredential = if (case == "other credential" || case == "connected before") "other-credential" else credentialIdB64
             kit.setConnectedState(if (case == "connected before") keptCredential else credentialIdB64, contract)
             val session = saveSessionFor(kit, contract)
@@ -3120,11 +3150,11 @@ class WalletOperationsValidationTest {
                 "replaced session" -> session.copy(connectedAt = session.connectedAt + 1)
                 else -> session
             }
-            // The newer state arrives while the restore verifies the wallet it will refuse.
-            onSecondRecordRead = {
+            // The newer state arrives while the restore verifies the wallet it will refuse, or reads a record without approval.
+            onHookedRecordRead = {
                 when (case) {
                     "other credential" -> { kit.setConnectedState(keptCredential, contract); backing.saveSession(newer) }
-                    "same credential" -> kit.setConnectedState(credentialIdB64, contract)
+                    "same credential", "unapproved record" -> kit.setConnectedState(credentialIdB64, contract)
                     "replaced session" -> backing.saveSession(newer)
                 }
             }
@@ -3134,7 +3164,7 @@ class WalletOperationsValidationTest {
 
             assertNull(kit.walletOperations.connectWallet(), case)
 
-            assertEquals(2, reads, case)
+            assertEquals(hookedRead, reads, case)
             assertEquals(contract to keptCredential, kit.contractId to kit.credentialId, case)
             assertEquals(if (case == "connected before") null else newer, backing.getSession(), case)
             assertTrue(endings.isEmpty(), case)
@@ -3173,16 +3203,16 @@ class WalletOperationsValidationTest {
             override suspend fun clearSession() { backing.clearSession(); duringClear() }
         }
         val kit = mockKit(buildNoRpcMockServer(), storage = storage)
-        kit.setConnectedState("expired-credential", validContractAddress)
-        val now = currentTimeMillis()
-        backing.saveSession(StoredSession("expired-credential", validContractAddress, now - 7_200_000L, now - 1_000L))
+        backing.save(approvedRecord(validContractAddress))
+        kit.setConnectedState(credentialIdB64, validContractAddress)
+        saveSessionFor(kit, validContractAddress, expired = true)
         // Only the generation tells this newer connection from the restored one.
-        duringClear = { kit.setConnectedState("expired-credential", validContractAddress) }
+        duringClear = { kit.setConnectedState(credentialIdB64, validContractAddress) }
         val endings = recordEndings(kit)
 
         assertNull(kit.walletOperations.connectWallet())
 
-        assertEquals(validContractAddress to "expired-credential", kit.contractId to kit.credentialId)
+        assertEquals(validContractAddress to credentialIdB64, kit.contractId to kit.credentialId)
         assertEquals(listOf("expired $validContractAddress"), endings)
         kit.close()
     }
@@ -3274,17 +3304,10 @@ class WalletOperationsValidationTest {
         // The RPC-less server proves the expired session short-circuits before any contract check.
         val storage = InMemoryStorageAdapter()
         val kit = mockKit(buildNoRpcMockServer(), storage = storage)
-        kit.setConnectedState("expired-credential", validContractAddress)
+        storage.save(approvedRecord(validContractAddress))
+        kit.setConnectedState(credentialIdB64, validContractAddress)
         val endings = recordEndings(kit)
-        val now = currentTimeMillis()
-        storage.saveSession(
-            StoredSession(
-                credentialId = "expired-credential",
-                contractId = validContractAddress,
-                connectedAt = now - 7_200_000L,
-                expiresAt = now - 1_000L
-            )
-        )
+        saveSessionFor(kit, validContractAddress, expired = true)
         val expiredEvents = mutableListOf<SmartAccountEvent.SessionExpired>()
         var connectedAtExpiry: Boolean? = null
         kit.events.on<SmartAccountEvent.SessionExpired> { expiredEvents.add(it); connectedAtExpiry = kit.isConnected }
@@ -3294,11 +3317,30 @@ class WalletOperationsValidationTest {
         assertNull(result)
         assertEquals(false, connectedAtExpiry, "the connection ends before SessionExpired")
         assertEquals(1, expiredEvents.size, "an expired session must be reported to the application")
-        assertEquals("expired-credential", expiredEvents.single().credentialId)
+        assertEquals(credentialIdB64, expiredEvents.single().credentialId)
         assertEquals(validContractAddress, expiredEvents.single().contractId)
         assertNull(storage.getSession(), "the expired session must be removed")
         assertFalse(kit.isConnected)
         assertEquals(listOf("expired $validContractAddress", "disconnected $validContractAddress"), endings)
+    }
+
+    @Test
+    fun testConnectWallet_expiredSession_unreadableRecordOrMalformedId_throwsAndKeepsSessionAndConnection() = runTest {
+        for (malformed in listOf(false, true)) {
+            val kit = mockKit(buildNoRpcMockServer(), storage = FailingReadStorage())
+            val credentialId = if (malformed) "not base64!" else credentialIdB64
+            kit.setConnectedState(credentialId, validContractAddress)
+            val now = currentTimeMillis()
+            val session = StoredSession(credentialId, validContractAddress, now, now - 1_000L).also { kit.getStorage().saveSession(it) }
+            val endings = recordEndings(kit)
+
+            val error = assertFailsWith<Exception> { kit.walletOperations.connectWallet() }
+
+            if (malformed) assertIs<ValidationException.InvalidInput>(error) else assertIs<StorageException.ReadFailed>(error)
+            assertConnectionKept(kit, session)
+            assertTrue(endings.isEmpty(), "malformed=$malformed")
+            kit.close()
+        }
     }
 
     @Test

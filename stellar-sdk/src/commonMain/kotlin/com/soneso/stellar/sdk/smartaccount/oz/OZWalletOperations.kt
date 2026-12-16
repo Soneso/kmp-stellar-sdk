@@ -659,8 +659,10 @@ class OZWalletOperations internal constructor(
      * 1. If credentialId/contractId provided: validate both, then connect with that passkey.
      * 2. If fresh = true: skip session, trigger WebAuthn authentication.
      * 3. Otherwise, read the stored session. A valid session reconnects without a prompt when the
-     *    passkey's record is approved or marks an added passkey. An expired session, a session
-     *    without such a record (before any network read) and a reconnect refused with
+     *    passkey's record is approved or marks an added passkey. A session without such a record
+     *    stays stored, expired or not, and the restore makes no network read: a connection with
+     *    its credential and contract ends, then [SmartAccountEvent.WalletDisconnected] is
+     *    emitted. An expired session with such a record and a reconnect refused with
      *    [WalletException.ProvenanceUnverified], [WalletException.OwnershipUnverified],
      *    [WalletException.CodeNotAccepted] or [WalletException.NotFound] end the session: it is
      *    cleared, a connection with its credential and contract ends, then
@@ -813,21 +815,31 @@ class OZWalletOperations internal constructor(
     }
 
     /**
-     * Reconnects the stored session without a prompt, or returns null after ending a session that
-     * cannot reconnect so (see [endStaleSession]).
+     * Reconnects the stored session without a prompt, or returns null. A session whose credential
+     * has neither an approved record nor an addition marker for its contract stays stored; a
+     * connection with its credential and contract that has not changed since the restore began
+     * ends with [SmartAccountEvent.WalletDisconnected]. An expired session with either, and one
+     * whose wallet the connect refuses or does not find, is ended (see [endStaleSession]). Other
+     * errors propagate and keep the session.
      */
     private suspend fun restoreSession(): ConnectWalletResult.Connected? {
         val generation = kit.connectionGeneration
         val session = kit.getStorage().getSession() ?: return null
-        if (session.isExpired) {
-            endStaleSession(session, generation, expired = true)
-            return null
-        }
         val credentialId = SmartAccountUtils.canonicalCredentialId(session.credentialId)
         val record = credentialManager.getCredential(credentialId)?.takeIf { it.contractId == session.contractId }
         if (record == null || !(record.isApproved || record.isAdditionMarker)) {
-            // Without an approval the connect needs a passkey assertion, which a restore never prompts for.
-            endStaleSession(session, generation, expired = false)
+            // Without an approval the connect needs a passkey assertion, which a restore never prompts for. The
+            // session stays: it may be the only stored copy of the wallet's address.
+            currentCoroutineContext().ensureActive()
+            withContext(NonCancellable) {
+                if (kit.endConnectionIf(generation, session.credentialId, session.contractId)) {
+                    kit.events.emit(SmartAccountEvent.WalletDisconnected(contractId = session.contractId))
+                }
+            }
+            return null
+        }
+        if (session.isExpired) {
+            endStaleSession(session, generation, expired = true)
             return null
         }
         val result = try {
