@@ -85,6 +85,15 @@ class SignerRequirementTest {
         assertFalse(isConnectedPasskeyOnly(listOf(account), connectedId))
         assertFalse(isConnectedPasskeyOnly(listOf(connected, stored), connectedId))
         assertFalse(isConnectedPasskeyOnly(listOf(connected), null))
+        // Without a connected passkey the SDK refuses the single-passkey path.
+        assertFalse(isConnectedPasskeyOnly(emptyList(), null))
+    }
+
+    @Test
+    fun onlyAnEmptyListWithoutAConnectedPasskeyNeedsAPasskeyConnection() {
+        assertTrue(needsPasskeyConnection(emptyList(), null))
+        assertFalse(needsPasskeyConnection(listOf(account), null))
+        assertFalse(needsPasskeyConnection(emptyList(), connectedId))
     }
 
     @Test

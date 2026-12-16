@@ -67,9 +67,27 @@ object DemoState {
     var contractId: String? by mutableStateOf(null)
         private set
 
-    /** The active credential ID (Base64URL), null if disconnected. */
+    /** The active credential ID (Base64URL), null if disconnected or opened by address. */
     var credentialId: String? by mutableStateOf(null)
         private set
+
+    /**
+     * True when the wallet was opened by its address: connected with no passkey credential.
+     * Every signed action then asks for its signers.
+     */
+    val openedByAddress: Boolean
+        get() = isConnected && credentialId == null
+
+    /**
+     * True while the app starts: the kit initializes and the saved session is restored. Every
+     * creation and connection entry waits for it.
+     */
+    var isStarting: Boolean by mutableStateOf(false)
+        internal set
+
+    /** True once the start ran its session restore; a cancelled or failed start runs again. */
+    var startupCompleted: Boolean = false
+        internal set
 
     /** The connected wallet's XLM balance (display string), null if unknown. */
     var balance: String? by mutableStateOf(null)
@@ -214,6 +232,8 @@ object DemoState {
         isConnected = false
         contractId = null
         credentialId = null
+        isStarting = false
+        startupCompleted = false
         balance = null
         demoTokenContractId = null
         demoTokenBalance = null

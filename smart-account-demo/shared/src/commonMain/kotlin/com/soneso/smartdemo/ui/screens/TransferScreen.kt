@@ -69,6 +69,7 @@ import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.ui.components.AnnouncedChoices
 import com.soneso.smartdemo.ui.components.AnnouncedOption
+import com.soneso.smartdemo.ui.components.PasskeyRequiredCard
 import com.soneso.smartdemo.ui.components.SignerLoadErrorCard
 import com.soneso.smartdemo.ui.components.SignerPickerDialog
 import com.soneso.smartdemo.util.describeAuthorizationFailure
@@ -99,7 +100,7 @@ class TransferScreen : Screen {
 
         // Submission / result state. The submission is busy from the tap until it ends, so the
         // form is disabled before the signers load.
-        val submission = remember { SignedSubmission(scope) }
+        val submission = remember { SignedSubmission(scope, action = "Transferring") }
         val isLoading = submission.busy
         var errorMessage by remember { mutableStateOf<String?>(null) }
         var txHash by remember { mutableStateOf<String?>(null) }
@@ -385,6 +386,7 @@ class TransferScreen : Screen {
                     // Loads the signers again with the form as it is now, validated like the submit button.
                     SignerLoadErrorCard(message = message, onRetry = submitTransfer, enabled = canSubmitTransfer)
                 }
+                submission.passkeyRequired?.let { PasskeyRequiredCard(message = it) }
 
                 // Transfer Button — shown when txHash is null (no completed transfer yet)
                 if (txHash == null) {

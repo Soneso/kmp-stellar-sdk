@@ -262,7 +262,7 @@ class WalletCreationScreen : Screen {
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = username.isNotBlank() && DemoState.kit != null
+                        enabled = username.isNotBlank() && DemoState.kit != null && !DemoState.isStarting
                     ) {
                         Text("Create Wallet")
                     }

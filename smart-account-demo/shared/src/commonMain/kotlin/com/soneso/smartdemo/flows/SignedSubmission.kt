@@ -105,14 +105,17 @@ class SignerPickerRequest internal constructor(
  * from one read of the rules. When the connected passkey is the only signer it signs without the
  * dialog; in every other case the submission waits for the dialog the screen shows for
  * [pickerRequest]. A failed load submits nothing and leaves [loadError] for [retry]; a dismissed
- * dialog submits nothing. [busy] is cleared on every outcome.
+ * dialog submits nothing. Without a connected passkey and with no signer to pick, nothing is
+ * submitted and [passkeyRequired] holds the line to show. [busy] is cleared on every outcome.
  *
  * @param scope Scope of the screen; the submission runs and is cancelled with it.
+ * @param action The action as [passkeyRequired] names it, such as "Transferring".
  * @param load Loads the signers and the requirement for a context.
  * @param connectedCredentialId The credential id of the connected passkey.
  */
 class SignedSubmission(
     private val scope: CoroutineScope,
+    private val action: String,
     private val load: suspend (ContextRuleType) -> SignerChoice = { loadSignerChoice(it) },
     private val connectedCredentialId: () -> String? = { DemoState.credentialId }
 ) {
@@ -122,6 +125,10 @@ class SignedSubmission(
 
     /** Why the last load failed, or null. */
     var loadError by mutableStateOf<String?>(null)
+        private set
+
+    /** The line that ended the last submission because it needs a connected passkey, or null. */
+    var passkeyRequired by mutableStateOf<String?>(null)
         private set
 
     /** The dialog to show, or null. */
@@ -139,6 +146,7 @@ class SignedSubmission(
         if (busy) return false
         busy = true
         loadError = null
+        passkeyRequired = null
         // A passkey failure an earlier operation recorded does not belong to this one.
         DemoState.takeFailedPasskeyCredentialId()
         lastStart = context to submit
@@ -188,10 +196,16 @@ class SignedSubmission(
 
     /**
      * The selection for [choice]: the connected passkey alone when it is the only signer, otherwise
-     * the dialog's answer, or null when the dialog was dismissed.
+     * the dialog's answer, or null when the dialog was dismissed or, without a connected passkey,
+     * there is no signer to pick.
      */
     suspend fun selectFrom(choice: SignerChoice): SignerSelection? {
-        if (isConnectedPasskeyOnly(choice.signers, connectedCredentialId())) {
+        val connected = connectedCredentialId()
+        if (needsPasskeyConnection(choice.signers, connected)) {
+            passkeyRequired = passkeyConnectionRequiredMessage(action)
+            return null
+        }
+        if (isConnectedPasskeyOnly(choice.signers, connected)) {
             return SignerSelection.ConnectedPasskey(choice.requirement)
         }
         val picked = pick(choice) ?: return null

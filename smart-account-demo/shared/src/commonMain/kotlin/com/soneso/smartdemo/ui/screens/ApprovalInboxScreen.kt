@@ -71,6 +71,7 @@ import androidx.compose.ui.unit.sp
 import cafe.adriel.voyager.core.screen.Screen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
+import com.soneso.smartdemo.flows.ApprovalInboxFlow
 import com.soneso.smartdemo.flows.ApprovedEntry
 import com.soneso.smartdemo.flows.DecodedCall
 import com.soneso.smartdemo.flows.DecodedCallKind
@@ -427,6 +428,7 @@ class ApprovalInboxScreen : Screen {
                                 decoded = decoded,
                                 busy = busyIds.contains(request.id),
                                 enabled = !actionInFlight,
+                                canApprove = DemoState.credentialId != null,
                                 needsReport = reportPending.contains(request.id),
                                 onApprove = { approve(request) },
                                 onReject = {
@@ -559,6 +561,7 @@ class ApprovalInboxScreen : Screen {
         decoded: DecodedCall,
         busy: Boolean,
         enabled: Boolean,
+        canApprove: Boolean,
         needsReport: Boolean,
         onApprove: () -> Unit,
         onReject: () -> Unit,
@@ -623,20 +626,29 @@ class ApprovalInboxScreen : Screen {
                         Text(retryText)
                     }
                 } else {
-                    val canApprove = enabled && !busy && decoded.kind != DecodedCallKind.UNDECODABLE
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        val approveText = if (busy) "Approving..." else "Approve"
-                        Button(
-                            onClick = onApprove,
-                            enabled = canApprove,
-                            modifier = Modifier
-                                .weight(1f)
-                                .semantics { contentDescription = requestActionName(approveText, request) }
-                        ) {
-                            Text(approveText)
+                        if (canApprove) {
+                            val approveText = if (busy) "Approving..." else "Approve"
+                            Button(
+                                onClick = onApprove,
+                                enabled = enabled && !busy && decoded.kind != DecodedCallKind.UNDECODABLE,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .semantics { contentDescription = requestActionName(approveText, request) }
+                            ) {
+                                Text(approveText)
+                            }
+                        } else {
+                            Text(
+                                text = ApprovalInboxFlow.PASSKEY_REQUIRED_ERROR,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
                         }
                         OutlinedButton(
                             onClick = onReject,

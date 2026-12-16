@@ -15,8 +15,7 @@ import shared
 /// Only one section may be active at a time. While a section is active, all buttons in
 /// other sections are disabled to prevent concurrent connection attempts.
 private enum ConnectionSection {
-    case autoConnect
-    case indexer
+    case passkey
     case address
     case pendingDeploy(String)
     case pendingDelete
@@ -32,14 +31,12 @@ private struct AmbiguousState {
 
 // MARK: - WalletConnectionScreen
 
-/// Screen that provides four paths for connecting a smart account wallet.
+/// Screen that offers the paths for connecting a smart account wallet.
 ///
 /// Mirrors the Compose `WalletConnectionScreen` exactly:
-/// - **Auto Connect** — restores the last session or authenticates with a passkey
-///   and resolves the contract address via the indexer.
-/// - **Connect via Indexer** — authenticates with a passkey and resolves the
-///   associated contract via the indexer.
-/// - **Connect with Address** — connects directly to a known contract address.
+/// - **Connect with Passkey** — prompts for a passkey and opens the wallet it created
+///   or the wallet this device approved it for.
+/// - **Open Wallet by Address** — opens a wallet by its address without a passkey.
 /// - **Pending Deployments** — visible only when there are locally stored credentials
 ///   whose contract deployment may not have completed.
 ///
@@ -61,16 +58,13 @@ struct WalletConnectionScreen: View {
     /// Identifies which section is currently executing a network operation. `nil` when idle.
     @State private var activeSection: ConnectionSection? = nil
 
-    /// Inline error for the Auto Connect section.
-    @State private var autoConnectError: String? = nil
+    /// Inline error for the Connect with Passkey section.
+    @State private var passkeyError: String? = nil
 
-    /// Inline error for the Connect via Indexer section.
-    @State private var indexerError: String? = nil
-
-    /// Inline error for the Connect with Address section.
+    /// Inline error for the Open Wallet by Address section.
     @State private var addressError: String? = nil
 
-    /// User-entered contract address for the Connect with Address section.
+    /// User-entered contract address for the Open Wallet by Address section.
     @State private var contractAddressInput: String = ""
 
     /// Locally stored credentials with a pending deployment status.
@@ -79,7 +73,7 @@ struct WalletConnectionScreen: View {
     /// Progress label shown on the active Retry Deploy button.
     @State private var pendingDeployProgress: String = ""
 
-    /// State surfaced when a connect flow returns an `Ambiguous` bridge
+    /// State surfaced when Connect with Passkey returns an `Ambiguous` bridge
     /// result. While non-nil, the picker sheet is shown. The user's
     /// selection is routed through `performFinalizeConnect`, which uses
     /// `credentialId` from the original authentication so a second WebAuthn
@@ -88,9 +82,10 @@ struct WalletConnectionScreen: View {
 
     // MARK: - Derived state
 
-    /// `true` when no section is currently loading and the kit is fully initialized.
+    /// `true` when no section is loading, the kit is initialized and the session restore at
+    /// start has finished.
     private var isIdle: Bool {
-        activeSection == nil && bridgeWrapper.isKitInitialized
+        activeSection == nil && bridgeWrapper.isKitInitialized && !appState.isStarting
     }
 
     /// `true` when the contract address input is a valid Stellar contract address.
@@ -103,8 +98,7 @@ struct WalletConnectionScreen: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
-                autoConnectSection
-                indexerSection
+                passkeySection
                 addressSection
                 if !pendingCredentials.isEmpty {
                     pendingDeploymentsSection
@@ -138,19 +132,18 @@ struct WalletConnectionScreen: View {
         }
     }
 
-    // MARK: - Auto Connect section
+    // MARK: - Connect with Passkey section
 
-    private var autoConnectSection: some View {
+    private var passkeySection: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Auto Connect")
+                Text("Connect with Passkey")
                     .font(.system(size: 15, weight: .bold))
                     .foregroundColor(Material3Colors.onPrimaryContainer)
 
                 Text(
-                    "Restores the last connected session if available. " +
-                    "If no session exists, triggers passkey authentication " +
-                    "and resolves the contract address. Every connect, including restore, verifies deployment and accepted code."
+                    "Choose a passkey. Opens the wallet it created, " +
+                    "or the wallet this device approved it for."
                 )
                 .font(.system(size: 13))
                 .foregroundColor(Material3Colors.onPrimaryContainer)
@@ -158,15 +151,15 @@ struct WalletConnectionScreen: View {
                 Spacer().frame(height: 4)
 
                 LoadingButton(
-                    action: performAutoConnect,
-                    isLoading: isAutoConnectLoading,
+                    action: performPasskeyConnect,
+                    isLoading: isPasskeyLoading,
                     isEnabled: isIdle,
-                    text: "Auto Connect",
+                    text: "Connect with Passkey",
                     loadingText: "Connecting...",
                     style: .filled
                 )
 
-                if let error = autoConnectError {
+                if let error = passkeyError {
                     inlineError(error)
                 }
             }
@@ -177,64 +170,22 @@ struct WalletConnectionScreen: View {
         .cornerRadius(8)
     }
 
-    private var isAutoConnectLoading: Bool {
-        if case .autoConnect = activeSection { return true }
+    private var isPasskeyLoading: Bool {
+        if case .passkey = activeSection { return true }
         return false
     }
 
-    // MARK: - Connect via Indexer section
-
-    private var indexerSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Connect via Indexer")
-                .font(.system(size: 15, weight: .bold))
-                .foregroundColor(Material3Colors.onSurface)
-
-            Text(
-                "Authenticates with a passkey, then uses the indexer service " +
-                "to look up the smart account contract associated with that credential."
-            )
-            .font(.system(size: 13))
-            .foregroundColor(Material3Colors.onSurfaceVariant)
-
-            Spacer().frame(height: 4)
-
-            LoadingButton(
-                action: performIndexerConnect,
-                isLoading: isIndexerLoading,
-                isEnabled: isIdle,
-                text: "Connect via Indexer",
-                loadingText: "Connecting...",
-                style: .filled
-            )
-
-            if let error = indexerError {
-                inlineError(error)
-            }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Material3Colors.surfaceVariant)
-        .cornerRadius(8)
-    }
-
-    private var isIndexerLoading: Bool {
-        if case .indexer = activeSection { return true }
-        return false
-    }
-
-    // MARK: - Connect with Address section
+    // MARK: - Open Wallet by Address section
 
     private var addressSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Connect with Address")
+            Text("Open Wallet by Address")
                 .font(.system(size: 15, weight: .bold))
                 .foregroundColor(Material3Colors.onSurface)
 
             Text(
-                "Connect to a smart account using a known contract address. " +
-                "Authenticates with a passkey that is registered as a signer on the contract. " +
-                "Use this to reconnect with a recovery signer."
+                "Opens a wallet by its address without a passkey. Nothing about the wallet " +
+                "is verified, and every action asks which signers sign."
             )
             .font(.system(size: 13))
             .foregroundColor(Material3Colors.onSurfaceVariant)
@@ -258,11 +209,11 @@ struct WalletConnectionScreen: View {
             Spacer().frame(height: 4)
 
             LoadingButton(
-                action: { performAddressConnect() },
+                action: { performOpenByAddress() },
                 isLoading: isAddressLoading,
                 isEnabled: isIdle && isAddressValid,
-                text: "Connect",
-                loadingText: "Connecting...",
+                text: "Open Wallet",
+                loadingText: "Opening...",
                 style: .filled
             )
 
@@ -369,7 +320,7 @@ struct WalletConnectionScreen: View {
                     LoadingButton(
                         action: { performRetryDeploy(credential: credential) },
                         isLoading: isDeploying,
-                        isEnabled: activeSection == nil,
+                        isEnabled: activeSection == nil && !appState.isStarting,
                         text: "Retry Deploy",
                         loadingText: pendingDeployProgress,
                         style: .filled
@@ -409,75 +360,48 @@ struct WalletConnectionScreen: View {
     // MARK: - Actions
 
     private func clearAllErrors() {
-        autoConnectError = nil
-        indexerError = nil
+        passkeyError = nil
         addressError = nil
     }
 
-    private func performAutoConnect() {
+    private func performPasskeyConnect() {
         guard activeSection == nil else { return }
         clearAllErrors()
-        activeSection = .autoConnect
+        activeSection = .passkey
         Task {
             do {
-                let result = try await bridgeWrapper.bridge.quickConnect()
+                let result = try await bridgeWrapper.bridge.connectWithPasskey()
                 await MainActor.run {
                     activeSection = nil
                     handleBridgeResult(
                         result,
-                        nullErrorSetter: { autoConnectError = $0 },
+                        nullErrorSetter: { passkeyError = $0 },
                         nullErrorMessage: "No wallet found for this passkey."
                     )
                 }
             } catch {
                 await MainActor.run {
                     activeSection = nil
-                    handleConnectError(error, errorSetter: { autoConnectError = $0 })
+                    handleConnectError(error, errorSetter: { passkeyError = $0 })
                 }
             }
         }
     }
 
-    private func performIndexerConnect() {
-        guard activeSection == nil else { return }
-        clearAllErrors()
-        activeSection = .indexer
-        Task {
-            do {
-                let result = try await bridgeWrapper.bridge.manualConnect()
-                await MainActor.run {
-                    activeSection = nil
-                    handleBridgeResult(
-                        result,
-                        nullErrorSetter: { indexerError = $0 },
-                        nullErrorMessage: "No contract found for this credential."
-                    )
-                }
-            } catch {
-                await MainActor.run {
-                    activeSection = nil
-                    handleConnectError(error, errorSetter: { indexerError = $0 })
-                }
-            }
-        }
-    }
-
-    /// Attempts to connect to the user-entered contract address.
-    private func performAddressConnect() {
+    /// Opens the wallet at the user-entered contract address without a passkey.
+    private func performOpenByAddress() {
         guard activeSection == nil else { return }
         clearAllErrors()
         let address = contractAddressInput.trimmingCharacters(in: .whitespaces)
         activeSection = .address
         Task {
             do {
-                let result = try await bridgeWrapper.bridge.connectWithAddress(contractAddress: address)
+                _ = try await bridgeWrapper.bridge.openWalletByAddress(contractAddress: address)
                 await MainActor.run {
                     activeSection = nil
-                    handleBridgeResult(
-                        result,
-                        nullErrorSetter: { addressError = $0 },
-                        nullErrorMessage: "Could not connect to the provided contract address."
-                    )
+                    appState.sync(from: bridgeWrapper.bridge)
+                    toastManager.show("Wallet opened")
+                    dismiss()
                 }
             } catch {
                 await MainActor.run {
@@ -546,7 +470,7 @@ struct WalletConnectionScreen: View {
     private func performFinalizeConnect(credentialId: String, contractAddress: String) {
         guard activeSection == nil else { return }
         clearAllErrors()
-        activeSection = .address
+        activeSection = .passkey
         Task {
             do {
                 let result = try await bridgeWrapper.bridge.finalizeConnect(
@@ -557,7 +481,7 @@ struct WalletConnectionScreen: View {
                     activeSection = nil
                     handleBridgeResult(
                         result,
-                        nullErrorSetter: { addressError = $0 },
+                        nullErrorSetter: { passkeyError = $0 },
                         nullErrorMessage: "Could not connect to the selected wallet."
                     )
                 }
@@ -568,7 +492,7 @@ struct WalletConnectionScreen: View {
                     let kind = KotlinInterop.operationError(error)
                     guard kind != .cancelled else { return }
                     let msg = error.localizedDescription
-                    addressError = msg
+                    passkeyError = msg
                     // Finalize has no passkey prompt, so remaining errors are failures.
                     ActivityLogState.shared.error(message: "Connection failed: \(msg)")
                 }

@@ -50,6 +50,7 @@ struct WalletCreationScreen: View {
     private var isButtonEnabled: Bool {
         !username.trimmingCharacters(in: .whitespaces).isEmpty
             && bridgeWrapper.isKitInitialized
+            && !appState.isStarting
             && !isLoading
             && createResult == nil
     }

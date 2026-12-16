@@ -3,17 +3,20 @@ package com.soneso.smartdemo.flows
 /**
  * Business logic for connecting to an existing smart account wallet.
  *
- * Demonstrates three connection strategies provided by the Smart Account SDK:
+ * Demonstrates the connection paths of the Smart Account SDK:
  *
- * 1. Auto Connect -- [OZWalletOperations.connectWallet] with prompt=true.
- *    Restores the last connected session if available. If no session exists,
- *    triggers passkey authentication and resolves the contract address via indexer.
+ * 1. Restore at start -- [OZWalletOperations.connectWallet] without options.
+ *    Reconnects the saved session without a prompt, or returns null when there is none.
  *
- * 2. Connect via Indexer -- Two-step: [authenticatePasskey] then [connectWallet] with credentialId.
- *    Authenticates with a passkey, then uses the indexer service to look up the
- *    smart account contract associated with that credential.
+ * 2. Connect with Passkey -- [OZWalletOperations.connectWallet] with prompt=true.
+ *    Prompts for a passkey and opens the wallet it created or the wallet this device
+ *    approved it for.
  *
- * 3. Retry Pending Deploy -- [OZWalletOperations.deployPendingCredential] with credentialId.
+ * 3. Open Wallet by Address -- [OZWalletOperations.connectToContract].
+ *    Opens a wallet by its address without a passkey. The SDK checks only that a contract
+ *    with accepted code exists there; every signed action then needs its signers selected.
+ *
+ * 4. Retry Pending Deploy -- [OZWalletOperations.deployPendingCredential] with credentialId.
  *    Used when a previous wallet creation registered the passkey but the on-chain
  *    deployment did not complete. The credential is stored as "pending" until the
  *    contract is successfully deployed.
@@ -26,6 +29,7 @@ import com.soneso.smartdemo.token.DemoTokenService
 import com.soneso.smartdemo.util.fetchXlmBalance
 import com.soneso.smartdemo.util.formatStroopsAsXlm
 import com.soneso.smartdemo.util.isUserCancellation
+import com.soneso.smartdemo.util.BalanceReader
 import com.soneso.smartdemo.util.refreshAllBalances
 import com.soneso.smartdemo.util.withConnectRetryHint
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectWalletResult
@@ -66,24 +70,79 @@ internal suspend fun connectWalletWithConnection(
 }
 
 /**
- * Connects to an existing wallet using Auto Connect.
+ * Restores the saved session once the kit is ready, without a passkey prompt, then loads the
+ * restored wallet's balances.
+ *
+ * Calls [OZSmartAccountKit.walletOperations.connectWallet] without options under the connection
+ * lock. A restored wallet shows as after a connect, with its balances, and logs "Restored from
+ * saved session". Without a saved session nothing is logged. A failure writes one activity log
+ * line and leaves the app disconnected. The balances load after the lock is released, so
+ * Disconnect does not wait for them.
+ */
+suspend fun restoreSession() {
+    val restored = restoreSavedSession() ?: return
+    loadRestoredBalances(restored)
+}
+
+/**
+ * The restore of [restoreSession] without the balances: returns the restored contract, whose
+ * balances the caller loads with [loadRestoredBalances], or null when nothing was restored.
+ */
+internal suspend fun restoreSavedSession(): String? {
+    val kit = DemoState.kit ?: return null
+    return restoreSavedSession(
+        connect = { kit.walletOperations.connectWallet(it) },
+        readConnection = DemoState::readKitConnection
+    )
+}
+
+internal suspend fun restoreSavedSession(
+    connect: suspend (OZWalletOperations.ConnectWalletOptions) -> ConnectWalletResult?,
+    readConnection: () -> Pair<String?, String?>
+): String? {
+    val result = try {
+        connectionFlowMutex.withLock {
+            // The default options restore only: no prompt, null without a saved session.
+            reconcileConnection(readConnection) { connect(OZWalletOperations.ConnectWalletOptions()) }
+        }
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        ActivityLogState.error("Could not restore the saved session: ${e.message ?: e}")
+        return null
+    }
+    // Without options the SDK returns Connected or null.
+    if (result !is ConnectWalletResult.Connected) return null
+    ActivityLogState.success("Restored from saved session")
+    return result.contractId
+}
+
+/** Loads the balances of the restored wallet [contractId]; a failure is logged. */
+internal suspend fun loadRestoredBalances(contractId: String, balances: BalanceReader = BalanceReader()) {
+    try {
+        refreshAllBalances(contractId, balances)
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        ActivityLogState.error("Failed to refresh balance: ${e.message ?: e}")
+    }
+}
+
+/**
+ * Connects to an existing wallet with a passkey.
  *
  * SDK workflow:
  * 1. Call [OZSmartAccountKit.walletOperations.connectWallet] with prompt=true.
- *    The SDK first tries to restore from a saved session. If no session exists,
- *    it triggers a WebAuthn authentication ceremony to identify the wallet.
+ *    The SDK reconnects a saved session; without one it prompts for a passkey and opens the
+ *    wallet the passkey created or the wallet this device approved it for.
  * 2. On success, update [DemoState] and refresh XLM + DEMO balances.
  *
  * @return [ConnectWalletResult] on success, or null if no wallet was found.
  * @throws Exception if the WebAuthn ceremony fails or the network is unreachable.
  *   Check [isUserCancellation] to distinguish user cancellations from hard errors.
  */
-suspend fun quickConnect(): ConnectWalletResult? {
+suspend fun connectWithPasskey(): ConnectWalletResult? {
     val kit = DemoState.kit
         ?: throw IllegalStateException("SDK not initialized")
 
-    // connectWallet with prompt=true: restore from session if available,
-    // otherwise trigger a WebAuthn authentication to identify the wallet.
     val result = connectWalletWithConnection(
         sdkCall = { kit.walletOperations.connectWallet(OZWalletOperations.ConnectWalletOptions(prompt = true)) },
         readConnection = DemoState::readKitConnection
@@ -105,9 +164,8 @@ suspend fun quickConnect(): ConnectWalletResult? {
             }
         }
         is ConnectWalletResult.Ambiguous -> {
-            // Indexer returned multiple contracts. Surface to the UI so the
-            // user can pick. A refused restored session may have been dropped;
-            // the picker's result will route through finalizeConnect.
+            // Several derived addresses of the passkey hold a contract. Surface to the UI so the
+            // user can pick; the picker's result routes through finalizeConnect.
             ActivityLogState.info(
                 "Multiple wallets found for this passkey. Please pick one."
             )
@@ -117,88 +175,40 @@ suspend fun quickConnect(): ConnectWalletResult? {
 }
 
 /**
- * Connects to a wallet using the two-step Connect via Indexer flow.
+ * Opens the wallet at [contractAddress] without a passkey.
  *
  * SDK workflow:
- * 1. Call [OZSmartAccountKit.walletOperations.authenticatePasskey] to perform a
- *    WebAuthn authentication ceremony and obtain the credential ID.
- * 2. Call [OZSmartAccountKit.walletOperations.connectWallet] with the credential ID.
- *    The SDK uses the indexer to look up the smart account contract associated with
- *    that credential and loads the wallet.
- * 3. On success, update [DemoState] and refresh balances.
- *
- * This flow is used when the user wants to explicitly select their passkey credential
- * before the SDK resolves the associated contract address.
- *
- * @return [ConnectWalletResult] on success, or null if the contract could not be resolved.
- * @throws Exception if the WebAuthn ceremony fails or the indexer lookup fails.
- *   Check [isUserCancellation] to distinguish user cancellations from hard errors.
- */
-suspend fun manualConnect(): ConnectWalletResult? {
-    val kit = DemoState.kit
-        ?: throw IllegalStateException("SDK not initialized")
-
-    // Step 1: Authenticate with the platform's WebAuthn provider to get the credential ID.
-    // This triggers the biometric / passkey UI on the device.
-    val authResult = kit.walletOperations.authenticatePasskey()
-    ActivityLogState.success("Authenticated with credential: ${authResult.credentialId.take(16)}...")
-
-    // Step 2: Connect using the credential ID. The SDK runs the
-    // storage -> derivation -> indexer cascade. May return Ambiguous if the
-    // indexer reports multiple contracts for this credential.
-    ActivityLogState.info("Looking up contract for credential...")
-    val result = connectWalletWithConnection(
-        sdkCall = {
-            kit.walletOperations.connectWallet(
-                OZWalletOperations.ConnectWalletOptions(credentialId = authResult.credentialId)
-            )
-        },
-        readConnection = DemoState::readKitConnection
-    )
-
-    if (result == null) {
-        ActivityLogState.error("Failed to resolve contract for credential")
-        return null
-    }
-
-    when (result) {
-        is ConnectWalletResult.Connected -> {
-            ActivityLogState.success("Connected to contract: ${result.contractId}")
-        }
-        is ConnectWalletResult.Ambiguous -> {
-            ActivityLogState.info(
-                "Multiple wallets found for this passkey. Please pick one."
-            )
-        }
-    }
-    return result
-}
-
-/**
- * Connects to a smart account using a known contract address and any registered passkey.
- *
- * This is the recovery flow: the user knows the contract address (saved during wallet
- * creation) and authenticates with a passkey that is registered as a signer on the
- * contract (e.g., a recovery passkey added via a Default context rule).
- *
- * The indexer is not needed -- the contract address is provided directly.
+ * 1. Call [OZSmartAccountKit.walletOperations.connectToContract]. The SDK checks only that a
+ *    contract with accepted code exists at the address, clears the saved session and connects
+ *    with no credential. Nothing else about the wallet is verified, and every signed action
+ *    needs its signers selected.
+ * 2. Update [DemoState], log one line naming the address and refresh XLM + DEMO balances.
  *
  * @param contractAddress The C-address of the smart account contract.
- * @return [ConnectWalletResult] on success, or null if connection failed.
+ * @return The connected contract address.
+ * @throws Exception if the address is not a contract address, no contract with accepted code
+ *   exists there, or the network is unreachable.
  */
-suspend fun connectWithAddress(contractAddress: String): ConnectWalletResult.Connected? {
+suspend fun openWalletByAddress(contractAddress: String): String {
     val kit = DemoState.kit
         ?: throw IllegalStateException("SDK not initialized")
 
-    // Step 1: Authenticate with any passkey for this RP.
-    val authResult = kit.walletOperations.authenticatePasskey()
-    ActivityLogState.success("Authenticated with credential: ${authResult.credentialId.take(16)}...")
-
-    // Step 2: Connect using both the credential ID and the provided contract address.
-    return finalizeConnect(
-        credentialId = authResult.credentialId,
-        contractAddress = contractAddress
+    return openWalletByAddress(
+        sdkCall = { kit.walletOperations.connectToContract(contractAddress) },
+        readConnection = DemoState::readKitConnection
     )
+}
+
+internal suspend fun openWalletByAddress(
+    sdkCall: suspend () -> String,
+    readConnection: () -> Pair<String?, String?>,
+    balances: BalanceReader = BalanceReader()
+): String {
+    val contractId = connectionFlowMutex.withLock { reconcileConnection(readConnection, sdkCall) }
+    ActivityLogState.success("Connected headlessly to $contractId")
+    // Outside the lock, so Disconnect does not wait for the balances.
+    refreshAllBalances(contractId, balances)
+    return contractId
 }
 
 /**

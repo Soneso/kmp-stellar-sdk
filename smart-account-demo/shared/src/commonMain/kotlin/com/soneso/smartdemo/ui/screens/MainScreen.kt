@@ -54,8 +54,8 @@ import androidx.compose.ui.unit.dp
 import cafe.adriel.voyager.core.screen.Screen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
+import com.soneso.smartdemo.flows.awaitDemoStart
 import com.soneso.smartdemo.flows.disconnect
-import com.soneso.smartdemo.flows.initializeKit
 import com.soneso.smartdemo.flows.refreshBalances
 import com.soneso.smartdemo.platform.Clipboard
 import com.soneso.smartdemo.platform.getClipboard
@@ -84,15 +84,12 @@ class MainScreen : Screen {
         // Controls the Refresh button loading state
         var isRefreshingBalance by remember { mutableStateOf(false) }
 
-        // Auto-initialize the SDK when platform providers become available
+        // Start the demo when platform providers become available: initialize the SDK, then
+        // restore the saved session without a prompt. The start runs in an app-wide scope, so
+        // leaving this screen only stops the wait.
         LaunchedEffect(DemoState.webauthnProvider, DemoState.storage) {
-            if (DemoState.kit == null && DemoState.webauthnProvider != null) {
-                try {
-                    initializeKit()
-                } catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    ActivityLogState.error("Failed to initialize SDK: ${e.message}")
-                }
+            if (DemoState.webauthnProvider != null) {
+                awaitDemoStart()
             }
         }
 
@@ -165,13 +162,15 @@ class MainScreen : Screen {
                             ) {
                                 Button(
                                     onClick = { navigator.pushOnce(WalletCreationScreen()) },
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier.weight(1f),
+                                    enabled = !DemoState.isStarting
                                 ) {
                                     Text("Create Wallet")
                                 }
                                 Button(
                                     onClick = { navigator.pushOnce(WalletConnectionScreen()) },
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier.weight(1f),
+                                    enabled = !DemoState.isStarting
                                 ) {
                                     Text("Connect Wallet")
                                 }
@@ -210,18 +209,38 @@ class MainScreen : Screen {
 
                             Spacer(modifier = Modifier.height(8.dp))
 
-                            // Credential ID
-                            Text(
-                                text = "Credential ID:",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                            Text(
-                                text = DemoState.credentialId ?: "Unknown",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontFamily = FontFamily.Monospace,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
+                            if (DemoState.openedByAddress) {
+                                Text(
+                                    text = "Passkey:",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                Text(
+                                    text = "none, opened by address",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Opened by its address and not verified. Check the address. " +
+                                        "Every action asks for its signers.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            } else {
+                                // Credential ID
+                                Text(
+                                    text = "Credential ID:",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                Text(
+                                    text = DemoState.credentialId ?: "Unknown",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
 
                             Spacer(modifier = Modifier.height(8.dp))
 

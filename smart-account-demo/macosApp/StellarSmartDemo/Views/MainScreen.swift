@@ -19,7 +19,8 @@ import shared
 ///
 /// A connected wallet has confirmed deployment and runs an accepted contract build.
 ///
-/// SDK initialization runs once via `.task` on first appear. After every bridge operation
+/// The app's start (SDK initialization and session restore) runs once for all windows through
+/// `MacOSBridgeWrapper.startDemo(appState:)`; each window awaits it. After every bridge operation
 /// `appState.sync(from:)` is called on the `MainActor` to propagate Kotlin state changes
 /// into the observable SwiftUI state.
 struct MainScreen: View {
@@ -36,8 +37,6 @@ struct MainScreen: View {
     // MARK: - Local state
 
     @State private var isRefreshingBalance = false
-    @State private var hasInitialized = false
-    @State private var isInitializingKit = false
     @State private var initErrorMessage: String? = nil
 
     // MARK: - Init
@@ -65,9 +64,7 @@ struct MainScreen: View {
             showBackButton: false
         )
         .task {
-            guard !hasInitialized else { return }
-            hasInitialized = true
-            await initializeKitOnce()
+            await start()
         }
     }
 
@@ -88,7 +85,7 @@ struct MainScreen: View {
                     .foregroundColor(Material3Colors.onErrorContainer)
                     .textSelection(.enabled)
 
-                if isInitializingKit {
+                if appState.isStarting {
                     HStack(spacing: 6) {
                         ProgressView()
                             .controlSize(.small)
@@ -100,20 +97,20 @@ struct MainScreen: View {
                 }
 
                 Button(action: {
-                    Task { await initializeKitOnce() }
+                    Task { await start() }
                 }) {
-                    Text(isInitializingKit ? "Retrying..." : "Retry")
+                    Text(appState.isStarting ? "Retrying..." : "Retry")
                         .font(.system(size: 14, weight: .medium))
                         .frame(maxWidth: .infinity)
                         .frame(height: 36)
                         .foregroundColor(.white)
-                        .background(isInitializingKit
+                        .background(appState.isStarting
                             ? Material3Colors.error.opacity(0.5)
                             : Material3Colors.error)
                         .cornerRadius(6)
                 }
                 .buttonStyle(.plain)
-                .disabled(isInitializingKit)
+                .disabled(appState.isStarting)
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -165,7 +162,7 @@ struct MainScreen: View {
             )
             .cornerRadius(6)
 
-            // Action buttons
+            // Action buttons, disabled while the saved session is restored at start
             HStack(spacing: 8) {
                 NavigationLink(destination: WalletCreationScreen(toastManager: toastManager)) {
                     PrimaryButtonLabel(
@@ -174,6 +171,8 @@ struct MainScreen: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .disabled(appState.isStarting)
+                .opacity(appState.isStarting ? 0.5 : 1.0)
 
                 NavigationLink(destination: WalletConnectionScreen(toastManager: toastManager)) {
                     PrimaryButtonLabel(
@@ -182,6 +181,8 @@ struct MainScreen: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .disabled(appState.isStarting)
+                .opacity(appState.isStarting ? 0.5 : 1.0)
             }
         }
     }
@@ -211,7 +212,7 @@ struct MainScreen: View {
             Divider()
                 .background(Material3Colors.onPrimaryContainer.opacity(0.15))
 
-            // Credential ID
+            // Credential ID, or the passkey row of a wallet opened by its address
             if let credentialId = appState.credentialId {
                 CopyableField(
                     label: "Credential ID",
@@ -225,7 +226,7 @@ struct MainScreen: View {
                     }
                 )
             } else {
-                unknownValueRow(label: "Credential ID")
+                openedByAddressRows
             }
 
             Divider()
@@ -316,6 +317,24 @@ struct MainScreen: View {
         .buttonStyle(.plain)
     }
 
+    /// Passkey row and note of a wallet opened by its address: connected with no passkey.
+    private var openedByAddressRows: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Passkey")
+                .font(.caption)
+                .fontWeight(.bold)
+                .foregroundColor(Material3Colors.onPrimaryContainer.opacity(0.7))
+            Text("none, opened by address")
+                .font(.callout)
+                .foregroundColor(Material3Colors.onPrimaryContainer)
+            Text("Opened by its address and not verified. Check the address. Every action asks for its signers.")
+                .font(.caption)
+                .foregroundColor(Material3Colors.onPrimaryContainer)
+                .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     /// Labeled row shown when a connected-wallet value is not available.
     private func unknownValueRow(label: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -353,28 +372,14 @@ struct MainScreen: View {
 
     // MARK: - Actions
 
-    private func initializeKitOnce() async {
-        // Both call sites (the one-shot .task and the Retry button) run on the main
-        // actor, so this synchronous guard prevents concurrent initialization runs.
-        guard !isInitializingKit else { return }
-        isInitializingKit = true
-        let bridge = bridgeWrapper.bridge
-        do {
-            try await bridge.initializeKit()
-            await MainActor.run {
-                bridgeWrapper.isKitInitialized = true
-                initErrorMessage = nil
-            }
-        } catch {
-            // The bridge logs the failure to the activity log; the card adds a Retry path.
-            await MainActor.run {
-                guard KotlinInterop.operationError(error) != .cancelled else { return }
-                initErrorMessage = "Failed to initialize: \(error.localizedDescription)"
-            }
-        }
-        await MainActor.run {
-            appState.sync(from: bridge)
-            isInitializingKit = false
+    /// Awaits the app's shared start and shows a failed initialization with a Retry; the start
+    /// logs the failure to the activity log.
+    private func start() async {
+        let failure = await bridgeWrapper.startDemo(appState: appState)
+        if let failure, KotlinInterop.operationError(failure) != .cancelled {
+            initErrorMessage = "Failed to initialize: \(failure.localizedDescription)"
+        } else {
+            initErrorMessage = nil
         }
     }
 

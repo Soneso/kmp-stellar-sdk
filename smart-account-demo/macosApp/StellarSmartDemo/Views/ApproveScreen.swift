@@ -384,7 +384,8 @@ struct ApproveScreen: View {
         Task {
             let load = await SignerSelectionSupport.loadSignerChoice(
                 bridge: bridgeWrapper.bridge,
-                contractAddress: tokenContract
+                contractAddress: tokenContract,
+                action: "Approving"
             )
             await MainActor.run {
                 switch load {
@@ -397,6 +398,9 @@ struct ApproveScreen: View {
                     }
                 case .failed(let message):
                     signerLoadError = message
+                    isLoading = false
+                case .needsPasskeyConnection(let message):
+                    errorMessage = message
                     isLoading = false
                 case nil:
                     isLoading = false

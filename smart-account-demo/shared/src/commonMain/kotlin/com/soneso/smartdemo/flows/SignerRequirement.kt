@@ -66,15 +66,27 @@ fun signerRequirementFor(
 }
 
 /**
- * True when [signers] is empty or holds only the connected passkey, which then signs without the
- * signer dialog. Any other signer goes through the dialog, where the user enters its secret or
- * connects its wallet.
+ * True when a passkey is connected and [signers] is empty or holds only that passkey, which then
+ * signs without the signer dialog. Any other signer goes through the dialog, where the user enters
+ * its secret or connects its wallet. Without a connected passkey every signer goes through the
+ * dialog: the SDK refuses the single-passkey path then.
  */
 fun isConnectedPasskeyOnly(signers: List<SmartAccountSigner>, connectedCredentialId: String?): Boolean {
+    if (connectedCredentialId == null) return false
     if (signers.isEmpty()) return true
     val only = signers.singleOrNull() ?: return false
-    return connectedCredentialId != null && SmartAccountBuilders.signerMatchesCredentialId(only, connectedCredentialId)
+    return SmartAccountBuilders.signerMatchesCredentialId(only, connectedCredentialId)
 }
+
+/**
+ * True when no passkey is connected and [signers] is empty: the dialog has nothing to offer and
+ * the SDK refuses the single-passkey path, so the action ends without a submission.
+ */
+fun needsPasskeyConnection(signers: List<SmartAccountSigner>, connectedCredentialId: String?): Boolean =
+    connectedCredentialId == null && signers.isEmpty()
+
+/** The line shown in place of [action], or when it ends, because it needs a connected passkey. */
+fun passkeyConnectionRequiredMessage(action: String): String = "$action needs a connection with a passkey."
 
 /** A short label for [signer] in messages, such as "Passkey AbCdEfGhIjKlMnOp..." or "G-Address GABCDE...VWXYZ1". */
 fun signerLabel(signer: SmartAccountSigner): String {

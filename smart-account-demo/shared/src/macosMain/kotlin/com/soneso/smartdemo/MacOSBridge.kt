@@ -23,7 +23,6 @@ import com.soneso.smartdemo.flows.addContextRule
 import com.soneso.smartdemo.flows.buildDelegatedSigner
 import com.soneso.smartdemo.flows.buildEd25519Signer
 import com.soneso.smartdemo.flows.buildSelectedSigners
-import com.soneso.smartdemo.flows.connectWithAddress
 import com.soneso.smartdemo.flows.deletePendingCredential
 import com.soneso.smartdemo.flows.disconnect
 import com.soneso.smartdemo.flows.extractPasskeySigners
@@ -32,10 +31,8 @@ import com.soneso.smartdemo.flows.loadAccountSigners
 import com.soneso.smartdemo.flows.loadAvailablePasskeySigners
 import com.soneso.smartdemo.flows.loadContextRules
 import com.soneso.smartdemo.flows.loadParsedContextRule
-import com.soneso.smartdemo.flows.manualConnect
 import com.soneso.smartdemo.flows.multiSignerApproveAllowanceWithEd25519
 import com.soneso.smartdemo.flows.multiSignerTransferWithEd25519
-import com.soneso.smartdemo.flows.quickConnect
 import com.soneso.smartdemo.flows.refreshBalances
 import com.soneso.smartdemo.flows.registerPasskeySigner
 import com.soneso.smartdemo.flows.removeContextRule
@@ -173,8 +170,7 @@ private fun ConnectWalletResult.toBridgeResult(): WalletConnectionBridgeResult =
  *   with a `success` flag and an optional error message.
  * - Submission paths throw to abort: an exception means nothing further was attempted and the
  *   Swift caller surfaces the message in its error UI.
- * - The connect family ([quickConnect], [manualConnect], [connectWithAddress]) and
- *   [fetchAllowance] return null on failure with the cause recorded in the activity log.
+ * - [fetchAllowance] returns null on failure with the cause recorded in the activity log.
  *
  * DTO boundary: new bridge methods return `*Bridge` DTOs (see `BridgeTypes.kt`); existing
  * methods that return raw SDK/flow types ([loadPendingCredentials], [loadContextRules],
@@ -275,46 +271,38 @@ class MacOSBridge {
     // =========================================================================
 
     /**
-     * Attempts to restore the last session or trigger a passkey authentication prompt.
+     * Restores the saved session without a passkey prompt, once the kit is ready. A failure is
+     * written to the activity log and leaves the app disconnected; only a cancellation throws.
+     */
+    @Throws(Exception::class)
+    suspend fun restoreSession() = com.soneso.smartdemo.flows.restoreSession()
+
+    /**
+     * Prompts for a passkey and opens the wallet it created or the wallet this device approved
+     * it for.
      *
      * @return Bridge result. When non-null, exactly one of `connected` and
-     *   `ambiguous` is set. `ambiguous` indicates the indexer reported the
-     *   passkey on more than one contract; Swift should show a picker and
+     *   `ambiguous` is set. `ambiguous` indicates several derived addresses of the
+     *   passkey hold a contract; Swift should show a picker and
      *   then call [finalizeConnect] with the credential ID from the result
-     *   and the chosen contract. Null means no wallet was found or restored.
+     *   and the chosen contract. Null means no wallet was found.
      * @throws Exception if the WebAuthn ceremony or network call fails.
      */
     @Throws(Exception::class)
-    suspend fun quickConnect(): WalletConnectionBridgeResult? =
-        com.soneso.smartdemo.flows.quickConnect()?.toBridgeResult()
+    suspend fun connectWithPasskey(): WalletConnectionBridgeResult? =
+        com.soneso.smartdemo.flows.connectWithPasskey()?.toBridgeResult()
 
     /**
-     * Two-step connect: authenticates a passkey first, then resolves the contract via the indexer.
-     *
-     * @return Bridge result. See [quickConnect] for the connected/ambiguous shape.
-     * @throws Exception if the WebAuthn ceremony or indexer lookup fails.
-     */
-    @Throws(Exception::class)
-    suspend fun manualConnect(): WalletConnectionBridgeResult? =
-        com.soneso.smartdemo.flows.manualConnect()?.toBridgeResult()
-
-    /**
-     * Connects to a known contract address using any registered passkey.
-     *
-     * Supplying an explicit contractId bypasses the SDK's discovery cascade,
-     * so the result is always the connected arm (or null on failure). This
-     * is the manual address-entry path: Swift calls it when the user types a
-     * contract address directly. (Ambiguous results are finalized via
-     * [finalizeConnect] instead, which reuses the authenticated credential.)
+     * Opens the wallet at [contractAddress] without a passkey. Only the contract and its accepted
+     * code are checked; every signed action then needs its signers selected.
      *
      * @param contractAddress C-address of the smart account contract.
-     * @return Bridge result with the connected arm populated, or null if the
-     *   connect failed.
-     * @throws Exception if the WebAuthn ceremony or network call fails.
+     * @return The connected contract address.
+     * @throws Exception if no contract with accepted code is at the address or the network call fails.
      */
     @Throws(Exception::class)
-    suspend fun connectWithAddress(contractAddress: String): WalletConnectionBridgeResult? =
-        com.soneso.smartdemo.flows.connectWithAddress(contractAddress)?.toBridgeResult()
+    suspend fun openWalletByAddress(contractAddress: String): String =
+        com.soneso.smartdemo.flows.openWalletByAddress(contractAddress)
 
     /**
      * Finalizes a connect after the user picks a contract from the
@@ -839,6 +827,7 @@ class MacOSBridge {
             requiredIdentifiers = choice.requirement?.signers.orEmpty().mapNotNull { bridged[it.uniqueKey]?.identifier },
             preselectedIdentifiers = preselected.mapNotNull { bridged[it]?.identifier },
             connectedPasskeyOnly = com.soneso.smartdemo.flows.isConnectedPasskeyOnly(choice.signers, connected),
+            needsPasskeyConnection = com.soneso.smartdemo.flows.needsPasskeyConnection(choice.signers, connected),
             requirement = choice.requirement
         )
     }

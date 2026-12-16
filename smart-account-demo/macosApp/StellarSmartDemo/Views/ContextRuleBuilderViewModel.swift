@@ -1315,17 +1315,26 @@ final class ContextRuleBuilderViewModel: ObservableObject {
     // MARK: - Private Submission Helpers
 
     /// Loads the signers and the requirement of the rule that authorizes a call on the wallet.
-    /// Returns nil, with `signerLoadError` set on a failure, when nothing may be submitted; a
-    /// cancelled task gets nil and nothing set.
+    /// Returns nil, with `signerLoadError` set on a failure or `errorMessage` set when the save
+    /// needs a connected passkey, when nothing may be submitted; a cancelled task gets nil and
+    /// nothing set.
     private func loadSignerChoice(bridge: MacOSBridge) async -> SignerChoiceBridge? {
         guard let contractId = bridge.getContractId() else { return nil }
-        let load = await SignerSelectionSupport.loadSignerChoice(bridge: bridge, contractAddress: contractId)
+        let load = await SignerSelectionSupport.loadSignerChoice(
+            bridge: bridge,
+            contractAddress: contractId,
+            action: "Saving the rule"
+        )
         guard !Task.isCancelled else { return nil }
         switch load {
         case .loaded(let choice):
             return choice
         case .failed(let message):
             signerLoadError = message
+            return nil
+        case .needsPasskeyConnection(let message):
+            errorMessage = message
+            scrollTarget = Self.scrollAnchorError
             return nil
         case nil:
             return nil

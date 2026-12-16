@@ -1,8 +1,11 @@
 package com.soneso.smartdemo.flows
 
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountBuilders
+import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
 import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
+import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -31,7 +34,7 @@ class SignedSubmissionTest {
     fun theTapDisablesTheFormBeforeTheSignersLoadAndNothingIsSubmittedWhileTheyLoad() = runTest {
         val load = CompletableDeferred<SignerChoice>()
         val submitted = mutableListOf<SignerSelection>()
-        val submission = SignedSubmission(this, load = { load.await() }, connectedCredentialId = { connectedId })
+        val submission = SignedSubmission(this, action = "Transferring", load = { load.await() }, connectedCredentialId = { connectedId })
 
         assertTrue(submission.start(context) { submitted += it })
         // Busy in the tap, before the coroutine runs the load.
@@ -52,7 +55,7 @@ class SignedSubmissionTest {
     fun aFailedLoadSubmitsNothingAndRetryLoadsAgain() = runTest {
         var loads = 0
         val submitted = mutableListOf<SignerSelection>()
-        val submission = SignedSubmission(this, load = {
+        val submission = SignedSubmission(this, action = "Transferring", load = {
             loads++
             if (loads == 1) throw IllegalStateException("rpc down")
             choice(connected)
@@ -75,7 +78,7 @@ class SignedSubmissionTest {
     fun theConnectedPasskeyAloneSignsWithoutTheDialog() = runTest {
         val requirement = SignerRequirement(0u, "Default", listOf(connected))
         val submitted = mutableListOf<SignerSelection>()
-        val submission = SignedSubmission(this, load = { choice(connected, requirement = requirement) }, connectedCredentialId = { connectedId })
+        val submission = SignedSubmission(this, action = "Transferring", load = { choice(connected, requirement = requirement) }, connectedCredentialId = { connectedId })
 
         submission.start(context) { submitted += it }
         runCurrent()
@@ -88,7 +91,7 @@ class SignedSubmissionTest {
     fun anotherSignerOpensTheDialogAndItsAnswerIsSubmitted() = runTest {
         val requirement = SignerRequirement(0u, "Default", listOf(connected, other))
         val submitted = mutableListOf<SignerSelection>()
-        val submission = SignedSubmission(this, load = { choice(connected, other, requirement = requirement) }, connectedCredentialId = { connectedId })
+        val submission = SignedSubmission(this, action = "Transferring", load = { choice(connected, other, requirement = requirement) }, connectedCredentialId = { connectedId })
 
         submission.start(context) { submitted += it }
         runCurrent()
@@ -110,7 +113,7 @@ class SignedSubmissionTest {
     @Test
     fun aDismissedDialogSubmitsNothingAndTheFormRecovers() = runTest {
         val submitted = mutableListOf<SignerSelection>()
-        val submission = SignedSubmission(this, load = { choice(connected, other) }, connectedCredentialId = { connectedId })
+        val submission = SignedSubmission(this, action = "Transferring", load = { choice(connected, other) }, connectedCredentialId = { connectedId })
 
         submission.start(context) { submitted += it }
         runCurrent()
@@ -133,7 +136,7 @@ class SignedSubmissionTest {
         var current = choice(connected)
         var loads = 0
         val submitted = mutableListOf<SignerSelection>()
-        val submission = SignedSubmission(this, load = { loads++; current }, connectedCredentialId = { connectedId })
+        val submission = SignedSubmission(this, action = "Transferring", load = { loads++; current }, connectedCredentialId = { connectedId })
 
         submission.start(context) { submitted += it }
         runCurrent()
@@ -149,6 +152,67 @@ class SignedSubmissionTest {
         assertSame(requirement, request.choice.requirement)
         assertEquals(2, loads)
         request.dismiss()
+        runCurrent()
+    }
+
+    /**
+     * Starts a submission of [signers] without a connected passkey, confirms the dialog with
+     * [answer] and routes the selection as the screens do. Returns the SDK signers of the
+     * multi-signer calls and the number of single-passkey calls.
+     */
+    private fun TestScope.submitWithoutPasskey(
+        signers: List<SmartAccountSigner>,
+        answer: List<SmartAccountSigner>
+    ): Pair<List<List<SelectedSigner>>, Int> {
+        val multiCalls = mutableListOf<List<SelectedSigner>>()
+        var singleCalls = 0
+        val submission = SignedSubmission(
+            this, action = "Transferring", load = { SignerChoice(signers, null, emptySet()) }, connectedCredentialId = { null }
+        )
+
+        submission.start(context) { selection ->
+            withSelectedSigners(selection, single = { singleCalls++ }, multi = { multiCalls += it })
+        }
+        runCurrent()
+        assertEquals(signers, assertNotNull(submission.pickerRequest).choice.signers)
+        assertEquals(emptyList(), multiCalls)
+
+        submission.pickerRequest?.confirm(PickedSigners(answer, emptyMap(), emptyMap()))
+        runCurrent()
+        assertNull(submission.passkeyRequired)
+        assertFalse(submission.busy)
+        return multiCalls to singleCalls
+    }
+
+    @Test
+    fun withoutAConnectedPasskeyASingleSignerIsPickedAndSignsThroughTheMultiSignerPath() = runTest {
+        val (multiCalls, singleCalls) = submitWithoutPasskey(signers = listOf(other), answer = listOf(other))
+        assertEquals(0, singleCalls)
+        assertEquals(listOf(passkeyId(2)), multiCalls.single().map { (it as SelectedSigner.Passkey).credentialId })
+    }
+
+    @Test
+    fun withoutAConnectedPasskeySeveralSignersArePickedAndSignThroughTheMultiSignerPath() = runTest {
+        val (multiCalls, singleCalls) = submitWithoutPasskey(signers = listOf(connected, other), answer = listOf(connected, other))
+        assertEquals(0, singleCalls)
+        assertEquals(listOf(passkeyId(1), passkeyId(2)), multiCalls.single().map { (it as SelectedSigner.Passkey).credentialId })
+    }
+
+    @Test
+    fun withoutAConnectedPasskeyAndWithoutSignersNothingIsSubmitted() = runTest {
+        val submitted = mutableListOf<SignerSelection>()
+        val submission = SignedSubmission(this, action = "Transferring", load = { choice() }, connectedCredentialId = { null })
+
+        submission.start(context) { submitted += it }
+        runCurrent()
+        assertEquals("Transferring needs a connection with a passkey.", submission.passkeyRequired)
+        assertNull(submission.pickerRequest)
+        assertEquals(emptyList(), submitted)
+        assertFalse(submission.busy)
+
+        // The next tap clears the line until its own outcome.
+        assertTrue(submission.start(context) { submitted += it })
+        assertNull(submission.passkeyRequired)
         runCurrent()
     }
 }

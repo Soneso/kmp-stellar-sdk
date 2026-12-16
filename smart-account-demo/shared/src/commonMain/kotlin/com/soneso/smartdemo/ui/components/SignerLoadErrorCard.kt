@@ -35,3 +35,19 @@ fun SignerLoadErrorCard(message: String, onRetry: () -> Unit, modifier: Modifier
         }
     }
 }
+
+/** Shows the line that ended a submission without sending it because it needs a connected passkey. */
+@Composable
+fun PasskeyRequiredCard(message: String, modifier: Modifier = Modifier) {
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+    ) {
+        Text(
+            text = message,
+            modifier = Modifier.padding(16.dp),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onErrorContainer
+        )
+    }
+}

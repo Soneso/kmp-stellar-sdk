@@ -448,6 +448,13 @@ class ApprovalInboxFlow(
             // a different smart account than the connected one.
             val connectedAccount = resolveConnectedAccount()
                 ?: return ApprovalResult(success = false, error = NO_WALLET_ERROR)
+
+            // The inbox signs with the connected passkey only, which a wallet opened by its
+            // address does not have.
+            if (connectedCredentialId() == null) {
+                return ApprovalResult(success = false, error = PASSKEY_REQUIRED_ERROR)
+            }
+
             if (connectedAccount != request.smartAccount) {
                 ActivityLogState.error(ACCOUNT_MISMATCH_ERROR)
                 return ApprovalResult(success = false, error = ACCOUNT_MISMATCH_ERROR)
@@ -794,6 +801,9 @@ class ApprovalInboxFlow(
         const val CONFIRMED_NO_HASH_REPORT = "confirmed-on-chain-without-hash"
 
         const val NO_WALLET_ERROR = "No wallet connected. Connect a wallet to approve."
+
+        /** Shown in place of Approve, and returned by [approveRequest], without a connected passkey. */
+        val PASSKEY_REQUIRED_ERROR = passkeyConnectionRequiredMessage("Approving")
         const val ACCOUNT_MISMATCH_ERROR =
             "This escalation targets a different smart account than the one you are connected to."
     }

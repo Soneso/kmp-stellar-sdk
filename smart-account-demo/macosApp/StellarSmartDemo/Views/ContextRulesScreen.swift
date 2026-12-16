@@ -652,7 +652,8 @@ struct ContextRulesScreen: View {
         removeTask = Task {
             let load = await SignerSelectionSupport.loadSignerChoice(
                 bridge: bridgeWrapper.bridge,
-                contractAddress: contractId
+                contractAddress: contractId,
+                action: "Removing the rule"
             )
             guard !Task.isCancelled else { return }
             switch load {
@@ -669,6 +670,12 @@ struct ContextRulesScreen: View {
             case .failed(let message):
                 await MainActor.run {
                     signerLoadError = message
+                    isRemoving = false
+                }
+            case .needsPasskeyConnection(let message):
+                await MainActor.run {
+                    ruleToRemoveWithSigners = nil
+                    errorMessage = message
                     isRemoving = false
                 }
             case nil:

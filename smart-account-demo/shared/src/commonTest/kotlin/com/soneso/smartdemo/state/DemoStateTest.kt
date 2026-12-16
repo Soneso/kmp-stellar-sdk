@@ -85,6 +85,7 @@ class DemoStateTest {
         assertFalse(DemoState.isConnected)
         assertNull(DemoState.contractId)
         assertNull(DemoState.credentialId)
+        assertFalse(DemoState.openedByAddress)
         assertClearedBalances()
     }
 
@@ -98,6 +99,7 @@ class DemoStateTest {
         assertTrue(DemoState.isConnected)
         assertEquals(contract, DemoState.contractId)
         assertEquals(credential, DemoState.credentialId)
+        assertFalse(DemoState.openedByAddress)
     }
 
     private fun assertOneConfirmedError(message: String?, detail: String = "funding failed") {

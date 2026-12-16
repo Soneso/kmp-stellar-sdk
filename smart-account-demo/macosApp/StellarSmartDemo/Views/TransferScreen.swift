@@ -393,7 +393,8 @@ struct TransferScreen: View {
         Task {
             let load = await SignerSelectionSupport.loadSignerChoice(
                 bridge: bridgeWrapper.bridge,
-                contractAddress: tokenContract
+                contractAddress: tokenContract,
+                action: "Transferring"
             )
             await MainActor.run {
                 switch load {
@@ -406,6 +407,9 @@ struct TransferScreen: View {
                     }
                 case .failed(let message):
                     signerLoadError = message
+                    isLoading = false
+                case .needsPasskeyConnection(let message):
+                    errorMessage = message
                     isLoading = false
                 case nil:
                     isLoading = false

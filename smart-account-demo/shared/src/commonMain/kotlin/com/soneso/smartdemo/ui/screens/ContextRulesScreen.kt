@@ -71,6 +71,7 @@ import com.soneso.smartdemo.flows.withSelectedSigners
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.ui.components.SignerIdentityChip
+import com.soneso.smartdemo.ui.components.PasskeyRequiredCard
 import com.soneso.smartdemo.ui.components.SignerLoadErrorCard
 import com.soneso.smartdemo.ui.components.SignerPickerDialog
 import com.soneso.smartdemo.ui.components.signerChipColor
@@ -107,7 +108,7 @@ class ContextRulesScreen : Screen {
         var ruleToRemove by remember { mutableStateOf<ParsedContextRule?>(null) }
         // A removal is busy from the confirming tap until it ends, so the rule actions are
         // disabled before the signers load.
-        val removal = remember { SignedSubmission(scope) }
+        val removal = remember { SignedSubmission(scope, action = "Removing the rule") }
         val isRemoving = removal.busy
 
         // Fetch rules on screen load
@@ -339,6 +340,7 @@ class ContextRulesScreen : Screen {
                 removal.loadError?.let { message ->
                     SignerLoadErrorCard(message = message, onRetry = { removal.retry() })
                 }
+                removal.passkeyRequired?.let { PasskeyRequiredCard(message = it) }
 
                 // Not connected state
                 if (!DemoState.isConnected) {

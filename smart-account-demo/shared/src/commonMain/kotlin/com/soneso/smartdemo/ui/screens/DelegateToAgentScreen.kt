@@ -75,6 +75,7 @@ import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.ui.components.AnnouncedChoices
 import com.soneso.smartdemo.ui.components.AnnouncedOption
+import com.soneso.smartdemo.ui.components.PasskeyRequiredCard
 import com.soneso.smartdemo.ui.components.SignerLoadErrorCard
 import com.soneso.smartdemo.ui.components.SignerPickerDialog
 import com.soneso.smartdemo.util.describeAuthorizationFailure
@@ -139,7 +140,7 @@ class DelegateToAgentScreen : Screen {
 
         // --- Operation state. The delegation is busy from the tap until it ends, so the form is
         // disabled before the signers that authorize the new rule load. ---
-        val submission = remember { SignedSubmission(scope) }
+        val submission = remember { SignedSubmission(scope, action = "Delegating") }
         val isSubmitting = submission.busy
         var errorMessage by remember { mutableStateOf<String?>(null) }
         var result by remember { mutableStateOf<DelegationResult?>(null) }
@@ -402,6 +403,7 @@ class DelegateToAgentScreen : Screen {
                         // Loads the signers again with the form as it is now, validated like the submit button.
                         SignerLoadErrorCard(message = message, onRetry = submitDelegation, enabled = canSubmitDelegation)
                     }
+                    submission.passkeyRequired?.let { PasskeyRequiredCard(message = it) }
 
                     Button(
                         onClick = submitDelegation,

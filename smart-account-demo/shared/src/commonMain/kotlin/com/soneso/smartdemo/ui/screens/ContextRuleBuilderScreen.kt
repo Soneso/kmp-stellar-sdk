@@ -100,6 +100,7 @@ import com.soneso.smartdemo.ui.components.AnnouncedCheckboxRow
 import com.soneso.smartdemo.ui.components.AnnouncedChoices
 import com.soneso.smartdemo.ui.components.AnnouncedOption
 import com.soneso.smartdemo.ui.components.PasskeyConfirmationOffers
+import com.soneso.smartdemo.ui.components.PasskeyRequiredCard
 import com.soneso.smartdemo.ui.components.SignerLoadErrorCard
 import com.soneso.smartdemo.ui.components.SignerPickerDialog
 import com.soneso.smartdemo.util.describeAuthorizationFailure
@@ -186,7 +187,7 @@ class ContextRuleBuilderScreen(
 
         // --- Submission state. A submission is busy from the tap until it ends, so the form is
         // disabled before the signers load. ---
-        val submission = remember { SignedSubmission(scope) }
+        val submission = remember { SignedSubmission(scope, action = "Saving the rule") }
         val isSubmitting = submission.busy
         var submissionResult by remember { mutableStateOf<ContextRuleResult?>(null) }
 
@@ -1244,6 +1245,7 @@ class ContextRuleBuilderScreen(
                         // Loads the signers again with the form as it is now, validated like the submit button.
                         SignerLoadErrorCard(message = message, onRetry = submitRule, enabled = canSubmitRule)
                     }
+                    submission.passkeyRequired?.let { PasskeyRequiredCard(message = it) }
 
                     // Submit button
                     Button(

@@ -25,15 +25,27 @@ enum SignerSelectionSupport {
         case loaded(SignerChoiceBridge)
         /// The load failed; nothing may be submitted.
         case failed(String)
+        /// No passkey is connected and there is no signer to pick; nothing may be submitted.
+        /// Carries the line to show.
+        case needsPasskeyConnection(String)
     }
 
     /// Loads the signers and the requirement of the rule that authorizes a call on
-    /// `contractAddress`, from one read of the rules.
+    /// `contractAddress`, from one read of the rules. `action` names the operation in the line
+    /// shown when it needs a connected passkey, such as "Transferring".
     ///
     /// Returns nil for coroutine cancellation so callers preserve their current UI state.
-    static func loadSignerChoice(bridge: MacOSBridge, contractAddress: String) async -> SignerChoiceLoad? {
+    static func loadSignerChoice(
+        bridge: MacOSBridge,
+        contractAddress: String,
+        action: String
+    ) async -> SignerChoiceLoad? {
         do {
-            return .loaded(try await bridge.loadSignerChoice(contractAddress: contractAddress))
+            let choice = try await bridge.loadSignerChoice(contractAddress: contractAddress)
+            if choice.needsPasskeyConnection {
+                return .needsPasskeyConnection(SignerRequirementKt.passkeyConnectionRequiredMessage(action: action))
+            }
+            return .loaded(choice)
         } catch {
             guard KotlinInterop.operationError(error) != .cancelled else { return nil }
             return .failed("The signers could not be loaded, so nothing was submitted: \(error.localizedDescription)")

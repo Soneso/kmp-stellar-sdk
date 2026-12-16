@@ -43,15 +43,18 @@ import kotlinx.coroutines.CancellationException
  * authorizes the next one, for example a removed last policy or a signer added to it, so
  * before each later step [load] reads the requirement again. When it differs from the one the
  * signers were chosen for, [reselect] supplies a fresh selection, or null to stop the edit there.
+ * Without a connected passkey and with no signer left to pick, the edit stops before the next step.
  *
  * @property selectedFor The requirement the initial signers were chosen for.
  * @property load Loads the signers and the requirement of the rule that authorizes the edit.
  * @property reselect Asks for signers for the changed requirement.
+ * @property connectedCredentialId The credential id of the connected passkey.
  */
 class EditSignerRefresh(
     val selectedFor: SignerRequirement?,
     val load: suspend () -> SignerChoice,
-    val reselect: suspend (SignerChoice) -> List<SelectedSigner>?
+    val reselect: suspend (SignerChoice) -> List<SelectedSigner>?,
+    val connectedCredentialId: () -> String? = { DemoState.credentialId }
 )
 
 /**
@@ -171,6 +174,14 @@ private suspend fun applyContextRuleEdits(
                 progress.completedOperations, diff.totalOperations, stepName,
                 "The signers could not be loaded: ${e.message ?: e}. Edit the rule again to apply the remaining changes.",
                 txHashes
+            )
+        }
+        // Checked before the requirements: a rule with policies has none before and after an
+        // applied step, which would keep a selection that names removed signers.
+        if (needsPasskeyConnection(choice.signers, refresh.connectedCredentialId())) {
+            return failureResult(
+                progress.completedOperations, diff.totalOperations, stepName,
+                passkeyConnectionRequiredMessage("Editing a context rule"), txHashes
             )
         }
         if (sameRequiredSigners(choice.requirement, requirement)) return null

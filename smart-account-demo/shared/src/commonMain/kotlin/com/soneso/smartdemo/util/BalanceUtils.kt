@@ -93,11 +93,26 @@ suspend fun fetchDemoBalance(walletContractId: String): String {
  *
  * Fetches XLM via SAC and DEMO via ContractClient sequentially. XLM errors propagate;
  * DEMO errors silently fall back to "0.0" (contract may not be deployed yet).
- * Coroutine cancellation propagates without replacing the DEMO balance.
+ * Coroutine cancellation propagates without replacing the DEMO balance. A balance that arrives
+ * after the app disconnected or connected another wallet is dropped.
+ *
+ * @return True when both balances were shown for [walletContractId].
  */
-suspend fun refreshAllBalances(walletContractId: String) {
-    val xlmBalance = fetchXlmBalance(walletContractId)
+suspend fun refreshAllBalances(walletContractId: String): Boolean =
+    refreshAllBalances(walletContractId, BalanceReader())
+
+/** Reads the balances of a wallet; tests inject delayed or failing reads. */
+internal class BalanceReader(
+    val xlm: suspend (String) -> String = ::fetchXlmBalance,
+    val demo: suspend (String) -> String = ::fetchDemoBalance
+)
+
+internal suspend fun refreshAllBalances(walletContractId: String, reader: BalanceReader): Boolean {
+    val xlmBalance = reader.xlm(walletContractId)
+    if (DemoState.contractId != walletContractId) return false
     DemoState.updateBalance(xlmBalance)
-    val demoBalance = fetchDemoBalance(walletContractId)
+    val demoBalance = reader.demo(walletContractId)
+    if (DemoState.contractId != walletContractId) return false
     DemoState.updateDemoTokenBalance(demoBalance)
+    return true
 }

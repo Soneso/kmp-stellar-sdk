@@ -99,7 +99,7 @@ class ContextRuleEditFlowTest {
         before: SignerRequirement?,
         after: SignerRequirement?,
         reselect: suspend (SignerChoice) -> List<SelectedSigner>?,
-        load: suspend () -> SignerChoice = { SignerChoice(emptyList(), after, emptySet()) }
+        load: suspend () -> SignerChoice = { SignerChoice(after?.signers.orEmpty(), after, emptySet()) }
     ): Pair<ContextRuleEditResult, List<List<SelectedSigner>>> {
         val kit = OZSmartAccountKit.create(buildDemoKitConfig())
         try {
@@ -119,7 +119,10 @@ class ContextRuleEditFlowTest {
                     stepSigners += selected
                     ContextRuleResult(success = true, hash = "a".repeat(64), error = null)
                 },
-                refresh = EditSignerRefresh(selectedFor = before, load = load, reselect = reselect)
+                // Without a connected passkey, as for a wallet opened by its address.
+                refresh = EditSignerRefresh(
+                    selectedFor = before, load = load, reselect = reselect, connectedCredentialId = { null }
+                )
             )
             return result to stepSigners
         } finally {
@@ -168,6 +171,54 @@ class ContextRuleEditFlowTest {
             result.error
         )
         assertEquals(listOf(initialSelection), stepSigners)
+    }
+
+    @Test
+    fun withoutAConnectedPasskeyRemovingTheLastSignerOfAPolicyRuleStopsBeforeTheExpiryStep() = runTest {
+        // The rule keeps a policy, so it has no requirement before and after the removal; only the
+        // empty signer list tells that the selection names a signer the wallet no longer has.
+        val kit = OZSmartAccountKit.create(buildDemoKitConfig())
+        try {
+            DemoState.setKitInstance(kit)
+            DemoState.applyConnection(WALLET, null)
+            val lastSigner = EditSignerEntry(signer = delegatedSigner(7), onChainId = 3u, isOriginal = true)
+            val diff = ContextRuleEditDiff(
+                ruleId = 1u, nameChanged = false, newName = null, newSigners = emptyList(),
+                removedSigners = listOf(lastSigner), newPolicies = emptyList(), removedPolicies = emptyList(),
+                modifiedPolicies = emptyList(), expiryChanged = true, newExpiry = 5_000u
+            )
+            val removals = mutableListOf<List<SelectedSigner>>()
+            val progressLines = mutableListOf<String>()
+            var asked = 0
+
+            val result = submitContextRuleEdits(
+                diff, initialSelection, onProgress = { progressLines += it },
+                refresh = EditSignerRefresh(
+                    selectedFor = null,
+                    load = { SignerChoice(emptyList(), null, emptySet()) },
+                    reselect = { asked++; freshSelection }
+                ),
+                removeSigner = { _, _, selected ->
+                    removals += selected
+                    ContextRuleResult(success = true, hash = "a".repeat(64), error = null)
+                },
+                passkeys = FakePasskeySource(),
+                addSigner = { _, _, _ -> error("no signer is added") }
+            )
+
+            assertFalse(result.success)
+            assertEquals(1, result.completedOperations)
+            assertEquals(2, result.totalOperations)
+            assertEquals(listOf("a".repeat(64)), result.transactionHashes)
+            assertEquals("Updating expiration", result.failedStep)
+            assertEquals("Editing a context rule needs a connection with a passkey.", result.error)
+            assertEquals(listOf(initialSelection), removals)
+            // The expiry step announces itself only right before its SDK call.
+            assertEquals(listOf("Removing signer 1 of 1..."), progressLines)
+            assertEquals(0, asked)
+        } finally {
+            kit.close()
+        }
     }
 
     @Test

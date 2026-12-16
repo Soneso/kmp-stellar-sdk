@@ -160,6 +160,8 @@ data class SignerInfoBridge(
  *   and the required passkeys this device stores.
  * @property connectedPasskeyOnly True when the connected passkey is the only signer, so the
  *   operation signs without the sheet.
+ * @property needsPasskeyConnection True when no passkey is connected and there is no signer to
+ *   pick, so the operation ends without a submission.
  * @property requirement The requirement the sheet shows, passed back with the chosen signers.
  */
 data class SignerChoiceBridge(
@@ -168,6 +170,7 @@ data class SignerChoiceBridge(
     val requiredIdentifiers: List<String>,
     val preselectedIdentifiers: List<String>,
     val connectedPasskeyOnly: Boolean,
+    val needsPasskeyConnection: Boolean,
     val requirement: SignerRequirement?
 )
 

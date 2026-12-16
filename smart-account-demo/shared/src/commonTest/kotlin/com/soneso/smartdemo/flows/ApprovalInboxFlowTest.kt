@@ -162,6 +162,7 @@ class ApprovalInboxFlowTest {
         loadSigners: suspend (ContextRuleType) -> SignerChoice = { SignerChoice(emptyList(), null, emptySet()) },
         failedPasskey: ByteArray? = null,
         takeFailedPasskey: () -> ByteArray? = { failedPasskey },
+        connectedCredential: String? = CONNECTED_CREDENTIAL,
     ): ApprovalInboxFlow = ApprovalInboxFlow(
         coordination = coordination,
         resolveContractCall = { submitter },
@@ -169,7 +170,7 @@ class ApprovalInboxFlowTest {
         confirmedHashStore = store,
         resolveDecimals = resolveDecimals,
         loadSigners = loadSigners,
-        connectedCredentialId = { CONNECTED_CREDENTIAL },
+        connectedCredentialId = { connectedCredential },
         takeFailedPasskey = takeFailedPasskey,
     )
 
@@ -348,6 +349,37 @@ class ApprovalInboxFlowTest {
         val result = f.approveRequest(request())
         assertFalse(result.success)
         assertEquals(ApprovalInboxFlow.NO_WALLET_ERROR, result.error)
+    }
+
+    @Test
+    fun approveRefusesWithoutAConnectedPasskeyBeforeAnyCall() = runTest {
+        val submitter = FakeSubmitter()
+        val coord = FakeCoordination()
+        var signerLoads = 0
+        val f = flow(coord, submitter = submitter, loadSigners = {
+            signerLoads++
+            SignerChoice(emptyList(), null, emptySet())
+        }, connectedCredential = null)
+
+        // getRequest is not configured: a re-check before the refusal would fail differently.
+        val result = f.approveRequest(request())
+
+        assertFalse(result.success)
+        assertEquals("Approving needs a connection with a passkey.", result.error)
+        assertEquals(0, signerLoads)
+        assertEquals(0, submitter.calls)
+        assertTrue(coord.approveCalls.isEmpty())
+    }
+
+    @Test
+    fun rejectWorksWithoutAConnectedPasskey() = runTest {
+        val coord = FakeCoordination()
+        val f = flow(coord, connectedCredential = null)
+
+        val result = f.rejectRequest(request(id = "a"))
+
+        assertTrue(result.success)
+        assertEquals(listOf<Pair<String, String?>>("a" to null), coord.rejectCalls)
     }
 
     @Test
