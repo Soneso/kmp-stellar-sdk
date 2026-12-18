@@ -174,7 +174,7 @@ The first three end the kit's connection to that wallet. The `reason` of `Proven
 | `CREATION_HASH_UNKNOWN` | yes | No creation hash is stored and no indexer is configured. |
 | `CREATION_HISTORY_UNAVAILABLE` | yes | Neither the RPC nor the Horizon server holds the creation transaction. |
 | `INDEXER_MALFORMED` | no | The indexer's answer is invalid. |
-| `INDEXER_REDUCER_ERRORS` | no | The indexer reports errors in its own processing. |
+| `INDEXER_REDUCER_ERRORS` | no | The indexer reports reducer errors and does not list the wallet, without being behind. |
 | `INDEXER_TARGET_INCOMPLETE` | no | The indexer lists the wallet as incomplete, or created after its indexed range. |
 | `INDEXER_TARGET_DUPLICATE` | no | The indexer lists the wallet more than once. |
 | `INDEXER_TARGET_MISSING` | yes | An indexer that is current does not list the wallet. |
