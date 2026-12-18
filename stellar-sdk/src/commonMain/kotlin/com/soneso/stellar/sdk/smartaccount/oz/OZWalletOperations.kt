@@ -104,6 +104,11 @@ data class FundWalletResult(
  * @property fundResult The funding outcome after confirmed deployment, null when funding is not attempted
  * @property transactionHash The transaction hash if auto-submitted, null otherwise
  * @property nickname The user display name provided during wallet creation
+ * @property sessionSaveError The [StorageException.WriteFailed] the session save threw after the
+ *   confirmed creation; null when the save returned or autoSubmit is false. A cancelled call throws
+ *   instead, and any other error of the save propagates. When it is non-null, the confirmed wallet
+ *   is connected and usable in this process, but the session was not confirmed as saved, so the
+ *   next app start may not restore this wallet by itself. Equality compares code and message.
  */
 data class CreateWalletResult(
     val credentialId: String,
@@ -113,7 +118,8 @@ data class CreateWalletResult(
     val transactionHash: String? = null,
     val nickname: String? = null,
     val relayerPayload: RelayerDeploymentPayload? = null,
-    val fundResult: FundWalletResult? = null
+    val fundResult: FundWalletResult? = null,
+    val sessionSaveError: StorageException? = null
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -129,6 +135,7 @@ data class CreateWalletResult(
         if (nickname != other.nickname) return false
         if (relayerPayload != other.relayerPayload) return false
         if (fundResult != other.fundResult) return false
+        if (!sameError(sessionSaveError, other.sessionSaveError)) return false
 
         return true
     }
@@ -142,9 +149,17 @@ data class CreateWalletResult(
         result = 31 * result + (nickname?.hashCode() ?: 0)
         result = 31 * result + (relayerPayload?.hashCode() ?: 0)
         result = 31 * result + (fundResult?.hashCode() ?: 0)
+        result = 31 * result + errorHashCode(sessionSaveError)
         return result
     }
 }
+
+/** Compares two errors by code and message, as [FundWalletResult] compares its error. */
+private fun sameError(a: SmartAccountException?, b: SmartAccountException?): Boolean =
+    a?.code == b?.code && a?.message == b?.message
+
+private fun errorHashCode(error: SmartAccountException?): Int =
+    31 * (error?.code?.hashCode() ?: 0) + (error?.message?.hashCode() ?: 0)
 
 /**
  * Result of deploying a pending credential.
@@ -157,14 +172,34 @@ data class CreateWalletResult(
  * @property relayerPayload The payload for the shared default deployer or a deployerSigner, else null
  * @property fundResult The funding outcome after confirmed deployment, null when funding is not attempted
  * @property transactionHash The transaction hash if auto-submitted, null when autoSubmit is false
+ * @property sessionSaveError The [StorageException.WriteFailed] the session save threw after the
+ *   confirmed creation; null when the save returned or autoSubmit is false. A cancelled call throws
+ *   instead, and any other error of the save propagates. When it is non-null, the confirmed wallet
+ *   is connected and usable in this process, but the session was not confirmed as saved, so the
+ *   next app start may not restore this wallet by itself. Equality compares code and message.
  */
 data class DeployPendingResult(
     val contractId: String,
     val signedTransactionXdr: String? = null,
     val transactionHash: String? = null,
     val relayerPayload: RelayerDeploymentPayload? = null,
-    val fundResult: FundWalletResult? = null
-)
+    val fundResult: FundWalletResult? = null,
+    val sessionSaveError: StorageException? = null
+) {
+    override fun equals(other: Any?): Boolean = other is DeployPendingResult &&
+        contractId == other.contractId && signedTransactionXdr == other.signedTransactionXdr &&
+        transactionHash == other.transactionHash && relayerPayload == other.relayerPayload &&
+        fundResult == other.fundResult && sameError(sessionSaveError, other.sessionSaveError)
+
+    override fun hashCode(): Int {
+        var result = contractId.hashCode()
+        result = 31 * result + (signedTransactionXdr?.hashCode() ?: 0)
+        result = 31 * result + (transactionHash?.hashCode() ?: 0)
+        result = 31 * result + (relayerPayload?.hashCode() ?: 0)
+        result = 31 * result + (fundResult?.hashCode() ?: 0)
+        return 31 * result + errorHashCode(sessionSaveError)
+    }
+}
 
 /**
  * Result of a wallet connection operation.
@@ -329,6 +364,12 @@ class OZWalletOperations internal constructor(
      *    emit [SmartAccountEvent.WalletConnected], save the session, fund the wallet if autoFund
      * 8. Return result
      *
+     * When the session save in step 7 throws [StorageException.WriteFailed], the call goes on and
+     * returns the error in [CreateWalletResult.sessionSaveError], unless the call is cancelled; any
+     * other error of the save propagates. The wallet is connected and usable in this process, but
+     * the session was not confirmed as saved, so the next app start may not restore this wallet by
+     * itself.
+     *
      * The credential record stays in storage: an approved record lets later connects on this
      * device skip the creation history. A deployment that did not reach the network, or failed on
      * chain, marks the record FAILED while no contract exists at its address; a deployment with an
@@ -353,7 +394,8 @@ class OZWalletOperations internal constructor(
      * become visible. When testnet propagation is slow, the worst-case added latency is the sum
      * of both budgets, up to roughly 90s. Funding errors, including visibility failures,
      * are returned in [CreateWalletResult.fundResult] after confirmed deployment.
-     * The connection and session remain available.
+     * The connection remains available; a non-null [CreateWalletResult.sessionSaveError] means the
+     * session was not confirmed as saved.
      *
      * IMPORTANT: Requires a WebAuthnProvider to be configured in the kit config.
      * Throws WEBAUTHN_NOT_SUPPORTED if no provider is configured.
@@ -378,7 +420,7 @@ class OZWalletOperations internal constructor(
      *   [OZConstants.MAX_EXTERNAL_KEY_SIZE] bytes
      * @throws TransactionException if deployment fails
      * @throws CredentialException if credential storage fails
-     * @throws StorageException if storage write fails
+     * @throws StorageException if storing the credential or its approval fails
      * @throws WalletException.CodeNotAccepted if the deployed account runs code that is not in
      *   [OZSmartAccountConfig.acceptedWasmHashes]; checked when funding waits for the deployed
      *   instance.
@@ -528,10 +570,11 @@ class OZWalletOperations internal constructor(
         // STEP 9: Optionally submit
         var transactionHash: String? = null
         var fundResult: FundWalletResult? = null
+        var sessionSaveError: StorageException? = null
 
         if (autoSubmit) {
             transactionHash = submitDeployTransaction(deployTransaction, credentialIdBase64url, contractId, forceMethod)
-            connectAndSaveSession(credentialIdBase64url, contractId)
+            sessionSaveError = connectAndSaveSession(credentialIdBase64url, contractId)
 
             if (autoFund) {
                 fundResult = fundConfirmedWallet(contractId, nativeTokenContract!!, forceMethod)
@@ -549,7 +592,8 @@ class OZWalletOperations internal constructor(
             relayerPayload = deployTransaction.toRelayerPayload(),
             fundResult = fundResult,
             transactionHash = transactionHash,
-            nickname = userName
+            nickname = userName,
+            sessionSaveError = sessionSaveError
         )
     }
 
@@ -1409,7 +1453,14 @@ class OZWalletOperations internal constructor(
      * 6. Return [DeployPendingResult] with deployment artifacts, hash, and optional funding outcome
      *
      * Funding failures are returned in [DeployPendingResult.fundResult]; the record stays
-     * approved and the connection and session remain available. Cancellation propagates.
+     * approved and the connection remains available; a non-null [DeployPendingResult.sessionSaveError]
+     * means the session was not confirmed as saved. Cancellation propagates.
+     *
+     * When the session save in step 5 throws [StorageException.WriteFailed], the call goes on and
+     * returns the error in [DeployPendingResult.sessionSaveError], unless the call is cancelled; any
+     * other error of the save propagates. The wallet is connected and usable in this process, but
+     * the session was not confirmed as saved, so the next app start may not restore this wallet by
+     * itself.
      *
      * @param credentialId The credential ID (Base64URL or standard Base64, padded or unpadded) to deploy
      * @param autoSubmit Whether to automatically submit the deploy transaction (default: true)
@@ -1536,7 +1587,7 @@ class OZWalletOperations internal constructor(
         }
 
         val hash = submitDeployTransaction(deployTransaction, canonicalId, contractId, forceMethod)
-        connectAndSaveSession(canonicalId, contractId)
+        val sessionSaveError = connectAndSaveSession(canonicalId, contractId)
 
         val fundResult = if (autoFund) {
             fundConfirmedWallet(contractId, nativeTokenContract!!, forceMethod)
@@ -1547,7 +1598,8 @@ class OZWalletOperations internal constructor(
             signedTransactionXdr = signedTxXdr,
             relayerPayload = deployTransaction.toRelayerPayload(),
             fundResult = fundResult,
-            transactionHash = hash
+            transactionHash = hash,
+            sessionSaveError = sessionSaveError
         )
     }
 
@@ -1597,14 +1649,30 @@ class OZWalletOperations internal constructor(
         }
     }
 
-    private suspend fun connectAndSaveSession(credentialId: String, contractId: String, saveSession: Boolean = true) {
+    /**
+     * Connects and saves the session. Returns the [StorageException.WriteFailed] the save threw, since
+     * the connected wallet stays usable without its session; null when the save returned or
+     * [saveSession] is false. A cancellation and any other error of the save propagate.
+     */
+    private suspend fun connectAndSaveSession(
+        credentialId: String,
+        contractId: String,
+        saveSession: Boolean = true
+    ): StorageException? {
         // A cancelled call keeps the previous connection and session.
         currentCoroutineContext().ensureActive()
         connect(credentialId, contractId)
-        if (!saveSession) return
+        if (!saveSession) return null
         // Event listeners may cancel the caller without throwing to the emitter.
         currentCoroutineContext().ensureActive()
-        saveSession(credentialId = credentialId, contractId = contractId)
+        return try {
+            saveSession(credentialId = credentialId, contractId = contractId)
+            null
+        } catch (e: StorageException.WriteFailed) {
+            // Storage adapters wrap a cancellation of their write into a write failure.
+            if (e.cause is CancellationException) throw e
+            e
+        }
     }
 
     /** Sets the connected state and emits [SmartAccountEvent.WalletConnected]. */

@@ -1408,6 +1408,7 @@ class WalletOperationsValidationTest {
         val stored = assertNotNull(kit.getStorage().get(credentialIdB64))
         assertEquals(envelopeHash(assertNotNull(result.signedTransactionXdr)), stored.deploymentTransactionHash)
         assertEquals(CredentialDeploymentStatus.PENDING, stored.deploymentStatus)
+        assertNull(result.sessionSaveError)
         rpc.assertNoUnexpectedRequests()
         kit.close()
     }
@@ -2425,6 +2426,7 @@ class WalletOperationsValidationTest {
             )
         assertEquals(listOf<CredentialDeploymentStatus?>(CredentialDeploymentStatus.DEPLOYED), statusAtFunding,
             "the approval is saved before the funding waits for the wallet")
+        assertNull(result.sessionSaveError)
         val funding = assertNotNull(result.fundResult)
         assertFalse(funding.success)
         val exception = assertIs<ValidationException.InvalidAddress>(funding.error)
@@ -3803,6 +3805,23 @@ class WalletOperationsValidationTest {
     }
 
     @Test
+    fun testCreateWalletResult_equality_comparesSessionSaveErrorByCodeAndMessage() {
+        val pk = testPublicKey()
+        val base = CreateWalletResult("c", validContractAddress, pk.copyOf(), "XDR")
+        val error = StorageException.WriteFailed("same")
+        val a = base.copy(sessionSaveError = error)
+        val b = base.copy(publicKey = pk.copyOf(), sessionSaveError = StorageException.WriteFailed("same"))
+        assertEquals(a, b)
+        assertEquals(a.hashCode(), b.hashCode())
+        assertSame(error, a.copy(transactionHash = "h").sessionSaveError)
+        for (other in listOf(
+            base,
+            base.copy(sessionSaveError = StorageException.WriteFailed("other")),
+            base.copy(sessionSaveError = StorageException.ReadFailed("same"))
+        )) assertNotEquals(a, other)
+    }
+
+    @Test
     fun testCreateWalletResult_equality_notEqualToNull() {
         val result = CreateWalletResult("c", validContractAddress, testPublicKey(), "XDR")
         assertFalse(result.equals(null))
@@ -3928,6 +3947,26 @@ class WalletOperationsValidationTest {
         assertEquals(a, b)
         assertEquals(a.hashCode(), b.hashCode())
         assertNotEquals(a, c)
+    }
+
+    @Test
+    fun testDeployPendingResult_equality_comparesSessionSaveErrorByCodeAndMessage() {
+        val base = DeployPendingResult(validContractAddress, "xdr")
+        val a = base.copy(sessionSaveError = StorageException.WriteFailed("same"))
+        val b = base.copy(sessionSaveError = StorageException.WriteFailed("same"))
+        assertEquals(a, b)
+        assertEquals(a.hashCode(), b.hashCode())
+        for (other in listOf(
+            base,
+            base.copy(sessionSaveError = StorageException.WriteFailed("other")),
+            base.copy(sessionSaveError = StorageException.ReadFailed("same"))
+        )) assertNotEquals(a, other)
+        for (other in listOf(
+            a.copy(contractId = otherContractAddress),
+            a.copy(transactionHash = "h"),
+            a.copy(relayerPayload = RelayerDeploymentPayload("func", emptyList())),
+            a.copy(fundResult = FundWalletResult(true))
+        )) assertNotEquals(a, other)
     }
 
     @Test
@@ -4503,6 +4542,7 @@ class WalletOperationsValidationTest {
                 autoFund = true,
                 nativeTokenContract = "not-a-contract-address"
             )
+        assertNull(result.sessionSaveError)
         val funding = assertNotNull(result.fundResult)
         assertFalse(funding.success)
         val exception = assertIs<ValidationException.InvalidAddress>(funding.error)
@@ -4887,6 +4927,7 @@ class WalletOperationsValidationTest {
 
         assertEquals(derivedContractId(deployer), result.contractId)
         assertEquals(derivedContractId(deployer), kit.getStorage().get(credentialIdB64)?.contractId)
+        assertNull(result.sessionSaveError)
         rpc.assertNoUnexpectedRequests()
         kit.close()
     }
@@ -4931,53 +4972,155 @@ class WalletOperationsValidationTest {
         )
     }
 
-    @Test
-    fun testCreateWallet_confirmedSessionWriteFails_keepsConnectionAndCredentialWithoutFunding() = runTest {
+    /**
+     * A failed session write after the confirmed creation is returned in the result: the kit
+     * stays connected, the record approved, and the funding runs.
+     */
+    private suspend fun assertSessionWriteFailureReturned(retry: Boolean) {
         val deployer = KeyPair.random()
+        val contractId = derivedContractId(deployer)
+        val failure = StorageException.WriteFailed("session write unavailable")
         val order = mutableListOf<String>()
-        val storage = object : StorageAdapter by InMemoryStorageAdapter() {
+        val backing = InMemoryStorageAdapter()
+        val storage = object : StorageAdapter by backing {
+            override suspend fun save(credential: StoredCredential) {
+                if (credential.deploymentStatus == CredentialDeploymentStatus.DEPLOYED) order.add("approval")
+                backing.save(credential)
+            }
             override suspend fun saveSession(session: StoredSession) {
                 order.add("session")
-                throw StorageException.WriteFailed("session write unavailable")
+                throw failure
             }
         }
-        val rpc = MockRpc { index, method ->
+        val rpc = MockRpc(unconfinedDispatch = true) { index, method ->
             when {
-                index == 0 -> {
-                    order.add("build")
-                    RpcReply(deployerAccountJson(deployer))
-                }
+                index == 0 -> RpcReply(deployerAccountJson(deployer))
                 method == "simulateTransaction" -> RpcReply(deploySimulationJson())
                 method == "sendTransaction" -> RpcReply(sendPendingJson(envelopeHash(submittedEnvelope())))
                 method == "getTransaction" -> {
                     order.add("confirmation")
                     RpcReply(transactionSuccessJson(submittedEnvelope()))
                 }
-                else -> unexpected(index, "session failure must precede funding and cleanup")
+                method == "getLedgerEntries" -> {
+                    order.add("funding")
+                    RpcReply(contractInstanceEntriesResponseJson(contractId))
+                }
+                else -> unexpected(index, "the funding refuses its token before any other request")
             }
         }
         val kit = mockKit(rpc.server, registeringProvider(), deployer, storage)
-        kit.events.on<SmartAccountEvent.CredentialCreated> { order.add("created") }
+        if (retry) seedPendingCredential(kit, deployer)
         kit.events.on<SmartAccountEvent.WalletConnected> { order.add("connected") }
         val connected = recordConnections(kit)
 
-        val exception = assertFailsWith<StorageException.WriteFailed> {
+        // The malformed token makes the funding fail its own check after the visibility wait.
+        val (sessionSaveError, funding) = if (retry) {
+            kit.walletOperations.deployPendingCredential(
+                credentialIdB64, autoFund = true, nativeTokenContract = "not-a-contract-address"
+            ).let { it.sessionSaveError to it.fundResult }
+        } else {
             kit.walletOperations.createWallet(
-                autoSubmit = true, autoFund = true, nativeTokenContract = validContractAddress
-            )
+                autoSubmit = true, autoFund = true, nativeTokenContract = "not-a-contract-address"
+            ).let { it.sessionSaveError to it.fundResult }
         }
 
-        assertEquals("session write unavailable", exception.message)
-        assertEquals(1, rpc.callCount("sendTransaction"))
-        assertEquals(listOf("created", "build", "confirmation", "connected", "session"), order)
+        assertSame(failure, sessionSaveError)
+        assertEquals(listOf("confirmation", "approval", "connected", "session", "funding"), order)
+        assertFalse(assertNotNull(funding).success)
+        assertTrue(assertIs<ValidationException.InvalidAddress>(funding.error).message.contains("nativeTokenContract"))
         assertTrue(kit.isConnected)
-        assertEquals(derivedContractId(deployer), kit.contractId)
+        assertEquals(contractId, kit.contractId)
         assertEquals(credentialIdB64, kit.credentialId)
-        assertEquals(1, connected.size)
+        assertEquals(contractId, connected.single().contractId)
+        assertApprovedRecord(kit, contractId)
         assertNull(storage.getSession())
-        assertEquals(CredentialDeploymentStatus.DEPLOYED, assertNotNull(storage.get(credentialIdB64)).deploymentStatus,
-            "the approval is saved before the session")
+        assertEquals(1, rpc.callCount("sendTransaction"))
         rpc.assertNoUnexpectedRequests()
+        kit.close()
+    }
+
+    @Test
+    fun testCreateWallet_confirmedSessionWriteFails_returnsErrorConnectedAndFunds() = runTest {
+        assertSessionWriteFailureReturned(retry = false)
+    }
+
+    @Test
+    fun testDeployPendingCredential_confirmedSessionWriteFails_returnsErrorConnectedAndFunds() = runTest {
+        assertSessionWriteFailureReturned(retry = true)
+    }
+
+    @Test
+    fun testDeployment_sessionSaveOtherFailures_areThrownWithoutFunding() = runTest {
+        // Only a write failure that does not carry a cancellation is returned in the result.
+        val failures = listOf<Throwable>(
+            StorageException.writeFailed("session", DependencyCancellation("session save")),
+            StorageException.readFailed("session"),
+            IllegalStateException("session backend unavailable"),
+            Error("session backend crashed")
+        )
+        for (retry in listOf(false, true)) for (failure in failures) {
+            val case = "retry=$retry, ${failure::class.simpleName}"
+            val deployer = KeyPair.random()
+            val contractId = derivedContractId(deployer)
+            val storage = object : StorageAdapter by InMemoryStorageAdapter() {
+                override suspend fun saveSession(session: StoredSession) {
+                    throw failure
+                }
+            }
+            val rpc = MockRpc { index, method ->
+                when {
+                    index == 0 -> RpcReply(deployerAccountJson(deployer))
+                    method == "simulateTransaction" -> RpcReply(deploySimulationJson())
+                    method == "sendTransaction" -> RpcReply(sendPendingJson(envelopeHash(submittedEnvelope())))
+                    method == "getTransaction" -> RpcReply(transactionSuccessJson(submittedEnvelope()))
+                    else -> unexpected(index, "a thrown session failure must precede funding")
+                }
+            }
+            val kit = mockKit(rpc.server, registeringProvider(), deployer, storage)
+            if (retry) seedPendingCredential(kit, deployer)
+            val connected = recordConnections(kit)
+
+            assertSame(failure, assertFailsWith<Throwable>(case) { callDeployment(kit, retry, autoFund = true) }, case)
+            assertEquals(contractId, kit.contractId, case)
+            assertEquals(contractId, connected.single().contractId, case)
+            assertApprovedRecord(kit, contractId, case = case)
+            assertNull(storage.getSession(), case)
+            rpc.assertNoUnexpectedRequests()
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testDeployment_confirmedApprovalWriteFails_throwsWithoutConnecting() = runTest {
+        for (retry in listOf(false, true)) {
+            val deployer = KeyPair.random()
+            val failure = StorageException.writeFailed("approval")
+            val backing = InMemoryStorageAdapter()
+            val storage = object : StorageAdapter by backing {
+                override suspend fun save(credential: StoredCredential) =
+                    if (credential.deploymentStatus == CredentialDeploymentStatus.DEPLOYED) throw failure
+                    else backing.save(credential)
+            }
+            val rpc = MockRpc { index, method ->
+                when {
+                    index == 0 -> RpcReply(deployerAccountJson(deployer))
+                    method == "simulateTransaction" -> RpcReply(deploySimulationJson())
+                    method == "sendTransaction" -> RpcReply(sendPendingJson(envelopeHash(submittedEnvelope())))
+                    method == "getTransaction" -> RpcReply(transactionSuccessJson(submittedEnvelope()))
+                    else -> unexpected(index, "a failed approval must end the call")
+                }
+            }
+            val kit = mockKit(rpc.server, registeringProvider(), deployer, storage)
+            if (retry) seedPendingCredential(kit, deployer)
+            val connected = recordConnections(kit)
+
+            assertSame(failure, assertFailsWith<StorageException.WriteFailed>("retry=$retry") {
+                callDeployment(kit, retry, autoFund = true)
+            })
+            assertNoConnection(kit, connected)
+            rpc.assertNoUnexpectedRequests()
+            kit.close()
+        }
     }
 
     @Test
@@ -5458,15 +5601,31 @@ class WalletOperationsValidationTest {
         rpc.assertNoUnexpectedRequests()
     }
 
-    private suspend fun assertCancellationAfterConnection(retry: Boolean, duringVisibility: Boolean) {
+    /** Where the caller is cancelled after the kit connected: in the funding's visibility wait or in the session save. */
+    private enum class LateCancellation {
+        VISIBILITY,
+        /** The save completes after the caller was cancelled. */
+        SAVE_RETURNS,
+        /** The save throws a cancellation. */
+        SAVE_THROWS,
+        /** The save wraps the cancellation into a write failure. */
+        SAVE_WRAPS
+    }
+
+    private suspend fun assertCancellationAfterConnection(retry: Boolean, stage: LateCancellation) {
         val deployer = KeyPair.random()
         val contractId = derivedContractId(deployer)
         val backing = InMemoryStorageAdapter()
         var cancel: () -> Unit = {}
         val storage = object : StorageAdapter by backing {
             override suspend fun saveSession(session: StoredSession) {
-                if (!duringVisibility) cancel()
-                backing.saveSession(session)
+                if (stage != LateCancellation.VISIBILITY) cancel()
+                val cancelled = CancellationException("session save cancelled")
+                when (stage) {
+                    LateCancellation.SAVE_THROWS -> throw cancelled
+                    LateCancellation.SAVE_WRAPS -> throw StorageException.writeFailed("session", cancelled)
+                    else -> backing.saveSession(session)
+                }
             }
         }
         val rpc = MockRpc(unconfinedDispatch = true) { index, method ->
@@ -5475,7 +5634,7 @@ class WalletOperationsValidationTest {
                 method == "simulateTransaction" -> RpcReply(deploySimulationJson())
                 method == "sendTransaction" -> RpcReply(sendPendingJson(envelopeHash(submittedEnvelope())))
                 method == "getTransaction" -> RpcReply(transactionSuccessJson(submittedEnvelope()))
-                method == "getLedgerEntries" && duringVisibility -> {
+                method == "getLedgerEntries" && stage == LateCancellation.VISIBILITY -> {
                     cancel()
                     RpcReply(contractInstanceEntriesResponseJson(contractId,
                         ContractExecutableXdr.WasmHash(HashXdr(ByteArray(32) { 0x7f }))))
@@ -5488,7 +5647,7 @@ class WalletOperationsValidationTest {
         val connected = recordConnections(kit)
         assertCallerCancellation { cancelCall ->
             cancel = cancelCall
-            callDeployment(kit, retry, autoFund = duringVisibility)
+            callDeployment(kit, retry, autoFund = true)
         }
         assertApprovedRecord(kit, contractId)
         assertTrue(kit.isConnected)
@@ -5496,30 +5655,54 @@ class WalletOperationsValidationTest {
         assertEquals(credentialIdB64, kit.credentialId)
         assertEquals(contractId, connected.single().contractId)
         assertEquals(credentialIdB64, connected.single().credentialId)
-        val session = assertNotNull(storage.getSession())
-        assertEquals(contractId, session.contractId)
-        assertEquals(credentialIdB64, session.credentialId)
+        if (stage == LateCancellation.VISIBILITY || stage == LateCancellation.SAVE_RETURNS) {
+            val session = assertNotNull(storage.getSession())
+            assertEquals(contractId, session.contractId)
+            assertEquals(credentialIdB64, session.credentialId)
+        } else {
+            assertNull(storage.getSession())
+        }
         rpc.assertNoUnexpectedRequests()
     }
 
     @Test
     fun testCreateWallet_cancelledVisibility_keepsNewConnection() = runTest {
-        assertCancellationAfterConnection(false, duringVisibility = true)
+        assertCancellationAfterConnection(false, LateCancellation.VISIBILITY)
     }
 
     @Test
     fun testCreateWallet_cancelledSessionSave_keepsCredentialAndConnection() = runTest {
-        assertCancellationAfterConnection(false, duringVisibility = false)
+        assertCancellationAfterConnection(false, LateCancellation.SAVE_RETURNS)
+    }
+
+    @Test
+    fun testCreateWallet_sessionSaveThrowsCancellation_throwsWithoutFunding() = runTest {
+        assertCancellationAfterConnection(false, LateCancellation.SAVE_THROWS)
+    }
+
+    @Test
+    fun testCreateWallet_sessionSaveWrapsCancellation_throwsWithoutFunding() = runTest {
+        assertCancellationAfterConnection(false, LateCancellation.SAVE_WRAPS)
     }
 
     @Test
     fun testDeployPendingCredential_cancelledVisibility_keepsNewConnection() = runTest {
-        assertCancellationAfterConnection(true, duringVisibility = true)
+        assertCancellationAfterConnection(true, LateCancellation.VISIBILITY)
     }
 
     @Test
     fun testDeployPendingCredential_cancelledSessionSave_keepsCredentialAndConnection() = runTest {
-        assertCancellationAfterConnection(true, duringVisibility = false)
+        assertCancellationAfterConnection(true, LateCancellation.SAVE_RETURNS)
+    }
+
+    @Test
+    fun testDeployPendingCredential_sessionSaveThrowsCancellation_throwsWithoutFunding() = runTest {
+        assertCancellationAfterConnection(true, LateCancellation.SAVE_THROWS)
+    }
+
+    @Test
+    fun testDeployPendingCredential_sessionSaveWrapsCancellation_throwsWithoutFunding() = runTest {
+        assertCancellationAfterConnection(true, LateCancellation.SAVE_WRAPS)
     }
 
     private suspend fun assertRejectedSend(
