@@ -324,7 +324,8 @@ data class CreateWalletResult(
     val transactionHash: String? = null,  // null unless autoSubmit succeeded
     val nickname: String? = null,
     val relayerPayload: RelayerDeploymentPayload? = null, // shared default deployer or deployerSigner only: func + auth (base64) for a relayer
-    val fundResult: FundWalletResult? = null // autoSubmit + autoFund only: success, amount, transactionHash, error
+    val fundResult: FundWalletResult? = null, // autoSubmit + autoFund only: success, amount, transactionHash, error
+    val sessionSaveError: StorageException? = null // autoSubmit only: the WriteFailed the session save threw
 )
 ```
 
@@ -423,7 +424,8 @@ data class DeployPendingResult(
     val signedTransactionXdr: String? = null,
     val transactionHash: String? = null,
     val relayerPayload: RelayerDeploymentPayload? = null,
-    val fundResult: FundWalletResult? = null
+    val fundResult: FundWalletResult? = null,
+    val sessionSaveError: StorageException? = null
 )
 ```
 
@@ -464,7 +466,7 @@ With either `autoSubmit` value, both methods throw 5003 when the deployer holds 
 
 They throw `TransactionException.Timeout` (5004) when the network does not confirm the deployment within 10 status polls, 2 seconds apart. A poll that fails on the network counts as one of them. The method stores the transaction hash in `deploymentTransactionHash` as soon as it knows it. The network may still create the wallet after a failed send request to the RPC. The same holds after a confirmation that times out or a confirmed transaction that fails the check, so these leave the credential `PENDING`. A refusal before the transaction reaches the network, a relayer that gives no answer or no hash, and an on-chain failure mark it `FAILED`. They do so only when no contract exists at its address; otherwise the credential stays unchanged. A deployer refusal that `deployPendingCredential` finds before it builds the transaction leaves the credential unchanged. When a status write fails, the original exception reaches the caller; a call canceled during the write ends with `CancellationException`. The kit keeps its previous connection and session in these cases.
 
-Once the SDK has confirmed and checked the creation, it stores the credential as approved, and the kit holds the new connection. A later error, such as a failed session write, leaves that connection and the credential status as they are. A funding error with `autoFund` is in `fundResult`; the credential stays approved. With `autoSubmit = true` and `autoFund = true` both methods read the instance entry of the new wallet and check its code. A refusal throws `WalletException.CodeNotAccepted`, disconnects the kit from the new wallet, and removes its session. See [Code identity](#code-identity).
+Once the SDK has confirmed and checked the creation, it stores the credential as approved, and the kit holds the new connection. A session save that throws `StorageException.WriteFailed` does not end the call: the result holds that error in `sessionSaveError`, and the next app start may not restore the wallet by itself. A cancellation and any other error of the save throw. A later error leaves that connection and the credential status as they are. A funding error with `autoFund` is in `fundResult`; the credential stays approved. With `autoSubmit = true` and `autoFund = true` both methods read the instance entry of the new wallet and check its code. A refusal throws `WalletException.CodeNotAccepted`, disconnects the kit from the new wallet, and removes its session. See [Code identity](#code-identity).
 
 A call canceled before it starts shows no passkey prompt and reads or stores no credential. If the passkey prompt returns after the app cancels the call, `createWallet` saves the credential as `PENDING` before it throws. A call canceled later does not mark the credential `FAILED` or connect the kit. A call canceled before the approval does not approve the credential. A connection the call has already made stays, unless the code check refuses the wallet. A credential update that has already started may complete, and a submitted transaction stays submitted.
 

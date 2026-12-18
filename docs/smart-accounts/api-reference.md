@@ -143,12 +143,12 @@ The `suspend` functions of the kit, its operations and managers, and the indexer
 
 | Outcome | Call | Stored credential | Kit connection and session |
 |---|---|---|---|
-| The network confirms, in a ledger numbered 1 or higher, a transaction under the returned hash that contains this wallet creation exactly once | Returns | Approved: `DEPLOYED` with `birthWasmHash` ([CredentialDeploymentStatus](#credentialdeploymentstatus)) | Connected to the new wallet, `WalletConnected` emitted, session saved; `autoFund` funds after this |
+| The network confirms, in a ledger numbered 1 or higher, a transaction under the returned hash that contains this wallet creation exactly once | Returns | Approved: `DEPLOYED` with `birthWasmHash` ([CredentialDeploymentStatus](#credentialdeploymentstatus)) | Connected to the new wallet, `WalletConnected` emitted, session saved, or its write error in `sessionSaveError`; `autoFund` funds after this |
 | The send request to the RPC fails, or the confirmed transaction is unavailable, has another hash, or does not contain the creation exactly once | Throws `TransactionException.SubmissionFailed` | `PENDING` with the hash | Unchanged |
 | No confirmation within 10 polls, 2 seconds apart | Throws `TransactionException.Timeout` (5004) | `PENDING` with the hash | Unchanged |
 | The relayer or the RPC refuses the deployment (for the RPC, a send status other than `PENDING` or `DUPLICATE`), the relayer gives no answer or no hash, or the transaction fails on chain | Throws `SubmissionFailed` | `FAILED`, unless a contract exists at the address | Unchanged |
 
-After the confirmation, a storage error while the kit approves the credential or saves the session throws `StorageException`; the wallet exists on chain. The session is saved after the connection and `WalletConnected`, so a failed save leaves the kit connected. The kit stores `PENDING` and `FAILED` on a best-effort basis and drops their storage errors. A contract read that fails counts as no contract, so a credential can be `FAILED` beside a deployed wallet.
+After the confirmation, a storage error while the kit approves the credential throws `StorageException`; the wallet exists on chain. When the session save throws `StorageException.WriteFailed`, the result holds that error in `sessionSaveError`: the kit stays connected and usable in this process, and `autoFund` funds the wallet. The next app start may not restore that wallet by itself. A cancellation and any other error of the session save throw. The kit stores `PENDING` and `FAILED` on a best-effort basis and drops their storage errors. A contract read that fails counts as no contract, so a credential can be `FAILED` beside a deployed wallet.
 
 ## OZSmartAccountKit
 
@@ -594,7 +594,8 @@ data class CreateWalletResult(
     val transactionHash: String? = null,
     val nickname: String? = null,
     val relayerPayload: RelayerDeploymentPayload? = null,
-    val fundResult: FundWalletResult? = null
+    val fundResult: FundWalletResult? = null,
+    val sessionSaveError: StorageException? = null
 )
 ```
 
@@ -608,6 +609,7 @@ data class CreateWalletResult(
 | `nickname` | The `userName`. |
 | `relayerPayload` | The deployment for a relayer, for the shared default deployer and a `deployerSigner`; otherwise `null`. |
 | `fundResult` | The funding outcome with `autoSubmit` and `autoFund`; otherwise `null`. |
+| `sessionSaveError` | The `StorageException.WriteFailed` the session save threw after the confirmed creation; `null` when the save returned or without `autoSubmit`. When it is set, the kit is connected to the confirmed wallet in this process, but the session was not confirmed as saved, so the next app start may not restore the wallet by itself. |
 
 #### DeployPendingResult
 
@@ -617,7 +619,8 @@ data class DeployPendingResult(
     val signedTransactionXdr: String? = null,
     val transactionHash: String? = null,
     val relayerPayload: RelayerDeploymentPayload? = null,
-    val fundResult: FundWalletResult? = null
+    val fundResult: FundWalletResult? = null,
+    val sessionSaveError: StorageException? = null
 )
 ```
 
