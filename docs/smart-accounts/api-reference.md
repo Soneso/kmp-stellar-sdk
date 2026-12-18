@@ -150,6 +150,14 @@ The `suspend` functions of the kit, its operations and managers, and the indexer
 
 After the confirmation, a storage error while the kit approves the credential throws `StorageException`; the wallet exists on chain. When the session save throws `StorageException.WriteFailed`, the result holds that error in `sessionSaveError`: the kit stays connected and usable in this process, and `autoFund` funds the wallet. The next app start may not restore that wallet by itself. A cancellation and any other error of the session save throw. The kit stores `PENDING` and `FAILED` on a best-effort basis and drops their storage errors. A contract read that fails counts as no contract, so a credential can be `FAILED` beside a deployed wallet.
 
+#### After a call that throws
+
+A `TransactionException` or a `StorageException` can come after the network received the creation, so the wallet may exist or still appear. Offering the creation again then gives the user a second passkey and possibly a second wallet; funds the user holds stay in the first. To finish the open creation while your app keeps running:
+
+1. Before `createWallet`, keep the credential IDs that `kit.credentialManager.getAllCredentials()` returns. After the call threw, the record with a new `credentialId` is this call's; that ID is `id`. This holds while your app writes no other credential during the call: it creates one wallet at a time and adds no passkey. Without a new record, the kit sent nothing; offer the creation again.
+2. Call `kit.walletOperations.connectWallet(ConnectWalletOptions(credentialId = id))`. The kit checks an existing wallet and connects, usually after one passkey prompt; without one, the call throws `WalletException.NotFound` without a prompt.
+3. After `NotFound`, call `deployPendingCredential(id)` with the `policies` of the call that threw. After a `TransactionException`, or a `CredentialException.Invalid` for a creation the network already confirmed, repeat step 2 later.
+
 ## OZSmartAccountKit
 
 ```kotlin
