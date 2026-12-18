@@ -290,7 +290,7 @@ The kit picks the context rule that matches the operation and the signers. When 
 
 ## Deploy a wallet later
 
-With `autoSubmit = false`, `createWallet` creates the passkey and returns the signed deployment without sending it: `signedTransactionXdr` with `deployerKeypair`, or `relayerPayload` for a relayer with the shared default deployer or `deployerSigner`. The kit keeps its current connection and session; once the deployment is confirmed, the app connects with `ConnectWalletOptions(credentialId = wallet.credentialId)`. When a deployment fails, `deployPendingCredential` builds and sends a new one from the stored passkey record:
+With `autoSubmit = false`, `createWallet` creates the passkey and returns the signed deployment without sending it: `signedTransactionXdr` with a `deployerKeypair` of your own, or `relayerPayload` for a relayer with the shared default deployer or `deployerSigner`. The kit keeps its current connection and session; once the deployment is confirmed, the app connects with `ConnectWalletOptions(credentialId = wallet.credentialId)`. When a deployment fails, `deployPendingCredential` builds and sends a new one from the stored passkey record:
 
 ```kotlin
 val wallet = kit.walletOperations.createWallet(userName = "Alice", autoSubmit = false)

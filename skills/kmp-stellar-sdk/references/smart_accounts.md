@@ -320,7 +320,7 @@ data class CreateWalletResult(
     val credentialId: String,         // Base64URL, no padding
     val contractId: String,           // deterministic C-address
     val publicKey: ByteArray,         // 65 bytes uncompressed secp256r1
-    val signedTransactionXdr: String? = null, // deployerKeypair with its secret key only
+    val signedTransactionXdr: String? = null, // your own deployerKeypair with its secret key only
     val transactionHash: String? = null,  // null unless autoSubmit succeeded
     val nickname: String? = null,
     val relayerPayload: RelayerDeploymentPayload? = null, // shared default deployer or deployerSigner only: func + auth (base64) for a relayer
@@ -1792,7 +1792,7 @@ To deploy from your own deployer account while its keys stay on your backend, se
 - **Signer contract.** For each deployment the kit calls `signAuthEntry(entryXdr)` with the deployer's authorization entry as base64 `SorobanAuthorizationEntry` XDR: nonce and expiration ledger set, no signature. Return the signed entry as base64 XDR; the kit sends it as it is, and the network checks its signatures against the account's signers and medium threshold. A master key of weight 0 and several signers work.
 - **Failures.** If the signer throws or does not return a valid entry, the call throws `TransactionException.SigningFailed`. `deployPendingCredential` tries the deployment again, also after the network refused the signatures.
 - **Deployment route.** With `autoSubmit = true`, the relayer submits the host function and the signed entry, and pays. Without `relayerUrl` or with `forceMethod = SubmissionMethod.RPC`, the call throws 5003: `createWallet` before the passkey prompt, `deployPendingCredential` before it builds the transaction. With `autoSubmit = false`, it returns `relayerPayload` and needs no relayer. A relayer that filters deployments must allow the deployer address and the account WASM hash.
-- **Addresses.** A wallet address derives from the deployer address, the credential ID, and the network. To move a released `deployerKeypair` to the backend without changing an address, add a signer whose weight reaches the account's medium threshold, and keep its key on the backend. Release with `deployerSigner`, and set the old master key's weight to 0 once users have updated. Before that, the remaining signers' weights must also reach the high threshold, or nobody can change the account's signers or thresholds again. Older app versions then can no longer create wallets or pay fees with the old key; connecting keeps working.
+- **Addresses.** A wallet address derives from the deployer address, the credential ID, and the network. To move a released `deployerKeypair` of your own deployer account to the backend without changing an address, add a signer whose weight reaches the account's medium threshold, and keep its key on the backend. Release with `deployerSigner`, and set the old master key's weight to 0 once users have updated. Before that, the remaining signers' weights must also reach the high threshold, or nobody can change the account's signers or thresholds again. Older app versions then can no longer create wallets or pay fees with the old key; connecting keeps working.
 - **Wallet transactions.** Only the relayer host-function route works. The RPC route and a missing relayer throw 5003 before any prompt; a simulation with a source-account entry throws 5003 after the simulation, before authorization signing.
 
 ```kotlin

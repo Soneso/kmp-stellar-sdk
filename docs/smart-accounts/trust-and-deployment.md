@@ -25,11 +25,11 @@ The deployer's address and the passkey's credential ID together give the wallet 
 
 | Deployer | Config | Sources and pays transactions | Needs a relayer |
 |----------|--------|-------------------------------|-----------------|
-| Shared default | neither field set | never: anyone can derive its key | yes |
+| Shared default | neither field set, or `deployerKeypair` set to its key | never: anyone can derive its key | yes |
 | Your account, key in the app | `deployerKeypair` | yes, on the RPC route | no |
 | Your account, key on your backend | `deployerSigner` | never: the kit holds no key | yes |
 
-Your own deployer account must exist on the network, and the weights of the deployer's signatures must reach the account's medium threshold. The shared default deployer's account exists on testnet and mainnet. With `deployerKeypair`, fund the account with XLM for fees; `kit.getDeployer().getAccountId()` returns its address.
+Your own deployer account must exist on the network, and the weights of the deployer's signatures must reach the account's medium threshold. The shared default deployer's account exists on testnet and mainnet. With a `deployerKeypair` of your own, fund the account with XLM for fees; `kit.getDeployer().getAccountId()` returns its address.
 
 ### Deployer key on your backend
 
@@ -118,7 +118,7 @@ suspend fun signWalletCreation(
 
 ### Move a deployer key from the app to your backend
 
-When released versions of your app hold the deployer's secret key in `deployerKeypair`, move it without changing a wallet address, which derives from the deployer address. Add a signer whose weight reaches the account's medium threshold, and keep its key on your backend. Release a version with `deployerSigner`. Once your users have updated, set the old master key's weight to 0. Before that, the remaining signers' weights must also reach the high threshold, or nobody can change the account's signers or thresholds again. From then on, older versions of the app can no longer create wallets or pay fees with the old key; connecting to existing wallets keeps working.
+When released versions of your app hold the secret key of your own deployer account in `deployerKeypair`, move it without changing a wallet address, which derives from the deployer address. Add a signer whose weight reaches the account's medium threshold, and keep its key on your backend. Release a version with `deployerSigner`. Once your users have updated, set the old master key's weight to 0. Before that, the remaining signers' weights must also reach the high threshold, or nobody can change the account's signers or thresholds again. From then on, older versions of the app can no longer create wallets or pay fees with the old key; connecting to existing wallets keeps working.
 
 ### Change the deployer
 
