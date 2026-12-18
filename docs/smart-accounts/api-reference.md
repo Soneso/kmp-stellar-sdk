@@ -263,7 +263,7 @@ The configuration of a kit. The constructor throws `ConfigurationException` for 
 | `webauthnVerifierAddress` | WebAuthn verifier contract (`C...`). Required. |
 | `deployerKeypair` | Your own deployer, which signs deployments and sources RPC transactions. `null` uses the shared default deployer, unless `deployerSigner` is set. |
 | `deployerSigner` | A deployer whose keys stay on your backend; see [OZDeployerSigner](#ozdeployersigner). Not together with `deployerKeypair`; its `address` must be an account (`G...`). |
-| `sessionExpiryMs` | Lifetime of a saved session, 7 days by default. |
+| `sessionExpiryMs` | How long a `connectWallet()` without `credentialId` can restore the saved session, counted from the connect or restore that saved it; 7 days by default. |
 | `signatureExpirationLedgers` | Ledgers an authorization signature stays valid, 720 (about one hour) by default. |
 | `timeoutInSeconds` | Time bounds of each transaction: `max_time = now + timeoutInSeconds`; `0` sets no upper bound. |
 | `relayerUrl` | Relayer that submits and sponsors transactions; see [Submission route](#submission-route). |

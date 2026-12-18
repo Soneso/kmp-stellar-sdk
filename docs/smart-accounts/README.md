@@ -126,7 +126,7 @@ suspend fun connect(
 }
 ```
 
-A session lasts 7 days (`sessionExpiryMs`). The silent restore works only for a wallet this device has verified before; for another wallet it keeps the session and returns `null`, and the app prompts. [Device approval](trust-and-deployment.md#device-approval) explains when a device has verified a wallet and which errors a connect throws.
+A session lasts 7 days (`sessionExpiryMs`) from the connect or restore that saved it, so each restore starts the 7 days again. The silent restore works only for a wallet this device has verified before; for another wallet it keeps the session and returns `null`, and the app prompts. The session expiry does not limit a connect with `credentialId`: to a wallet this device has verified, it prompts only with `fresh = true`. [Device approval](trust-and-deployment.md#device-approval) explains when a device has verified a wallet and which errors a connect throws.
 
 Other connect options:
 
@@ -318,7 +318,7 @@ When it is constructed, `OZSmartAccountConfig` throws `ConfigurationException` f
 | `horizonUrl` | `OZHorizonUrl.NetworkDefault` | Horizon server for old creation transactions. See [Device approval](trust-and-deployment.md#device-approval). |
 | `webauthnProvider` | `null` | Passkey provider of your platform. Needed for every passkey prompt. |
 | `storage` | `InMemoryStorageAdapter()` | Where passkey records and the session persist. Use a platform adapter in an app. |
-| `sessionExpiryMs` | `604800000` (7 days) | How long a session restores without a prompt. |
+| `sessionExpiryMs` | `604800000` (7 days) | How long a `connectWallet()` without `credentialId` can restore the session, counted from the connect or restore that saved it. |
 | `signatureExpirationLedgers` | `720` (about 1 hour) | How many ledgers a signature stays valid. |
 | `timeoutInSeconds` | `30` | How long a built transaction stays valid for submission. |
 | `externalWallet` | `null` | Adapter that signs for Stellar account signers (`SelectedSigner.Wallet`). |
