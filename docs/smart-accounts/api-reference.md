@@ -262,7 +262,7 @@ The configuration of a kit. The constructor throws `ConfigurationException` for 
 | `accountWasmHash` | WASM hash (64 hex characters) of the account code new wallets deploy. Required. |
 | `webauthnVerifierAddress` | WebAuthn verifier contract (`C...`). Required. |
 | `deployerKeypair` | Your own deployer, which signs deployments and sources RPC transactions. `null` uses the shared default deployer, unless `deployerSigner` is set. |
-| `deployerSigner` | A deployer whose secret key stays on your backend; see [OZDeployerSigner](#ozdeployersigner). Not together with `deployerKeypair`; its `address` must be an account (`G...`). |
+| `deployerSigner` | A deployer whose keys stay on your backend; see [OZDeployerSigner](#ozdeployersigner). Not together with `deployerKeypair`; its `address` must be an account (`G...`). |
 | `sessionExpiryMs` | Lifetime of a saved session, 7 days by default. |
 | `signatureExpirationLedgers` | Ledgers an authorization signature stays valid, 720 (about one hour) by default. |
 | `timeoutInSeconds` | Time bounds of each transaction: `max_time = now + timeoutInSeconds`; `0` sets no upper bound. |
@@ -409,7 +409,7 @@ Throws:
 - `ValidationException`: `autoFund` without `nativeTokenContract`.
 - `TransactionException.SubmissionFailed` (5003), before the prompt: the deployer holds no secret key and is no `deployerSigner`; or, with `autoSubmit`, the deployer cannot take the [route](#submission-route). Later: see [Deployment outcomes](#deployment-outcomes).
 - `TransactionException.Timeout` (5004): see [Deployment outcomes](#deployment-outcomes).
-- `TransactionException.SigningFailed` (5002): the `deployerSigner` threw or its result failed a check of [OZDeployerSigner](#ozdeployersigner). The credential is `FAILED` unless a contract exists at its address.
+- `TransactionException.SigningFailed` (5002): the `deployerSigner` threw or did not return a valid entry.
 - `WalletException.CodeNotAccepted`: with `autoSubmit` and `autoFund`, the new wallet runs code outside `acceptedWasmHashes`; the kit disconnects from it and removes its session.
 - `StorageException`: the credential cannot be stored.
 
@@ -2217,13 +2217,11 @@ The options give the network and the account that must sign. The result holds th
 ```kotlin
 interface OZDeployerSigner {
     val address: String
-    suspend fun signAuthEntry(preimageXdr: String, options: SignAuthEntryOptions): SignAuthEntryResult
+    suspend fun signAuthEntry(entryXdr: String): String
 }
 ```
 
-Signs the deployer's authorization of each wallet creation for a deployer account (`G...`) whose secret key the app does not hold; set it as `deployerSigner`. `signAuthEntry` receives the base64 `HashIDPreimage` XDR and options with the network passphrase and `address`. It returns the base64 64-byte Ed25519 signature over the SHA-256 hash of the preimage bytes, with `signerAddress` `null` or equal to `address`. [Deployer key on your backend](trust-and-deployment.md#deployer-key-on-your-backend) shows an implementation.
-
-The kit throws `TransactionException.SigningFailed` (5002) when the call throws, or when `signedAuthEntry` is not base64 or not 64 bytes. It also throws it when `signerAddress` names another account, or the signature does not verify against `address`.
+Signs the deployer's authorization of each wallet creation for a deployer account (`G...`) whose keys the app does not hold; set it as `deployerSigner`. `signAuthEntry` receives the entry as base64 `SorobanAuthorizationEntry` XDR, with nonce and expiration ledger set and without a signature, and returns it signed. The kit sends the returned entry as it is, and the network checks its signatures against the account's signers and medium threshold. If the signer throws or does not return a valid entry, the call throws `TransactionException.SigningFailed` (5002). `deployPendingCredential` tries the deployment again, also after the network refused the signatures. When the app cancels the call, it throws `CancellationException`. [Deployer key on your backend](trust-and-deployment.md#deployer-key-on-your-backend) shows an implementation.
 
 ## Indexer client
 

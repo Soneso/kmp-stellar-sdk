@@ -29,29 +29,21 @@ The deployer's address and the passkey's credential ID together give the wallet 
 | Your account, key in the app | `deployerKeypair` | yes, on the RPC route | no |
 | Your account, key on your backend | `deployerSigner` | never: the kit holds no key | yes |
 
-Your own deployer account must exist on the network, and the deployer key's weight must meet the account's medium threshold. The shared default deployer's account exists on testnet and mainnet. With `deployerKeypair`, fund the account with XLM for fees; `kit.getDeployer().getAccountId()` returns its address.
+Your own deployer account must exist on the network, and the weights of the deployer's signatures must reach the account's medium threshold. The shared default deployer's account exists on testnet and mainnet. With `deployerKeypair`, fund the account with XLM for fees; `kit.getDeployer().getAccountId()` returns its address.
 
 ### Deployer key on your backend
 
-To create wallets with your own deployer account while its secret key stays on your backend, set `deployerSigner` instead of `deployerKeypair`. Its `address` is the deployer's account address (`G...`). A config with both fields, or with another address type, throws `ConfigurationException.InvalidConfig`.
+To create wallets with your own deployer account while its keys stay on your backend, set `deployerSigner` instead of `deployerKeypair`. Its `address` is the deployer's account address (`G...`). A config with both fields, or with another address type, throws `ConfigurationException.InvalidConfig`.
 
-For each deployment, the kit calls the signer's `signAuthEntry` with the base64 `HashIDPreimage` XDR of the deployer's authorization entry; the options hold the network passphrase and the deployer address. Your backend returns the base64 64-byte Ed25519 signature over the SHA-256 hash of the preimage bytes, and the signer wraps it in a `SignAuthEntryResult`. A thrown error or a failed check makes the call throw `TransactionException.SigningFailed`. The kit marks the credential `FAILED` when no contract exists at its address, and otherwise leaves the record unchanged; `deployPendingCredential` can then retry. The checks are listed under [OZDeployerSigner](api-reference.md#ozdeployersigner).
+For each deployment, the kit calls the signer's `signAuthEntry` with the deployer's authorization entry as base64 `SorobanAuthorizationEntry` XDR, with nonce and expiration ledger set and without a signature. Your backend returns the signed entry, and the kit sends it as it is. The network checks the signatures, so an account with a disabled master key or with several signers can deploy. If the signer throws or does not return a valid entry, the call throws `TransactionException.SigningFailed`. `deployPendingCredential` tries the deployment again, also after the network refused the signatures.
 
-The signer forwards the preimage through `requestSignature`, your app's authenticated request to the backend:
+The signer forwards the entry through `requestSignature`, your app's authenticated request to the backend:
 
 ```kotlin
-class BackendDeployerSigner(
-    override val address: String,
-    private val requestSignature: suspend (preimageXdr: String) -> String
-) : OZDeployerSigner {
-    override suspend fun signAuthEntry(preimageXdr: String, options: SignAuthEntryOptions) =
-        SignAuthEntryResult(signedAuthEntry = requestSignature(preimageXdr), signerAddress = address)
-}
-
 fun createConfig(
     webauthnProvider: WebAuthnProvider,
     storage: StorageAdapter,
-    requestSignature: suspend (preimageXdr: String) -> String
+    requestSignature: suspend (entryXdr: String) -> String
 ) = OZSmartAccountConfig(
     rpcUrl = "https://soroban-testnet.stellar.org",
     networkPassphrase = Network.TESTNET.networkPassphrase,
@@ -60,47 +52,43 @@ fun createConfig(
     relayerUrl = "https://relayer.example.com",
     webauthnProvider = webauthnProvider,
     storage = storage,
-    deployerSigner = BackendDeployerSigner(
-        address = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ",
-        requestSignature = requestSignature
-    )
+    deployerSigner = object : OZDeployerSigner {
+        override val address = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ"
+        override suspend fun signAuthEntry(entryXdr: String) = requestSignature(entryXdr)
+    }
 )
 ```
 
 With `autoSubmit = true`, `createWallet` and `deployPendingCredential` send the host function and the signed entry through the relayer, which sources the transaction and pays. Without `relayerUrl`, or with `forceMethod = SubmissionMethod.RPC`, they throw `TransactionException.SubmissionFailed` (5003): `createWallet` before the passkey prompt, `deployPendingCredential` before it builds the transaction. With `autoSubmit = false`, they return the `relayerPayload` and need no relayer.
 
-The wallet address derives from the deployer address, the credential ID, and the network, so replacing a `deployerKeypair` with a `deployerSigner` for the same account keeps every wallet address.
-
-Sign only creations you have checked. A signature over any other preimage lets its holder deploy other code, or wallets with other signers, under your deployer address. This function accepts a creation only on your network, from your deployer address, with your account WASM, one passkey signer on your verifier whose public key is a point on the secp256r1 curve, your policies, and a salt equal to SHA-256 of the credential ID:
+Sign only creations you have checked. A signature on any other entry lets its holder deploy other code, or wallets with other signers, under your deployer address. This function signs an entry only for your deployer address and only for one creation of your account WASM from that address, without sub-invocations. The creation must hold one passkey signer on your verifier whose public key is a point on the secp256r1 curve and whose key data fits the contract's 256-byte limit, your policies, and a salt equal to SHA-256 of the credential ID. It signs with one key of the deployer account, which need not be its master key, and with your network passphrase, so the signature holds on that network only. With several keys, call `Auth.authorizeEntry` once per key in ascending order of the raw public keys, which is not always the text order of their `G...` addresses: it appends each signature, and the network requires that order.
 
 ```kotlin
 import com.soneso.stellar.sdk.crypto.getSha256Crypto
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.xdr.*
-import kotlin.io.encoding.Base64
 
-/** Signs the deployer's authorization of one wallet creation for an authenticated user. */
+/** Signs the deployer's authorization entry of one wallet creation for an authenticated user. */
 suspend fun signWalletCreation(
-    preimageXdr: String,
-    deployer: KeyPair,                   // with its secret key, held only by the backend
+    entryXdr: String,
+    deployerAddress: String,             // the deployer account (G...)
+    signingKey: KeyPair,                 // a signer of that account with its secret key, held only by the backend
     networkPassphrase: String,           // the values of the app's OZSmartAccountConfig
     accountWasmHash: String,
     webauthnVerifierAddress: String,
     defaultPolicies: Map<String, SCValXdr>
 ): String {
-    val sha256 = getSha256Crypto()
-    val preimageBytes = Base64.decode(preimageXdr)
-    val preimage = HashIDPreimageXdr.decode(XdrReader(preimageBytes))
-    val auth = (preimage as? HashIDPreimageXdr.SorobanAuthorization)?.value
-        ?: throw IllegalArgumentException("Not a Soroban authorization")
-    require(auth.networkId.value.contentEquals(Network(networkPassphrase).networkId())) { "Other network" }
-    require(auth.invocation.subInvocations.isEmpty()) { "Sub-invocations" }
+    val entry = SorobanAuthorizationEntryXdr.fromXdrBase64(entryXdr)
+    val credentials = (entry.credentials as? SorobanCredentialsXdr.Address)?.value
+        ?: throw IllegalArgumentException("Not signed by an address")
+    require(Address.fromSCAddress(credentials.address).toString() == deployerAddress) { "Other signing account" }
+    require(entry.rootInvocation.subInvocations.isEmpty()) { "Sub-invocations" }
 
-    val args = (auth.invocation.function as? SorobanAuthorizedFunctionXdr.CreateContractV2HostFn)?.value
+    val args = (entry.rootInvocation.function as? SorobanAuthorizedFunctionXdr.CreateContractV2HostFn)?.value
         ?: throw IllegalArgumentException("Not a contract creation")
     val fromAddress = (args.contractIdPreimage as? ContractIDPreimageXdr.FromAddress)?.value
         ?: throw IllegalArgumentException("Not an address-based contract ID")
-    require(Address.fromSCAddress(fromAddress.address).toString() == deployer.getAccountId()) { "Other deployer" }
+    require(Address.fromSCAddress(fromAddress.address).toString() == deployerAddress) { "Other deployer" }
     val wasmHash = (args.executable as? ContractExecutableXdr.WasmHash)?.value?.value
     require(wasmHash != null && wasmHash.contentEquals(accountWasmHash.hexToByteArray())) { "Other account code" }
 
@@ -113,6 +101,7 @@ suspend fun signWalletCreation(
     require(Address.fromSCAddress(Scv.fromAddress(signer[1])).toString() == webauthnVerifierAddress) { "Other verifier" }
     val keyData = Scv.fromBytes(signer[2])
     require(keyData.size > 65) { "No public key followed by a credential ID" }
+    require(keyData.size <= OZConstants.MAX_EXTERNAL_KEY_SIZE) { "Key data over the contract's limit" }
     // Throws ValidationException.InvalidInput unless the key is an uncompressed P-256 point
     SmartAccountUtils.extractPublicKeyFromRegistration(publicKey = keyData.copyOfRange(0, 65))
     val expectedPolicies = Scv.toMap(LinkedHashMap(defaultPolicies.mapKeys { Scv.toAddress(Address(it.key).toSCAddress()) }))
@@ -120,11 +109,16 @@ suspend fun signWalletCreation(
 
     // The salt binds the wallet address to the credential ID
     val credentialId = keyData.copyOfRange(65, keyData.size)
-    require(fromAddress.salt.value.contentEquals(sha256.hash(credentialId))) { "Salt is not SHA-256 of the credential ID" }
+    require(fromAddress.salt.value.contentEquals(getSha256Crypto().hash(credentialId))) { "Salt is not SHA-256 of the credential ID" }
 
-    return Base64.encode(deployer.sign(sha256.hash(preimageBytes)))
+    val expiration = credentials.signatureExpirationLedger.value.toLong()
+    return Auth.authorizeEntry(entry, signingKey, expiration, Network(networkPassphrase)).toXdrBase64()
 }
 ```
+
+### Move a deployer key from the app to your backend
+
+When released versions of your app hold the deployer's secret key in `deployerKeypair`, move it without changing a wallet address, which derives from the deployer address. Add a signer whose weight reaches the account's medium threshold, and keep its key on your backend. Release a version with `deployerSigner`. Once your users have updated, set the old master key's weight to 0. Before that, the remaining signers' weights must also reach the high threshold, or nobody can change the account's signers or thresholds again. From then on, older versions of the app can no longer create wallets or pay fees with the old key; connecting to existing wallets keeps working.
 
 ### Change the deployer
 
