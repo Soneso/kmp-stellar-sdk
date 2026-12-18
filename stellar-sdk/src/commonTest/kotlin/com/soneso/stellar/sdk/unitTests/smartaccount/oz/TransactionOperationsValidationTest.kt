@@ -4134,33 +4134,48 @@ class TransactionOperationsValidationTest {
     // whose key is public, never becomes that source.
     // ========================================================================
 
-    private fun sharedDeployerRefusal(shared: KeyPair) =
-        "Transaction submission failed: The shared default deployer ${shared.getAccountId()} must never be a " +
-            "transaction source or fee payer because its signing key is public. Use a relayer (the relayer or " +
-            "channel account sources and pays) or configure a dedicated `deployerKeypair` you control for this path."
+    /** The refusal [opening], with the advice for a call with or without [sourceAccountAuth] entries. */
+    private fun envelopeRefusal(opening: String, sourceAccountAuth: Boolean) =
+        "Transaction submission failed: $opening " + if (sourceAccountAuth) {
+            "This call needs the deployer's source-account authorization, which a relayer cannot replace: " +
+                "set a `deployerKeypair` with its secret key."
+        } else {
+            "Configure a `relayerUrl` and submit through the relayer."
+        }
 
-    private fun keylessDeployerRefusal(accountId: String) =
-        "Transaction submission failed: The deployer $accountId holds no secret key, so it cannot sign a " +
-            "transaction envelope. Use a relayer (the relayer or channel account sources and pays) or configure " +
-            "a `deployerKeypair` with its secret key for this path."
+    private fun sharedDeployerRefusal(shared: KeyPair, sourceAccountAuth: Boolean) = envelopeRefusal(
+        "The shared default deployer ${shared.getAccountId()} must never be a transaction source or fee payer " +
+            "because its signing key is public.",
+        sourceAccountAuth
+    )
+
+    private fun keylessDeployerRefusal(accountId: String, sourceAccountAuth: Boolean) = envelopeRefusal(
+        "The deployer $accountId holds no secret key, so it cannot sign a transaction envelope.",
+        sourceAccountAuth
+    )
 
     /** A deployer configuration that never sources an envelope: [keypair] alone, or behind [signer]. */
-    private class RefusedDeployer(val name: String, val keypair: KeyPair, val signer: OZDeployerSigner?, val refusal: String)
+    private class RefusedDeployer(
+        val name: String,
+        val keypair: KeyPair,
+        val signer: OZDeployerSigner?,
+        val refusal: (sourceAccountAuth: Boolean) -> String
+    )
 
     private suspend fun refusedDeployers(): List<RefusedDeployer> {
         val shared = OZSmartAccountConfig.createDefaultDeployer()
         val signerKey = KeyPair.random()
         val publicOnly = KeyPair.fromAccountId(KeyPair.random().getAccountId())
         return listOf(
-            RefusedDeployer("shared", shared, null, sharedDeployerRefusal(shared)),
-            RefusedDeployer(
-                "deployerSigner", signerKey, KeyPairDeployerSigner(signerKey),
-                "Transaction submission failed: The `deployerSigner` deployer ${signerKey.getAccountId()} must never be " +
-                    "a transaction source or fee payer because it only signs deployment authorizations. Use a relayer " +
-                    "(the relayer or channel account sources and pays) or configure a dedicated `deployerKeypair` you " +
-                    "control for this path."
-            ),
-            RefusedDeployer("public-only", publicOnly, null, keylessDeployerRefusal(publicOnly.getAccountId()))
+            RefusedDeployer("shared", shared, null) { sharedDeployerRefusal(shared, it) },
+            RefusedDeployer("deployerSigner", signerKey, KeyPairDeployerSigner(signerKey)) {
+                envelopeRefusal(
+                    "The `deployerSigner` deployer ${signerKey.getAccountId()} must never be a transaction source or " +
+                        "fee payer because it only signs deployment authorizations.",
+                    it
+                )
+            },
+            RefusedDeployer("public-only", publicOnly, null) { keylessDeployerRefusal(publicOnly.getAccountId(), it) }
         )
     }
 
@@ -4252,7 +4267,7 @@ class TransactionOperationsValidationTest {
                     relayerClient = relayer?.client, onRequest = { _, _ -> requests++ }, deployerSigner = deployer.signer
                 )
                 val thrown = runCatching { call(kit, forceMethod) }.exceptionOrNull()
-                val refused = thrown is TransactionException.SubmissionFailed && thrown.message == deployer.refusal
+                val refused = thrown is TransactionException.SubmissionFailed && thrown.message == deployer.refusal(false)
                 val untouched = requests == 0 && provider.authenticateCallCount == 0 && provider.registerCallCount == 0 &&
                     relayer?.requestBodies.isNullOrEmpty()
                 if (!refused || !untouched) failures.add("${deployer.name}, $route, $name: $thrown, $requests requests")
@@ -4496,7 +4511,7 @@ class TransactionOperationsValidationTest {
             )
 
             val ex = assertFailsWith<TransactionException.SubmissionFailed>(case) { call(kit) }
-            assertEquals(deployer.refusal, ex.message, case)
+            assertEquals(deployer.refusal(true), ex.message, case)
             assertEquals(List(1 + registrations) { "simulateTransaction" }, methods, "$case: nothing after the simulation")
             assertEquals(registrations, provider.registerCallCount, case)
             assertEquals(0, provider.authenticateCallCount, "$case: no authorization prompt")
@@ -4556,7 +4571,7 @@ class TransactionOperationsValidationTest {
         )
 
         val ex = assertFailsWith<TransactionException.SubmissionFailed> { submitWalletCall(kit, false) }
-        assertEquals(sharedDeployerRefusal(shared), ex.message)
+        assertEquals(sharedDeployerRefusal(shared, true), ex.message)
         assertEquals(listOf("simulateTransaction"), methods)
         kit.close()
     }
@@ -4605,9 +4620,9 @@ class TransactionOperationsValidationTest {
 
                 val ex = assertFailsWith<TransactionException.SubmissionFailed>(case) { submitWalletCall(kit, multiple) }
                 assertEquals(
-                    "Transaction submission failed: The fee-paying source account ${deployer.getAccountId()} must exist " +
-                        "on-chain to submit this transaction. Use a relayer (fee sponsoring) so a sponsor account sources " +
-                        "fees, or configure a dedicated `deployerKeypair` you control and fund that account.",
+                    "Transaction submission failed: The transaction's source account ${deployer.getAccountId()} must " +
+                        "exist on-chain. Fund this account. A call that does not need this account's authorization can " +
+                        "go through a relayer instead.",
                     ex.message,
                     case
                 )
@@ -4622,7 +4637,11 @@ class TransactionOperationsValidationTest {
     fun submitMultiSignerTransaction_sharedDeployer_refusesToSignTheEnvelope() = runTest {
         // The backstop checks the envelope signer: the deployer of a signer holds no secret key.
         for (deployer in refusedDeployers()) {
-            val refusal = if (deployer.signer != null) keylessDeployerRefusal(deployer.keypair.getAccountId()) else deployer.refusal
+            val refusal = if (deployer.signer != null) {
+                keylessDeployerRefusal(deployer.keypair.getAccountId(), false)
+            } else {
+                deployer.refusal(false)
+            }
             var requests = 0
             val kit = createSigningKit(deployer.keypair, emptyList(), onRequest = { _, _ -> requests++ }, deployerSigner = deployer.signer)
             val hostFunction = stubHostFunction(validContractAddress)

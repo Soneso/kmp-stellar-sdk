@@ -1476,12 +1476,14 @@ class OZTransactionOperations internal constructor(
         forceMethod: SubmissionMethod?,
         authEntries: List<SorobanAuthorizationEntryXdr> = emptyList()
     ) {
-        val envelopeRoute = forceMethod == SubmissionMethod.RPC || kit.relayerClient == null ||
-            shouldUseRelayerMode2(authEntries)
+        val sourceAccountAuth = shouldUseRelayerMode2(authEntries)
+        val envelopeRoute = forceMethod == SubmissionMethod.RPC || kit.relayerClient == null || sourceAccountAuth
         if (!envelopeRoute) return
         val deployer = kit.getDeployer()
-        kit.config.signOnlyDeployer(deployer)?.let { throw envelopeSourceRefused(it, deployer.getAccountId()) }
-        if (!deployer.canSign()) throw keylessEnvelopeSourceRefused(deployer.getAccountId())
+        kit.config.signOnlyDeployer(deployer)?.let {
+            throw envelopeSourceRefused(it, deployer.getAccountId(), sourceAccountAuth)
+        }
+        if (!deployer.canSign()) throw keylessEnvelopeSourceRefused(deployer.getAccountId(), sourceAccountAuth)
     }
 
     /**
@@ -1506,9 +1508,8 @@ class OZTransactionOperations internal constructor(
             kit.sorobanServer.getAccount(deployer.getAccountId())
         } catch (e: AccountNotFoundException) {
             throw TransactionException.submissionFailed(
-                "The fee-paying source account ${deployer.getAccountId()} must exist on-chain to submit " +
-                    "this transaction. Use a relayer (fee sponsoring) so a sponsor account sources fees, " +
-                    "or configure a dedicated `deployerKeypair` you control and fund that account.",
+                "The transaction's source account ${deployer.getAccountId()} must exist on-chain. Fund this " +
+                    "account. A call that does not need this account's authorization can go through a relayer instead.",
                 e
             )
         }
@@ -1640,9 +1641,9 @@ class OZTransactionOperations internal constructor(
         if (!useRelayer || hasSourceAuth) {
             // The signer becomes the source and fee payer; anyone holds the shared deployer's key.
             if (OZSmartAccountConfig.isSharedDeployer(signer)) {
-                throw envelopeSourceRefused(SignOnlyDeployer.SHARED, signer.getAccountId())
+                throw envelopeSourceRefused(SignOnlyDeployer.SHARED, signer.getAccountId(), hasSourceAuth)
             }
-            if (!signer.canSign()) throw keylessEnvelopeSourceRefused(signer.getAccountId())
+            if (!signer.canSign()) throw keylessEnvelopeSourceRefused(signer.getAccountId(), hasSourceAuth)
             transaction.sign(signer)
         }
 
@@ -1879,19 +1880,26 @@ class OZTransactionOperations internal constructor(
  */
 internal fun placeholderSourceAccount(): Account = Account(SACClient.READ_ONLY_SOURCE_ACCOUNT_ID, 0L)
 
-private fun envelopeSourceRefused(deployer: SignOnlyDeployer, accountId: String): TransactionException =
+private fun envelopeSourceRefused(deployer: SignOnlyDeployer, accountId: String, sourceAccountAuth: Boolean): TransactionException =
     TransactionException.submissionFailed(
         "${deployer.description.replaceFirstChar { it.uppercase() }} $accountId must never be a transaction " +
-            "source or fee payer because ${deployer.reason}. Use a relayer (the relayer or channel account " +
-            "sources and pays) or configure a dedicated `deployerKeypair` you control for this path."
+            "source or fee payer because ${deployer.reason}. ${envelopeSourceRemedy(sourceAccountAuth)}"
     )
 
-private fun keylessEnvelopeSourceRefused(accountId: String): TransactionException =
+private fun keylessEnvelopeSourceRefused(accountId: String, sourceAccountAuth: Boolean): TransactionException =
     TransactionException.submissionFailed(
-        "The deployer $accountId holds no secret key, so it cannot sign a transaction envelope. Use a " +
-            "relayer (the relayer or channel account sources and pays) or configure a `deployerKeypair` " +
-            "with its secret key for this path."
+        "The deployer $accountId holds no secret key, so it cannot sign a transaction envelope. " +
+            envelopeSourceRemedy(sourceAccountAuth)
     )
+
+/** The advice of an envelope source refusal; [sourceAccountAuth] when an entry holds source-account credentials. */
+private fun envelopeSourceRemedy(sourceAccountAuth: Boolean): String =
+    if (sourceAccountAuth) {
+        "This call needs the deployer's source-account authorization, which a relayer cannot replace: " +
+            "set a `deployerKeypair` with its secret key."
+    } else {
+        "Configure a `relayerUrl` and submit through the relayer."
+    }
 
 /**
  * Builds the timeout detail message for the Friendbot funding-account visibility poll.

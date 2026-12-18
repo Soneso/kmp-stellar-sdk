@@ -121,14 +121,14 @@ data class OZSmartAccountConfig(
     // Optional Configuration with Defaults
 
     /**
-     * The keypair used for deploying smart account contracts.
+     * The keypair of the app's own deployer account. It signs wallet creations, sources the
+     * transactions the SDK builds itself, and pays their fees when they do not go through a
+     * relayer. Its secret key is in the app and can be extracted from it; a [deployerSigner] with
+     * a relayer is recommended instead. A keypair without a secret key cannot deploy.
      *
-     * If null, a deterministic deployer is derived from SHA256("openzeppelin-smart-account-kit").
-     * The shared default signs only the deployment authorization and never sources or pays a
-     * transaction, so deployment with autoSubmit and every other transaction need a relayer.
-     * A custom deployer provides the transaction sequence and pays the fees of RPC submissions.
-     * A keypair without a secret key cannot deploy; use [deployerSigner] for such an account.
-     * Neither deployer controls user wallets.
+     * Without either option the kit uses the shared default deployer, derived from
+     * SHA256("openzeppelin-smart-account-kit"). Its key is public, so it signs only the deployment
+     * authorization and needs a relayer. Neither deployer controls user wallets.
      */
     val deployerKeypair: KeyPair? = null,
 
@@ -155,10 +155,9 @@ data class OZSmartAccountConfig(
     val timeoutInSeconds: Int = OZConstants.DEFAULT_TIMEOUT_SECONDS,
 
     /**
-     * Optional relayer endpoint URL for fee sponsoring.
-     *
-     * When set, enables gasless transactions by submitting through a relayer that pays the fees.
-     * This allows users with empty wallets to transact.
+     * Optional relayer endpoint URL. The relayer submits wallet creations and wallet transactions
+     * and pays their fees. Recommended for every app; required to submit with the shared default
+     * deployer or a [deployerSigner].
      *
      * Example: "https://relayer.example.com"
      */
@@ -293,6 +292,11 @@ data class OZSmartAccountConfig(
      * Signs the deployment authorization of a deployer account whose secret key the app does not
      * hold. Like the shared default deployer it only signs, so transactions go through a relayer.
      * Configs compare it by identity.
+     *
+     * If the signer throws or does not return a valid entry, `createWallet` or
+     * `deployPendingCredential` throws [TransactionException.SigningFailed].
+     * `deployPendingCredential` tries the deployment again, also after the network refused the
+     * signatures. When the app cancels either call, it throws `CancellationException`.
      */
     val deployerSigner: OZDeployerSigner? = null,
 

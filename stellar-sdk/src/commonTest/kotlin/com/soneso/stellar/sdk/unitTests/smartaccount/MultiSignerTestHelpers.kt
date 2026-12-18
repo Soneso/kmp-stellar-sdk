@@ -8,6 +8,7 @@
 package com.soneso.stellar.sdk.unitTests.smartaccount
 
 import com.soneso.stellar.sdk.Address
+import com.soneso.stellar.sdk.Auth
 import com.soneso.stellar.sdk.InvokeHostFunctionOperation
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Network
@@ -22,8 +23,6 @@ import com.soneso.stellar.sdk.smartaccount.oz.OZDeployerSigner
 import com.soneso.stellar.sdk.smartaccount.oz.OZExternalEd25519SignerAdapter
 import com.soneso.stellar.sdk.smartaccount.oz.OZRelayerClient
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
-import com.soneso.stellar.sdk.smartaccount.oz.SignAuthEntryOptions
-import com.soneso.stellar.sdk.smartaccount.oz.SignAuthEntryResult
 import com.soneso.stellar.sdk.xdr.AccountEntryExtXdr
 import com.soneso.stellar.sdk.xdr.AccountEntryXdr
 import com.soneso.stellar.sdk.xdr.AccountIDXdr
@@ -887,21 +886,26 @@ internal fun createTestInvocation(contractAddress: String): SorobanAuthorizedInv
     )
 }
 
-/** An [OZDeployerSigner] that records its calls and signs with [keyPair] unless [respond] answers. */
+/** An [OZDeployerSigner] that records the entries it receives and signs them with [keyPair] unless [respond] answers. */
 internal class KeyPairDeployerSigner(
     private val keyPair: KeyPair,
-    var respond: (suspend (preimageXdr: String) -> SignAuthEntryResult)? = null
+    var respond: (suspend (entryXdr: String) -> String)? = null
 ) : OZDeployerSigner {
     override val address: String = keyPair.getAccountId()
-    val calls = mutableListOf<Pair<String, SignAuthEntryOptions>>()
+    val calls = mutableListOf<String>()
 
-    override suspend fun signAuthEntry(preimageXdr: String, options: SignAuthEntryOptions): SignAuthEntryResult {
-        calls.add(preimageXdr to options)
-        return respond?.invoke(preimageXdr) ?: sign(preimageXdr)
+    override suspend fun signAuthEntry(entryXdr: String): String {
+        calls.add(entryXdr)
+        return respond?.invoke(entryXdr) ?: sign(entryXdr)
     }
 
-    suspend fun sign(preimageXdr: String, by: KeyPair = keyPair) =
-        SignAuthEntryResult(Base64.encode(by.sign(Util.hash(Base64.decode(preimageXdr)))))
+    /** Signs [entryXdr] on testnet with each of [keys] in turn, at [expiration] or else the one the entry holds. */
+    suspend fun sign(entryXdr: String, keys: List<KeyPair> = listOf(keyPair), expiration: Long? = null): String {
+        var entry = SorobanAuthorizationEntryXdr.fromXdrBase64(entryXdr)
+        val until = expiration ?: assertNotNull(entry.credentials.addressCredentials()).signatureExpirationLedger.value.toLong()
+        for (key in keys) entry = Auth.authorizeEntry(entry, key, until, Network.TESTNET)
+        return entry.toXdrBase64()
+    }
 }
 
 // ---------------------------------------------------------------------------

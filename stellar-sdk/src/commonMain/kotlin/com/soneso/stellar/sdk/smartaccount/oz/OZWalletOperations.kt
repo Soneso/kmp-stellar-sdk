@@ -6,7 +6,6 @@
 //
 
 package com.soneso.stellar.sdk.smartaccount.oz
-import com.soneso.stellar.sdk.SecretSeedRedaction
 import com.soneso.stellar.sdk.smartaccount.core.*
 
 import com.soneso.stellar.sdk.AbstractTransaction
@@ -52,7 +51,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
-import kotlin.io.encoding.Base64
 
 // MARK: - Result Types
 
@@ -387,7 +385,7 @@ class OZWalletOperations internal constructor(
      * @throws TransactionException.SubmissionFailed if the confirmed transaction does not hold
      *   exactly the wallet creation this call built, autoSubmit uses a sign-only deployer without a
      *   relayer, or a keyless deployer has no deployerSigner.
-     * @throws TransactionException.SigningFailed if the deployerSigner fails or its signature fails a check.
+     * @throws TransactionException.SigningFailed if the deployerSigner throws or does not return a valid entry.
      *
      * Example:
      * ```kotlin
@@ -1436,7 +1434,7 @@ class OZWalletOperations internal constructor(
      * @throws TransactionException.SubmissionFailed if the confirmed transaction does not hold
      *   exactly the wallet creation this call built, autoSubmit uses a sign-only deployer without a
      *   relayer, or a keyless deployer has no deployerSigner.
-     * @throws TransactionException.SigningFailed if the deployerSigner fails or its signature fails a check.
+     * @throws TransactionException.SigningFailed if the deployerSigner throws or does not return a valid entry.
      *
      * Example (retry a failed deployment with auto-submit):
      * ```kotlin
@@ -1764,7 +1762,6 @@ class OZWalletOperations internal constructor(
 
         // Build constructor arguments:
         // - signers: Vec([External signer])
-        // - policies: Map([])
         val signersScVal = try {
             Scv.toVec(listOf(webauthnSigner.toScVal()))
         } catch (e: Exception) {
@@ -2109,8 +2106,8 @@ class OZWalletOperations internal constructor(
         throw TransactionException.submissionFailed(
             "Refusing to source a smart-account deployment from ${signOnly.description} " +
                 "${deployer.getAccountId()}. It is sign-only: it may sign the deploy authorization entry, " +
-                "but must never provide the transaction sequence or fees. Configure a `relayerUrl`, " +
-                "or set a dedicated `deployerKeypair` you control."
+                "but must never provide the transaction sequence or fees. Configure a `relayerUrl` and submit " +
+                "through the relayer."
         )
     }
 
@@ -2119,66 +2116,38 @@ class OZWalletOperations internal constructor(
         val deployer = kit.getDeployer()
         if (deployer.canSign() || kit.config.deployerSigner != null) return
         throw TransactionException.submissionFailed(
-            "The deployer ${deployer.getAccountId()} holds no secret key, so it cannot sign the wallet " +
-                "creation. Set `deployerSigner` to sign its authorization entry, or set a `deployerKeypair` " +
-                "with its secret key."
+            "The deployer ${deployer.getAccountId()} holds no secret key, so it cannot sign its deployment " +
+                "authorization entry. Set a `deployerSigner` for this account instead of the `deployerKeypair`."
         )
     }
 
-    /** Signs the deployer's [entry] through the deployerSigner when set, otherwise with [deployer]. */
+    /** The network, not the SDK, checks the signatures of the entry a deployerSigner returns. */
     private suspend fun signDeployerEntry(
         entry: SorobanAuthorizationEntryXdr,
         deployer: KeyPair,
         expiration: Long
     ): SorobanAuthorizationEntryXdr {
-        val network = Network(kit.config.networkPassphrase)
         val deployerSigner = kit.config.deployerSigner
-            ?: return Auth.authorizeEntry(entry, deployer, expiration, network)
-        val signer = Auth.Signer { preimage ->
-            val preimageBytes = XdrWriter().also { preimage.encode(it) }.toByteArray()
-            val result = try {
-                deployerSigner.signAuthEntry(
-                    Base64.encode(preimageBytes),
-                    SignAuthEntryOptions(kit.config.networkPassphrase, deployer.getAccountId())
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                throw TransactionException.signingFailed(
-                    "deployerSigner failed to sign the deployment: ${e.message}", e
-                )
-            }
-            Auth.Signature(deployer.getAccountId(), verifiedDeployerSignature(preimageBytes, result, deployer))
+            ?: return Auth.authorizeEntry(entry, deployer, expiration, Network(kit.config.networkPassphrase))
+        val signedXdr = try {
+            deployerSigner.signAuthEntry(entry.toXdrBase64())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw TransactionException.signingFailed(
+                "deployerSigner failed to sign the deployment authorization entry of ${deployerSigner.address}: ${e.message}",
+                e
+            )
         }
-        return Auth.authorizeEntry(entry, signer, expiration, network)
-    }
-
-    /**
-     * Checks the signature of [result] against [deployer] (64 bytes, no other signer, verifies), because
-     * a build-only payload gets no further simulation; throws [TransactionException.SigningFailed].
-     */
-    private suspend fun verifiedDeployerSignature(
-        preimageBytes: ByteArray,
-        result: SignAuthEntryResult,
-        deployer: KeyPair
-    ): ByteArray {
-        val signature = try {
-            Base64.decode(result.signedAuthEntry)
-        } catch (e: IllegalArgumentException) {
-            throw TransactionException.signingFailed("deployerSigner returned a signature that is not valid base64", e)
+        return try {
+            SorobanAuthorizationEntryXdr.fromXdrBase64(signedXdr)
+        } catch (e: Exception) {
+            throw TransactionException.signingFailed(
+                "deployerSigner returned a value that is not a base64 SorobanAuthorizationEntry XDR for the deployer " +
+                    deployerSigner.address,
+                e
+            )
         }
-        if (signature.size != 64) throw TransactionException.signingFailed(
-            "deployerSigner returned a ${signature.size}-byte signature; an Ed25519 signature has 64 bytes"
-        )
-        val signerAddress = result.signerAddress
-        if (signerAddress != null && signerAddress != deployer.getAccountId()) throw TransactionException.signingFailed(
-            "deployerSigner signed for ${SecretSeedRedaction.keyPositionText(signerAddress)}, not for the deployer " +
-                deployer.getAccountId()
-        )
-        if (!deployer.verify(Util.hash(preimageBytes), signature)) throw TransactionException.signingFailed(
-            "The deployerSigner signature does not verify against the deployer ${deployer.getAccountId()}"
-        )
-        return signature
     }
 
     /**
