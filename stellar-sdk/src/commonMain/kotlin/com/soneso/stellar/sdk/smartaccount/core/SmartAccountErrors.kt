@@ -593,7 +593,7 @@ enum class WalletProvenanceReason(val isPermanent: Boolean) {
     /** The indexer answer is not a valid schema-2 answer. */
     INDEXER_MALFORMED(false),
 
-    /** The indexer answer reports reducer errors. */
+    /** The indexer reports reducer errors and does not list the wallet, without being behind. */
     INDEXER_REDUCER_ERRORS(false),
 
     /**

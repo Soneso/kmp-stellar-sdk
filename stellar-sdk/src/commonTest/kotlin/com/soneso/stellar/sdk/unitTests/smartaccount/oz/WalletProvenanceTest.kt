@@ -311,6 +311,20 @@ class WalletProvenanceTest {
     }
 
     @Test
+    fun claim_withReducerErrors_isCheckedAgainstTheClaimedTransaction() = runTest {
+        val world = ConnectWorld()
+        val creation = creationTx(deployer, credentialId)
+        world.land(creation, emptyList())
+        world.indexerAnswer = world.indexerJson(
+            credentialId, listOf(world.candidateJson(creation, ledger = 901)), complete = false, reasons = "[\"reducer_errors\"]"
+        )
+        val kit = world.kit(config())
+        assertRefused(WalletProvenanceReason.CLAIM_MISMATCH) { world.verify(kit, creation.contractId, null) }
+        assertEquals(listOf("indexer", "rpc:getTransaction"), world.calls)
+        kit.close()
+    }
+
+    @Test
     fun claim_twoCreationsOfTheTarget_isClaimMismatch() = runTest {
         val world = ConnectWorld()
         val creation = creationTx(deployer, credentialId, copies = 2)
@@ -456,39 +470,50 @@ class WalletProvenanceTest {
     }
 
     @Test
-    fun candidate_reducerErrors_refuseAlsoWhenBehind() {
-        assertCandidateRefused(WalletProvenanceReason.INDEXER_REDUCER_ERRORS,
-            lookup(listOf(candidate()), complete = false, reasons = listOf("reducer_errors")))
-        assertCandidateRefused(WalletProvenanceReason.INDEXER_REDUCER_ERRORS,
-            lookup(listOf(candidate()), complete = false, indexedThroughLedger = 999, reasons = listOf("index_behind", "reducer_errors")))
+    fun candidate_reducerErrors_completeTarget_givesItsClaim() {
+        for (reasons in listOf(listOf("reducer_errors"), listOf("index_behind", "reducer_errors"))) {
+            val behind = "index_behind" in reasons
+            val answer = lookup(listOf(candidate()), complete = false, indexedThroughLedger = if (behind) 999 else 1000, reasons = reasons)
+            assertEquals(900L, indexedCreationOf(answer, target, 1000).ledger, "$reasons")
+        }
     }
 
     @Test
     fun candidate_missingTarget_isBehindOrMissing() {
         for (answer in listOf(
             lookup(emptyList(), complete = false, reasons = listOf("index_behind")),
-            lookup(emptyList(), indexedThroughLedger = 999)
+            lookup(emptyList(), indexedThroughLedger = 999),
+            lookup(emptyList(), complete = false, reasons = listOf("index_behind", "reducer_errors")),
+            lookup(emptyList(), complete = false, indexedThroughLedger = 999, reasons = listOf("reducer_errors"))
         )) {
             val error = assertFailsWith<WalletException.IndexerBehind> { indexedCreationOf(answer, target, 1000) }
             assertEquals(answer.indexedThroughLedger, error.indexedThroughLedger)
             assertEquals(1000L, error.latestLedger)
         }
         assertCandidateRefused(WalletProvenanceReason.INDEXER_TARGET_MISSING, lookup(emptyList()))
+        assertCandidateRefused(WalletProvenanceReason.INDEXER_REDUCER_ERRORS,
+            lookup(emptyList(), complete = false, reasons = listOf("reducer_errors")))
     }
 
     @Test
     fun candidate_duplicateOrIncompleteTarget_isRefused() {
-        assertCandidateRefused(WalletProvenanceReason.INDEXER_TARGET_DUPLICATE, lookup(listOf(candidate(), candidate())))
-        assertCandidateRefused(WalletProvenanceReason.INDEXER_TARGET_INCOMPLETE,
-            lookup(listOf(candidate(incomplete = true)), complete = false))
-        assertCandidateRefused(WalletProvenanceReason.INDEXER_TARGET_INCOMPLETE, lookup(listOf(candidate(derivedAddress = null))))
-        assertCandidateRefused(WalletProvenanceReason.INDEXER_TARGET_INCOMPLETE, lookup(listOf(candidate(creationLedger = null))))
+        for (reasons in listOf(null, listOf("reducer_errors"))) {
+            fun answer(vararg contracts: IndexedContractSummary, complete: Boolean = reasons == null) =
+                lookup(contracts.toList(), complete = complete, reasons = reasons)
+            assertCandidateRefused(WalletProvenanceReason.INDEXER_TARGET_DUPLICATE, answer(candidate(), candidate()))
+            assertCandidateRefused(WalletProvenanceReason.INDEXER_TARGET_INCOMPLETE, answer(candidate(incomplete = true), complete = false))
+            assertCandidateRefused(WalletProvenanceReason.INDEXER_TARGET_INCOMPLETE, answer(candidate(derivedAddress = null)))
+            assertCandidateRefused(WalletProvenanceReason.INDEXER_TARGET_INCOMPLETE, answer(candidate(creationLedger = null)))
+        }
     }
 
     @Test
     fun candidate_creationLedgerAtTheIndexedThroughLedger_passesAndOneAboveIsIncomplete() {
         assertEquals(1000L, indexedCreationOf(lookup(listOf(candidate(creationLedger = 1000))), target, 1000).ledger)
-        assertCandidateRefused(WalletProvenanceReason.INDEXER_TARGET_INCOMPLETE, lookup(listOf(candidate(creationLedger = 1001))))
+        for (reasons in listOf(null, listOf("reducer_errors"))) {
+            assertCandidateRefused(WalletProvenanceReason.INDEXER_TARGET_INCOMPLETE,
+                lookup(listOf(candidate(creationLedger = 1001)), complete = reasons == null, reasons = reasons))
+        }
     }
 
     @Test

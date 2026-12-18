@@ -651,12 +651,12 @@ private fun normalizedHash(value: String?): String? =
 
 /**
  * Takes the creation claim of [target] from a schema-2 [lookup], checking the target's candidate.
- * Other candidates and an index behind [latestLedger] do not block, since only the target's own
- * creation is used.
+ * Other candidates, reducer errors and an index behind [latestLedger] do not block a complete
+ * target, since only the target's own creation is used and birth verification checks it.
  *
- * @throws WalletException.ProvenanceUnverified for reducer errors, an incomplete answer that
- *   neither a lag nor an incomplete candidate explains, a missing, duplicate or incomplete target,
- *   or a target created after the indexed-through ledger
+ * @throws WalletException.ProvenanceUnverified for an incomplete answer that neither a lag, reducer
+ *   errors nor an incomplete candidate explains, a missing, duplicate or incomplete target, or a
+ *   target created after the indexed-through ledger
  * @throws WalletException.IndexerBehind when the target is missing from an answer that is behind
  */
 internal fun indexedCreationOf(lookup: CredentialLookupResponse, target: String, latestLedger: Long): IndexedCreation {
@@ -664,16 +664,17 @@ internal fun indexedCreationOf(lookup: CredentialLookupResponse, target: String,
         throw WalletException.provenanceUnverified(target, reason, details)
 
     val reasons = lookup.incompleteReasons.orEmpty()
-    if (OZIndexerClient.REASON_REDUCER_ERRORS in reasons) {
-        refuse(WalletProvenanceReason.INDEXER_REDUCER_ERRORS, "the indexer reports reducer errors")
-    }
+    val reducerErrors = OZIndexerClient.REASON_REDUCER_ERRORS in reasons
     val behind = OZIndexerClient.REASON_INDEX_BEHIND in reasons || lookup.indexedThroughLedger < latestLedger
-    if (!lookup.complete && !behind && lookup.contracts.none { it.incomplete == true }) {
+    if (!lookup.complete && !behind && !reducerErrors && lookup.contracts.none { it.incomplete == true }) {
         refuse(WalletProvenanceReason.INDEXER_MALFORMED, "the indexer answer is incomplete without a reason")
     }
     val candidates = lookup.contracts.filter { it.contractId == target }
     if (candidates.isEmpty()) {
         if (behind) throw WalletException.indexerBehind(target, lookup.indexedThroughLedger, latestLedger)
+        if (reducerErrors) {
+            refuse(WalletProvenanceReason.INDEXER_REDUCER_ERRORS, "the indexer reports reducer errors and does not list the wallet")
+        }
         refuse(WalletProvenanceReason.INDEXER_TARGET_MISSING, "the indexer does not list the wallet for this passkey")
     }
     val candidate = candidates.singleOrNull()
