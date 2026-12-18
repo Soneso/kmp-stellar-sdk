@@ -30,11 +30,11 @@ import kotlinx.coroutines.ensureActive
  * pending  --[failure before sending, or on-chain failure at an empty address or without the added signer]--> failed
  * pending  --[sent creation or addition with unknown outcome]--> pending (hash set)
  * pending  --[sync finds a creation outside the birth profile at the address]--> occupied (deploymentError set)
- * occupied --[sync verifies the creation]--> pending
- * failed   --[sync verifies the creation]--> pending
+ * occupied --[sync verifies the creation and reads context rule 0]--> pending
+ * failed   --[sync verifies the creation and reads context rule 0]--> pending
  * failed   --[the signer of an added passkey found]--> deployed
  * any      --[confirmPasskeySigner]--> deployed
- * any      --[deleteCredential, when the passkey does not control its wallet]--> credential DELETED from storage
+ * any      --[deleteCredential, when sync returns false or birth is permanently uncheckable]--> credential DELETED from storage
  * ```
  *
  * An approved record (status deployed with `birthWasmHash`) lets later connects on this device
@@ -252,10 +252,12 @@ class OZCredentialManager internal constructor(
      *   at an address derived from the passkey and an accepted deployer; without a contract the
      *   configured deployer's address): false when no wallet exists there. An approved record gives
      *   true when context rule 0 is unexpired and holds the passkey's signer exactly once, otherwise
-     *   false. An unapproved record gives true when the wallet's creation verifies with this passkey
-     *   as its single constructor signer, as a passkey connect verifies it; a record that was
-     *   [CredentialDeploymentStatus.OCCUPIED] or [CredentialDeploymentStatus.FAILED] then returns to
-     *   [CredentialDeploymentStatus.PENDING]. A creation that contradicts the birth profile or accepted
+     *   false. An unapproved record first needs the wallet's creation to verify with this passkey
+     *   as its single constructor signer, as a passkey connect verifies it; context rule 0 is then
+     *   checked as for an approved record and decides the result. When the creation verifies and the
+     *   rule read does not throw, a record that was [CredentialDeploymentStatus.OCCUPIED] or
+     *   [CredentialDeploymentStatus.FAILED] returns to [CredentialDeploymentStatus.PENDING], also
+     *   when the result is false. A creation that contradicts the birth profile or accepted
      *   builds, or that names another constructor signer, marks the record
      *   [CredentialDeploymentStatus.OCCUPIED] with the reason in `deploymentError` and gives false.
      * - A record of a passkey added to its wallet (with a context rule ID): false when the wallet
@@ -346,11 +348,13 @@ class OZCredentialManager internal constructor(
             markStatus(record.credentialId, CredentialDeploymentStatus.OCCUPIED, "Address $target is occupied: $contradiction")
             return CredentialSyncOutcome.OCCUPIED
         }
-        val status = record.deploymentStatus
+        val live = holdsLiveSigner(target, BIRTH_RULE_ID, record, credentialIdBytes)
+        var status = record.deploymentStatus
         if (status == CredentialDeploymentStatus.OCCUPIED || status == CredentialDeploymentStatus.FAILED) {
             markStatus(record.credentialId, CredentialDeploymentStatus.PENDING)
+            status = CredentialDeploymentStatus.PENDING
         }
-        return CredentialSyncOutcome.DEPLOYED
+        return if (live) CredentialSyncOutcome.DEPLOYED else status.syncOutcome()
     }
 
     private suspend fun syncSecondary(record: StoredCredential, credentialIdBytes: ByteArray): CredentialSyncOutcome {
@@ -898,8 +902,8 @@ class OZCredentialManager internal constructor(
  * @property pending Number of pending credentials whose sync returned false
  * @property failed Number of failed credentials whose sync returned false
  * @property occupied Number of occupied credentials
- * @property signerAbsent Number of approved credentials whose context rule no longer holds the
- *   passkey or has expired, or whose wallet is absent
+ * @property signerAbsent Number of credentials with status deployed whose context rule no longer
+ *   holds the passkey or has expired, or whose wallet is absent
  * @property notApplicable Number of credentials of neither kind that sync checks
  * @property outcomes The outcome per credential ID
  * @property errors The error per credential ID whose sync threw ([CredentialSyncOutcome.ERROR])
@@ -929,7 +933,7 @@ enum class CredentialSyncOutcome {
     /** The credential's address holds a wallet created outside the birth profile. */
     OCCUPIED,
 
-    /** The credential is approved, but its context rule no longer holds the passkey or its wallet is absent. */
+    /** The credential's status is deployed, but its context rule no longer holds the passkey or its wallet is absent. */
     SIGNER_ABSENT,
 
     /** The credential is of neither kind that sync checks: no context rule ID and a contract off its derived addresses. */
