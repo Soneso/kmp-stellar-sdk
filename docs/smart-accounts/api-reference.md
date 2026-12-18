@@ -931,12 +931,12 @@ Throws:
 suspend fun sync(credentialId: String): Boolean
 ```
 
-Checks the credential's wallet on chain and returns whether the passkey controls it. It does not check the wallet's current code, or the stored build of an approved wallet.
+Checks the credential's wallet on chain and returns whether the passkey controls it, as the table shows. A `false` result permits deletion; it does not prove that the passkey has no authority over the wallet. It does not check the wallet's current code, or the stored build of an approved wallet.
 
 | Credential | Returns `true` when | Status change |
 |---|---|---|
 | Creating passkey, wallet approved | Rule 0 is unexpired and holds the passkey | None |
-| Creating passkey, wallet not approved | The creation verifies with this passkey as its single constructor signer | `OCCUPIED` or `FAILED` back to `PENDING`; the next passkey connect approves |
+| Creating passkey, wallet not approved | The creation verifies with this passkey as its single constructor signer, and rule 0 is unexpired and holds the passkey | `OCCUPIED` or `FAILED` back to `PENDING` once the creation verifies and rule 0 is read, also when `sync` returns `false`; the next passkey connect approves |
 | Creating passkey, creation outside the accepted configuration or with another public key | Never | `OCCUPIED` |
 | Added passkey | The stored rule is unexpired and holds the passkey | Approved when added on this device; `FAILED` when the rule does not hold it and its addition transaction failed |
 
@@ -979,7 +979,7 @@ enum class CredentialSyncOutcome {
 | `DEPLOYED` | `sync` returned `true`. |
 | `PENDING`, `FAILED` | `sync` returned `false`; the credential has this status. |
 | `OCCUPIED` | The address holds a wallet created outside the accepted configuration. |
-| `SIGNER_ABSENT` | An approved credential whose rule does not hold the passkey or has expired, or whose wallet is absent. |
+| `SIGNER_ABSENT` | A `DEPLOYED` credential whose rule does not hold the passkey or has expired, or whose wallet is absent. |
 | `NOT_APPLICABLE` | No context rule ID and a contract that is no derived address of the passkey. |
 | `ERROR` | `sync` threw. |
 
@@ -989,12 +989,12 @@ enum class CredentialSyncOutcome {
 suspend fun deleteCredential(credentialId: String)
 ```
 
-Checks the credential as `sync` does and deletes it unless the passkey controls its wallet, so a passkey that still controls a wallet keeps its record. A check that throws `ProvenanceUnverified` with a permanent reason allows the deletion.
+Checks the credential as `sync` does. Deletion is refused when `sync` returns `true` or throws, except when it throws `ProvenanceUnverified` with a permanent reason. A `false` result permits deletion; it does not prove that the passkey has no authority over the wallet.
 
 Throws:
 
 - `CredentialException.NotFound` (3001): no credential with this ID.
-- `CredentialException.Invalid` (3003): the passkey controls its wallet, or the check threw; the check's error is the cause.
+- `CredentialException.Invalid` (3003): `sync` returned `true`, or the check threw; the check's error is the cause.
 - `StorageException.ReadFailed` (8001): the stored credential cannot be read; `clearAll()` removes such data.
 
 #### clearAll

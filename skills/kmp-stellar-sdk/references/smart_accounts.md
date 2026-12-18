@@ -1154,11 +1154,11 @@ pending  --[confirmed creation, verified connect, or the signer of an added pass
 pending  --[failure before sending, or on-chain failure at an empty address or without the added signer]--> failed
 pending  --[sent creation or addition with unknown outcome]--> pending (deploymentTransactionHash set)
 pending  --[sync finds a creation the config does not accept at the address]--> occupied (deploymentError set)
-occupied --[sync verifies the creation]--> pending
-failed   --[sync verifies the creation]--> pending
+occupied --[sync verifies the creation and reads context rule 0]--> pending
+failed   --[sync verifies the creation and reads context rule 0]--> pending
 failed   --[the signer of an added passkey found]--> deployed
 any      --[confirmPasskeySigner]--> deployed
-any      --[deleteCredential, when the passkey does not control its wallet]--> deleted from storage
+any      --[deleteCredential, when sync returns false or birth is permanently uncheckable]--> deleted from storage
 ```
 
 `createWallet` must store the new credential: when that write fails, the call throws before it builds the transaction. Recording a failed or unknown deployment outcome is best effort, so a `FAILED` credential can belong to a deployed wallet. A transaction you submit yourself changes nothing in storage: the credential keeps its status until a `connectWallet` call for its credential ID, or `sync`, verifies the wallet. Reconnection is via sessions (short-term) or a passkey connect, which finds the wallet at the passkey's derived addresses and verifies it. The public key stays on-chain as part of the context rule signers.
@@ -1191,9 +1191,10 @@ val pending:    List<StoredCredential> = kit.credentialManager.getPendingCredent
 // Update
 kit.credentialManager.updateNickname("Xk3vR8pLq2Tz0bNcY7mWdA", "MacBook Pro Touch ID")
 
-// Delete. Refuses with CredentialException.Invalid (cause: the check's error) while the passkey
-// controls its wallet, or when the check throws anything but ProvenanceUnverified with a
-// permanent reason (reason.isPermanent).
+// Delete. Refuses with CredentialException.Invalid (cause: the check's error) when sync returns
+// true, or when the check throws anything but ProvenanceUnverified with a permanent reason
+// (reason.isPermanent). A false result permits deletion; it does not prove that the passkey
+// has no authority over the wallet.
 // An unreadable record throws StorageException.ReadFailed; clearAll() removes it.
 kit.credentialManager.deleteCredential("Xk3vR8pLq2Tz0bNcY7mWdA")
 
@@ -1207,11 +1208,14 @@ kit.credentialManager.clearAll()
 
 ```kotlin
 val deployed: Boolean = kit.credentialManager.sync("Xk3vR8pLq2Tz0bNcY7mWdA")
-// true  -> the passkey controls its wallet: for the creating passkey, an approved record's rule 0
-//          holds it or an unapproved record's creation verifies (an OCCUPIED or FAILED record
-//          then returns to PENDING); for an added passkey, its stored rule holds it, which
-//          approves the record
-// false -> otherwise; sync may mark the record OCCUPIED or FAILED. The record stays.
+// true  -> the passkey controls its wallet: for the creating passkey, rule 0 holds it, and an
+//          unapproved record's creation verifies first; for an added passkey, its stored rule
+//          holds it, which approves the record
+// false -> otherwise; sync may mark the record OCCUPIED or FAILED. The record stays. A false
+//          result permits deletion; it does not prove that the passkey has no authority over
+//          the wallet.
+// Once an unapproved record's creation verifies and rule 0 is read, an OCCUPIED or FAILED
+// record returns to PENDING, also when sync returns false.
 // Throws ProvenanceUnverified, IndexerBehind, SimulationFailed or ValidationException; the
 // record stays unchanged.
 
@@ -1234,7 +1238,7 @@ data class SyncResult(
 )
 ```
 
-`occupied` counts credentials whose address holds a wallet created outside the accepted configuration. `signerAbsent` counts approved credentials whose context rule does not hold the passkey or has expired, or whose wallet is absent. `notApplicable` counts credentials without a context rule ID whose contract is no derived address of the passkey.
+`occupied` counts credentials whose address holds a wallet created outside the accepted configuration. `signerAbsent` counts `DEPLOYED` credentials whose context rule does not hold the passkey or has expired, or whose wallet is absent. `notApplicable` counts credentials without a context rule ID whose contract is no derived address of the passkey.
 
 ### Storage adapter
 
