@@ -338,12 +338,15 @@ class SmartAccountEventEmitter {
     /**
      * Subscribes to an event, but only triggers once.
      *
-     * The listener will be automatically unsubscribed after the first event.
-     * Useful for waiting for a single occurrence of an event.
+     * The listener runs for one event at most, also when events of the type are emitted
+     * at the same time or from within another listener: the first event to reach it
+     * unsubscribes it, and every later event skips it. A listener that throws stays
+     * unsubscribed. Useful for waiting for a single occurrence of an event.
      *
      * @param T The event type to subscribe to
      * @param listener The callback function to invoke once
-     * @return A function that unsubscribes the listener if called before the event fires
+     * @return A function that unsubscribes the listener; called before an event reaches the
+     * listener, it keeps the listener from running
      *
      * Example:
      * ```kotlin
@@ -355,12 +358,14 @@ class SmartAccountEventEmitter {
     inline fun <reified T : SmartAccountEvent> once(
         crossinline listener: (T) -> Unit
     ): () -> Unit {
-        lateinit var unsubscribe: () -> Unit
-        unsubscribe = on<T> { event ->
-            unsubscribe()
-            listener(event)
+        val eventType = T::class.simpleName ?: "Unknown"
+        val wrapper = object : SmartAccountEventListener {
+            override fun onEvent(event: SmartAccountEvent) {
+                if (event is T && claimListenerInternal(eventType, this)) listener(event)
+            }
         }
-        return unsubscribe
+        addListenerInternal(eventType, wrapper)
+        return { claimListenerInternal(eventType, wrapper) }
     }
 
     /**
@@ -476,4 +481,12 @@ class SmartAccountEventEmitter {
             listeners[eventType]?.remove(listener)
         }
     }
+
+    /**
+     * Internal helper that removes a listener for a specific event type and returns true only
+     * to the call that removed it, so [once] runs its listener at most one time.
+     */
+    @PublishedApi
+    internal fun claimListenerInternal(eventType: String, listener: SmartAccountEventListener): Boolean =
+        platformSynchronized(listeners) { listeners[eventType]?.remove(listener) == true }
 }
