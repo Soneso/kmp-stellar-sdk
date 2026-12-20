@@ -875,7 +875,7 @@ class OZCredentialManager internal constructor(
      * manager.clearAll()
      * ```
      */
-    suspend fun clearAll() = preserveCallerCancellation {
+    suspend fun clearAll(): Unit = preserveCallerCancellation {
         var failure: Exception? = null
         for (clear in listOf<suspend () -> Unit>({ storage.clear() }, { storage.clearSession() })) {
             try {

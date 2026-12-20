@@ -189,7 +189,8 @@ sealed class PolicyInstallParams {
          * Keys are in alphabetical order (required for contract compatibility).
          *
          * @return SCVal map with installation parameters
-         * @throws ValidationException if spending limit or period is invalid
+         * @throws ValidationException if spending limit or period is invalid, or the limit exceeds
+         *   the i128 range
          */
         override fun toScVal(): SCValXdr {
             // Validate inputs
@@ -207,8 +208,15 @@ sealed class PolicyInstallParams {
                 )
             }
 
-            // Convert limit to I128 ScVal
-            val limitI128 = Scv.toInt128(spendingLimit)
+            val limitI128 = try {
+                Scv.toInt128(spendingLimit)
+            } catch (e: IllegalArgumentException) {
+                throw ValidationException.invalidInput(
+                    "spendingLimit",
+                    "Spending limit must fit in an i128, got: $spendingLimit",
+                    e
+                )
+            }
 
             // Map with alphabetically sorted keys: ["period_ledgers", "spending_limit"]
             val map = linkedMapOf(
@@ -479,6 +487,8 @@ class OZPolicyManager internal constructor(
      * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
+     * @throws ValidationException.InvalidInput if [spendingLimit] is not a valid amount or its base
+     *   units exceed the i128 range
      * @throws ValidationException if validation fails
      * @throws TransactionException if transaction submission fails
      *
@@ -801,6 +811,8 @@ class OZPolicyManager internal constructor(
      * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
+     * @throws ValidationException.InvalidInput if a [PolicyInstallParams.SpendingLimit] limit exceeds
+     *   the i128 range
      * @throws ValidationException if validation fails or the parameters are invalid
      * @throws TransactionException if transaction submission fails
      *

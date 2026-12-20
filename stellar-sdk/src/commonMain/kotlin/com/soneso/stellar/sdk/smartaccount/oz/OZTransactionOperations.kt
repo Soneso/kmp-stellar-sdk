@@ -392,6 +392,7 @@ class OZTransactionOperations internal constructor(
      * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
+     * @throws ValidationException.InvalidInput if [targetFn] is blank or longer than 32 UTF-8 bytes.
      * @throws SmartAccountException if validation fails, simulation fails, or submission fails.
      */
     suspend fun contractCall(
@@ -432,6 +433,7 @@ class OZTransactionOperations internal constructor(
      * @throws ValidationException.InvalidInput if an authorization entry of the smart account nests
      *   or repeats a call that changes the wallet, its root differs from this call, or an `upgrade`
      *   call has a refused hash or operator, or if an authorization entry is for another address.
+     * @throws ValidationException.InvalidInput if [targetFn] is blank or longer than 32 UTF-8 bytes.
      * @throws SmartAccountException if validation fails, simulation fails, or submission fails.
      */
     suspend fun adminContractCall(
@@ -462,9 +464,7 @@ class OZTransactionOperations internal constructor(
 
         requireContractAddress(target, "target")
 
-        if (targetFn.isBlank()) {
-            throw ValidationException.invalidInput("targetFn", "Function name cannot be empty")
-        }
+        requireValidFunctionName(targetFn)
 
         val invokeArgs = InvokeContractArgsXdr(
             contractAddress = Address(target).toSCAddress(),
@@ -507,6 +507,7 @@ class OZTransactionOperations internal constructor(
      * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
+     * @throws ValidationException.InvalidInput if [targetFn] is blank or longer than 32 UTF-8 bytes.
      * @throws SmartAccountException if submission fails
      */
     suspend fun executeAndSubmit(
@@ -522,9 +523,7 @@ class OZTransactionOperations internal constructor(
         // Validate target address (must be C-address)
         requireContractAddress(target, "target")
 
-        if (targetFn.isBlank()) {
-            throw ValidationException.invalidInput("targetFn", "Function name cannot be empty")
-        }
+        requireValidFunctionName(targetFn)
 
         // Build the execute invocation on the smart account contract
         val functionArgs = listOf(
@@ -1356,7 +1355,9 @@ class OZTransactionOperations internal constructor(
                 )
 
                 // Sign with temp keypair
-                val signature = tempKeypair.sign(payloadHash)
+                val signature = signingCall("Failed to sign funding authorization entry") {
+                    tempKeypair.sign(payloadHash)
+                }
 
                 // Standard Ed25519 format: Vec([Map({public_key, signature})]).
                 // This is for a classical Stellar account (temp keypair), NOT the smart
@@ -1405,7 +1406,9 @@ class OZTransactionOperations internal constructor(
                 )
 
                 // Sign with temp keypair
-                val signature = tempKeypair.sign(payloadHash)
+                val signature = signingCall("Failed to sign funding authorization entry") {
+                    tempKeypair.sign(payloadHash)
+                }
 
                 // Create signature map and vec
                 val signatureMapScVal = Scv.toMap(linkedMapOf(
@@ -1644,7 +1647,7 @@ class OZTransactionOperations internal constructor(
                 throw envelopeSourceRefused(SignOnlyDeployer.SHARED, signer.getAccountId(), hasSourceAuth)
             }
             if (!signer.canSign()) throw keylessEnvelopeSourceRefused(signer.getAccountId(), hasSourceAuth)
-            transaction.sign(signer)
+            signingCall("Failed to sign transaction") { transaction.sign(signer) }
         }
 
         if (useRelayer) {

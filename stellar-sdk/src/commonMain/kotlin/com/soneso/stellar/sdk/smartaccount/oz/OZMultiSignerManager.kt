@@ -334,6 +334,7 @@ class OZMultiSignerManager internal constructor(
      * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
+     * @throws ValidationException.InvalidInput if [targetFn] is blank or longer than 32 UTF-8 bytes.
      * @throws SmartAccountException if validation fails, signing fails, or submission fails.
      */
     suspend fun multiSignerContractCall(
@@ -377,6 +378,7 @@ class OZMultiSignerManager internal constructor(
      * @throws ValidationException.InvalidInput if an authorization entry of the smart account nests
      *   or repeats a call that changes the wallet, its root differs from this call, or an `upgrade`
      *   call has a refused hash or operator.
+     * @throws ValidationException.InvalidInput if [targetFn] is blank or longer than 32 UTF-8 bytes.
      * @throws SmartAccountException if validation fails, signing fails, or submission fails.
      */
     suspend fun multiSignerAdminContractCall(
@@ -461,6 +463,7 @@ class OZMultiSignerManager internal constructor(
      * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
+     * @throws ValidationException.InvalidInput if [targetFn] is blank or longer than 32 UTF-8 bytes.
      * @throws SmartAccountException if validation fails, signing fails, or submission fails.
      *
      * Example — multi-signer governance vote:
@@ -759,9 +762,7 @@ class OZMultiSignerManager internal constructor(
     ) {
         requireContractAddress(target, "target")
 
-        if (targetFn.isBlank()) {
-            throw ValidationException.invalidInput("targetFn", "Function name cannot be empty")
-        }
+        requireValidFunctionName(targetFn)
 
         if (selectedSigners.isEmpty()) {
             throw ValidationException.invalidInput(

@@ -705,8 +705,8 @@ class CredentialManagerTest {
     @Test
     fun testClearAll_emptyStorageDoesNotThrow() = runTest {
         val kit = createKit()
-        kit.credentialManager.clearAll()
-        // Should not throw
+        val result: Unit = kit.credentialManager.clearAll()
+        assertEquals(Unit, result)
     }
 
     @Test

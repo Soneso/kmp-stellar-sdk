@@ -24,6 +24,7 @@ import com.soneso.stellar.sdk.xdr.HostFunctionXdr
 import com.soneso.stellar.sdk.xdr.InvokeContractArgsXdr
 import com.soneso.stellar.sdk.xdr.SCAddressTypeXdr
 import com.soneso.stellar.sdk.xdr.SCAddressXdr
+import com.soneso.stellar.sdk.xdr.SCSYMBOL_LIMIT
 import com.soneso.stellar.sdk.xdr.SCSymbolXdr
 import com.soneso.stellar.sdk.xdr.SCValXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizationEntryXdr
@@ -122,6 +123,26 @@ internal fun requireValidContextRuleName(name: String) {
         throw ValidationException.invalidInput(
             "name",
             "Context rule name cannot exceed ${OZConstants.MAX_NAME_SIZE} bytes, got: $byteLength"
+        )
+    }
+}
+
+/**
+ * Validates a contract function name: not blank and within the [SCSYMBOL_LIMIT]-byte (UTF-8)
+ * limit of the symbol it is encoded as.
+ *
+ * @param targetFn The function name to validate.
+ * @throws ValidationException.InvalidInput if the name is blank or exceeds the byte limit.
+ */
+internal fun requireValidFunctionName(targetFn: String) {
+    if (targetFn.isBlank()) {
+        throw ValidationException.invalidInput("targetFn", "Function name cannot be empty")
+    }
+    val byteLength = targetFn.encodeToByteArray().size
+    if (byteLength > SCSYMBOL_LIMIT) {
+        throw ValidationException.invalidInput(
+            "targetFn",
+            "Function name cannot exceed $SCSYMBOL_LIMIT bytes, got: $byteLength"
         )
     }
 }

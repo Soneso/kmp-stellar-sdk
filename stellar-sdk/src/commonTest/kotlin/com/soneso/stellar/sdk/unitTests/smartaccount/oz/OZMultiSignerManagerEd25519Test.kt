@@ -899,6 +899,28 @@ class OZMultiSignerManagerEd25519Test {
     }
 
     @Test
+    fun test_multiSignerContractCall_targetFnOver32Bytes_throwsInvalidInput() = runTest {
+        // A registered signer and a sentinel simulation: only the function name check can refuse.
+        suspend fun call(targetFn: String) {
+            val kit = OZSmartAccountKit.createWithServer(buildConfig(deployer = KeyPair.random()), buildSimulationErrorMockServer())
+            val publicKey = kit.externalSigners.addEd25519FromRawKey(ByteArray(32) { it.toByte() }, VERIFIER_A)
+            kit.setConnectedState("test-credential-id", VERIFIER_B)
+            kit.multiSignerManager.multiSignerContractCall(
+                target = VERIFIER_A,
+                targetFn = targetFn,
+                selectedSigners = listOf(SelectedSigner.Ed25519(verifierAddress = VERIFIER_A, publicKey = publicKey))
+            )
+        }
+
+        for (tooLong in listOf("f".repeat(33), "€".repeat(11))) {
+            val ex = assertFailsWith<ValidationException.InvalidInput> { call(tooLong) }
+            assertTrue(ex.message.contains("Function name cannot exceed 32 bytes, got: 33"), ex.message)
+        }
+        val ex = assertFailsWith<TransactionException.SimulationFailed> { call("f".repeat(32)) }
+        assertTrue(ex.message.contains(SIMULATION_REACHED_SENTINEL), ex.message)
+    }
+
+    @Test
     fun test_multiSignerContractCall_emptySelectedSigners_throwsInvalidInput() = runTest {
         val kit = OZSmartAccountKit.create(buildConfig())
         kit.setConnectedState("test-credential-id", VERIFIER_B)

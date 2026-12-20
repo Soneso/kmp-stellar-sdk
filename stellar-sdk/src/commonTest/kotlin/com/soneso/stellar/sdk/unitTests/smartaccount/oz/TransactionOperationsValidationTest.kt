@@ -23,6 +23,8 @@ import com.soneso.stellar.sdk.unitTests.smartaccount.buildAuthEntry
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildConfig
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildMinimalSorobanData
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildNoRpcMockServer
+import com.soneso.stellar.sdk.unitTests.smartaccount.buildSimulationErrorMockServer
+import com.soneso.stellar.sdk.unitTests.smartaccount.SIMULATION_REACHED_SENTINEL
 import com.soneso.stellar.sdk.unitTests.smartaccount.contractInstanceEntriesResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.emptyLedgerEntriesResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.invalidUtf8AccountEntryXdrBase64
@@ -847,6 +849,48 @@ class TransactionOperationsValidationTest {
                 target = validContractAddress,
                 targetFn = ""
             )
+        }
+    }
+
+    // ========================================================================
+    // contractCall() and executeAndSubmit() - Function Name Byte Limit
+    // ========================================================================
+
+    /**
+     * Calls [call] with a 33-byte ASCII name and an 11-character name of 33 UTF-8 bytes, which
+     * must be refused, and with a 32-byte name, which must reach the sentinel simulation.
+     */
+    private suspend fun assertFunctionNameByteLimit(call: suspend (OZSmartAccountKit, String) -> Unit) {
+        for (tooLong in listOf("f".repeat(33), "€".repeat(11))) {
+            val ex = assertFailsWith<ValidationException.InvalidInput> { call(createKitReachingSimulation(), tooLong) }
+            assertTrue(ex.message.contains("Function name cannot exceed 32 bytes, got: 33"), ex.message)
+        }
+        val ex = assertFailsWith<TransactionException.SimulationFailed> {
+            call(createKitReachingSimulation(), "f".repeat(32))
+        }
+        assertTrue(ex.message.contains(SIMULATION_REACHED_SENTINEL), ex.message)
+    }
+
+    private suspend fun createKitReachingSimulation(): OZSmartAccountKit {
+        val kit = OZSmartAccountKit.createWithServer(
+            buildConfig().copy(deployerKeypair = KeyPair.random()),
+            buildSimulationErrorMockServer()
+        )
+        kit.setConnectedState("test-credential-id", validContractAddress2)
+        return kit
+    }
+
+    @Test
+    fun contractCall_functionNameOver32Bytes_throwsInvalidInput() = runTest {
+        assertFunctionNameByteLimit { kit, targetFn ->
+            kit.transactionOperations.contractCall(target = validContractAddress, targetFn = targetFn)
+        }
+    }
+
+    @Test
+    fun executeAndSubmit_functionNameOver32Bytes_throwsInvalidInput() = runTest {
+        assertFunctionNameByteLimit { kit, targetFn ->
+            kit.transactionOperations.executeAndSubmit(target = validContractAddress, targetFn = targetFn)
         }
     }
 

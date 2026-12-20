@@ -16,7 +16,6 @@ import com.soneso.stellar.sdk.crypto.getSha256Crypto
 import com.soneso.stellar.sdk.platformSynchronized
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlin.coroutines.cancellation.CancellationException
 
 // MARK: - Ed25519 Adapter Interface
 
@@ -499,7 +498,7 @@ class OZExternalSignerManager(
 
         // Try wallet adapter
         if (walletAdapter != null && walletCanSignFor(walletAdapter, address)) {
-            val result = adapterCall("External wallet signing failed for ${SecretSeedRedaction.keyPositionText(address)}") {
+            val result = signingCall("External wallet signing failed for ${SecretSeedRedaction.keyPositionText(address)}") {
                 walletAdapter.signAuthEntry(
                     authEntry,
                     SignAuthEntryOptions(
@@ -707,9 +706,10 @@ class OZExternalSignerManager(
      * @return The 64-byte raw Ed25519 signature over [authDigest].
      * @throws ValidationException.InvalidInput when [authDigest] is not 32 bytes, checked before
      *   the adapter is called, or when no signing source is registered.
-     * @throws TransactionException.SigningFailed when the in-memory keypair fails, when the
-     *   adapter returns a signature that is not 64 bytes, or with the adapter's exception as cause
-     *   when an adapter call throws; a cancellation passes through.
+     * @throws TransactionException.SigningFailed when the in-memory keypair is public-only, with
+     *   the keypair's exception as cause when its signing throws, when the adapter returns a
+     *   signature that is not 64 bytes, or with the adapter's exception as cause when an adapter
+     *   call throws; a cancellation passes through.
      */
     suspend fun signEd25519AuthDigest(
         verifierAddress: String,
@@ -737,7 +737,7 @@ class OZExternalSignerManager(
             // several seconds (e.g. user confirmation on a hardware device) and may itself call
             // back into this manager. Holding the lock across the suspend point would deadlock.
             val verifier = SecretSeedRedaction.keyPositionText(verifierAddress)
-            val rawSignature = adapterCall("Ed25519 adapter signing failed for verifier $verifier") {
+            val rawSignature = signingCall("Ed25519 adapter signing failed for verifier $verifier") {
                 adapter.signAuthDigest(authDigest, publicKey)
             }
             if (rawSignature.size != SmartAccountConstants.ED25519_SIGNATURE_SIZE) {
@@ -754,10 +754,10 @@ class OZExternalSignerManager(
             publicKeyHex = Util.bytesToHex(publicKey)
         )
         val keypair = platformSynchronized(registryLock) { ed25519Signers[storeKey] }
+        val prefix = SecretSeedRedaction.seedKind(verifierAddress)
+            ?: (verifierAddress.take(SmartAccountConstants.ADDRESS_PREFIX_LENGTH) + "...")
 
         if (keypair == null) {
-            val prefix = SecretSeedRedaction.seedKind(verifierAddress)
-                ?: (verifierAddress.take(SmartAccountConstants.ADDRESS_PREFIX_LENGTH) + "...")
             throw ValidationException.invalidInput(
                 "selectedSigners",
                 "Ed25519 signer (verifier=$prefix) has no registered keypair or adapter. " +
@@ -772,7 +772,7 @@ class OZExternalSignerManager(
             )
         }
 
-        return keypair.sign(authDigest)
+        return signingCall("Ed25519 signing failed for verifier $prefix") { keypair.sign(authDigest) }
     }
 
     /**
@@ -803,7 +803,7 @@ class OZExternalSignerManager(
     // MARK: - Private Signing Helpers
 
     private fun walletCanSignFor(adapter: ExternalWalletAdapter, address: String): Boolean =
-        adapterCall("External wallet canSignFor failed for ${SecretSeedRedaction.keyPositionText(address)}") {
+        signingCall("External wallet canSignFor failed for ${SecretSeedRedaction.keyPositionText(address)}") {
             adapter.canSignFor(address)
         }
 
@@ -811,22 +811,10 @@ class OZExternalSignerManager(
         adapter: OZExternalEd25519SignerAdapter,
         verifierAddress: String,
         publicKey: ByteArray
-    ): Boolean = adapterCall(
+    ): Boolean = signingCall(
         "Ed25519 adapter canSignFor failed for verifier ${SecretSeedRedaction.keyPositionText(verifierAddress)}"
     ) {
         adapter.canSignFor(verifierAddress, publicKey)
-    }
-
-    /**
-     * Runs a call of an adapter. An exception it throws becomes [TransactionException.SigningFailed]
-     * with [failure], its message and the exception as cause; a cancellation passes through.
-     */
-    private inline fun <T> adapterCall(failure: String, call: () -> T): T = try {
-        call()
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        throw TransactionException.signingFailed("$failure: ${e.message}", e)
     }
 
     /**
