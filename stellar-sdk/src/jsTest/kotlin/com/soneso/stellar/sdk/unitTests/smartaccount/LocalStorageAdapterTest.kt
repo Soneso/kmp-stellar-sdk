@@ -24,6 +24,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /**
@@ -104,19 +105,8 @@ class LocalStorageAdapterTest {
 
     @Test
     fun localStorage_corruptDataThrowsAndClearRemovesItByPrefix() = runTest {
-        val descriptor = js("Object.getOwnPropertyDescriptor(globalThis, 'localStorage')")
-        val values = js("({})")
-        val local = js("({})")
-        local.getItem = { key: String -> values[key] ?: null }
-        local.setItem = { key: String, value: String -> values[key] = value }
-        local.removeItem = { key: String -> js("Reflect").deleteProperty(values, key) }
-        fun keys(): Array<String> = js("Object").keys(values).unsafeCast<Array<String>>()
-        local.key = { index: Int -> keys()[index] }
-        val lengthProperty = js("({})")
-        lengthProperty.get = { keys().size }
-        js("Object").defineProperty(local, "length", lengthProperty)
-        js("Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: local })")
-        try {
+        withLocalStorageShim { _, values ->
+            fun keys(): Array<String> = js("Object").keys(values).unsafeCast<Array<String>>()
             val adapter = LocalStorageAdapter(keyPrefix = testPrefix)
             adapter.save(fullCredential())
             adapter.save(minimalCredential())
@@ -143,9 +133,114 @@ class LocalStorageAdapterTest {
             values["other_app_key"] = "kept"
             adapter.clear()
             assertEquals(listOf("other_app_key"), keys().toList())
-        } finally {
-            if (descriptor == null) js("delete globalThis.localStorage")
-            else js("Object.defineProperty(globalThis, 'localStorage', descriptor)")
+        }
+    }
+
+    @Test
+    fun localStorage_deleteThrowsTypedExceptionsWithTheStorageError() = runTest {
+        withLocalStorageShim { local, _ ->
+            val adapter = LocalStorageAdapter(keyPrefix = testPrefix)
+            adapter.save(fullCredential())
+            val failure = securityError()
+            val removeItem = local.removeItem
+            local.removeItem = { _: String -> throw failure }
+            val removal = assertFailsWith<StorageException.WriteFailed> { adapter.delete("cred-full-001") }
+            assertEquals("Storage write failed for key: credential:cred-full-001", removal.message)
+            assertSame(failure, removal.cause)
+            local.removeItem = removeItem
+            val setItem = local.setItem
+            local.setItem = { _: String, _: String -> throw failure }
+            val indexWrite = assertFailsWith<StorageException.WriteFailed> { adapter.delete("cred-full-001") }
+            assertEquals("Storage write failed for key: credential index", indexWrite.message)
+            assertSame(failure, indexWrite.cause)
+            // The record is removed before the index is written
+            assertNull(adapter.get("cred-full-001"))
+            local.setItem = setItem
+            adapter.save(fullCredential())
+            local.getItem = { _: String -> throw failure }
+            val indexRead = assertFailsWith<StorageException.ReadFailed> { adapter.delete("cred-full-001") }
+            assertEquals("Storage read failed for key: credential index", indexRead.message)
+            assertSame(failure, indexRead.cause)
+        }
+    }
+
+    @Test
+    fun localStorage_readAndClearThrowTypedExceptionsWithTheStorageError() = runTest {
+        withLocalStorageShim { local, _ ->
+            val adapter = LocalStorageAdapter(keyPrefix = testPrefix)
+            adapter.save(fullCredential())
+            adapter.saveSession(StoredSession("cred-full-001", "CONTRACT", connectedAt = 1000L, expiresAt = 2000L))
+            val failure = securityError()
+            val getItem = local.getItem
+            local.getItem = { _: String -> throw failure }
+            val reads = listOf<Pair<String, suspend () -> Unit>>(
+                "credential:cred-full-001" to { adapter.get("cred-full-001") },
+                "credential:cred-full-001" to { adapter.update("cred-full-001", StoredCredentialUpdate(nickname = "n")) },
+                "credential index" to { adapter.getAll() },
+                "credential index" to { adapter.getByContract("CONTRACT") },
+                "session" to { adapter.getSession() }
+            )
+            for ((key, read) in reads) {
+                val error = assertFailsWith<StorageException.ReadFailed>(key) { read() }
+                assertEquals("Storage read failed for key: $key", error.message)
+                assertSame(failure, error.cause, key)
+            }
+            // save converts the raw error of its index read itself
+            val save = assertFailsWith<StorageException.WriteFailed> { adapter.save(fullCredential()) }
+            assertEquals("Storage write failed for key: credential:cred-full-001", save.message)
+            assertEquals("The operation is insecure.", save.cause?.message)
+
+            local.getItem = getItem
+            adapter.save(minimalCredential())
+            suspend fun assertClearKeepsEverything() {
+                val error = assertFailsWith<StorageException.WriteFailed> { adapter.clear() }
+                assertEquals("Storage write failed for key: credentials:clear", error.message)
+                assertSame(failure, error.cause)
+                assertNotNull(adapter.get("cred-full-001"))
+                assertNotNull(adapter.get("cred-minimal-001"))
+                assertNotNull(adapter.getSession())
+            }
+            val lengthDescriptor = js("Object").getOwnPropertyDescriptor(local, "length")
+            val throwingLength = js("({ configurable: true })")
+            throwingLength.get = { throw failure }
+            js("Object").defineProperty(local, "length", throwingLength)
+            assertClearKeepsEverything()
+            js("Object").defineProperty(local, "length", lengthDescriptor)
+            val key = local.key
+            local.key = { _: Int -> throw failure }
+            assertClearKeepsEverything()
+            local.key = key
+            val removeItem = local.removeItem
+            fun failRemoval(call: Int) {
+                var calls = 0
+                local.removeItem = { key: String -> if (++calls == call) throw failure else removeItem(key) }
+            }
+            // Removals: cred-full-001, the index (its key has the credential prefix), cred-minimal-001,
+            // the index again, the session
+            failRemoval(3)
+            val laterRemoval = assertFailsWith<StorageException.WriteFailed> { adapter.clear() }
+            assertEquals("Storage write failed for key: credentials:clear", laterRemoval.message)
+            assertSame(failure, laterRemoval.cause)
+            assertNull(adapter.get("cred-full-001"))
+            assertNotNull(adapter.get("cred-minimal-001"))
+            assertNotNull(adapter.getSession())
+            // Removals: cred-minimal-001, the index, the session
+            failRemoval(2)
+            val indexRemoval = assertFailsWith<StorageException.WriteFailed> { adapter.clear() }
+            assertEquals("Storage write failed for key: credentials:clear", indexRemoval.message)
+            assertSame(failure, indexRemoval.cause)
+            assertNull(adapter.get("cred-minimal-001"))
+            assertNotNull(adapter.getSession())
+
+            local.removeItem = { _: String -> throw failure }
+            val clearSession = assertFailsWith<StorageException.WriteFailed> { adapter.clearSession() }
+            assertEquals("Storage write failed for key: session:clear", clearSession.message)
+            assertSame(failure, clearSession.cause)
+
+            // A thrown value that is no Error becomes the message of the cause
+            local.removeItem = js("(function() { throw 'blocked'; })")
+            val thrownString = assertFailsWith<StorageException.WriteFailed> { adapter.clearSession() }
+            assertEquals("blocked", thrownString.cause?.message)
         }
     }
 
@@ -243,6 +338,36 @@ class LocalStorageAdapterTest {
     private val testPrefix = "test_ls_${kotlin.random.Random.nextInt(100000)}_"
 
     private fun newAdapter(): LocalStorageAdapter = LocalStorageAdapter(keyPrefix = testPrefix)
+
+    /** A `DOMException` of the kind browsers throw from localStorage. */
+    private fun securityError(): Throwable =
+        js("new DOMException('The operation is insecure.', 'SecurityError')").unsafeCast<Throwable>()
+
+    /**
+     * Runs [block] with an in-memory localStorage on the global object and its backing values, which
+     * [block] may change, and restores the original property afterwards.
+     */
+    private suspend fun withLocalStorageShim(block: suspend (local: dynamic, values: dynamic) -> Unit) {
+        val descriptor = js("Object.getOwnPropertyDescriptor(globalThis, 'localStorage')")
+        val values = js("({})")
+        val local = js("({})")
+        local.getItem = { key: String -> values[key] ?: null }
+        local.setItem = { key: String, value: String -> values[key] = value }
+        local.removeItem = { key: String -> js("Reflect").deleteProperty(values, key) }
+        fun keys(): Array<String> = js("Object").keys(values).unsafeCast<Array<String>>()
+        local.key = { index: Int -> keys()[index] }
+        val lengthProperty = js("({})")
+        lengthProperty.get = { keys().size }
+        lengthProperty.configurable = true
+        js("Object").defineProperty(local, "length", lengthProperty)
+        js("Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: local })")
+        try {
+            block(local, values)
+        } finally {
+            if (descriptor == null) js("delete globalThis.localStorage")
+            else js("Object.defineProperty(globalThis, 'localStorage', descriptor)")
+        }
+    }
 
     // MARK: - Test Data Helpers
 

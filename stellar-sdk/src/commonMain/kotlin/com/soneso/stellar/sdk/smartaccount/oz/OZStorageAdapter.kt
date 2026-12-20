@@ -429,6 +429,7 @@ interface StorageAdapter {
      *
      * @param credentialId The credential ID to delete
      * @throws StorageException.WriteFailed if deletion fails
+     * @throws StorageException.ReadFailed if the adapter keeps a credential index and the storage access to it fails
      */
     suspend fun delete(credentialId: String)
 
