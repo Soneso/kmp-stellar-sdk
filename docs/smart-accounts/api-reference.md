@@ -1,8 +1,8 @@
 # Smart accounts API reference
 
-This page lists the public types of the smart-account packages of the KMP Stellar SDK with their members, parameters, return values, and errors. Read it to look up a call. The [SDK guide](README.md) shows the tasks end to end, the [onboarding guide](onboarding.md) explains the concepts, [Trust and deployment](trust-and-deployment.md) covers the checks and routes for production, and the platform pages for [Android](webauthn-android.md), [iOS and macOS](webauthn-apple.md), and the [browser](webauthn-web.md) cover the platform setup.
+This page lists the public types of the smart-account packages of the KMP Stellar SDK with their members, parameters, return values, and errors, and the [network values](#network-values). Read it to look up a call. The [guide](guide.md) shows the tasks end to end, the [onboarding guide](onboarding.md) explains the concepts, [Before mainnet](trust-and-deployment.md) covers the decisions for a release, and the platform pages for [Android](webauthn-android.md), [iOS and macOS](webauthn-apple.md), and the [browser](webauthn-web.md) cover the platform setup.
 
-The types live in three packages; [Support another smart-account contract](README.md#support-another-smart-account-contract) explains the layers:
+The types live in three packages; [Support another smart-account contract](#support-another-smart-account-contract) explains the layers:
 
 - `com.soneso.stellar.sdk.smartaccount.core`: the signer, signature, auth digest and payload, error, builder, and utility types.
 - `com.soneso.stellar.sdk.smartaccount.oz`: the kit with its configuration, operations, managers, events, and indexer and relayer clients; the provider and storage interfaces; the stored types.
@@ -13,6 +13,7 @@ The types live in three packages; [Support another smart-account contract](READM
 - [Conventions](#conventions)
 - [OZSmartAccountKit](#ozsmartaccountkit)
 - [OZSmartAccountConfig](#ozsmartaccountconfig)
+- [Network values](#network-values)
 - [Wallet operations](#wallet-operations)
 - [Transaction operations](#transaction-operations)
 - [Credential management](#credential-management)
@@ -28,6 +29,7 @@ The types live in three packages; [Support another smart-account contract](READM
 - [Storage and adapters](#storage-and-adapters)
 - [Indexer client](#indexer-client)
 - [Relayer client](#relayer-client)
+- [Support another smart-account contract](#support-another-smart-account-contract)
 - [Auth helpers](#auth-helpers)
 - [Builders](#builders)
 - [Utilities](#utilities)
@@ -43,7 +45,7 @@ The signer, policy, and context rule managers take `selectedSigners: List<Select
 
 | `selectedSigners` | Who signs | Requirements |
 |---|---|---|
-| Empty | The connected passkey alone. `transfer`, `contractCall`, `adminContractCall`, `executeAndSubmit`, and `submit` always sign this way. | A connection made with a passkey: a connection from `connectToContract` throws `WalletException.HeadlessConnection` (2004). A missing `webauthnProvider` throws `ValidationException.InvalidInput`. A simulated authorization entry of another address throws `InvalidInput` before the prompt. |
+| Empty | The connected passkey alone. `transfer`, `contractCall`, `adminContractCall`, `executeAndSubmit`, and `submit` always sign this way. | A connection made with a passkey: a connection from `connectToContract` throws `WalletException.HeadlessConnection` (2004). A missing `webauthnProvider` throws `ValidationException.InvalidInput` when the wallet has an entry to sign. A simulated authorization entry of another address throws `InvalidInput` before the prompt. |
 | Not empty | Exactly the listed signers, through the pipeline of [submitWithMultipleSigners](#submitwithmultiplesigners). The connected passkey signs only when it is listed. | Each signing source available, as [SelectedSigner](#selectedsigner) describes. |
 
 ### Credential IDs
@@ -77,7 +79,19 @@ typealias ResolveContextRuleIds = suspend (
 ) -> List<UInt>
 ```
 
-The kit calls the callback once for each authorization entry of the connected smart account, with the entry and its index in the simulated list. It returns one rule ID per invocation context of the entry: the root first, then depth first through the sub-invocations, a repeated context once per occurrence. The returned IDs replace the automatic resolution for that entry.
+The kit calls the callback once for each authorization entry that the connected smart account signs, with the entry and its position in the list of entries. Return the ID of the rule that the call must use, as a list. The IDs you return replace the automatic choice for that entry.
+
+The list has one ID for each call inside the entry. A simple operation, such as a token transfer, is one call, so the list has one ID:
+
+```kotlin
+// ruleId: the ID of the rule that the call must use
+fun useRule(ruleId: UInt): ResolveContextRuleIds = { _, _ -> listOf(ruleId) }
+
+suspend fun payWithRule(kit: OZSmartAccountKit, tokenContract: String, recipient: String, ruleId: UInt) =
+    kit.transactionOperations.transfer(tokenContract, recipient, "10", resolveContextRuleIds = useRule(ruleId))
+```
+
+If the called contract calls further contracts that also need the wallet's authorization, the entry holds these calls as sub-invocations, and the list needs one ID for each of them too. Give the ID of the outer call first, then the IDs of its sub-invocations in the order of the entry, each followed by the IDs of its own sub-invocations. A call that appears twice needs its ID twice.
 
 Automatic resolution reads the rules with an ID lower than `maxContextRuleScanId` and leaves out a rule whose `validUntil` lies before the latest ledger. The signers that sign are the connected passkey, or the `selectedSigners` of the call. When one rule for the context remains, it takes that rule. Among several, three steps compare each rule with the signers that sign; the first step that leaves exactly one rule decides:
 
@@ -94,19 +108,18 @@ Resolution throws `ValidationException.InvalidInput`, naming the context in the 
 
 A rule ID passed through the callback for an expired rule fails in the contract with 3002 `UnvalidatedContext`.
 
-```kotlin
-// Rule 1 for every entry
-val resolver: ResolveContextRuleIds = { _, _ -> listOf(1u) }
-```
-
 ### Wallet changes
 
-A wallet change is a call to one of the wallet's own functions, at any depth of an authorization entry of the connected smart account. The functions are `execute`, `upgrade`, `add_policy`, `remove_policy`, `add_signer`, `remove_signer`, `add_context_rule`, `remove_context_rule`, `batch_add_signer`, `update_context_rule_name`, and `update_context_rule_valid_until`.
+A wallet change is a call to one of the wallet's own functions. These functions change its signers, policies, context rules, or code, or run a call through the wallet: `execute`, `upgrade`, `add_policy`, `remove_policy`, `add_signer`, `remove_signer`, `add_context_rule`, `remove_context_rule`, `batch_add_signer`, `update_context_rule_name`, and `update_context_rule_valid_until`.
+
+The kit signs a wallet change only when your app asks for exactly that change. A contract that your app calls can ask the wallet to authorize further calls, and one of them could be a wallet change, for example `add_signer` with a signer of someone else. The kit therefore reads every authorization entry of the connected smart account after the simulation, before it asks any signer. What it does with a wallet change depends on the method your app called:
 
 | Path | Methods | A wallet change |
 |---|---|---|
-| Generic | `transfer`, `contractCall`, `submit`, `fundWallet`, `multiSignerTransfer`, `multiSignerContractCall`, `submitWithMultipleSigners` | Refused with `ValidationException.InvalidInput` (7003) after the simulation, before any signer is asked. |
-| Admin | The methods of the signer, policy, and context rule managers; `executeAndSubmit`, `multiSignerExecuteAndSubmit`, `adminContractCall`, `multiSignerAdminContractCall` | Signed when it is the only wallet change, at the root of the authorization tree, and the root equals the submitted call. A nested or second wallet change, or a root that differs from the submitted call, throws `InvalidInput`. A tree without a wallet change passes. |
+| Generic: ordinary calls | `transfer`, `contractCall`, `submit`, `fundWallet`, `multiSignerTransfer`, `multiSignerContractCall`, `submitWithMultipleSigners` | Never signed. The method throws `ValidationException.InvalidInput` (7003). |
+| Admin: calls that change the wallet | The methods of `kit.signerManager`, `kit.policyManager`, and `kit.contextRuleManager`; `executeAndSubmit`, `multiSignerExecuteAndSubmit`, `adminContractCall`, `multiSignerAdminContractCall` | Signed when it is the call that the method submits, and the only wallet change in the entry. The method throws `InvalidInput` for a second wallet change, for a wallet change inside another call, and for one that differs from the submitted call. |
+
+A call without a wallet change passes on both paths. To call a wallet function that no manager method covers, such as `upgrade`, use [adminContractCall](#admincontractcall).
 
 On the admin path the kit also checks:
 
@@ -207,7 +220,7 @@ Throws:
 suspend fun disconnect()
 ```
 
-Ends the connection, clears the stored session, and emits `WalletDisconnected` when a wallet was connected. Stored credentials stay. Safe to call when no wallet is connected.
+Ends the connection, clears the stored session, and emits `WalletDisconnected` when a wallet was connected. When clearing the session throws, the kit is already disconnected and emits no event. Stored credentials stay. Safe to call when no wallet is connected.
 
 Throws:
 
@@ -261,7 +274,7 @@ data class OZSmartAccountConfig(
 )
 ```
 
-The configuration of a kit. The constructor throws `ConfigurationException` for a blank required field, an invalid hash, address, or policy map, and the field combinations the table names. It does not check the numeric fields; [create](#create) checks the relayer and indexer URLs. The [Configuration reference](README.md#configuration-reference) of the SDK guide shows when to set each field, and [Network values](README.md#network-values) lists the testnet and mainnet contracts.
+The configuration of a kit. The constructor throws `ConfigurationException` for a blank required field, an invalid hash, address, or policy map, and the field combinations the table names. It does not check the numeric fields; [create](#create) checks the relayer and indexer URLs. [Network values](#network-values) lists the testnet and mainnet contracts.
 
 | Field | Description |
 |---|---|
@@ -272,7 +285,7 @@ The configuration of a kit. The constructor throws `ConfigurationException` for 
 | `deployerKeypair` | Your own deployer, which signs deployments and sources RPC transactions. `null` uses the shared default deployer, unless `deployerSigner` is set. |
 | `deployerSigner` | A deployer whose keys stay on your backend; see [OZDeployerSigner](#ozdeployersigner). Not together with `deployerKeypair`; its `address` must be an account (`G...`). |
 | `sessionExpiryMs` | How long a `connectWallet()` without `credentialId` can restore the saved session, counted from the connect or restore that saved it; 7 days by default. |
-| `signatureExpirationLedgers` | Ledgers an authorization signature stays valid, 720 (about one hour) by default. |
+| `signatureExpirationLedgers` | Ledgers a signature of the wallet's signers stays valid, 720 (about one hour) by default. The deployer's signature of a wallet creation and the funding transfer always use 720. |
 | `timeoutInSeconds` | Time bounds of each transaction: `max_time = now + timeoutInSeconds`; `0` sets no upper bound. |
 | `relayerUrl` | Relayer that submits and sponsors transactions; see [Submission route](#submission-route). |
 | `indexerUrl` | Indexer a device reads a wallet's creation transaction from; `null` uses the network default ([effectiveIndexerUrl](#effectiveindexerurl)). |
@@ -361,7 +374,7 @@ Returns `indexerUrl`, or the default indexer of the network for testnet and main
 fun effectiveHorizonUrl(): String?
 ```
 
-Returns the Horizon URL that `horizonUrl` resolves to: SDF's Horizon on testnet and mainnet for `NetworkDefault`, the URL of `Custom`, and `null` for `Disabled` or another network.
+Returns the Horizon URL that `horizonUrl` resolves to: SDF's Horizon on testnet and mainnet for `NetworkDefault`, the URL of `Custom` on any network, and `null` for `Disabled` and for `NetworkDefault` on another network.
 
 ### OZHorizonUrl
 
@@ -374,6 +387,23 @@ sealed interface OZHorizonUrl {
 ```
 
 Where a device reads a wallet's creation transaction when the RPC does not hold it. SDF's Horizon keeps about one year of history; set `Custom` with a full-history server for older wallets. `Disabled` reads from the RPC only. A `Custom` URL that is blank, uses neither HTTPS nor `http://localhost`, or has no host throws `ConfigurationException.InvalidConfig`.
+
+## Network values
+
+The testnet values can change when the contracts are upgraded or testnet is reset, and a WASM entry can expire when its TTL is not extended; an expired entry can be restored. For a local network, deploy the contracts yourself from the [OpenZeppelin stellar-contracts](https://github.com/OpenZeppelin/stellar-contracts) repository.
+
+| Value | Config field | Testnet | Mainnet |
+|-------|--------------|---------|---------|
+| Smart account code (stellar-accounts 0.8.0) | `accountWasmHash` | `c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1` | the same hash |
+| WebAuthn verifier | `webauthnVerifierAddress` | `CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY` | `CB7HENHJ7NF34I5FFXQK7D5I3WWQRGB5O5XO77D3NXMT7LM7LOKRQ5YR` |
+| Ed25519 verifier | `verifierAddress` of `addEd25519` | `CAW2Z46INPO5VIJEILMYSSEOLBVJIIII5GOE3TN5EUURSRM2FJCF7AJ6` | `CBOOZV2BK5OETGL4Q4KGEBESPRLJFN7DOFWDT7OZGLD7EQEZUVOWUEMC` |
+| Relayer | `relayerUrl` | `https://smart-account-relayer-proxy-next.soneso.workers.dev` | your app sets it; see [Mainnet submission](trust-and-deployment.md#mainnet-submission) |
+| Native XLM token | `tokenContract` of `transfer` | `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC` | `CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA` |
+| Simple threshold policy | `policyAddress` | `CAZ2WFUDXGX265LOEARFEOYYUL6F4BYWXZLGUAWZNJY3MRFPNLSZVS4S` | `CA5YFFXY2ZKR3676EYNKEH6T7QEMWVGGPV7J2POZ27FNHCQGFKD6AIEN` |
+| Weighted threshold policy | `policyAddress` | `CDBYLFLUNPAYGE3AHZSMB4TFWECFCCHX6CJFMFO6HRPKK2W5PFU2LCKE` | `CD4U2LCISSOJ4JL3OKQDD7F732D67BG3CGHIOSTPWKUNLCYKE4G4MFOT` |
+| Spending limit policy | `policyAddress` | `CC3CEYQAP6NPNFIYSWL5MVZRCPJZGWX4XO7WDEJOUVGO2FZX5OONYPA5` | `CDB2CVES2QMAL73US4EEAM43B4V3MBEP4K6I2UM7XZ25O4GGQE5CY3UG` |
+
+The testnet values are those of the KMP demo app, kept current in [DemoConfig.kt](../../smart-account-demo/shared/src/commonMain/kotlin/com/soneso/smartdemo/config/DemoConfig.kt); testnet resets can change them. The mainnet account code, verifiers, and policies come from the deployment records of the reference smart-account-kit: [stellar-accounts 0.8](https://github.com/stellar/smart-account-kit/blob/main/docs/deployments-stellar-accounts-0.8-2026-10-25.md) for the account code and the policies, and [Protocol 27](https://github.com/stellar/smart-account-kit/blob/main/docs/deployments-protocol-27-2026-07-09.md) for the verifiers.
 
 ## Wallet operations
 
@@ -417,6 +447,7 @@ Throws:
 - `ValidationException`: `autoFund` without `nativeTokenContract`.
 - `TransactionException.SubmissionFailed` (5003), before the prompt: the deployer holds no secret key and is no `deployerSigner`; or, with `autoSubmit`, the deployer cannot take the [route](#submission-route). Later: see [Deployment outcomes](#deployment-outcomes).
 - `TransactionException.Timeout` (5004): see [Deployment outcomes](#deployment-outcomes).
+- `TransactionException.SimulationFailed` (5001): the simulation of the deployment failed, also with `autoSubmit = false`.
 - `TransactionException.SigningFailed` (5002): the `deployerSigner` threw or did not return a valid entry.
 - `WalletException.CodeNotAccepted`: with `autoSubmit` and `autoFund`, the new wallet runs code outside `acceptedWasmHashes`; the kit disconnects from it and removes its session.
 - `StorageException`: the credential cannot be stored.
@@ -469,9 +500,9 @@ A connect with a passkey finds its wallet in three steps:
 
 1. The target is `contractId`, else the contract the passkey's stored record names. A `contractId` must be an address derived from the passkey or that record's contract.
 2. Without either, the kit reads the passkey's derived addresses, one for the configured deployer and one for each entry of `acceptedDeployers`. None with a contract throws `WalletException.NotFound`; exactly one is the target; several return `ConnectWalletResult.Ambiguous` with the unverified candidates.
-3. The kit checks the target's code and the passkey's context rule, which must be unexpired and hold the passkey's signer exactly once. For a wallet this device approved, it checks the stored build against `acceptedBirthWasmHashes`; otherwise it verifies the wallet's creation ([First connect on a device](trust-and-deployment.md#first-connect-on-a-device)). Every passkey assertion the connect obtains, `fresh = true` included, must pass the WebAuthn verifier; a connect to a wallet this device has not approved always obtains one.
+3. The kit checks the target's code and the passkey's context rule, which must be unexpired and hold the passkey's signer exactly once. For a wallet this device approved, it checks the stored build against `acceptedBirthWasmHashes`; otherwise it verifies the wallet's creation ([Device approval](guide.md#device-approval)). Every passkey assertion the connect obtains, `fresh = true` included, must pass the WebAuthn verifier; a connect to a wallet this device has not approved always obtains one.
 
-A verified connect stores the credential as approved (`DEPLOYED` with `birthWasmHash`), connects the kit, saves the session, and emits `WalletConnected`. When the passkey's record holds this device's approval of another wallet, the record stays unchanged and no session is saved. A refused connect keeps a connection the kit holds to another wallet.
+A verified connect stores the credential as approved (`DEPLOYED` with `birthWasmHash`), saves the session, connects the kit, and emits `WalletConnected`. When the passkey's record holds this device's approval of another wallet, the record stays unchanged and no session is saved. A refused connect keeps a connection the kit holds to another wallet.
 
 Returns `null`, a `Connected` result, or an `Ambiguous` result; see [ConnectWalletResult](#connectwalletresult). After `Ambiguous`, let the user pick a candidate and connect again with the result's `credentialId` and the chosen `contractId`; that connect verifies the wallet and prompts.
 
@@ -514,7 +545,7 @@ when (val result = kit.walletOperations.connectWallet(OZWalletOperations.Connect
 suspend fun connectToContract(contractId: String): String
 ```
 
-Attaches the kit to a smart account by its address, without a passkey. The call checks that the contract exists and runs accepted code, then clears a saved session, sets the connection without a credential, and emits `HeadlessConnected`. A storage error while clearing the session is ignored; a later `connectWallet()` may then restore that session. It verifies neither the wallet's creation nor any signer; [Connect by address without a passkey](trust-and-deployment.md#connect-by-address-without-a-passkey) explains the limits. Signing on this connection goes through `selectedSigners`; `fundWallet` also works.
+Attaches the kit to a smart account by its address, without a passkey. The call checks that the contract exists and runs accepted code, then clears a saved session, sets the connection without a credential, and emits `HeadlessConnected`. A storage error while clearing the session is ignored; a later `connectWallet()` may then restore that session. It verifies neither the wallet's creation nor any signer; [Connect by address without a passkey](guide.md#connect-by-address-without-a-passkey) explains the limits. Signing on this connection goes through `selectedSigners`; `fundWallet` also works.
 
 Returns `contractId`.
 
@@ -587,7 +618,8 @@ Throws:
 - `CredentialException.NotFound` (3001): no stored credential with this ID.
 - `CredentialException.Invalid` (3003), before any transaction: the credential records an approved wallet or a context rule ID, holds an invalid key, or names another address. A differing address means another deployer or network than the one `createWallet` used.
 - `ValidationException`: `autoFund` without `nativeTokenContract`; `policies` outside the accepted maps; key data longer than 256 bytes.
-- `TransactionException.SubmissionFailed`, `Timeout`, `SigningFailed`, `WalletException.CodeNotAccepted`: as for [createWallet](#createwallet). The deployer refusals come before the transaction is built and leave the credential unchanged.
+- `TransactionException.SimulationFailed`, `SubmissionFailed`, `Timeout`, `SigningFailed`, `WalletException.CodeNotAccepted`: as for [createWallet](#createwallet). The deployer refusals come before the transaction is built and leave the credential unchanged.
+- `StorageException`: the credential cannot be read or stored.
 
 ### Result types
 
@@ -640,7 +672,26 @@ The fields of [CreateWalletResult](#createwalletresult) with the same names.
 data class RelayerDeploymentPayload(val func: String, val auth: List<String>)
 ```
 
-The host function and the signed authorization entries as base64 XDR, the values of a relayer request. [send](#send) takes them decoded.
+The deployment of a wallet in the form a relayer takes. `createWallet` and `deployPendingCredential` return it with `autoSubmit = false` when your config uses the shared default deployer or a `deployerSigner`.
+
+| Field | Description |
+|---|---|
+| `func` | The host function that creates the wallet, as base64 XDR. |
+| `auth` | The deployer's signed authorization entry, as base64 XDR. |
+
+To send the deployment yourself, pass both values to a relayer as the `func` and `auth` fields of its request body. The relayer builds the transaction with its own account and pays the fee. From your app, `kit.relayerClient` sends them:
+
+```kotlin
+import com.soneso.stellar.sdk.xdr.*
+
+suspend fun sendDeployment(kit: OZSmartAccountKit, payload: RelayerDeploymentPayload): RelayerResponse =
+    checkNotNull(kit.relayerClient).send(
+        hostFunction = HostFunctionXdr.fromXdrBase64(payload.func),
+        authEntries = payload.auth.map { SorobanAuthorizationEntryXdr.fromXdrBase64(it) }
+    )
+```
+
+Once the network has confirmed the transaction, connect to the wallet with `connectWallet(ConnectWalletOptions(credentialId = result.credentialId))`.
 
 #### FundWalletResult
 
@@ -722,7 +773,7 @@ Throws:
 
 - `ValidationException.InvalidAddress` (7001): an invalid token or recipient address.
 - `ValidationException.InvalidInput` (7003): the recipient is the wallet itself.
-- `ValidationException.InvalidAmount` (7002): an invalid amount, or more fractional digits than `decimals` allows.
+- `ValidationException.InvalidAmount` (7002): an invalid amount, more fractional digits than `decimals` allows, `decimals` outside 0 to 38, or an amount in base units beyond the range of an `i128`.
 
 #### fetchTokenDecimals
 
@@ -764,7 +815,7 @@ suspend fun contractCall(
 ): TransactionResult
 ```
 
-Calls `target.targetFn(targetArgs)` directly, with the smart account as the authorizing address, so a `CallContract(target)` rule or a Default rule applies. It signs on the generic path and refuses a [wallet change](#wallet-changes).
+Calls `target.targetFn(targetArgs)` directly, with the smart account as the authorizing address, so a `CallContract(target)` rule or a Default rule applies. It signs on the generic path and refuses a [wallet change](#wallet-changes). `targetFn` holds at most 32 UTF-8 bytes, the size limit of a contract symbol; a longer or blank name throws `ValidationException.InvalidInput`, also in `adminContractCall` and `executeAndSubmit`.
 
 ```kotlin
 // Approve a spender on a token; the expiration is an absolute ledger number
@@ -856,7 +907,7 @@ suspend fun fundWallet(
 ): String
 ```
 
-Funds the connected wallet on testnet: it funds a temporary account through Friendbot and transfers its balance, less a reserve, to the wallet. The temporary account signs and pays through the RPC, also with a relayer configured and on a headless connection; `SubmissionMethod.RELAYER` sends it through the relayer, which may refuse it. The transfer refuses a [wallet change](#wallet-changes).
+Funds the connected wallet on testnet: it funds a temporary account through Friendbot and transfers its balance, less a reserve of 5 XLM, to the wallet. The temporary account signs and pays through the RPC, also with a relayer configured and on a headless connection; `SubmissionMethod.RELAYER` sends it through the relayer, which may refuse it. The transfer refuses a [wallet change](#wallet-changes).
 
 Returns the funded amount in XLM as a decimal string.
 
@@ -878,7 +929,7 @@ data class TransactionResult(
 )
 ```
 
-The outcome of a submitted transaction. `success` is `true` only when the network reports the transaction successful. `hash` is set whenever the kit knows the hash: for a transaction the network reports, one the RPC refused, and one whose outcome is unknown. It is `null` after a relayer refusal. `ledger` is the ledger of a transaction the network reports. `error` holds the reason when `success` is `false`: the result XDR of a transaction that failed on chain, or why it was refused or its outcome is unknown.
+The outcome of a submitted transaction. `success` is `true` only when the network reports the transaction successful. `hash` is set whenever the kit knows the hash: for a transaction the network reports, one the RPC refused, and one whose outcome is unknown. It is `null` after a relayer refusal. `ledger` is the ledger of a transaction the network reports. `error` holds the reason when `success` is `false`: the result XDR of a transaction that failed on chain, or why it was refused or its outcome is unknown. After a submission, the kit asks the RPC for the transaction up to 30 times, 3 seconds apart; `timeoutInSeconds` does not change this wait.
 
 ## Credential management
 
@@ -929,7 +980,7 @@ suspend fun saveCredential(
 ): StoredCredential
 ```
 
-Stores a credential without deployment metadata, for example to restore a backup, and replaces a stored one with the same ID. A `null` `contractId` is stored as an empty string.
+Stores a credential without deployment metadata and replaces a stored one with the same ID. A `null` `contractId` is stored as an empty string.
 
 Throws:
 
@@ -1022,7 +1073,7 @@ Deletes every credential and the session, ends the connection, and emits `Wallet
 class OZSignerManager
 ```
 
-Adds and removes the signers of a context rule. Reach it as `kit.signerManager`. Every method except `confirmPasskeySigner` signs on the admin path; the [Conventions](#conventions) for `selectedSigners`, `forceMethod`, and `resolveContextRuleIds` and the [Common errors](#common-errors) apply. The methods return a [TransactionResult](#transactionresult) unless noted. A rule without policies needs every one of its signers: once a signer is added to such a rule, every call the rule authorizes needs its signature too. [Add signers and a backup](README.md#add-signers-and-a-backup) shows a backup rule.
+Adds and removes the signers of a context rule. Reach it as `kit.signerManager`. Every method except `confirmPasskeySigner` signs on the admin path; the [Conventions](#conventions) for `selectedSigners`, `forceMethod`, and `resolveContextRuleIds` and the [Common errors](#common-errors) apply. The methods return a [TransactionResult](#transactionresult) unless noted. A rule without policies needs every one of its signers: once a signer is added to such a rule, every call the rule authorizes needs its signature too. [Add signers](guide.md#add-signers) shows an example.
 
 #### addNewPasskeySigner
 
@@ -1062,6 +1113,7 @@ Throws:
 - `CredentialException.AlreadyExists` (3002): a record of the registered credential exists.
 - `TransactionException.SimulationFailed` (5001): the rule read after the transaction failed; the record stays `PENDING`.
 - `WebAuthnException.RegistrationFailed` (4001): the registration failed.
+- `StorageException`: a credential cannot be read or stored.
 
 #### confirmPasskeySigner
 
@@ -1139,7 +1191,7 @@ suspend fun addEd25519(
 ): TransactionResult
 ```
 
-Adds an Ed25519 key, checked by the Ed25519 verifier contract `verifierAddress` ([Network values](README.md#network-values)). `publicKey` has 32 bytes.
+Adds an Ed25519 key, checked by the Ed25519 verifier contract `verifierAddress` ([Network values](#network-values)). `publicKey` has 32 bytes.
 
 Throws:
 
@@ -1230,7 +1282,7 @@ Adds a rule.
 - `name`: 1 to 20 UTF-8 bytes.
 - `validUntil`: the last ledger the rule is valid; `null` never expires.
 - `signers`: at most 15; at least one signer or one policy.
-- `policies`: at most 5, keyed by policy contract (`C...`), with [PolicyInstallParams](#policyinstallparams) values.
+- `policies`: at most 5, keyed by policy contract (`C...`); values from [PolicyInstallParams](#policyinstallparams)`.toScVal()`.
 
 Throws:
 
@@ -1327,7 +1379,7 @@ The operations a rule covers: any operation, calls to one contract, deployments 
 class OZPolicyManager
 ```
 
-Installs and removes the policies of a context rule. Reach it as `kit.policyManager`. The methods sign on the admin path and return a [TransactionResult](#transactionresult); the [Conventions](#conventions) and [Common errors](#common-errors) apply, and an invalid policy address throws `ValidationException`. The policy contract addresses are in [Network values](README.md#network-values). A policy limits only the rule it sits on; [Policy scope](onboarding.md#policy-scope) explains why a limit beside an unrestricted Default rule limits nothing.
+Installs and removes the policies of a context rule. Reach it as `kit.policyManager`. The methods sign on the admin path and return a [TransactionResult](#transactionresult); the [Conventions](#conventions) and [Common errors](#common-errors) apply, and an invalid policy address throws `ValidationException`. The policy contract addresses are in [Network values](#network-values). A policy limits only the rule it sits on; [Policy scope](onboarding.md#policy-scope) explains why a limit beside an unrestricted Default rule limits nothing.
 
 #### addPolicy
 
@@ -1480,7 +1532,7 @@ sealed class PolicyInstallParams {
 }
 ```
 
-The install parameters of the built-in policies. `toScVal()` encodes them for `addPolicy`, for the `policies` of `addContextRule`, and for `defaultPolicies`, and throws `ValidationException` for invalid values such as a threshold of 0. `SpendingLimit.spendingLimit` is in base units; [amountToBaseUnits](#amounttobaseunits) converts a decimal amount.
+The install parameters of the built-in policies. `toScVal()` encodes them for `addPolicy`, for the `policies` of `addContextRule`, and for `defaultPolicies`, and throws `ValidationException` for invalid values such as a threshold of 0 or a spending limit beyond the range of an `i128`. `SpendingLimit.spendingLimit` is in base units; [amountToBaseUnits](#amounttobaseunits) converts a decimal amount.
 
 ## Multi-signer operations
 
@@ -1488,7 +1540,7 @@ The install parameters of the built-in policies. `toScVal()` encodes them for `a
 class OZMultiSignerManager
 ```
 
-Signs with the signers you list in `selectedSigners`. Reach it as `kit.multiSignerManager`. Each method returns a [TransactionResult](#transactionresult); the [Conventions](#conventions) and [Common errors](#common-errors) apply. For signer, policy, and rule changes, pass `selectedSigners` to the manager methods instead. [Add signers and a backup](README.md#add-signers-and-a-backup) shows how to read the signers from the rules.
+Signs with the signers you list in `selectedSigners`. Reach it as `kit.multiSignerManager`. Each method returns a [TransactionResult](#transactionresult); the [Conventions](#conventions) and [Common errors](#common-errors) apply. For signer, policy, and rule changes, pass `selectedSigners` to the manager methods instead. [Sign with several signers](guide.md#sign-with-several-signers) shows how to read the signers from the rules.
 
 | Method | Path | Single-signer twin |
 |---|---|---|
@@ -1498,7 +1550,7 @@ Signs with the signers you list in `selectedSigners`. Reach it as `kit.multiSign
 | `multiSignerExecuteAndSubmit` | Admin | [executeAndSubmit](#executeandsubmit) |
 | `submitWithMultipleSigners` | Generic | [submit](#submit) |
 
-The parameters behave as in the twin. `multiSignerTransfer` and the three call methods throw `ValidationException` for an empty `selectedSigners`; the call methods also for a `target` that is no contract address or a blank `targetFn`.
+The parameters behave as in the twin. `multiSignerTransfer` and the three call methods throw `ValidationException` for an empty `selectedSigners`; the call methods also for a `target` that is no contract address or a blank or too long `targetFn`.
 
 #### multiSignerTransfer
 
@@ -1608,7 +1660,7 @@ One signer of a multi-signer operation. The three kinds may be mixed in one list
 
 | Kind | Signs through | Fields |
 |---|---|---|
-| `Passkey` | One passkey prompt per entry | `keyData`: the signer's key data from its rule (65-byte public key and credential ID), required. `credentialIdBytes`: the raw credential ID the prompt offers. `credentialId`: the Base64URL form, for display. `transports`: hints such as `"internal"` or `"hybrid"`; `"hybrid"` allows a passkey on another device. |
+| `Passkey` | One prompt for each listed passkey and each authorization entry of the wallet | `keyData`: the signer's key data from its rule (65-byte public key and credential ID), required. `credentialIdBytes`: the raw credential ID the prompt offers; with `null`, the prompt offers every passkey of the relying party. `credentialId`: the Base64URL form, for display. `transports`: hints such as `"internal"` or `"hybrid"`; `"hybrid"` allows a passkey on another device. The Apple provider ignores the hints; the system chooses the transport. |
 | `Wallet` | `kit.externalSigners`: an in-memory key from `addFromSecret`, else the `externalWallet` adapter | `address`: the Delegated signer's account (`G...`). |
 | `Ed25519` | `kit.externalSigners`: the `externalEd25519Adapter`, else an in-memory key from `addEd25519FromRawKey` | `verifierAddress` and the 32-byte `publicKey` of the External signer. |
 
@@ -1865,7 +1917,7 @@ enum class SmartAccountErrorCode(val code: Int)
 
 No kit call throws 3004, 9001, or 9002: a deployment fails with a `TransactionException`, and a restore handles an expired session as [connectWallet](#connectwallet) describes. `wrapError` and the exception factories can create them.
 
-Each subclass takes `(message: String, cause: Throwable? = null)`; `WalletException.NotConnected`, `WebAuthnException.NotSupported`, `WebAuthnException.Cancelled`, `TransactionException.Timeout`, and `SessionException.Expired` also default `message`. [WalletException properties](#walletexception-properties) and [SimulationFailed](#simulationfailed) list the subclasses with more properties. The 3xxx codes of `CredentialException` also exist as contract error codes with other meanings; the exception type tells them apart ([ContractErrorCodes](#contracterrorcodes)).
+Each subclass takes `(message: String, cause: Throwable? = null)`; `WalletException.NotConnected`, `WebAuthnException.NotSupported`, `WebAuthnException.Cancelled`, `TransactionException.Timeout`, and `SessionException.Expired` also default `message`. [WalletException properties](#walletexception-properties) and [SimulationFailed](#simulationfailed) list the subclasses with more properties. The codes 3002 to 3004 of `CredentialException` also exist as contract error codes with other meanings; the exception type tells them apart ([ContractErrorCodes](#contracterrorcodes)).
 
 The companion of each exception class has factories that build a subclass with a composed message, for an adapter or a test that raises the kit's errors. Each also takes `cause: Throwable? = null` last.
 
@@ -1900,7 +1952,7 @@ class IndexerBehind(message: String, val contractId: String?, val indexedThrough
 
 Each also has a `(message: String, cause: Throwable? = null)` constructor that leaves the properties `null` and the list empty.
 
-- `CodeNotAccepted`: the refused wallet, the WASM hash it runs in lowercase hex (`null` for no WASM code), and the accepted hashes the check applied. A refused connect removes the stored session when it names that wallet, and disconnects the kit only when it is connected to that wallet.
+- `CodeNotAccepted`: the refused wallet, the WASM hash it runs in lowercase hex (`null` for no WASM code), and the accepted hashes the check applied. A refused connect removes the stored session when it names that wallet, ignoring a storage error of that removal, and disconnects the kit only when it is connected to that wallet.
 - `ProvenanceUnverified`: the wallet and the reason its creation could not be verified.
 - `OwnershipUnverified`: the wallet and the passkey that could not be verified as its signer.
 - `IndexerBehind`: the wallet, the last ledger the indexer has processed, and the latest ledger; retry later.
@@ -1911,7 +1963,23 @@ Each also has a `(message: String, cause: Throwable? = null)` constructor that l
 enum class WalletProvenanceReason(val isPermanent: Boolean)
 ```
 
-Why a wallet's creation could not be verified. `isPermanent` tells whether a retry with the same records and configuration can succeed. The values and their causes are in the [reason table](trust-and-deployment.md#first-connect-on-a-device): `NOT_DERIVED_ADDRESS`, `BIRTH_BUILD_NOT_ACCEPTED`, `BIRTH_PROFILE_MISMATCH`, `CLAIM_MISMATCH`, `NOT_TOP_LEVEL_CREATION`, `HISTORY_UNDECODABLE`, `CREATION_HASH_UNKNOWN`, `CREATION_HISTORY_UNAVAILABLE`, `INDEXER_MALFORMED`, `INDEXER_REDUCER_ERRORS`, `INDEXER_TARGET_INCOMPLETE`, `INDEXER_TARGET_DUPLICATE`, and `INDEXER_TARGET_MISSING`.
+Why a wallet's creation could not be verified. Log it: most causes lie in your configuration or in a server, and the user cannot remove them.
+
+| `NOT_DERIVED_ADDRESS` | The named wallet is neither derived from the passkey and an accepted deployer nor the wallet of its record. The passkey was added later, or a deployer is missing in `acceptedDeployers`. | List the deployer ([Change the deployer](trust-and-deployment.md#change-the-deployer)). For an added passkey, see [Which passkey connects where](guide.md#which-passkey-connects-where). |
+| `BIRTH_BUILD_NOT_ACCEPTED` | The wallet was created with code outside `acceptedBirthWasmHashes`. | If your app created wallets with this build, list it ([Code identity](trust-and-deployment.md#code-identity)). |
+| `BIRTH_PROFILE_MISMATCH` | The creation used a deployer, salt, signer, or policy map the configuration does not accept. | List the deployer in `acceptedDeployers` or the policy map in `acceptedPolicySets`. A wallet created with other signers than one passkey opens only [by its address](guide.md#connect-by-address-without-a-passkey). |
+| `CREATION_HASH_UNKNOWN` | No creation hash is stored and no indexer is configured. | Set `indexerUrl`. |
+| `CREATION_HISTORY_UNAVAILABLE` | Neither the RPC nor the Horizon server holds the creation transaction. | Set `horizonUrl` to a server with the full history. |
+| `NOT_TOP_LEVEL_CREATION` | The named transaction holds no top-level creation of the wallet, for example because a contract call created it, so it cannot prove the creation. | Open the wallet [by its address](guide.md#connect-by-address-without-a-passkey). |
+| `INDEXER_MALFORMED` | The indexer's answer is invalid. | Use an indexer that answers in the schema the kit reads, or report it to the indexer's operator. |
+| `INDEXER_REDUCER_ERRORS` | The indexer reports errors in its own processing and does not list the wallet, without being behind. | Report it to the operator of that server, or use another server. |
+| `INDEXER_TARGET_INCOMPLETE` | The indexer lists the wallet as incomplete, or created after its indexed range. | As above. |
+| `INDEXER_TARGET_DUPLICATE` | The indexer lists the wallet more than once. | As above. |
+| `INDEXER_TARGET_MISSING` | An indexer that is current does not list the wallet. | As above. |
+| `CLAIM_MISMATCH` | The history returned another transaction for the creation hash, which this device stored or the indexer named, or that transaction creates the wallet more than once. | As above. |
+| `HISTORY_UNDECODABLE` | The creation transaction could not be decoded. | As above. |
+
+`reason.isPermanent` is true for `NOT_TOP_LEVEL_CREATION`, `CREATION_HASH_UNKNOWN`, `CREATION_HISTORY_UNAVAILABLE`, and `INDEXER_TARGET_MISSING`: with this device's records and the configured sources, another try gives the same result. A changed configuration, such as a full-history `horizonUrl` for `CREATION_HISTORY_UNAVAILABLE`, can change it. For the other reasons, another try can succeed once the cause in the table is removed.
 
 ### SimulationFailed
 
@@ -2002,7 +2070,7 @@ object SmartAccountConstants {
 }
 ```
 
-The relayer client sends the two client headers with its requests.
+The relayer client sends the two client headers with its requests, unless you construct it with an HTTP client of your own.
 
 ## WebAuthn provider
 
@@ -2016,12 +2084,12 @@ interface WebAuthnProvider {
 }
 ```
 
-Creates and uses passkeys for the kit. `register` creates a passkey. `authenticate` signs `challenge` with one of the `allowCredentials`, or with any passkey of the relying party when `null`; for a transaction, `challenge` is the 32-byte digest of an authorization entry. The SDK provides one for Android, Apple platforms, and the browser; on the JVM and for another authenticator, implement the interface. `webauthnProvider` is `null` by default on every platform.
+Creates and uses passkeys for the kit. `register` creates a passkey. `authenticate` signs `challenge` with one of the `allowCredentials`, or with any passkey of the relying party when the list is `null` or empty; for a transaction, `challenge` is the 32-byte digest of an authorization entry. The SDK provides one for Android, Apple platforms, and the browser; on the JVM and for another authenticator, implement the interface. `webauthnProvider` is `null` by default on every platform.
 
 | Platform | Class | Constructor | Setup |
 |---|---|---|---|
-| Android | `AndroidWebAuthnProvider` | `(context: Context, rpId: String, rpName: String, timeout: Long = OZConstants.WEBAUTHN_TIMEOUT_MS, authenticatorAttachment: String? = null)`; `context` must be an Activity | [Android](webauthn-android.md) |
-| iOS, macOS | `AppleWebAuthnProvider` | `(rpId: String, rpName: String, timeout: Long = OZConstants.WEBAUTHN_TIMEOUT_MS)`; the companion's `create` takes the same parameters | [iOS and macOS](webauthn-apple.md) |
+| Android | `AndroidWebAuthnProvider` | `(context: Context, rpId: String, rpName: String, timeout: Long = OZConstants.WEBAUTHN_TIMEOUT_MS, authenticatorAttachment: String? = null)`; `context` must be an Activity. The constructor throws `WebAuthnException.NotSupported` below Android 9 (API 28) | [Android](webauthn-android.md) |
+| iOS, macOS | `AppleWebAuthnProvider` | `(rpId: String, rpName: String, timeout: Long = OZConstants.WEBAUTHN_TIMEOUT_MS)`; the companion's `create` takes the same parameters. On macOS, set its property `presentationContextProvider` to the provider of the window that shows the passkey sheet, as [macOS](webauthn-apple.md#macos) describes | [iOS and macOS](webauthn-apple.md) |
 | Browser | `JsWebAuthnProvider` | `(rpId: String, rpName: String, timeout: Long = OZConstants.WEBAUTHN_TIMEOUT_MS)` | [Browser](webauthn-web.md) |
 
 ```kotlin
@@ -2058,7 +2126,7 @@ data class AllowCredential(
 }
 ```
 
-A passkey the authenticator may offer: the raw credential ID and optional transport hints (`"internal"`, `"hybrid"`, `"usb"`, `"ble"`, `"nfc"`), passed on unchecked. The factories build entries without hints. `id` compares by content.
+A passkey the authenticator may offer: the raw credential ID and optional transport hints (`"internal"`, `"hybrid"`, `"usb"`, `"ble"`, `"nfc"`), passed on unchecked; the Apple provider ignores them. The factories build entries without hints. `id` compares by content.
 
 ## Storage and adapters
 
@@ -2095,7 +2163,7 @@ The default names are constants in each adapter's companion. `IndexedDBStorageAd
 An adapter of your own must:
 
 - Allow concurrent calls.
-- Return every field of a `StoredCredential` as it was saved, `deploymentStatus`, `contextRuleId`, and `birthWasmHash` included; a record that loses them reads as unapproved.
+- Return every field of a `StoredCredential` as it was saved, `deploymentStatus`, `contextRuleId`, and `birthWasmHash` included; a record without `DEPLOYED` and `birthWasmHash` reads as unapproved.
 - Throw `StorageException.ReadFailed` for stored data it cannot decode, and never report such a record or session as absent.
 - In `save`, replace a credential with the same ID. In `update`, apply only the non-null fields, and throw `CredentialException.NotFound` for an unknown ID.
 - In `getSession`, return the stored session, an expired one included, without clearing it; the restore handles the expiry.
@@ -2132,7 +2200,7 @@ data class StoredCredential(
 | `deploymentError` | Why the last deployment or passkey addition failed or was not confirmed, or why the credential is `OCCUPIED`. |
 | `createdAt`, `lastUsedAt` | Creation and last signing time, in milliseconds. |
 | `nickname` | Display name. |
-| `isPrimary` | Marks the app's preferred credential. |
+| `isPrimary` | Set by the kit when it approves a credential: `true` for the passkey that created the wallet, `false` for an added one. |
 | `transports`, `deviceType`, `backedUp` | From the registration, `null` when unknown: the authenticator's transport hints; `"singleDevice"` for a device-bound passkey or `"multiDevice"` for one eligible for backup; whether the passkey was backed up at registration. |
 | `deploymentTransactionHash` | The last wallet creation or passkey addition, stored as soon as it is known. |
 | `contextRuleId` | The rule of an added or confirmed passkey; `null` for the passkey that created the wallet. |
@@ -2205,7 +2273,7 @@ interface ExternalWalletAdapter {
 data class ConnectedWallet(val address: String, val walletId: String, val walletName: String)
 ```
 
-Connects external Stellar wallets that sign for `SelectedSigner.Wallet` entries; set it as `externalWallet`. `signAuthEntry` receives the base64 `HashIdPreimage` XDR of the entry and returns the signature. `disconnectByAddress` has an empty default implementation. A `ConnectedWallet` names the account, a wallet identifier, and a display name. The demo app's [ExternalSignerManagerAdapter.kt](../../smart-account-demo/shared/src/commonMain/kotlin/com/soneso/smartdemo/util/ExternalSignerManagerAdapter.kt) implements the interface.
+Connects external Stellar wallets that sign for `SelectedSigner.Wallet` entries; set it as `externalWallet`. `signAuthEntry` receives the base64 `HashIdPreimage` XDR of the entry and returns the signature. `disconnectByAddress` has an empty default implementation, and `getWalletForAddress` one that returns `null`. A `ConnectedWallet` names the account, a wallet identifier, and a display name. The demo app's [ExternalSignerManagerAdapter.kt](../../smart-account-demo/shared/src/commonMain/kotlin/com/soneso/smartdemo/util/ExternalSignerManagerAdapter.kt) implements the interface.
 
 ### SignAuthEntryOptions and SignAuthEntryResult
 
@@ -2286,7 +2354,7 @@ data class ContractDetailsResponse(
 )
 ```
 
-A credential lookup reports its `schema` version, whether the indexer scanned completely (`complete`), the last ledger it reflects, and why it is incomplete (`reducer_errors`, `index_behind`).
+A credential lookup reports the credential ID in hex, as the indexer spells it, its `schema` version, whether the indexer scanned completely (`complete`), the last ledger it reflects, and why it is incomplete (`reducer_errors`, `index_behind`).
 
 ```kotlin
 data class IndexedContractSummary(
@@ -2400,7 +2468,19 @@ object RelayerErrorCodes {
 }
 ```
 
-Whether the relayer accepted the transaction, its relayer ID, `hash`, and `status`, and on failure the message, an `errorCode` from `RelayerErrorCodes`, and details. The kit confirms a deployment under `hash`, as [Deployment outcomes](#deployment-outcomes) describes.
+Whether the relayer accepted the transaction, its relayer ID, `hash`, and `status`, and on failure the message, an `errorCode`, and details; both can be `null`. `RelayerErrorCodes` names the known codes, and a relayer can send others. The kit confirms a deployment under `hash`, as [Deployment outcomes](#deployment-outcomes) describes.
+
+## Support another smart-account contract
+
+The library ships two layers. The kit on this page is the `oz` layer (`com.soneso.stellar.sdk.smartaccount.oz`): `OZSmartAccountKit` and its managers implement the OpenZeppelin smart account. An implementation for another smart account contract builds on the `core` layer (`com.soneso.stellar.sdk.smartaccount.core`), which holds:
+
+- `SmartAccountUtils`: signature normalization, public key extraction, deployment salt, and address derivation.
+- The error catalog: `SmartAccountException` and its codes in `SmartAccountErrorCode`.
+- The Soroban auth payload hashes `SmartAccountAuth.buildAuthPayloadHash` and `buildSourceAccountAuthPayloadHash`.
+
+The signer, signature, auth payload, and digest types in `core` follow the formats of the OpenZeppelin contracts. Use them only when your contract accepts those formats; otherwise define types for your contract. The passkey prompt `WebAuthnProvider` (package `oz`) and the platform providers (package `com.soneso.stellar.sdk.smartaccount`) work for any implementation.
+
+`SmartAccountException` is `sealed`. Report errors with its concrete classes, built through the factories of their companions such as `ValidationException.invalidInput(field, reason)`, or with exception types of your own. `SmartAccountException.wrapError` wraps a foreign error in the class of an error code.
 
 ## Auth helpers
 
@@ -2609,7 +2689,7 @@ data class ExternalSigner(val verifierAddress: String, val keyData: ByteArray) :
 }
 ```
 
-A signer of a context rule. A `DelegatedSigner` is an account (`G...`) or contract (`C...`) that authorizes through Soroban's `require_auth`; [addDelegated](#adddelegated) and the kit's wallet-change check admit accounts only. An `ExternalSigner` is a key that the verifier contract checks: a passkey (`webAuthn`) or an Ed25519 key (`ed25519`). `uniqueKey` is `delegated:<address>` or `external:<verifier>:<key data in hex>`, usable as a map key; `ExternalSigner` compares `keyData` by content.
+A signer of a context rule. The constructors and factories throw `ValidationException` for an invalid address, empty key data, or a key of the wrong size. A `DelegatedSigner` is an account (`G...`) or contract (`C...`) that authorizes through Soroban's `require_auth`; [addDelegated](#adddelegated) and the kit's wallet-change check admit accounts only. An `ExternalSigner` is a key that the verifier contract checks: a passkey (`webAuthn`) or an Ed25519 key (`ed25519`). `uniqueKey` is `delegated:<address>` or `external:<verifier>:<key data in hex>`, usable as a map key; `ExternalSigner` compares `keyData` by content.
 
 ### SmartAccountSignature
 
@@ -2630,10 +2710,10 @@ data class Ed25519Signature(val publicKey: ByteArray, val signature: ByteArray) 
 object PolicySignature : SmartAccountSignature()
 ```
 
-A signature for [SmartAccountAuth](#smartaccountauth)`.signAuthEntry`. `toScVal()` is the value in the signature slot, and `toAuthPayloadBytes()` the bytes the payload map stores.
+A signature for [SmartAccountAuth](#smartaccountauth)`.signAuthEntry`. The constructors throw `ValidationException.InvalidInput` for a signature that does not have 64 bytes or an Ed25519 public key that does not have 32. `toAuthPayloadBytes()` returns the bytes that `signAuthEntry` stores for the signer in the entry's signature map, and `toScVal()` the signature as a contract value.
 
 | Type | Value |
 |---|---|
 | `WebAuthnSignature` | A passkey assertion with the 64-byte compact, low-S signature; a map of `authenticator_data`, `client_data`, and `signature`, XDR-encoded in the payload. |
-| `Ed25519Signature` | The raw 64-byte signature, as bytes in both forms; `publicKey` serves local verification and is not sent. |
+| `Ed25519Signature` | The raw 64-byte signature, as bytes in both forms; `publicKey` is not sent. |
 | `PolicySignature` | An empty map, for a rule whose policies authorize without a signer. |

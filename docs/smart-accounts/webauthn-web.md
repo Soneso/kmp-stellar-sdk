@@ -1,11 +1,18 @@
 # Passkeys in the browser
 
-This guide sets up passkeys for the Smart Account Kit in a browser app built with the SDK's JavaScript target. It chooses the relying party ID, creates the passkey provider and the storage, and initializes the kit.
+This page sets up passkeys for the Smart Account Kit in a browser app built with the SDK's JavaScript target. It chooses the relying party ID, creates the passkey provider and the storage, and initializes the kit.
 
-Code examples assume a `suspend` calling context and the imports of the [SDK guide](README.md#before-you-start).
+The examples are `suspend` code and use these imports:
+
+```kotlin
+import com.soneso.stellar.sdk.*
+import com.soneso.stellar.sdk.smartaccount.core.*
+import com.soneso.stellar.sdk.smartaccount.oz.*
+```
 
 ## Requirements
 
+- The SDK in your build, as [Getting started](../getting-started.md) describes; the smart account packages are part of it
 - A browser with the Web Authentication API (`navigator.credentials`)
 - A page served over HTTPS, or from `localhost` during development
 
@@ -66,11 +73,11 @@ suspend fun createStorage(): StorageAdapter {
 
 `IndexedDBStorageAdapter.close()` releases the database connection; the next operation opens it again.
 
-The records stay in this browser profile. The browser's password manager may sync the user's passkeys, but not the kit's records; another browser verifies the wallet on its first connect, as [Device approval](trust-and-deployment.md#device-approval) explains.
+The records stay in this browser profile. The browser's password manager may sync the user's passkeys, but not the kit's records. [Connect on another device](guide.md#connect-on-another-device) shows what that means for your app. The browser keeps the records per origin: `app.example.com` and `pay.example.com` can share a passkey through the `rpId` `example.com`, but each has its own records.
 
 ## Initialize the kit
 
-This configuration runs on testnet with the values of [Network values](README.md#network-values):
+This configuration runs on testnet:
 
 ```kotlin
 import com.soneso.stellar.sdk.smartaccount.JsWebAuthnProvider
@@ -89,7 +96,11 @@ suspend fun createKit(): OZSmartAccountKit {
 }
 ```
 
-The `rpId` of `localhost` suits a page served from `localhost`; use your domain in production.
+The `rpId` of `localhost` suits a page served from `localhost`; use your domain in production. The relayer proxy of this example accepts browser requests from `http://localhost:9003` and `http://localhost:5173`: serve your page from one of these, or use a relayer proxy of your own.
+
+## Create your first wallet
+
+Go on with the [guide](guide.md): [Set up the kit](guide.md#set-up-the-kit) shows what the kit consists of, and [Create a wallet and send a transfer](guide.md#create-a-wallet-and-send-a-transfer) creates your first wallet with the kit from `createKit`. When that call throws, find the error under [Troubleshooting](#troubleshooting).
 
 ## Troubleshooting
 

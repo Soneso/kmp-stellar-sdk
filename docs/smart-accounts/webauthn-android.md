@@ -1,11 +1,18 @@
 # Passkeys on Android
 
-This guide sets up passkeys for the Smart Account Kit in an Android app. It links the app to your domain, creates the passkey provider and the storage, and initializes the kit.
+This page sets up passkeys for the Smart Account Kit in an Android app. It links the app to your domain, creates the passkey provider and the storage, and initializes the kit.
 
-Code examples assume a `suspend` calling context and the imports of the [SDK guide](README.md#before-you-start).
+The examples are `suspend` code and use these imports:
+
+```kotlin
+import com.soneso.stellar.sdk.*
+import com.soneso.stellar.sdk.smartaccount.core.*
+import com.soneso.stellar.sdk.smartaccount.oz.*
+```
 
 ## Requirements
 
+- The SDK in your build, as [Getting started](../getting-started.md) describes; the smart account packages are part of it
 - Android 9 (API 28) or later for passkeys; the storage adapter runs from API 24
 - A domain you control, served over HTTPS
 - A passkey provider on the device, such as Google Password Manager through Google Play services
@@ -53,9 +60,11 @@ A passkey belongs to a relying party, identified by a domain (the `rpId`). Andro
    https://digitalassetlinks.googleapis.com/v1/statements:list?source.web.site=https://your-domain.com&relation=delegate_permission/common.get_login_creds
    ```
 
+   The answer lists a statement whose `target` holds your package name and certificate fingerprint. An answer without statements means that Google could not read the file or found no matching entry in it.
+
 ## Create the passkey provider
 
-`AndroidWebAuthnProvider` creates and uses passkeys through the Credential Manager. Pass it the Activity that shows the passkey prompts; the Credential Manager anchors its dialogs to that Activity's window.
+`AndroidWebAuthnProvider` creates and uses passkeys through the Credential Manager. Pass it the Activity that shows the passkey prompts; the Credential Manager anchors its dialogs to that Activity's window. The provider keeps this Activity for its lifetime. When Android creates the Activity again, create a new provider and a new kit with it, and restore the connection as at [app start](guide.md#reconnect-at-app-start).
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
@@ -77,11 +86,11 @@ import com.soneso.stellar.sdk.smartaccount.AndroidStorageAdapter
 val storage = AndroidStorageAdapter(applicationContext)
 ```
 
-The records stay on the device. Google Password Manager syncs the user's passkeys to their other devices, but not the kit's records; another device verifies the wallet on its first connect, as [Device approval](trust-and-deployment.md#device-approval) explains.
+The records stay on the device. Google Password Manager syncs the user's passkeys to their other devices, but not the kit's records. [Connect on another device](guide.md#connect-on-another-device) shows what that means for your app.
 
 ## Initialize the kit
 
-This configuration runs on testnet with the values of [Network values](README.md#network-values):
+This configuration runs on testnet:
 
 ```kotlin
 import android.app.Activity
@@ -106,6 +115,10 @@ fun createKit(activity: Activity): OZSmartAccountKit {
 }
 ```
 
+## Create your first wallet
+
+Go on with the [guide](guide.md): [Set up the kit](guide.md#set-up-the-kit) shows what the kit consists of, and [Create a wallet and send a transfer](guide.md#create-a-wallet-and-send-a-transfer) creates your first wallet with the kit from `createKit`. When that call throws, find the error under [Troubleshooting](#troubleshooting).
+
 ## Troubleshooting
 
 **`WebAuthnException.Cancelled`.** The user closed the passkey dialog. Let the user try again.
@@ -117,7 +130,7 @@ fun createKit(activity: Activity): OZSmartAccountKit {
 
 **`RegistrationFailed` or `AuthenticationFailed` with a provider configuration error as cause.** The cause, a `CreateCredentialProviderConfigurationException` or `GetCredentialProviderConfigurationException`, means that the Credential Manager reached no usable passkey provider. Read the cause's message. Check that the app's build keeps the SDK's provider dependency `androidx.credentials:credentials-play-services-auth`, and that Google Play services is enabled and up to date on the device. A device without a signed-in Google account has no Google Password Manager; sign in to one.
 
-**`AuthenticationFailed` when no passkey is offered.** No passkey provider on the device holds a passkey for this `rpId`. A passkey from another device appears after the user's provider, such as Google Password Manager, synced it, and only when it was created for this `rpId`.
+**`AuthenticationFailed` when no passkey is offered.** No passkey provider on the device holds a passkey for this `rpId`. A passkey created on another device is offered only after the user's provider, such as Google Password Manager, has synced it, and only when it was created for this `rpId`.
 
 **`WebAuthnException.NotSupported`.** The device runs Android 8.1 or earlier.
 

@@ -22,9 +22,11 @@ Welcome to the documentation for the Stellar SDK for Kotlin Multiplatform. This 
 - **[Testing Guide](testing.md)** - SDK testing (for contributors)
 
 ### Smart Accounts
-- **[Smart Accounts Guide](smart-accounts/README.md)** - OpenZeppelin smart account support (passkeys, multi-signer, policies)
+- **[Smart Account Kit](smart-accounts/README.md)** - Passkey wallets on OpenZeppelin smart accounts: what the kit does and how to start
+- **[Guide](smart-accounts/guide.md)** - Wallets, transfers, reconnecting, backup, recovery, limits, several signers
+- **[Onboarding](smart-accounts/onboarding.md)** - The concepts behind smart accounts and passkeys
+- **[Before mainnet](smart-accounts/trust-and-deployment.md)** - Relayer, deployer, and settings for released wallets
 - **[API Reference](smart-accounts/api-reference.md)** - Smart account API reference
-- **[Onboarding Guide](smart-accounts/onboarding.md)** - Getting started with smart accounts
 
 ### Protocols & Standards
 - **[SEP Implementations](sep/)** - Stellar Ecosystem Proposal support

@@ -1,21 +1,31 @@
-# Trust and deployment
+# Before mainnet
 
-This guide is for developers who take a smart-account app to production. It covers how transactions reach mainnet, which deployer to use, how the kit decides to trust a wallet, which code it accepts, and the settings that keep older wallets reachable. The [SDK guide](README.md) covers the daily operations; the [onboarding guide](onboarding.md) explains the concepts used here.
+This page is for developers who take a smart-account app to mainnet, and for those who change an app that users already hold wallets with. It covers how transactions reach mainnet, which deployer to use, what a new device needs to verify a wallet, and the settings that keep released wallets reachable.
 
-Code examples assume a `suspend` calling context and the imports of the [SDK guide](README.md#before-you-start).
+Code examples are `suspend` code and use the imports of the [guide](guide.md).
 
 ## Before you ship
 
 1. Choose a [mainnet submission route](#mainnet-submission): a relayer of your own, or a funded deployer.
 2. Choose your [deployer](#deployers) and keep it: wallet addresses depend on it.
-3. Set the mainnet contract values from [Network values](README.md#network-values).
+3. Set `networkPassphrase` to `Network.PUBLIC.networkPassphrase` and the mainnet contract values from [Network values](api-reference.md#network-values). Use your production domain as the `rpId` of the passkey provider on your platform page: passkeys created for another `rpId` do not work with it.
 4. List every build your wallets run, as [Code identity](#code-identity) describes.
-5. Give every wallet a backup signer ([SDK guide](README.md#add-signers-and-a-backup)) and know [which passkey connects where](#which-passkey-connects-where).
+5. Give every wallet a second signer before it holds real value ([guide](guide.md#add-signers)). Know [which passkey connects where](guide.md#which-passkey-connects-where).
 6. Use persistent storage from your platform page; the passkey records it holds let a device reconnect without verifying the wallet's creation again.
+7. If your wallets can be older than a year, set a Horizon server with the full history, as [First connect of a new device](#first-connect-of-a-new-device) describes.
+8. Limit balances, signer permissions, policy allowances, and relayer permissions, and monitor your wallets. Keep a signer that can authorize an upgrade of the wallet contract, such as the signer of a Default rule: an [upgrade](#code-identity) is how a wallet gets corrected account code.
 
 ## Mainnet submission
 
-The smart-account demo app and the relayer proxy it uses work only with testnet; on mainnet, your app submits through its own relayer or a funded deployer of its own. For a relayer, one option is your own proxy in front of `https://channels.openzeppelin.com`, the mainnet endpoint of OpenZeppelin's managed [Channels service](https://docs.openzeppelin.com/relayer/1.10.x/guides/stellar-channels-guide); the service pays the fees. The proxy keeps the Channels API key on your server and applies your own allowlists and rate limits; a [reference proxy](https://github.com/stellar/smart-account-kit/tree/main/relayer-proxy) shows this pattern on testnet. Another option is a self-hosted OpenZeppelin Relayer with the [Channels plugin](https://docs.openzeppelin.com/relayer/plugins/channels), where a funded account of yours pays the fees. Without a relayer, a funded custom `deployerKeypair` sources and pays the wallet's transactions.
+The smart-account demo app and the relayer proxy it uses work only with testnet. On mainnet, your app needs a submission route of its own. The deployment and every transaction cost XLM for fees and contract storage rent, and the route decides who pays. We recommend a relayer: it pays the fees, so your users need no XLM for them, and no key that pays has to be in your app. Of the two relayer routes, the first needs the least to run.
+
+| Route | What you run | Who pays the fees |
+|-------|--------------|-------------------|
+| A proxy of your own in front of OpenZeppelin's managed Channels service | The proxy. It keeps your Channels API key on your server and applies your allowlists and rate limits. | The service |
+| A self-hosted OpenZeppelin Relayer with the Channels plugin | The relayer and a funded account | Your account |
+| No relayer | A funded deployer account, set as `deployerKeypair` | Your deployer account, which also sources the wallet's transactions |
+
+Set `relayerUrl` to your proxy on the first route, and to your relayer on the second. The kit posts each transaction there as JSON and sends no API key, so a service that needs a key sits behind a proxy of yours. On the first route, your proxy forwards to the managed [Channels service](https://docs.openzeppelin.com/relayer/1.10.x/guides/stellar-channels-guide), whose mainnet endpoint is `https://channels.openzeppelin.com`; a [reference proxy](https://github.com/stellar/smart-account-kit/tree/main/relayer-proxy) shows the first route on testnet. The [Channels plugin](https://docs.openzeppelin.com/relayer/plugins/channels) page describes the second.
 
 A relayer that filters deployments must allow your deployer address and your account WASM hash. [Submission route](api-reference.md#submission-route) shows which route each call takes.
 
@@ -29,7 +39,9 @@ The deployer's address and the passkey's credential ID together give the wallet 
 | Your account, key in the app | `deployerKeypair` | yes, on the RPC route | no |
 | Your account, key on your backend | `deployerSigner` | never: the kit holds no key | yes |
 
-Your own deployer account must exist on the network, and the weights of the deployer's signatures must reach the account's medium threshold. The shared default deployer's account exists on testnet and mainnet. With a `deployerKeypair` of your own, fund the account with XLM for fees; `kit.getDeployer().getAccountId()` returns its address.
+The shared default deployer needs no setup. With a deployer of your own, your wallets are recognizable on the network by their deployer. For your own deployer we recommend `deployerSigner`: a `deployerKeypair` puts the account's secret key into your app, where it can be extracted.
+
+Your own deployer account must exist on the network with the minimum XLM reserve, also when a relayer pays the fees, and the weights of the deployer's signatures must reach the account's medium threshold. The shared default deployer's account exists on testnet and mainnet. With a `deployerKeypair` of your own, fund the account with XLM for fees; `kit.getDeployer().getAccountId()` returns its address.
 
 ### Deployer key on your backend
 
@@ -61,7 +73,17 @@ fun createConfig(
 
 With `autoSubmit = true`, `createWallet` and `deployPendingCredential` send the host function and the signed entry through the relayer, which sources the transaction and pays. Without `relayerUrl`, or with `forceMethod = SubmissionMethod.RPC`, they throw `TransactionException.SubmissionFailed` (5003): `createWallet` before the passkey prompt, `deployPendingCredential` before it builds the transaction. With `autoSubmit = false`, they return the `relayerPayload` and need no relayer.
 
-Sign only creations you have checked. A signature on any other entry lets its holder deploy other code, or wallets with other signers, under your deployer address. This function signs an entry only for your deployer address and only for one creation of your account WASM from that address, without sub-invocations. The creation must hold one passkey signer on your verifier whose public key is a point on the secp256r1 curve and whose key data fits the contract's 256-byte limit, your policies, and a salt equal to SHA-256 of the credential ID. It signs with one key of the deployer account, which need not be its master key, and with your network passphrase, so the signature holds on that network only. With several keys, call `Auth.authorizeEntry` once per key in ascending order of the raw public keys, which is not always the text order of their `G...` addresses: it appends each signature, and the network requires that order.
+Your backend must check every entry before it signs it. The entry comes from the app, and an attacker can send your endpoint an entry of their own. A signature on such an entry lets them deploy other code, or a wallet with their signers, under your deployer address.
+
+`signWalletCreation` signs an entry only if all of this holds:
+
+- The entry asks for the signature of your deployer account and holds no sub-invocations.
+- It creates one contract from your deployer address, with your account WASM hash.
+- The wallet gets exactly one signer: a passkey on your WebAuthn verifier, with a public key that is a point on the secp256r1 curve and key data within the contract's limit of 256 bytes.
+- The wallet gets your policies.
+- The salt is the SHA-256 hash of the passkey's credential ID, which ties the wallet address to that passkey.
+
+The function signs with one key of the deployer account, which need not be its master key, and with your network passphrase, so the signature holds on that network only. If the account needs several signatures, call `Auth.authorizeEntry` once for each key. The network requires the signatures in ascending order of the raw public keys, which is not always the order of the `G...` addresses, so sign in that order.
 
 ```kotlin
 import com.soneso.stellar.sdk.crypto.getSha256Crypto
@@ -116,83 +138,17 @@ suspend fun signWalletCreation(
 }
 ```
 
-### Move a deployer key from the app to your backend
+## First connect of a new device
 
-When released versions of your app hold the secret key of your own deployer account in `deployerKeypair`, move it without changing a wallet address, which derives from the deployer address. Add a signer whose weight reaches the account's medium threshold, and keep its key on your backend. Release a version with `deployerSigner`. Once your users have updated, set the old master key's weight to 0. Before that, the remaining signers' weights must also reach the high threshold, or nobody can change the account's signers or thresholds again. From then on, older versions of the app can no longer create wallets or pay fees with the old key; connecting to existing wallets keeps working.
+Before a device trusts a wallet, the kit verifies the transaction that created it, once for each device, as [Device approval](guide.md#device-approval) explains. The kit uses the creation hash stored in the passkey's record, or else the creation transaction the indexer names, and reads that transaction from the RPC, then from Horizon. Testnet and mainnet have a default indexer and a default Horizon server. SDF's public Horizon keeps about one year of history; for older wallets set a full-history server with `horizonUrl = OZHorizonUrl.Custom(url)`. `OZHorizonUrl.Disabled` reads from the RPC only.
 
-### Change the deployer
+## Keep released wallets reachable
 
-Without a passkey record that names the wallet, a passkey connect looks for it only at the addresses derived from the configured deployer and from each entry of `acceptedDeployers`. Deriving them needs only the deployer's address. When you change the deployer, list the earlier one in `acceptedDeployers` so that its wallets stay reachable.
+Once users hold wallets, a change of the account build, the default policies, or the deployer must leave those wallets reachable. The settings in this section hold the builds, policies, and deployers your earlier releases used.
 
-## Device approval
+### Code identity
 
-A passkey proves that the user holds a key. It does not prove that the wallet at an address is one your app created, or that the passkey controls it. Before a device trusts a wallet for a passkey, the kit checks:
-
-- the wallet runs code your app accepts ([Code identity](#code-identity));
-- for the passkey that created the wallet, the creation transaction matches the way your app creates wallets: an accepted deployer, accepted account code, accepted policies, and this passkey as the single signer;
-- the passkey is a signer of its context rule and produces a valid signature.
-
-A device runs the creation check once per passkey and wallet, and stores the result in the passkey's record. That stored result is the device's approval of the wallet. The code and context-rule checks run on every connect. These operations store it:
-
-- a confirmed creation by `createWallet` or `deployPendingCredential` on this device;
-- a verified passkey connect;
-- `confirmPasskeySigner`;
-- `addNewPasskeySigner`, and `credentialManager.sync`, once the context rule holds the new signer.
-
-On an approved wallet, later connects skip the creation check, and a saved session restores without a prompt. A passkey that this device added with `addNewPasskeySigner` counts as approved for the restore while its record waits for the addition to confirm. Every restore still checks the wallet's code, the build stored with the record, and the context rule. The kit keeps the session of a wallet that is not approved. It ends the session when the session has expired and when the restore fails with `NotFound`, `ProvenanceUnverified`, `OwnershipUnverified`, or `CodeNotAccepted` from [First connect on a device](#first-connect-on-a-device). `connectWallet()` then returns `null`, or prompts when `prompt = true` is set. Other errors, such as a transport error, reach the caller and keep the session. [connectWallet](api-reference.md#connectwallet) gives the full sequence and its events.
-
-### First connect on a device
-
-A device that has not approved the wallet reads the transaction that created it. It uses the creation hash stored in the passkey's record, or else the creation transaction the indexer names, and reads that transaction from the RPC, then from Horizon. Testnet and mainnet have a default indexer and a default Horizon server. SDF's public Horizon keeps about one year of history; for older wallets set a full-history server with `horizonUrl = OZHorizonUrl.Custom(url)`. `OZHorizonUrl.Disabled` reads from the RPC only.
-
-A connect that cannot verify the wallet throws one of these errors:
-
-| Error | Meaning | What to do |
-|-------|---------|------------|
-| `WalletException.CodeNotAccepted` | The wallet runs code outside `acceptedWasmHashes`. | Show that the wallet runs unknown code. See [Code identity](#code-identity). |
-| `WalletException.ProvenanceUnverified` | The creation could not be verified; `reason` says why. | Retry only when `reason.isPermanent` is false. |
-| `WalletException.OwnershipUnverified` | The passkey is not a verified signer of the wallet, or its signature failed. | Connect with the right passkey, or confirm it with `confirmPasskeySigner`. |
-| `WalletException.IndexerBehind` | The indexer has not reached the wallet's creation. | Retry later. |
-| `WalletException.NotFound` | No wallet exists at the passkey's addresses. | Create a wallet, or check the deployer settings. |
-
-The first three end the kit's connection to that wallet. The `reason` of `ProvenanceUnverified`:
-
-| Reason | Permanent | Cause |
-|--------|-----------|-------|
-| `NOT_DERIVED_ADDRESS` | no | The named wallet is neither derived from the passkey and an accepted deployer nor the wallet of its record. |
-| `BIRTH_BUILD_NOT_ACCEPTED` | no | The wallet was created with code outside `acceptedBirthWasmHashes`. |
-| `BIRTH_PROFILE_MISMATCH` | no | The creation used a deployer, salt, signer, or policy map the configuration does not accept. |
-| `CLAIM_MISMATCH` | no | The creation transaction differs from the indexer's claim. |
-| `NOT_TOP_LEVEL_CREATION` | yes | The named transaction holds no top-level creation of the wallet, so it cannot prove the creation. |
-| `HISTORY_UNDECODABLE` | no | The creation transaction could not be decoded. |
-| `CREATION_HASH_UNKNOWN` | yes | No creation hash is stored and no indexer is configured. |
-| `CREATION_HISTORY_UNAVAILABLE` | yes | Neither the RPC nor the Horizon server holds the creation transaction. |
-| `INDEXER_MALFORMED` | no | The indexer's answer is invalid. |
-| `INDEXER_REDUCER_ERRORS` | no | The indexer reports reducer errors and does not list the wallet, without being behind. |
-| `INDEXER_TARGET_INCOMPLETE` | no | The indexer lists the wallet as incomplete, or created after its indexed range. |
-| `INDEXER_TARGET_DUPLICATE` | no | The indexer lists the wallet more than once. |
-| `INDEXER_TARGET_MISSING` | yes | An indexer that is current does not list the wallet. |
-
-A permanent reason holds with this device's records and the configured sources; a changed configuration, such as a full-history `horizonUrl` for `CREATION_HISTORY_UNAVAILABLE`, can change the result.
-
-## Which passkey connects where
-
-| Passkey | How it connects |
-|---------|-----------------|
-| The passkey that created the wallet | `connectWallet` on any device. The wallet sits at an address derived from the passkey, and a new device verifies its creation. |
-| A passkey added on this device with `addNewPasskeySigner` | `connectWallet` on this device. Its record names the wallet and the rule. |
-| A passkey added on another device, or synced to this one | `connectWallet` after `confirmPasskeySigner` on this device. That call needs a connection made with a passkey this device has approved. |
-| A passkey added with `addPasskey` while attached by `connectToContract`, as in a recovery | Only through `connectToContract`, signing with `selectedSigners`. No device holds an approval it can build on. |
-
-When the app's storage is lost, a device keeps working with the creating passkey: `connectWallet` derives the address and verifies the creation again. An added passkey loses its record; it connects again after `confirmPasskeySigner` from a connection with an approved passkey.
-
-### Connect by address without a passkey
-
-`connectToContract(contractId)` attaches the kit to a wallet by address. It uses no passkey and saves no session. It checks only that the contract exists and runs accepted code. It verifies neither the wallet's creation nor that any passkey controls it, so do not show such a wallet as a verified deposit address. The single-passkey methods throw `WalletException.HeadlessConnection` on this connection; operations go through `selectedSigners`. Backends and agents with their own keys use it, and so does a recovery. [connectToContract](api-reference.md#connecttocontract) has a signing example.
-
-## Code identity
-
-A smart account is a contract, and the WASM hash in its instance entry names the code it runs. The kit signs with the digest scheme of that code and trusts its `__check_auth`, so an app pins the builds it knows. A connect to an existing wallet that runs other code is refused before the kit connects, and the kit signs no authorization entry for such a wallet.
+A smart account is a contract, and the WASM hash in its instance entry names the code it runs. A digest scheme is the way a build computes the value its signers sign. The kit signs with the digest scheme of that code and trusts its `__check_auth`, so an app pins the builds it knows. A connect to an existing wallet that runs other code is refused before the kit connects, and the kit signs no authorization entry for such a wallet.
 
 By default the kit accepts `accountWasmHash` alone. To connect to wallets that run more builds, list their hashes in `acceptedWasmHashes`. A passkey connect also checks the build a wallet was created with against `acceptedBirthWasmHashes`, whose default is `accountWasmHash` alone. Wallets created under an earlier `accountWasmHash` need that hash in `acceptedBirthWasmHashes`, and in `acceptedWasmHashes` while they run it. Each entry has 64 hex characters, in upper or lower case, and both lists contain `accountWasmHash`:
 
@@ -222,7 +178,7 @@ Every hash in `acceptedWasmHashes` needs a digest scheme, `accountWasmHash` incl
 | `203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f` | stellar-accounts 0.7.3 | `AuthDigestScheme.LEGACY_CONCAT` |
 | `c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1` | stellar-accounts 0.8.0 | `AuthDigestScheme.PREIMAGE_V1` |
 
-Map every other build your wallets run, your own builds included, in `authDigestSchemes`: `LEGACY_CONCAT` for the stellar-accounts 0.7 digest, `PREIMAGE_V1` for the 0.8.0 digest. With the wrong scheme the contract rejects every authorization after the signers have signed. No hash signs with a default scheme. Construction throws `ConfigurationException.InvalidConfig` for an empty list, an entry that is not 64 hex characters, a list without `accountWasmHash`, and an `acceptedWasmHashes` entry without a scheme.
+Map every other build your wallets run, your own builds included, in `authDigestSchemes`: `LEGACY_CONCAT` for the stellar-accounts 0.7 digest, `PREIMAGE_V1` for the 0.8.0 digest. With the wrong scheme the contract rejects every authorization after the signers have signed.
 
 For a wallet that runs other code, a connect throws `WalletException.CodeNotAccepted`, and so does a signing operation with an authorization entry of that wallet. Do not retry: show the user that the wallet runs code the app does not know. If you upgraded the wallets on purpose, add the hash from `actualWasmHash` to `acceptedWasmHashes`, and map an own build in `authDigestSchemes`:
 
@@ -239,7 +195,7 @@ suspend fun connect(kit: OZSmartAccountKit) {
 
 A wallet upgrade is a call of the wallet's `upgrade` function through `adminContractCall`. The kit refuses a target hash outside `acceptedWasmHashes`, so list the new build before you upgrade any wallet; [adminContractCall](api-reference.md#admincontractcall) shows the call.
 
-### Use your own build
+#### Use your own build
 
 To deploy your own build of the smart account, clone the [OpenZeppelin stellar-contracts](https://github.com/OpenZeppelin/stellar-contracts) repository, build the account, and upload it:
 
@@ -247,18 +203,39 @@ To deploy your own build of the smart account, clone the [OpenZeppelin stellar-c
 # Build the smart account WASM
 stellar contract build --package multisig-account-example
 
-# Upload to testnet and capture the returned hash
+# Upload to testnet with an identity of `stellar keys`, and capture the returned hash
 stellar contract upload \
   --network testnet \
-  --source <deployer-secret> \
+  --source <identity> \
   --wasm target/wasm32v1-none/release/multisig_account_example.wasm
 ```
 
-The command prints a hex string. Use it as `accountWasmHash`, and map it in `authDigestSchemes` with the digest your build implements.
+The command prints a hex string. Use it as `accountWasmHash`, and map it in `authDigestSchemes` with the digest your build implements:
 
-## Policy sets
+```kotlin
+val ownBuild = "7d1e3a5c9b2f4e6081a3c5d7e9f1b3a5c7e9d1f3b5a7c9e1d3f5b7a9c1e3d5f7" // the hash the upload printed
+
+val config = OZSmartAccountConfig(
+    rpcUrl = "https://soroban-testnet.stellar.org",
+    networkPassphrase = Network.TESTNET.networkPassphrase,
+    accountWasmHash = ownBuild,
+    webauthnVerifierAddress = "CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY",
+    relayerUrl = "https://relayer.example.com",
+    authDigestSchemes = mapOf(ownBuild to AuthDigestScheme.PREIMAGE_V1) // built from the 0.8.0 sources
+)
+```
+
+### Policy sets
 
 A device that verifies a wallet's creation also checks the policies the creation installed on rule 0. It accepts `defaultPolicies` and each map in `acceptedPolicySets`, and refuses a wallet created with another map. A per-call `policies` map of `createWallet` or `deployPendingCredential` must therefore equal one of them; another map throws `ValidationException.InvalidInput` (7003) before the passkey prompt. When you change `defaultPolicies`, list the earlier map in `acceptedPolicySets` so that wallets created with it stay reachable on new devices.
+
+### Change the deployer
+
+Without a passkey record that names the wallet, a passkey connect looks for it only at the addresses derived from the configured deployer and from each entry of `acceptedDeployers`. Deriving them needs only the deployer's address. When you change the deployer, list the earlier one in `acceptedDeployers` so that its wallets stay reachable.
+
+### Move a deployer key from the app to your backend
+
+When released versions of your app hold the secret key of your own deployer account in `deployerKeypair`, move it without changing a wallet address, which derives from the deployer address. Add a signer whose weight reaches the account's medium threshold, and keep its key on your backend. Release a version with `deployerSigner`. Once your users have updated, set the old master key's weight to 0. Before that, the remaining signers' weights must also reach the high threshold, or nobody can change the account's signers or thresholds again. From then on, older versions of the app can no longer create wallets or pay fees with the old key; connecting to existing wallets keeps working.
 
 ## Compatibility flags
 
@@ -266,8 +243,6 @@ Two flags choose between the address-bound authorization format of Protocol 27 a
 
 - `useUpgradedAuthForWalletSigners` sets the format of the entries that Stellar account signers (`SelectedSigner.Wallet`) sign. Set it to `false` when the wallet software behind `externalWallet` cannot sign the address-bound preimage.
 - `useUpgradedAuth` sets the format of the kit's simulations and of the testnet funding transfer. Set it to `false` when your relayer cannot parse Protocol 27 authorization XDR.
-
-Each flag changes only its own path.
 
 ## Security advisories
 
