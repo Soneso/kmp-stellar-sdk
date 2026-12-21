@@ -2,6 +2,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.window.ComposeViewport
 import com.soneso.smartdemo.App
 import com.soneso.smartdemo.config.DemoConfig
+import com.soneso.smartdemo.platform.LocalStorageAppStorage
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.wallet.FreighterConnector
@@ -35,6 +36,7 @@ fun main() {
             )
 
             // Store platform providers in DemoState so shared code can use them
+            DemoState.setAppStorage(LocalStorageAppStorage(keyPrefix = "smart-account-demo-app."))
             DemoState.setWebAuthnProvider(webauthnProvider)
             DemoState.setStorage(storage)
             ActivityLogState.info("Smart Account Kit initialized (Web platform)")

@@ -55,6 +55,7 @@ import cafe.adriel.voyager.core.screen.Screen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import com.soneso.smartdemo.flows.awaitDemoStart
+import com.soneso.smartdemo.flows.connectToSavedWallet
 import com.soneso.smartdemo.flows.disconnect
 import com.soneso.smartdemo.flows.refreshBalances
 import com.soneso.smartdemo.platform.Clipboard
@@ -64,6 +65,8 @@ import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.state.LogEntry
 import com.soneso.smartdemo.state.LogLevel
 import com.soneso.smartdemo.ui.pushOnce
+import com.soneso.smartdemo.util.reportConnectFailure
+import com.soneso.smartdemo.util.runWalletOperation
 import kotlin.time.ExperimentalTime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -83,6 +86,9 @@ class MainScreen : Screen {
 
         // Controls the Refresh button loading state
         var isRefreshingBalance by remember { mutableStateOf(false) }
+
+        var isConnectingSavedWallet by remember { mutableStateOf(false) }
+        var savedWalletError by remember(DemoState.isConnected) { mutableStateOf<String?>(null) }
 
         // Start the demo when platform providers become available: initialize the SDK, then
         // restore the saved session without a prompt. The start runs in an app-wide scope, so
@@ -154,18 +160,55 @@ class MainScreen : Screen {
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )
 
+                            val savedWallet = DemoState.savedWallet
+                            if (savedWallet != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = savedWallet.contractId.let { "${it.take(12)}...${it.takeLast(12)}" },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "This device has a wallet from an earlier version of the app. Connect to it.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+
                             Spacer(modifier = Modifier.height(12.dp))
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Button(
-                                    onClick = { navigator.pushOnce(WalletCreationScreen()) },
-                                    modifier = Modifier.weight(1f),
-                                    enabled = !DemoState.isStarting
-                                ) {
-                                    Text("Create Wallet")
+                                if (savedWallet == null) {
+                                    Button(
+                                        onClick = { navigator.pushOnce(WalletCreationScreen()) },
+                                        modifier = Modifier.weight(1f),
+                                        enabled = !DemoState.isStarting
+                                    ) {
+                                        Text("Create Wallet")
+                                    }
+                                } else {
+                                    Button(
+                                        onClick = {
+                                            savedWalletError = null
+                                            isConnectingSavedWallet = true
+                                            scope.launch {
+                                                runWalletOperation(
+                                                    call = { connectToSavedWallet() },
+                                                    onFailure = { reportConnectFailure(it) { message -> savedWalletError = message } },
+                                                    cleanup = { isConnectingSavedWallet = false }
+                                                )
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        enabled = !DemoState.isStarting && !isConnectingSavedWallet
+                                    ) {
+                                        Text(if (isConnectingSavedWallet) "Connecting..." else "Connect to Your Wallet")
+                                    }
                                 }
                                 Button(
                                     onClick = { navigator.pushOnce(WalletConnectionScreen()) },
@@ -174,6 +217,15 @@ class MainScreen : Screen {
                                 ) {
                                     Text("Connect Wallet")
                                 }
+                            }
+
+                            savedWalletError?.let { error ->
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = error,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
                             }
                         } else {
                             // Contract Address

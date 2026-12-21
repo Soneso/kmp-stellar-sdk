@@ -1,5 +1,6 @@
 package com.soneso.smartdemo.util
 
+import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.smartaccount.core.ContractErrorCodes
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
@@ -20,6 +21,20 @@ fun classifyWalletOperationError(error: Throwable?, fallbackMessage: String): Wa
         WalletOperationError.DISMISSED
     } else {
         WalletOperationError.FAILED
+    }
+}
+
+/**
+ * Reports a failed connect: a dismissed passkey prompt as an activity log note, any other failure
+ * through [showError] and as an activity log error.
+ */
+fun reportConnectFailure(error: Throwable, showError: (String) -> Unit) {
+    val message = error.message ?: "Unknown error"
+    if (classifyWalletOperationError(error, message) == WalletOperationError.DISMISSED) {
+        ActivityLogState.info(PASSKEY_CANCELLED_MESSAGE)
+    } else {
+        showError(message)
+        ActivityLogState.error("Connection failed: $message")
     }
 }
 

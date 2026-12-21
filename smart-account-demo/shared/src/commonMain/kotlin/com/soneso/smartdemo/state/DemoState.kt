@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.soneso.smartdemo.config.DemoConfig
+import com.soneso.smartdemo.platform.AppStorage
 import com.soneso.smartdemo.util.CoordinationClient
 import com.soneso.smartdemo.util.ExternalSignerManagerAdapter
 import com.soneso.smartdemo.util.HttpCoordinationClient
@@ -13,6 +14,9 @@ import com.soneso.smartdemo.wallet.WalletConnector
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
 import com.soneso.stellar.sdk.smartaccount.oz.StorageAdapter
 import com.soneso.stellar.sdk.smartaccount.oz.WebAuthnProvider
+
+/** The passkey and wallet address of a stored session, kept in the app's own storage. */
+data class SavedWallet(val credentialId: String, val contractId: String)
 
 /**
  * Shared demo state holding the OZSmartAccountKit instance and wallet connection status.
@@ -53,6 +57,17 @@ object DemoState {
     /** Platform-specific storage adapter, set by platform entry points. */
     var storage: StorageAdapter? = null
         private set
+
+    /** The app's own storage, set by platform entry points. */
+    var appStorage: AppStorage? = null
+        private set
+
+    /**
+     * The wallet saved in [appStorage] from a stored session that the start could not restore; the
+     * disconnected main view offers to connect to it. Null when none is saved.
+     */
+    var savedWallet: SavedWallet? by mutableStateOf(null)
+        internal set
 
     /** Platform-specific wallet connector for external wallet signing (Freighter).
      *  Set by platform entry points. Null on macOS where wallet connection is not supported. */
@@ -177,6 +192,10 @@ object DemoState {
         storage = storageAdapter
     }
 
+    fun setAppStorage(storage: AppStorage?) {
+        appStorage = storage
+    }
+
     fun setWalletConnector(connector: WalletConnector?) {
         walletConnector = connector
     }
@@ -226,6 +245,8 @@ object DemoState {
         demoEd25519Adapter = null
         webauthnProvider = null
         storage = null
+        appStorage = null
+        savedWallet = null
         // walletConnector is NOT reset — it is a platform-level singleton
         // injected at app startup. Wallet sessions are disconnected in the
         // disconnect flow before reset() is called.

@@ -38,6 +38,8 @@ struct MainScreen: View {
 
     @State private var isRefreshingBalance = false
     @State private var initErrorMessage: String? = nil
+    @State private var isConnectingSavedWallet = false
+    @State private var savedWalletError: String? = nil
 
     // MARK: - Init
 
@@ -66,6 +68,7 @@ struct MainScreen: View {
         .task {
             await start()
         }
+        .onChange(of: appState.isConnected) { _ in savedWalletError = nil }
     }
 
     // MARK: - Init Error Section
@@ -162,17 +165,40 @@ struct MainScreen: View {
             )
             .cornerRadius(6)
 
+            if let savedContractId = appState.savedContractId {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(KotlinInterop.truncateAddress(savedContractId, prefixLength: 12, suffixLength: 12))
+                        .font(.system(.callout, design: .monospaced))
+                        .foregroundColor(Material3Colors.onPrimaryContainer)
+                    Text("This device has a wallet from an earlier version of the app. Connect to it.")
+                        .font(.caption)
+                        .foregroundColor(Material3Colors.onPrimaryContainer)
+                        .padding(.top, 4)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
             // Action buttons, disabled while the saved session is restored at start
             HStack(spacing: 8) {
-                NavigationLink(destination: WalletCreationScreen(toastManager: toastManager)) {
-                    PrimaryButtonLabel(
-                        text: "Create Wallet",
-                        style: .filled(foreground: .white, background: Material3Colors.primary)
+                if appState.savedContractId == nil {
+                    NavigationLink(destination: WalletCreationScreen(toastManager: toastManager)) {
+                        PrimaryButtonLabel(
+                            text: "Create Wallet",
+                            style: .filled(foreground: .white, background: Material3Colors.primary)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(appState.isStarting)
+                    .opacity(appState.isStarting ? 0.5 : 1.0)
+                } else {
+                    LoadingButton(
+                        action: connectToSavedWallet,
+                        isLoading: isConnectingSavedWallet,
+                        isEnabled: !appState.isStarting,
+                        text: "Connect to Your Wallet",
+                        loadingText: "Connecting..."
                     )
                 }
-                .buttonStyle(.plain)
-                .disabled(appState.isStarting)
-                .opacity(appState.isStarting ? 0.5 : 1.0)
 
                 NavigationLink(destination: WalletConnectionScreen(toastManager: toastManager)) {
                     PrimaryButtonLabel(
@@ -183,6 +209,13 @@ struct MainScreen: View {
                 .buttonStyle(.plain)
                 .disabled(appState.isStarting)
                 .opacity(appState.isStarting ? 0.5 : 1.0)
+            }
+
+            if let error = savedWalletError {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundColor(Material3Colors.error)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
@@ -401,6 +434,26 @@ struct MainScreen: View {
             await MainActor.run {
                 appState.sync(from: bridge)
                 isRefreshingBalance = false
+            }
+        }
+    }
+
+    /// Connects to the saved wallet; a failure is reported with the error below the buttons.
+    private func connectToSavedWallet() {
+        let bridge = bridgeWrapper.bridge
+        savedWalletError = nil
+        isConnectingSavedWallet = true
+        Task {
+            do {
+                try await bridge.connectToSavedWallet()
+            } catch {
+                await MainActor.run {
+                    reportConnectFailure(error) { savedWalletError = $0 }
+                }
+            }
+            await MainActor.run {
+                appState.sync(from: bridge)
+                isConnectingSavedWallet = false
             }
         }
     }

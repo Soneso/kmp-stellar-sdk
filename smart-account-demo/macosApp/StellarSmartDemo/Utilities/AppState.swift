@@ -46,6 +46,10 @@ final class AppState: ObservableObject {
     /// when the wallet was opened by its address.
     @Published var credentialId: String? = nil
 
+    /// The contract address of the wallet saved from a stored session that the start could not
+    /// restore, or `nil` when none is saved.
+    @Published var savedContractId: String? = nil
+
     /// True while the app starts: the kit initializes and the saved session is restored. Every
     /// creation and connection entry waits for it.
     @Published var isStarting: Bool = false
@@ -93,6 +97,7 @@ final class AppState: ObservableObject {
         isConnected = bridge.isConnected()
         contractId = bridge.getContractId()
         credentialId = bridge.getCredentialId()
+        savedContractId = bridge.getSavedContractId()
         xlmBalance = bridge.getBalance()
         demoTokenBalance = bridge.getDemoTokenBalance()
         demoTokenContractId = bridge.getDemoTokenContractId()

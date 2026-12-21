@@ -40,6 +40,7 @@ import com.soneso.smartdemo.flows.resolveAbsoluteLedger
 import com.soneso.smartdemo.flows.DeployAndProvisionResult
 import com.soneso.smartdemo.flows.deployPendingAndProvision
 import com.soneso.smartdemo.flows.transfer
+import com.soneso.smartdemo.platform.UserDefaultsAppStorage
 import com.soneso.smartdemo.flows.ContextRuleEditDiff
 import com.soneso.smartdemo.flows.EditSignerEntry
 import com.soneso.smartdemo.flows.EditPolicyEntry
@@ -227,6 +228,7 @@ class MacOSBridge {
                 suiteName = "com.soneso.stellar.smartdemo.macos"
             )
 
+            DemoState.setAppStorage(UserDefaultsAppStorage(suiteName = "com.soneso.stellar.smartdemo.macos.app"))
             DemoState.setWebAuthnProvider(webauthnProvider)
             DemoState.setStorage(storage)
 
@@ -271,7 +273,8 @@ class MacOSBridge {
     // =========================================================================
 
     /**
-     * Restores the saved session without a passkey prompt, once the kit is ready. A failure is
+     * Restores the saved session without a passkey prompt, once the kit is ready. When nothing is
+     * restored, the wallet of the stored session is kept for [connectToSavedWallet]. A failure is
      * written to the activity log and leaves the app disconnected; only a cancellation throws.
      */
     @Throws(Exception::class)
@@ -291,6 +294,14 @@ class MacOSBridge {
     @Throws(Exception::class)
     suspend fun connectWithPasskey(): WalletConnectionBridgeResult? =
         com.soneso.smartdemo.flows.connectWithPasskey()?.toBridgeResult()
+
+    /**
+     * Connects to the saved wallet with its passkey and address; the user confirms the passkey once.
+     *
+     * @throws Exception if the SDK refuses the wallet or the WebAuthn ceremony or network call fails.
+     */
+    @Throws(Exception::class)
+    suspend fun connectToSavedWallet() = com.soneso.smartdemo.flows.connectToSavedWallet()
 
     /**
      * Opens the wallet at [contractAddress] without a passkey. Only the contract and its accepted
@@ -879,6 +890,9 @@ class MacOSBridge {
 
     /** Returns the active passkey credential ID (Base64URL), or null if disconnected. */
     fun getCredentialId(): String? = DemoState.credentialId
+
+    /** Returns the contract address of the saved wallet, or null if none is saved. */
+    fun getSavedContractId(): String? = DemoState.savedWallet?.contractId
 
     /** Returns the connected wallet's XLM balance display string, or null if unknown. */
     fun getBalance(): String? = DemoState.balance

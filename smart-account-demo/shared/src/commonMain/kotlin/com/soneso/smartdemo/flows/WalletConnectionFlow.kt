@@ -20,11 +20,16 @@ package com.soneso.smartdemo.flows
  *    Used when a previous wallet creation registered the passkey but the on-chain
  *    deployment did not complete. The credential is stored as "pending" until the
  *    contract is successfully deployed.
+ *
+ * 5. Connect to Your Wallet -- [OZWalletOperations.connectWallet] with the credentialId and
+ *    contractId the app saved from a stored session that the restore could not reconnect.
  */
 
 import com.soneso.smartdemo.config.DemoConfig
+import com.soneso.smartdemo.platform.AppStorage
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
+import com.soneso.smartdemo.state.SavedWallet
 import com.soneso.smartdemo.token.DemoTokenService
 import com.soneso.smartdemo.util.fetchXlmBalance
 import com.soneso.smartdemo.util.formatStroopsAsXlm
@@ -37,6 +42,7 @@ import com.soneso.stellar.sdk.smartaccount.oz.CredentialDeploymentStatus
 import com.soneso.stellar.sdk.smartaccount.oz.DeployPendingResult
 import com.soneso.stellar.sdk.smartaccount.oz.OZWalletOperations
 import com.soneso.stellar.sdk.smartaccount.oz.StoredCredential
+import com.soneso.stellar.sdk.smartaccount.oz.StoredSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.withLock
 
@@ -62,11 +68,65 @@ data class DeployAndProvisionResult(
 
 internal suspend fun connectWalletWithConnection(
     sdkCall: suspend () -> ConnectWalletResult?,
-    readConnection: () -> Pair<String?, String?>
+    readConnection: () -> Pair<String?, String?>,
+    balances: BalanceReader = BalanceReader()
 ): ConnectWalletResult? = connectionFlowMutex.withLock {
     val result = withConnectRetryHint { reconcileConnection(readConnection, sdkCall) }
-    if (result is ConnectWalletResult.Connected) refreshAllBalances(result.contractId)
+    if (result is ConnectWalletResult.Connected) {
+        forgetSavedWallet(result.contractId)
+        refreshAllBalances(result.contractId, balances)
+    }
     result
+}
+
+private const val SAVED_CREDENTIAL_ID_KEY = "credentialId"
+private const val SAVED_CONTRACT_ID_KEY = "contractId"
+
+private fun requireAppStorage(): AppStorage =
+    DemoState.appStorage ?: throw IllegalStateException("App storage not set")
+
+private inline fun logStorageFailure(action: String, step: () -> Unit) {
+    try {
+        step()
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        ActivityLogState.error("Could not $action: ${e.message ?: e}")
+    }
+}
+
+/**
+ * Copies the passkey and wallet address of the stored session, if any, into the app storage. The
+ * SDK restores a session only after this device approved its passkey, and removes it when a
+ * connect refuses its wallet, so the app keeps its own copy to connect with. A failure is logged.
+ */
+private suspend fun saveSessionWallet(readSession: suspend () -> StoredSession?) {
+    logStorageFailure("save the wallet of the stored session") {
+        val session = readSession() ?: return@logStorageFailure
+        val storage = requireAppStorage()
+        storage.write(SAVED_CREDENTIAL_ID_KEY, session.credentialId)
+        storage.write(SAVED_CONTRACT_ID_KEY, session.contractId)
+    }
+}
+
+/** Shows the wallet saved in the app storage in [DemoState.savedWallet]; a failed read is logged. */
+private fun loadSavedWallet() {
+    logStorageFailure("read the saved wallet") {
+        val storage = requireAppStorage()
+        val credentialId = storage.read(SAVED_CREDENTIAL_ID_KEY)
+        val contractId = storage.read(SAVED_CONTRACT_ID_KEY)
+        DemoState.savedWallet = if (credentialId != null && contractId != null) SavedWallet(credentialId, contractId) else null
+    }
+}
+
+/** Removes the saved wallet once a connect to [contractId] succeeded; the start restores it from then on. */
+private fun forgetSavedWallet(contractId: String) {
+    if (DemoState.savedWallet?.contractId != contractId) return
+    logStorageFailure("remove the saved wallet") {
+        val storage = requireAppStorage()
+        storage.remove(SAVED_CREDENTIAL_ID_KEY)
+        storage.remove(SAVED_CONTRACT_ID_KEY)
+        DemoState.savedWallet = null
+    }
 }
 
 /**
@@ -76,8 +136,10 @@ internal suspend fun connectWalletWithConnection(
  * Calls [OZSmartAccountKit.walletOperations.connectWallet] without options under the connection
  * lock. A restored wallet shows as after a connect, with its balances, and logs "Restored from
  * saved session". Without a saved session nothing is logged. A failure writes one activity log
- * line and leaves the app disconnected. The balances load after the lock is released, so
- * Disconnect does not wait for them.
+ * line and leaves the app disconnected. When nothing was restored, the passkey and address of the
+ * stored session are copied into the app storage; at every start the wallet saved there shows in
+ * [DemoState.savedWallet]. The balances load after the lock is released, so Disconnect does not
+ * wait for them.
  */
 suspend fun restoreSession() {
     val restored = restoreSavedSession() ?: return
@@ -92,13 +154,15 @@ internal suspend fun restoreSavedSession(): String? {
     val kit = DemoState.kit ?: return null
     return restoreSavedSession(
         connect = { kit.walletOperations.connectWallet(it) },
-        readConnection = DemoState::readKitConnection
+        readConnection = DemoState::readKitConnection,
+        readSession = { kit.config.storage.getSession() }
     )
 }
 
 internal suspend fun restoreSavedSession(
     connect: suspend (OZWalletOperations.ConnectWalletOptions) -> ConnectWalletResult?,
-    readConnection: () -> Pair<String?, String?>
+    readConnection: () -> Pair<String?, String?>,
+    readSession: suspend () -> StoredSession?
 ): String? {
     val result = try {
         connectionFlowMutex.withLock {
@@ -108,12 +172,15 @@ internal suspend fun restoreSavedSession(
     } catch (e: Exception) {
         if (e is CancellationException) throw e
         ActivityLogState.error("Could not restore the saved session: ${e.message ?: e}")
-        return null
+        null
     }
     // Without options the SDK returns Connected or null.
-    if (result !is ConnectWalletResult.Connected) return null
+    val restored = (result as? ConnectWalletResult.Connected)?.contractId
+    if (restored == null) saveSessionWallet(readSession)
+    loadSavedWallet()
+    if (restored == null) return null
     ActivityLogState.success("Restored from saved session")
-    return result.contractId
+    return restored
 }
 
 /** Loads the balances of the restored wallet [contractId]; a failure is logged. */
@@ -212,16 +279,13 @@ internal suspend fun openWalletByAddress(
 }
 
 /**
- * Finalizes a connect when both the credential ID and the contract address
- * are already known, skipping the WebAuthn ceremony.
+ * Connects with a given credential ID and contract address. The SDK prompts for the passkey when
+ * this device has not approved it for the wallet.
  *
- * Used by the picker flow that handles `ConnectWalletResult.Ambiguous`: the
- * user has already authenticated with a passkey to produce the ambiguous
- * result, so we re-use that same `credentialId` rather than prompting again.
+ * Used by the picker that handles `ConnectWalletResult.Ambiguous` and by Connect to Your Wallet.
  *
- * @param credentialId The Base64URL-encoded credential ID from the
- *   authentication that produced the Ambiguous result.
- * @param contractAddress The C-address chosen by the user from the picker.
+ * @param credentialId The Base64URL-encoded credential ID of the passkey.
+ * @param contractAddress The C-address of the wallet.
  * @return [ConnectWalletResult.Connected] on success, or null if the connect
  *   failed.
  */
@@ -232,19 +296,35 @@ suspend fun finalizeConnect(
     val kit = DemoState.kit
         ?: throw IllegalStateException("SDK not initialized")
 
+    return finalizeConnect(
+        credentialId = credentialId,
+        contractAddress = contractAddress,
+        connect = { kit.walletOperations.connectWallet(it) },
+        readConnection = DemoState::readKitConnection
+    )
+}
+
+internal suspend fun finalizeConnect(
+    credentialId: String,
+    contractAddress: String,
+    connect: suspend (OZWalletOperations.ConnectWalletOptions) -> ConnectWalletResult?,
+    readConnection: () -> Pair<String?, String?>,
+    balances: BalanceReader = BalanceReader()
+): ConnectWalletResult.Connected? {
     // Supplying contractId bypasses the cascade in the SDK, so the result is
     // always Connected (Ambiguous is by-construction unreachable on this path).
     ActivityLogState.info("Connecting to contract: ${contractAddress.take(8)}...")
     val result = connectWalletWithConnection(
         sdkCall = {
-            kit.walletOperations.connectWallet(
+            connect(
                 OZWalletOperations.ConnectWalletOptions(
                     credentialId = credentialId,
                     contractId = contractAddress
                 )
             )
         },
-        readConnection = DemoState::readKitConnection
+        readConnection = readConnection,
+        balances = balances
     )
 
     if (result == null) {
@@ -262,6 +342,33 @@ suspend fun finalizeConnect(
     ActivityLogState.success("Connected to contract: ${connected.contractId}")
 
     return connected
+}
+
+/**
+ * Connects to [DemoState.savedWallet] with its passkey and address through [finalizeConnect]: the
+ * user confirms the passkey once, and the SDK checks the wallet. A connected wallet's saved values
+ * are removed before its balances load.
+ *
+ * @throws Exception if no wallet is saved, the SDK refuses the wallet, or the WebAuthn ceremony
+ *   or network call fails. Check [isUserCancellation] to distinguish user cancellations.
+ */
+suspend fun connectToSavedWallet() {
+    val kit = DemoState.kit
+        ?: throw IllegalStateException("SDK not initialized")
+
+    connectToSavedWallet(
+        connect = { kit.walletOperations.connectWallet(it) },
+        readConnection = DemoState::readKitConnection
+    )
+}
+
+internal suspend fun connectToSavedWallet(
+    connect: suspend (OZWalletOperations.ConnectWalletOptions) -> ConnectWalletResult?,
+    readConnection: () -> Pair<String?, String?>,
+    balances: BalanceReader = BalanceReader()
+) {
+    val saved = DemoState.savedWallet ?: throw IllegalStateException("No saved wallet")
+    finalizeConnect(saved.credentialId, saved.contractId, connect, readConnection, balances)
 }
 
 /**

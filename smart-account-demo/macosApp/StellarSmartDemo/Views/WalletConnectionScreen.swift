@@ -412,21 +412,11 @@ struct WalletConnectionScreen: View {
         }
     }
 
-    /// Routes a thrown connect error to the section's inline error and the activity log.
-    ///
-    /// Kotlin cancellation is silent; passkey dismissal is logged informationally.
-    /// Other failures set the inline error and are logged.
+    /// Reports a thrown connect error through `reportConnectFailure` with the section's inline
+    /// error, then syncs the app state.
     private func handleConnectError(_ error: Error, errorSetter: (String) -> Void) {
         defer { appState.sync(from: bridgeWrapper.bridge) }
-        let msg = error.localizedDescription
-        let kind = KotlinInterop.operationError(error)
-        guard kind != .cancelled else { return }
-        if kind == .dismissed {
-            ActivityLogState.shared.info(message: "Passkey authentication cancelled")
-        } else {
-            errorSetter(msg)
-            ActivityLogState.shared.error(message: "Connection failed: \(msg)")
-        }
+        reportConnectFailure(error, showError: errorSetter)
     }
 
     /// Syncs app state for every bridge connect result, then routes to the right state update.

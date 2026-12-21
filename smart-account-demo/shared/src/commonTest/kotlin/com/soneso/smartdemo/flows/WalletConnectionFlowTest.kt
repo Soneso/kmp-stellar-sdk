@@ -1,13 +1,16 @@
 package com.soneso.smartdemo.flows
 
+import com.soneso.smartdemo.platform.AppStorage
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.state.LogLevel
+import com.soneso.smartdemo.state.SavedWallet
 import com.soneso.smartdemo.util.BalanceReader
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectWalletResult
 import com.soneso.stellar.sdk.smartaccount.oz.CredentialDeploymentStatus
 import com.soneso.stellar.sdk.smartaccount.oz.OZWalletOperations
 import com.soneso.stellar.sdk.smartaccount.oz.StoredCredential
+import com.soneso.stellar.sdk.smartaccount.oz.StoredSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
@@ -30,10 +33,23 @@ class WalletConnectionFlowTest {
     private val wallet = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
     private val otherWallet = "CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA"
 
+    private class MemoryAppStorage : AppStorage {
+        val values = mutableMapOf<String, String>()
+        override fun read(key: String) = values[key]
+        override fun write(key: String, value: String) { values[key] = value }
+        override fun remove(key: String) { values.remove(key) }
+    }
+
+    private val appStorage = MemoryAppStorage()
+
+    /** A session that 1.20.0 stored for [wallet] with the passkey "saved". */
+    private val session = StoredSession("saved", wallet, connectedAt = 0, expiresAt = 0)
+
     @BeforeTest
     fun before() {
         DemoState.reset()
         ActivityLogState.clear()
+        DemoState.setAppStorage(appStorage)
     }
 
     @AfterTest
@@ -59,7 +75,7 @@ class WalletConnectionFlowTest {
             kit.contract = wallet
             kit.credential = "cred"
             ConnectWalletResult.Connected("cred", wallet, restoredFromSession = true)
-        }, readConnection = kit::read)
+        }, readConnection = kit::read, readSession = { null })
     }
 
     /**
@@ -70,6 +86,7 @@ class WalletConnectionFlowTest {
     private suspend fun start(
         kit: KitConnection,
         initFailure: Exception? = null,
+        storedSession: StoredSession? = null,
         connect: suspend (OZWalletOperations.ConnectWalletOptions) -> ConnectWalletResult?
     ): Pair<Int, Boolean> {
         var calls = 0
@@ -79,7 +96,7 @@ class WalletConnectionFlowTest {
                 calls++
                 entriesWaited = DemoState.isStarting
                 connect(it)
-            }, readConnection = kit::read)
+            }, readConnection = kit::read, readSession = { storedSession })
         }, loadBalances = { loadRestoredBalances(it, balances()) })
         return calls to entriesWaited
     }
@@ -88,8 +105,10 @@ class WalletConnectionFlowTest {
     fun startRestoresTheSavedSessionOnceWithoutAPromptWhileTheEntriesWait() = runTest {
         val kit = KitConnection()
         var options: OZWalletOperations.ConnectWalletOptions? = null
+        val earlierPair = mapOf("credentialId" to "earlier", "contractId" to otherWallet)
+        appStorage.values += earlierPair
 
-        val (calls, entriesWaited) = start(kit) {
+        val (calls, entriesWaited) = start(kit, storedSession = session) {
             options = it
             kit.contract = wallet
             kit.credential = "cred"
@@ -109,6 +128,102 @@ class WalletConnectionFlowTest {
         val entry = ActivityLogState.entries.single()
         assertEquals(LogLevel.SUCCESS, entry.level)
         assertEquals("Restored from saved session", entry.message)
+        assertEquals(earlierPair, appStorage.values)
+        assertEquals(SavedWallet("earlier", otherWallet), DemoState.savedWallet)
+    }
+
+    @Test
+    fun startWithASessionItCannotRestoreSavesItsWalletWithoutAPrompt() = runTest {
+        val options = mutableListOf<OZWalletOperations.ConnectWalletOptions>()
+
+        start(KitConnection(), storedSession = session) { options += it; null }
+
+        assertEquals(listOf(OZWalletOperations.ConnectWalletOptions()), options)
+        assertEquals(mapOf("credentialId" to "saved", "contractId" to wallet), appStorage.values)
+        assertEquals(SavedWallet("saved", wallet), DemoState.savedWallet)
+        assertFalse(DemoState.isConnected)
+        assertTrue(ActivityLogState.entries.isEmpty())
+    }
+
+    @Test
+    fun startWithoutASessionShowsOnlyACompletePairSavedEarlier() = runTest {
+        start(KitConnection()) { null }
+        assertTrue(appStorage.values.isEmpty())
+        assertNull(DemoState.savedWallet)
+
+        DemoState.reset()
+        DemoState.setAppStorage(appStorage)
+        appStorage.values["credentialId"] = "saved"
+        start(KitConnection()) { null }
+        assertNull(DemoState.savedWallet)
+
+        DemoState.reset()
+        DemoState.setAppStorage(appStorage)
+        appStorage.values["contractId"] = wallet
+        start(KitConnection()) { null }
+        assertEquals(SavedWallet("saved", wallet), DemoState.savedWallet)
+    }
+
+    private fun connecting(kit: KitConnection, contract: String): suspend (OZWalletOperations.ConnectWalletOptions) -> ConnectWalletResult? = {
+        val credential = it.credentialId ?: "picked"
+        kit.contract = contract
+        kit.credential = credential
+        ConnectWalletResult.Connected(credential, contract, restoredFromSession = false)
+    }
+
+    private suspend fun startWithSavedWallet() = start(KitConnection(), storedSession = session) { null }
+
+    @Test
+    fun connectToYourWalletConnectsWithTheSavedValuesAndRemovesThem() = runTest {
+        startWithSavedWallet()
+        val kit = KitConnection()
+        var options: OZWalletOperations.ConnectWalletOptions? = null
+
+        connectToSavedWallet(connect = { options = it; connecting(kit, wallet)(it) }, readConnection = kit::read, balances = balances())
+
+        assertEquals(OZWalletOperations.ConnectWalletOptions(credentialId = "saved", contractId = wallet), options)
+        assertTrue(DemoState.isConnected)
+        assertEquals("12.0", DemoState.balance)
+        assertNull(DemoState.savedWallet)
+        assertTrue(appStorage.values.isEmpty())
+    }
+
+    @Test
+    fun aRefusedConnectToYourWalletKeepsTheValuesAndABalanceFailureDoesNot() = runTest {
+        startWithSavedWallet()
+        val kit = KitConnection()
+        val refusal = IllegalStateException("code not accepted")
+
+        assertSame(refusal, assertFailsWith<IllegalStateException> {
+            connectToSavedWallet(connect = { throw refusal }, readConnection = kit::read, balances = balances())
+        })
+        assertEquals(SavedWallet("saved", wallet), DemoState.savedWallet)
+        assertEquals(2, appStorage.values.size)
+
+        val balanceFailure = IllegalStateException("rpc unreachable")
+        assertSame(balanceFailure, assertFailsWith<IllegalStateException> {
+            connectToSavedWallet(
+                connect = connecting(kit, wallet),
+                readConnection = kit::read,
+                balances = BalanceReader(xlm = { throw balanceFailure }, demo = { "34.0" })
+            )
+        })
+        assertNull(DemoState.savedWallet)
+        assertTrue(appStorage.values.isEmpty())
+    }
+
+    @Test
+    fun aPasskeyConnectRemovesTheSavedValuesOnlyForTheSavedWallet() = runTest {
+        startWithSavedWallet()
+        val kit = KitConnection()
+
+        connectWalletWithConnection({ connecting(kit, otherWallet)(OZWalletOperations.ConnectWalletOptions()) }, kit::read, balances())
+        assertEquals(SavedWallet("saved", wallet), DemoState.savedWallet)
+        assertEquals(2, appStorage.values.size)
+
+        connectWalletWithConnection({ connecting(kit, wallet)(OZWalletOperations.ConnectWalletOptions()) }, kit::read, balances())
+        assertNull(DemoState.savedWallet)
+        assertTrue(appStorage.values.isEmpty())
     }
 
     @Test
@@ -151,7 +266,7 @@ class WalletConnectionFlowTest {
         var restores = 0
         suspend fun startOnce() = startDemo(
             initialize = { initializations++; initialized.await() },
-            restore = { restoreSavedSession(connect = { restores++; null }, readConnection = kit::read) },
+            restore = { restoreSavedSession(connect = { restores++; null }, readConnection = kit::read, readSession = { null }) },
             loadBalances = { loadRestoredBalances(it, balances()) }
         )
 

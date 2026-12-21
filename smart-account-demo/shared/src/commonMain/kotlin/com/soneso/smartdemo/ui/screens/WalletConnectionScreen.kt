@@ -64,9 +64,8 @@ import com.soneso.smartdemo.flows.showsRetryDeploy
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.ui.components.ContractPickerDialog
-import com.soneso.smartdemo.util.WalletOperationError
-import com.soneso.smartdemo.util.classifyWalletOperationError
 import com.soneso.smartdemo.util.isValidContractAddress
+import com.soneso.smartdemo.util.reportConnectFailure
 import com.soneso.smartdemo.util.runWalletOperation
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectWalletResult
 import com.soneso.stellar.sdk.smartaccount.oz.CredentialDeploymentStatus
@@ -164,15 +163,7 @@ class WalletConnectionScreen : Screen {
             clearAllErrors()
             activeConnection = section
             scope.launch {
-                runWalletOperation(call = connect, onFailure = { e ->
-                    val message = e.message ?: "Unknown error"
-                    if (classifyWalletOperationError(e, message) == WalletOperationError.DISMISSED) {
-                        ActivityLogState.info("Passkey authentication cancelled")
-                    } else {
-                        setError(message)
-                        ActivityLogState.error("Connection failed: $message")
-                    }
-                }, cleanup = {
+                runWalletOperation(call = connect, onFailure = { reportConnectFailure(it, setError) }, cleanup = {
                     activeConnection = null
                 })
             }
