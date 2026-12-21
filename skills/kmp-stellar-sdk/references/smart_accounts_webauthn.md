@@ -48,7 +48,7 @@ import com.soneso.stellar.sdk.smartaccount.LocalStorageAdapter            // jsM
 
 ## Overview
 
-The SDK ships platform-specific WebAuthn providers and storage adapters under `expect`/`actual` source sets — your KMP target selects the pair at compile time.
+The SDK ships platform-specific WebAuthn providers and storage adapters. Each is a class of its platform source set, so construct it in platform code.
 
 | Platform | WebAuthn Provider | WebAuthn API | Min Version | Storage Options |
 |----------|-------------------|--------------|-------------|-----------------|
@@ -58,7 +58,7 @@ The SDK ships platform-specific WebAuthn providers and storage adapters under `e
 | Web / Browser | `JsWebAuthnProvider` | `navigator.credentials` | Chrome 67+, Firefox 60+, Safari 14+, Edge 79+ | `IndexedDBStorageAdapter`, `LocalStorageAdapter` |
 | JVM server / Node.js | — (no provider) | — | — | `InMemoryStorageAdapter` or custom |
 
-The kit requires a `webauthnProvider` for every call that creates or signs with a passkey (`createWallet`, `transfer`, `contractCall`, `executeAndSubmit`, signer changes). Without one, the SDK throws `WebAuthnException.NotSupported`. Pure read-only flows (`getContract`, event streaming, credential inspection) do not need a provider.
+The kit requires a `webauthnProvider` for every call that creates or signs with a passkey (`createWallet`, `transfer`, `contractCall`, `executeAndSubmit`, signer changes). Without one, `createWallet`, `addNewPasskeySigner` and a `connectWallet` that prompts throw `WebAuthnException.NotSupported`, and a transaction call that signs with the passkey (`transfer`, `contractCall`, `executeAndSubmit`) throws `ValidationException.InvalidInput`. Pure read-only flows (`getContract`, event streaming, credential inspection) do not need a provider.
 
 ```kotlin
 // WRONG: building a kit without a provider and calling createWallet()
@@ -103,7 +103,7 @@ interface WebAuthnProvider {
 ```kotlin
 data class WebAuthnRegistrationResult(
     val credentialId: ByteArray,         // raw bytes (NOT Base64URL)
-    val publicKey: ByteArray,            // 65 bytes uncompressed secp256r1 (0x04 + X + Y)
+    val publicKey: ByteArray,            // see the key sources below
     val attestationObject: ByteArray,    // raw CBOR attestation object
     val transports: List<String>? = null, // e.g. ["internal"], ["hybrid", "usb"]
     val deviceType: String? = null,      // "singleDevice" or "multiDevice"
@@ -112,9 +112,6 @@ data class WebAuthnRegistrationResult(
 ```
 
 ```kotlin
-// WRONG: result.publicKey.size == 33  — that would be the compressed point form
-// CORRECT: result.publicKey.size == 65 && result.publicKey[0] == 0x04.toByte()
-
 // The first key source given decides, and an empty publicKey counts as absent: a raw
 // 65-byte point or a P-256 SPKI in publicKey, else the ES256 P-256 COSE key of
 // attestationObject. There is no fallback, and the point must lie on the curve.
@@ -300,7 +297,7 @@ class WalletActivity : AppCompatActivity() {
 ```kotlin
 // WRONG: AndroidWebAuthnProvider(context = applicationContext, rpId = ...)
 //   Credential Manager needs an Activity context to anchor its bottom sheet. Using
-//   Application context throws an IllegalArgumentException at request time.
+//   Application context fails at request time with WebAuthnException.RegistrationFailed / AuthenticationFailed.
 // CORRECT: pass `this` (or `requireActivity()` in a Fragment)
 
 // WRONG: AndroidWebAuthnProvider(rpId = "https://your-domain.com", ...)
@@ -367,7 +364,7 @@ class MainActivity : ComponentActivity() {
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = "Test SDF Network ; September 2015",
             accountWasmHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1",
-            webauthnVerifierAddress = "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5",
+            webauthnVerifierAddress = "CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY",
             webauthnProvider = webauthn,
             storage = storage
         )
@@ -402,7 +399,7 @@ val webauthn = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_
 ```
 
 - **`StorageException.WriteFailed` during `AndroidStorageAdapter` init** — Keystore unavailable (rooted / custom ROM). Fall back to `InMemoryStorageAdapter` for read-only or test builds; do not use it in production.
-- **Credential Manager prompt dismisses without callback** — The calling Activity lost focus (background / rotation). `authenticate()` throws `WebAuthnException.Cancelled`. Use `LaunchedEffect` or `lifecycleScope` so the coroutine cancels cleanly on config changes.
+- **Credential Manager prompt dismisses without callback** — The calling Activity lost focus (background / rotation). Use `LaunchedEffect` or `lifecycleScope` so the coroutine cancels cleanly on config changes.
 
 ---
 
@@ -504,7 +501,7 @@ class UserDefaultsStorageAdapter(
 ) : StorageAdapter
 
 // Stronger: Keychain Services with kSecAttrAccessibleAfterFirstUnlock.
-// Survives reinstall (unless explicitly deleted) and optionally syncs via iCloud Keychain.
+// Survives reinstall (unless explicitly deleted).
 class KeychainStorageAdapter(
     serviceName: String = "com.soneso.stellar.smartaccount"
 ) : StorageAdapter
@@ -514,7 +511,6 @@ Stored credentials contain **public** keys only (no secret material), so `UserDe
 
 - Stronger protection class (Keychain encryption at rest)
 - Survival across app uninstall/reinstall
-- Cross-device sync via iCloud Keychain
 - Shared access group with a widget or sibling app
 
 ```kotlin
@@ -557,7 +553,7 @@ let config = OZSmartAccountConfig.Companion().builder(
     rpcUrl: "https://soroban-testnet.stellar.org",
     networkPassphrase: "Test SDF Network ; September 2015",
     accountWasmHash: "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1",
-    webauthnVerifierAddress: "CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD5"
+    webauthnVerifierAddress: "CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY"
 )
     .webauthnProvider(webauthnProvider: webauthn)
     .storage(storage: storage)
@@ -637,7 +633,7 @@ class WindowProvider: NSObject, ASAuthorizationControllerPresentationContextProv
     }
 }
 
-let webauthn = AppleWebAuthnProvider(rpId: "your-domain.com", rpName: "My Wallet")
+let webauthn = AppleWebAuthnProvider(rpId: "your-domain.com", rpName: "My Wallet", timeout: 60_000)
 webauthn.presentationContextProvider = WindowProvider()
 ```
 
@@ -703,7 +699,7 @@ val storage = UserDefaultsStorageAdapter(
 
 ### Troubleshooting (macOS)
 
-- **AASA file not fetched / validated** — Use `?mode=developer` on the domain entry during development (bypasses Apple's CDN cache) and confirm the entitlement is present in the built product (`codesign -d --entitlements - YourApp.app`). No sandbox or special signing setup is required.
+- **AASA file not fetched / validated** — Use `?mode=developer` on the domain entry during development (bypasses Apple's CDN cache) and confirm the entitlement is present in the built product (`codesign -d --entitlements - YourApp.app`).
 - **ASAuthorization error 1004 ("no host window")** — `presentationContextProvider` unset or the anchor's `NSWindow` is nil (app minimized, main window closed). Hold a strong reference to the provider and ensure a visible key window before calling kit sign operations.
 - **Passkeys synced from iOS missing** — Verify iCloud Keychain is enabled on both devices, both are signed into the same Apple ID, and `rpId` matches exactly.
 - **Sandbox keychain restrictions** — Sandboxed apps have restricted Keychain access. If `KeychainStorageAdapter` throws unexpected `OSStatus` codes, add `keychain-access-groups` to the entitlements (matching the service name) or fall back to `UserDefaultsStorageAdapter`.
@@ -778,11 +774,16 @@ class LocalStorageAdapter(
 ```
 
 ```kotlin
-// Sensible fallback pattern (private browsing sometimes breaks IndexedDB)
-val storage: StorageAdapter = try {
-    IndexedDBStorageAdapter()
-} catch (e: StorageException.ReadFailed) {
-    LocalStorageAdapter()
+// Fallback pattern (private browsing sometimes breaks IndexedDB). The adapter opens
+// the database on its first operation, not at construction, so probe with a first read.
+suspend fun createStorage(): StorageAdapter {
+    val indexedDb = IndexedDBStorageAdapter()
+    return try {
+        indexedDb.getAll() // opens the database
+        indexedDb
+    } catch (e: StorageException) {
+        LocalStorageAdapter()
+    }
 }
 ```
 
@@ -814,9 +815,10 @@ Browsers reject `navigator.credentials.create/get` on plain HTTP origins (except
 ### Full kit initialization (Web)
 
 ```kotlin
-// commonMain or jsMain
+// jsMain
 import com.soneso.stellar.sdk.smartaccount.IndexedDBStorageAdapter
 import com.soneso.stellar.sdk.smartaccount.JsWebAuthnProvider
+import com.soneso.stellar.sdk.smartaccount.oz.ConnectWalletResult
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
 import kotlinx.coroutines.MainScope
@@ -855,16 +857,7 @@ fun bootstrap() {
 - **Insecure-origin error on HTTP** — Browser rejects the ceremony. Serve over HTTPS (production) or use `http://localhost:PORT` with `rpId = "localhost"` for dev.
 - **`WebAuthnException.NotSupported` in Node.js** — `JsWebAuthnProvider` cannot run outside a browser. For SSR or server tests, mock the `WebAuthnProvider` interface.
 - **Cross-origin iframe blocked** — Add `allow="publickey-credentials-create; publickey-credentials-get"` on the iframe element and serve a matching `Permissions-Policy` header from both the parent and the iframe.
-- **Safari private mode / IndexedDB unavailable** — IndexedDB may throw on open. Catch and fall back to `LocalStorageAdapter`:
-
-```kotlin
-val storage = try {
-    IndexedDBStorageAdapter()
-} catch (e: Exception) {
-    LocalStorageAdapter()
-}
-```
-
+- **Safari private mode / IndexedDB unavailable** — opening is deferred until the first storage operation. Probe and fall back to `LocalStorageAdapter` as shown under the storage adapters above.
 - **Passkeys not syncing** — Sync depends on the browser: Chrome (Google Password Manager when signed in), Safari (iCloud Keychain), Firefox (local only at time of writing). Identical `rpId` required across environments.
 
 ---
@@ -874,7 +867,7 @@ val storage = try {
 | Platform | Recommended (production) | Fallback | Never in production |
 |----------|--------------------------|----------|---------------------|
 | Android  | `AndroidStorageAdapter` (EncryptedSharedPreferences + Keystore) | `InMemoryStorageAdapter` for unit tests | `InMemoryStorageAdapter` in release builds |
-| iOS      | `KeychainStorageAdapter` (Keychain, optional iCloud sync) | `UserDefaultsStorageAdapter` (public data only) | `InMemoryStorageAdapter` |
+| iOS      | `KeychainStorageAdapter` (Keychain) | `UserDefaultsStorageAdapter` (public data only) | `InMemoryStorageAdapter` |
 | macOS    | `KeychainStorageAdapter` or `UserDefaultsStorageAdapter` (per distribution) | `UserDefaultsStorageAdapter` with dedicated suite | `InMemoryStorageAdapter` |
 | Web      | `IndexedDBStorageAdapter` | `LocalStorageAdapter` (small data, private-mode fallback) | `InMemoryStorageAdapter` |
 | JVM (server) | Custom `StorageAdapter` (JDBC/Redis/etc.) | — | `InMemoryStorageAdapter` unless stateless |
@@ -1021,7 +1014,7 @@ When bringing up a new app on an additional platform, walk this table end-to-end
 | Choose `rpId` (bare domain, no scheme) | `example.com` | `example.com` | `example.com` | `example.com` (or `"localhost"` for dev) |
 | Publish domain-association file | `.well-known/assetlinks.json` | `.well-known/apple-app-site-association` | `.well-known/apple-app-site-association` | — |
 | Configure app capability / manifest | `keytool` SHA-256 in `assetlinks.json` | Xcode Associated Domains `webcredentials:...` | Xcode Associated Domains + App Sandbox / Developer ID | — |
-| Add dependency | `androidx.credentials:credentials:1.3.0`, `credentials-play-services-auth:1.3.0`, `androidx.security:security-crypto:1.1.0` | Clibsodium via SPM | Clibsodium via SPM | — |
+| Add dependency | `androidx.credentials:credentials:1.3.0`, `credentials-play-services-auth:1.3.0`, `androidx.security:security-crypto:1.1.0` | Clibsodium via SPM | Homebrew libsodium | — |
 | Import WebAuthn provider | `com.soneso.stellar.sdk.smartaccount.AndroidWebAuthnProvider` | `com.soneso.stellar.sdk.smartaccount.AppleWebAuthnProvider` | `com.soneso.stellar.sdk.smartaccount.AppleWebAuthnProvider` | `com.soneso.stellar.sdk.smartaccount.JsWebAuthnProvider` |
 | Context requirement | Activity context for provider, Application context for storage | None | **Set `presentationContextProvider` to an `NSWindow` anchor** | None |
 | Import storage adapter | `AndroidStorageAdapter` | `KeychainStorageAdapter` or `UserDefaultsStorageAdapter` | `KeychainStorageAdapter` or `UserDefaultsStorageAdapter` | `IndexedDBStorageAdapter` or `LocalStorageAdapter` |
