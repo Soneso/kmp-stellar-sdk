@@ -32,6 +32,7 @@ Welcome to the documentation for the Stellar SDK for Kotlin Multiplatform. This 
 - **[SEP Implementations](sep/)** - Stellar Ecosystem Proposal support
 
 ### Migration guides
+- **[Migrating to 1.21.0](migration/1.21.0.md)** - Observable changes between 1.20.0 and 1.21.0
 - **[Migrating to 1.19.0](migration/1.19.0.md)** - Observable changes between 1.18.0 and 1.19.0
 - **[Migrating to 1.18.0](migration/1.18.0.md)** - Observable changes between 1.17.0 and 1.18.0
 - **[Migrating to 1.15.0](migration/1.15.0.md)** - Observable changes between 1.14.0 and 1.15.0
