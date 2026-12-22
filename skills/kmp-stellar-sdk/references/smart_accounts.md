@@ -1019,7 +1019,7 @@ See [xdr.md](./xdr.md) for constructing `HostFunctionXdr` values.
 
 ### fundWallet
 
-Post-deploy testnet top-up helper. Generates a throw-away keypair, funds it via Friendbot, and transfers the balance (minus `OZConstants.FRIENDBOT_RESERVE_XLM`, currently 5 XLM) to the connected smart account via the native SAC contract. Works only on testnet: on other networks it throws `TransactionException.SubmissionFailed` (5003) before any request. The transfer goes through the RPC even with a relayer configured, and the temporary account pays the fee. `forceMethod = SubmissionMethod.RELAYER` sends it through the relayer, which refuses it when it sponsors only smart account wallet calls.
+Post-deploy testnet top-up helper. Generates a throw-away keypair, funds it via Friendbot, and transfers the balance (minus the estimated fee of the transfer and `OZConstants.FRIENDBOT_RESERVE_XLM`, currently 5 XLM) to the connected smart account via the native SAC contract. Works only on testnet: on other networks it throws `TransactionException.SubmissionFailed` (5003) before any request. The transfer goes through the RPC even with a relayer configured, and the temporary account pays the fee. `forceMethod = SubmissionMethod.RELAYER` sends it through the relayer, which refuses it when it sponsors only smart account wallet calls.
 
 ```kotlin
 suspend fun fundWallet(

@@ -907,7 +907,7 @@ suspend fun fundWallet(
 ): String
 ```
 
-Funds the connected wallet on testnet: it funds a temporary account through Friendbot and transfers its balance, less a reserve of 5 XLM, to the wallet. The temporary account signs and pays through the RPC, also with a relayer configured and on a headless connection; `SubmissionMethod.RELAYER` sends it through the relayer, which may refuse it. The transfer refuses a [wallet change](#wallet-changes).
+Funds the connected wallet on testnet: it funds a temporary account through Friendbot and transfers its balance, less the estimated fee of the transfer and 5 XLM, to the wallet. The temporary account signs and pays through the RPC, also with a relayer configured and on a headless connection; `SubmissionMethod.RELAYER` sends it through the relayer, which may refuse it. The transfer refuses a [wallet change](#wallet-changes).
 
 Returns the funded amount in XLM as a decimal string.
 
