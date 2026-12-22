@@ -1,10 +1,10 @@
 # SEP-0009 (Standard KYC Fields) Compatibility Matrix
 
-**Generated:** 2026-12-11 00:40:40
+**Generated:** 2026-12-22 16:16:19
 
 **SEP Version:** 1.17.0  
 **SEP Status:** Active  
-**SDK Version:** 1.20.0  
+**SDK Version:** 1.21.0  
 **SEP URL:** https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0009.md
 
 ## SEP Summary

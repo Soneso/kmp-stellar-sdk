@@ -72,7 +72,7 @@ Get the demo running in under a minute:
 
 # Web (Vite dev server with hot reload)
 ./gradlew :demo:webApp:viteDev
-# Opens at http://localhost:8081
+# Opens at http://localhost:9002
 ```
 
 For iOS and macOS native setup, see the [setup guide](../demo/README.md).

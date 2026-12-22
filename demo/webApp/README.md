@@ -95,7 +95,7 @@ cd /Users/chris/projects/Stellar/kmp/kmp-stellar-sdk
 # Start Vite development server (RECOMMENDED)
 ./gradlew :demo:webApp:viteDev
 
-# Opens at: http://localhost:8081
+# Opens at: http://localhost:9002
 ```
 
 Features:
@@ -152,9 +152,9 @@ Features:
 
 ```bash
 # Run production build locally
-./gradlew :demo:webApp:jsBrowserProductionRun
+./gradlew :demo:webApp:vitePreview
 
-# Opens at: http://localhost:8081
+# Opens at: http://localhost:8082
 ```
 
 ## Project Structure
@@ -503,21 +503,10 @@ npx http-server demo/webApp/build/kotlin-webpack/js/productionExecutable/ -p 800
 
 ### Port Configuration
 
-Edit `build.gradle.kts` to change the development server port:
+Set `VITE_PORT` to change the development server port (default 9002):
 
-```kotlin
-kotlin {
-    js(IR) {
-        browser {
-            commonWebpackConfig {
-                devServer = devServer?.copy(
-                    port = 8082,  // Change port here
-                    open = false  // Set to true to auto-open browser
-                )
-            }
-        }
-    }
-}
+```bash
+VITE_PORT=9010 ./gradlew :demo:webApp:viteDev
 ```
 
 ### Output Filename
@@ -601,8 +590,8 @@ org.gradle.daemon=true
 ```
 
 **Port already in use**:
-- Change port in `build.gradle.kts`
-- Or kill process: `lsof -ti:8081 | xargs kill`
+- Set another port with `VITE_PORT`
+- Or kill process: `lsof -ti:9002 | xargs kill`
 
 ### Runtime Issues
 

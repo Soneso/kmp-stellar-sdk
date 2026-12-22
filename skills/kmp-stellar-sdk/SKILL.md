@@ -2,10 +2,10 @@
 name: kmp-stellar-sdk
 description: Build Stellar blockchain applications with the Soneso KMP (Kotlin Multiplatform) SDK. Covers keypair generation, transaction building, Horizon queries, Soroban smart contracts, smart accounts (OpenZeppelin) with passkey / WebAuthn authentication, XDR encoding, and SEP integrations. Use when the developer is working with Kotlin, KMP, or Android and mentions Stellar, blockchain, cryptocurrency, passkey, or smart wallet operations.
 license: Apache-2.0
-compatibility: Requires Kotlin 2.2+ and com.soneso.stellar:stellar-sdk 1.20.0. Supports JVM (Java 17+), Android (API 24+), iOS, macOS, and JavaScript (Browser/Node.js).
+compatibility: Requires Kotlin 2.2+ and com.soneso.stellar:stellar-sdk 1.21.0. Supports JVM (Java 17+), Android (API 24+), iOS, macOS, and JavaScript (Browser/Node.js).
 metadata:
   author: soneso
-  version: "1.10.0"
+  version: "1.11.0"
   sdk_repo: https://github.com/Soneso/kmp-stellar-sdk
 ---
 
@@ -20,7 +20,7 @@ The KMP Stellar SDK (`com.soneso.stellar:stellar-sdk`) is a Kotlin Multiplatform
 ```kotlin
 // build.gradle.kts
 dependencies {
-    implementation("com.soneso.stellar:stellar-sdk:1.20.0")
+    implementation("com.soneso.stellar:stellar-sdk:1.21.0")
 }
 ```
 
@@ -376,7 +376,7 @@ For contract authorization, multi-auth workflows, low-level deploy/invoke, and t
 
 ## 7. Smart Accounts (OpenZeppelin)
 
-Passkey-authenticated Soroban smart accounts: biometric auth, multiple signers (passkey/delegated/Ed25519), context rules, policies, and optional fee sponsoring via a relayer. Entry point: `OZSmartAccountKit.create(OZSmartAccountConfig(...))` — requires `rpcUrl`, `networkPassphrase`, `accountWasmHash` (hex), `webauthnVerifierAddress` (C-address), plus platform-specific `webauthnProvider` and `storage`.
+Passkey-authenticated Soroban smart accounts: biometric auth, multiple signers (passkey/delegated/Ed25519), context rules, policies, and fee sponsoring through a relayer (required to submit with the default deployer or a `deployerSigner`). Entry point: `OZSmartAccountKit.create(OZSmartAccountConfig(...))` — requires `rpcUrl`, `networkPassphrase`, `accountWasmHash` (hex), `webauthnVerifierAddress` (C-address), plus platform-specific `webauthnProvider` and `storage`.
 
 - [Smart Accounts Guide](./references/smart_accounts.md) — kit config, wallet create/connect, signers, transactions, credentials, events, `submit` / `fundWallet`, external signer manager, indexer
 - [Context Rules & Policies](./references/smart_accounts_policies.md) — context rules, policies, multi-signer, common scenarios (recovery, rotation, `__check_auth` debugging), contract error codes

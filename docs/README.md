@@ -22,14 +22,17 @@ Welcome to the documentation for the Stellar SDK for Kotlin Multiplatform. This 
 - **[Testing Guide](testing.md)** - SDK testing (for contributors)
 
 ### Smart Accounts
-- **[Smart Accounts Guide](smart-accounts/README.md)** - OpenZeppelin smart account support (passkeys, multi-signer, policies)
+- **[Smart Account Kit](smart-accounts/README.md)** - Passkey wallets on OpenZeppelin smart accounts: what the kit does and how to start
+- **[Guide](smart-accounts/guide.md)** - Wallets, transfers, reconnecting, backup, recovery, limits, several signers
+- **[Onboarding](smart-accounts/onboarding.md)** - The concepts behind smart accounts and passkeys
+- **[Before mainnet](smart-accounts/trust-and-deployment.md)** - Relayer, deployer, and settings for released wallets
 - **[API Reference](smart-accounts/api-reference.md)** - Smart account API reference
-- **[Onboarding Guide](smart-accounts/onboarding.md)** - Getting started with smart accounts
 
 ### Protocols & Standards
 - **[SEP Implementations](sep/)** - Stellar Ecosystem Proposal support
 
 ### Migration guides
+- **[Migrating to 1.21.0](migration/1.21.0.md)** - Observable changes between 1.20.0 and 1.21.0
 - **[Migrating to 1.19.0](migration/1.19.0.md)** - Observable changes between 1.18.0 and 1.19.0
 - **[Migrating to 1.18.0](migration/1.18.0.md)** - Observable changes between 1.17.0 and 1.18.0
 - **[Migrating to 1.15.0](migration/1.15.0.md)** - Observable changes between 1.14.0 and 1.15.0
@@ -107,7 +110,7 @@ This SDK provides an implementation of the Stellar protocol with:
 ### Smart Accounts (OpenZeppelin)
 - WebAuthn passkey authentication (Android, iOS, macOS, Web)
 - Multi-signer authorization (passkey + delegated Ed25519 signers)
-- Context rules (Default, CallContract, CreateContract)
+- Context rules (Default, CallContract, CreateContract, CreateContractExternalRef)
 - Policies (simple threshold, weighted threshold, spending limit)
 - Relayer integration for fee-sponsored transactions
 - Indexer integration for credential discovery
