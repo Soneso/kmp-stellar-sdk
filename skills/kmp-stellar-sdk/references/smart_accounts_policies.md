@@ -38,11 +38,11 @@ Smart Account (C-address)
         +-- Policies: [WeightedThreshold(weights, 80u)]
 ```
 
-When a transaction runs, the contract picks rules whose `contextType` matches the invocation: specific-type rules (`CallContract`, `CreateContract`) are evaluated first, and the `Default` rule is the fallback. A rule passes when its signers have signed and every one of its policies returns `true`. See the [onboarding guide](https://github.com/Soneso/kmp-stellar-sdk/blob/main/docs/smart-accounts/onboarding.md) for the full evaluation algorithm.
+For each context of a transaction, the signature names one rule, and the contract checks only that rule. The rule must not have expired, and its `contextType` must match the invocation or be `Default`. The SDK chooses that rule. It prefers a specific rule over the `Default` rule when both qualify equally in one of its first two steps (see [ResolveContextRuleIds (advanced)](#resolvecontextruleids-advanced)). A rule without policies passes when all of its signers have signed. A rule with policies passes when each of its policies accepts the signers that signed. See the [onboarding guide](https://github.com/Soneso/kmp-stellar-sdk/blob/main/docs/smart-accounts/onboarding.md) for the full evaluation algorithm.
 
 Typical use cases:
 
-- **Passkey rotation / backup** — add a second passkey, a backup Ed25519 key, or a delegated wallet as additional signers on the Default rule.
+- **Passkey rotation / backup** — add a second passkey, a backup Ed25519 key, or a delegated wallet as additional signers on the Default rule, after a threshold of 1 on it (`policyManager.addSimpleThreshold`) so that each signs alone.
 - **Spending limits** — scope a `SpendingLimit` policy to a specific token contract via a `CallContract` rule.
 - **Multi-party approval** — install a `SimpleThreshold(2u)` or `WeightedThreshold` policy on a rule that protects a governance contract.
 - **Per-contract permissions** — allow a dApp helper passkey to authorize only calls to one specific contract.
@@ -67,18 +67,23 @@ Rule limits: 15 signers, 5 policies, 20-byte name. Full `OZConstants` table: [sm
 
 ## Signer Management
 
-`kit.signerManager` (type `OZSignerManager`) adds or removes signers on a specific context rule. Every state-changing method accepts an optional `selectedSigners: List<SelectedSigner>` parameter; when empty (the default), the operation is authorized by the connected passkey alone. When non-empty, the operation routes through the multi-signer pipeline — see [Multi-Signer Operations](#multi-signer-operations).
+`kit.signerManager` (type `OZSignerManager`) adds or removes signers on a specific context rule. Every state-changing method accepts an optional `selectedSigners: List<SelectedSigner>` parameter. When it is empty (the default), only the connected passkey signs. The context rule decides whether that signature authorizes the operation. When non-empty, the operation routes through the multi-signer pipeline (see [Multi-Signer Operations](#multi-signer-operations)).
 
 ### addNewPasskeySigner — register and add in one step
 
-Runs a WebAuthn registration ceremony, persists the credential locally, emits `CredentialCreated`, and then submits the on-chain `add_signer` call. Requires `webauthnProvider` in config.
+Requires a connection made with a passkey whose record on this device approves the connected wallet, an existing rule `contextRuleId`, and `webauthnProvider` in config. The kit checks them before the registration prompt: without the approval it throws `WalletException.OwnershipUnverified` (2007), without the rule `ValidationException.InvalidInput`. It then runs a WebAuthn registration ceremony, reads the registered key as `createWallet` does, saves the record as `PENDING` with the rule ID, emits `CredentialCreated`, and then submits the on-chain `add_signer` call.
+
+The record stays `PENDING` until the rule holds the new signer. A transaction refused before it reached the network marks it `FAILED`. Once the network reports the transaction, the record is `DEPLOYED` when the rule holds the signer, `FAILED` when the transaction failed and the rule does not hold it, otherwise `PENDING`. An unknown outcome, a confirmation timeout included, returns a failed result, with the transaction hash when one is known, and leaves the record `PENDING`; it throws no `Timeout`. A send or poll request that fails after the transaction left the device throws, and the record stays `PENDING`.
+
+A passkey added on another device connects here only after `confirmPasskeySigner(credentialId, contextRuleId)` on this device, from a connection made with a passkey this device approved. Until then its connect throws `WalletException.NotFound`.
 
 ```kotlin
 suspend fun addNewPasskeySigner(
     contextRuleId: UInt,
     userName: String,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): AddPasskeySignerResult
 
 data class AddPasskeySignerResult(
@@ -105,6 +110,9 @@ The user sees two biometric prompts: one for registering the new passkey, one fo
 // WRONG: calling addNewPasskeySigner without webauthnProvider in config
 //   -> throws WebAuthnException.NotSupported
 // CORRECT: configure webauthnProvider before calling this method
+// WRONG: calling addNewPasskeySigner after connectToContract, also with selectedSigners
+//   -> throws WalletException.HeadlessConnection (2004)
+// CORRECT: on a connection without passkey, add a passkey whose key you know with addPasskey
 ```
 
 ### addPasskey — add a pre-registered passkey
@@ -123,7 +131,8 @@ suspend fun addPasskey(
     publicKey: ByteArray,                 // 65 bytes, 0x04 prefix
     credentialId: ByteArray,              // raw bytes, NOT Base64URL
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -153,7 +162,8 @@ suspend fun addDelegated(
     contextRuleId: UInt,
     address: String,                      // G-address of an account; a C-address is refused
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -177,7 +187,8 @@ suspend fun addEd25519(
     verifierAddress: String,              // C-address of the Ed25519 verifier
     publicKey: ByteArray,                 // 32 bytes
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -203,7 +214,8 @@ suspend fun removeSigner(
     contextRuleId: UInt,
     signerId: UInt,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -237,7 +249,8 @@ suspend fun removeSigner(
     contextRuleId: UInt,
     signer: SmartAccountSigner,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -269,7 +282,7 @@ The contract rejects removing the final signer when the rule has no policies —
 
 Every smart account is deployed with one rule at `id = 0u`: `contextType = Default`, `name = "multisig"` (assigned by the account contract's constructor), signers `[initial passkey]`, policies `[]`. A Default rule matches any operation context. You can add signers/policies to it; do not remove it (see [removeContextRule](#removecontextrule)).
 
-The Default rule can also deploy with policies already installed, instead of adding them afterward: pass a `policies: Map<String, SCValXdr>` (policy contract address to install-param `SCValXdr`) to `kit.walletOperations.createWallet(...)` or `deployPendingCredential(...)`, or set `OZSmartAccountConfig.defaultPolicies` for a config-level default that a per-call argument overrides. The kit passes them through the contract constructor; they are validated (max 5, valid C-addresses) before the passkey ceremony. Constructor args are not part of the contract-address preimage, so the derived address is unchanged. The built-in policies' own install rules apply against this Default rule and its single initial signer: spending-limit installs only on CallContract rules (error 3227) and a threshold above the signer count is rejected (error 3201). A threshold of 1 installs and keeps the rule at 1-of-N as signers are added later; beyond that, constructor policies are primarily useful for custom policies.
+The Default rule can also deploy with policies already installed, instead of adding them afterward: pass a `policies: Map<String, SCValXdr>` (policy contract address to install-param `SCValXdr`) to `kit.walletOperations.createWallet(...)` or `deployPendingCredential(...)`, or set `OZSmartAccountConfig.defaultPolicies` for a config-level default. A per-call map must equal `defaultPolicies` or an entry of `acceptedPolicySets`: a connect verifies the wallet's creation against these maps, so a wallet created with another map could not connect. Another map throws `ValidationException.InvalidInput` (7003) before the passkey prompt. The kit also checks the map (max 5, valid C-addresses) before the prompt and passes the policies through the contract constructor. Constructor args are not part of the contract-address preimage, so the derived address is unchanged. The built-in policies' own install rules apply against this Default rule and its single initial signer: spending-limit installs only on CallContract rules (error 3227) and a threshold above the signer count is rejected (error 3201). A threshold of 1 installs and keeps the rule at 1-of-N as signers are added later; beyond that, constructor policies are primarily useful for custom policies.
 
 ### ContextRuleType
 
@@ -326,7 +339,8 @@ suspend fun addContextRule(
     signers: List<SmartAccountSigner>,
     policies: Map<String, SCValXdr> = emptyMap(),    // C-address -> install params
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -352,7 +366,7 @@ if (result.success) println("Rule added, tx ${result.hash}")
 ```
 
 ```kotlin
-// WRONG: addContextRule(name = "ALongerNameThanTwentyBytes") — contract error 3015 NameTooLong
+// WRONG: addContextRule(name = "ALongerNameThanTwentyBytes") — throws ValidationException.InvalidInput before submission
 // CORRECT: name must be <= 20 UTF-8 bytes
 
 // WRONG: addContextRule(signers = emptyList(), policies = emptyMap())
@@ -361,7 +375,7 @@ if (result.success) println("Rule added, tx ${result.hash}")
 
 // WRONG: addContextRule(validUntil = 123u) where ledger 123 is already past
 //        — contract error 3005 PastValidUntil at submission time
-// CORRECT: validUntil must be a future ledger (or null for no expiration)
+// CORRECT: validUntil must not lie before the ledger that executes the call (or null for no expiration)
 ```
 
 The `policies` map key is the policy contract address (C-address). The value is the install-param `SCValXdr`. For the three built-in policy types, prefer the convenience methods on `kit.policyManager` ([Policies](#policies)) — they encode the install params for you.
@@ -395,7 +409,7 @@ val rules = kit.contextRuleManager.listContextRules()
 for (rule in rules) {
     println("Rule #${rule.id}: ${rule.name} (${rule.contextType})")
     println("  signers: ${rule.signers.size}  policies: ${rule.policies.size}")
-    rule.validUntil?.let { println("  expires at ledger $it") }
+    rule.validUntil?.let { println("  valid until ledger $it") }
 }
 ```
 
@@ -410,7 +424,8 @@ suspend fun updateName(
     id: UInt,
     name: String,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -432,7 +447,8 @@ suspend fun updateValidUntil(
     id: UInt,
     validUntil: UInt?,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -449,7 +465,7 @@ kit.contextRuleManager.updateValidUntil(id = 1u, validUntil = inAWeek)
 kit.contextRuleManager.updateValidUntil(id = 1u, validUntil = null)
 ```
 
-The contract skips a rule once its `validUntil` is past — evaluation falls back to matching non-expired rules (and Default). Expired rules still exist on-chain until `removeContextRule`.
+`validUntil` is the last ledger at which the rule applies. Expired rules stay on-chain, and in `listContextRules`, until `removeContextRule`.
 
 ### removeContextRule
 
@@ -457,7 +473,8 @@ The contract skips a rule once its `validUntil` is past — evaluation falls bac
 suspend fun removeContextRule(
     id: UInt,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -490,7 +507,7 @@ stellar contract upload --wasm path/to/multisig_account_example.wasm \
     --network testnet --source <deployer-secret>
 ```
 
-A stellar-accounts 0.8 build whose hash is not `c514d35e...` also needs `OZSmartAccountConfig.authDigestSchemes` to map that hash to `AuthDigestScheme.PREIMAGE_V1`, or the contract rejects every authorization after the signers have signed.
+A hash outside the built-in digest scheme table, such as an own build, also needs its scheme in `OZSmartAccountConfig.authDigestSchemes`, or the config throws `ConfigurationException.InvalidConfig` at construction. See [Code identity](./smart_accounts.md#code-identity).
 
 Cross-reference the current values against the network you target; using a testnet address on mainnet (or vice-versa) fails with contract-not-found during simulation.
 
@@ -504,7 +521,8 @@ suspend fun addSimpleThreshold(
     policyAddress: String,                 // C-address of the SimpleThreshold policy contract
     threshold: UInt,                       // >= 1
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -520,7 +538,7 @@ val result = kit.policyManager.addSimpleThreshold(
 ```kotlin
 // WRONG: threshold = 2           — Int does not compile (UInt required)
 // CORRECT: threshold = 2u
-// WRONG: threshold = 0u          — contract error 3201 InvalidThreshold
+// WRONG: threshold = 0u          — throws ValidationException.InvalidInput before submission
 // CORRECT: 1 <= threshold <= rule.signers.size
 ```
 
@@ -535,7 +553,8 @@ suspend fun addWeightedThreshold(
     signerWeights: Map<SmartAccountSigner, UInt>,   // keys are SmartAccountSigner, not String
     threshold: UInt,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -552,7 +571,7 @@ val result = kit.policyManager.addWeightedThreshold(
         lead  to 30u,
         dev   to 20u
     ),
-    threshold = 80u    // admin+lead passes; admin+dev passes; lead+dev does NOT
+    threshold = 80u    // admin+lead passes; admin+dev and lead+dev do NOT
 )
 ```
 
@@ -573,7 +592,7 @@ val result = kit.policyManager.addWeightedThreshold(
 
 ### addSpendingLimit — rolling rate limit
 
-Caps the total amount transferred by the rule's context within a rolling window measured in ledgers. The policy intercepts any invocation of a function named `transfer` (argument 2 read as `i128` amount) — so it can apply to any SEP-41 token contract.
+Caps the total amount transferred by the rule's context within a rolling window measured in ledgers. The policy accepts only a call to a function named `transfer` (argument 2 read as the `i128` amount), so it applies to any SEP-41 token contract. It refuses every other function of the rule's contract, and a call that no signer of the rule signed, with 3223 `NotAllowed`, so the rule needs no threshold policy beside it.
 
 ```kotlin
 suspend fun addSpendingLimit(
@@ -583,7 +602,8 @@ suspend fun addSpendingLimit(
     periodLedgers: UInt,                   // window in ledgers (~5 s each)
     decimals: Int = 7,                     // token scale for the conversion (no on-chain fetch here)
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -596,28 +616,6 @@ Util.LEDGERS_PER_DAY     // 17_280
 val weekLedgers: UInt = 7u * Util.LEDGERS_PER_DAY.toUInt()
 ```
 
-Example — limit the account to 1000 XLM per day when calling the native SAC contract:
-
-```kotlin
-// 1. Create a CallContract rule that scopes the policy to the native XLM SAC
-val nativeSac = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
-val createRule = kit.contextRuleManager.addContextRule(
-    contextType = ContextRuleType.CallContract(nativeSac),
-    name = "XlmDailyLimit",
-    signers = listOf(/* carry-over signers */)
-)
-
-// 2. Install the spending-limit policy on that rule
-val rules = kit.contextRuleManager.listContextRules()
-val ruleId = rules.last { it.contextType == ContextRuleType.CallContract(nativeSac) }.id
-kit.policyManager.addSpendingLimit(
-    contextRuleId = ruleId,
-    policyAddress = "CSPENDINGLIMIT000...",
-    spendingLimit = "1000",
-    periodLedgers = Util.LEDGERS_PER_DAY.toUInt()
-)
-```
-
 ```kotlin
 // WRONG: spendingLimit = "10000000000"     — interpreted as 10 billion XLM (decimal string!)
 // CORRECT: spendingLimit = "1000"          — SDK converts to base units (decimals param, default 7)
@@ -625,14 +623,11 @@ kit.policyManager.addSpendingLimit(
 // CORRECT: spendingLimit = "1000"
 // WRONG: periodLedgers = 86400u            — 86,400 ledgers is ~5 days at 5 s/ledger
 // CORRECT: periodLedgers = Util.LEDGERS_PER_DAY.toUInt()  // 17,280 for 1 day
-// WRONG: installing SpendingLimit on a Default rule  — intercepts every `transfer`
-//        in the account (including transfers from unrelated token contracts that
-//        happen to expose a `transfer` function). The policy also rejects non-
-//        CallContract contexts: error 3227 OnlyCallContractAllowed.
+// WRONG: installing SpendingLimit on a Default rule  — error 3227 OnlyCallContractAllowed
 // CORRECT: install on a CallContract(target-token-SAC) rule
 ```
 
-Counter semantics: at the start of each new period, usage resets. The policy records one entry per transfer with the ledger sequence; entries older than `periodLedgers` are ignored. The contract caps history to 1000 entries (error 3224 `HistoryCapacityExceeded` on overflow).
+Counter semantics: the policy records one entry per transfer with the ledger sequence; entries older than `periodLedgers` are ignored. The contract caps history to 1000 entries (error 3224 `HistoryCapacityExceeded` on overflow).
 
 ### addPolicy — generic
 
@@ -644,7 +639,8 @@ suspend fun addPolicy(
     policyAddress: String,
     installParams: SCValXdr,              // SCVal map with policy-specific keys
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -686,8 +682,6 @@ sealed class PolicyInstallParams {
 }
 ```
 
-Install via the convenience methods (`addSimpleThreshold` / `addWeightedThreshold` / `addSpendingLimit`), the typed `addPolicy(installParams: PolicyInstallParams)` overload, or the generic `addPolicy(installParams: SCValXdr)` for custom policy contracts.
-
 ### removePolicy — by ID
 
 Policy IDs are assigned by the contract on install and align positionally with `ParsedContextRule.policies`.
@@ -697,7 +691,8 @@ suspend fun removePolicy(
     contextRuleId: UInt,
     policyId: UInt,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -719,7 +714,8 @@ suspend fun removePolicy(
     contextRuleId: UInt,
     policyAddress: String,
     selectedSigners: List<SelectedSigner> = emptyList(),
-    forceMethod: SubmissionMethod? = null
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
 ): TransactionResult
 ```
 
@@ -742,8 +738,9 @@ Throws `ValidationException.InvalidInput` if the policy is not on the rule.
 
 - **Any state-changing kit method with `selectedSigners` set** — signer/policy/context-rule edits, single-rule token transfers.
 - **`multiSignerTransfer`** — token transfer (SEP-41 `transfer` on a token contract) authorized by multiple signers.
-- **`multiSignerContractCall`** — arbitrary contract call authorized directly under a `CallContract(target)` rule.
+- **`multiSignerContractCall`**: arbitrary contract call authorized directly under a `CallContract(target)` rule or a Default rule.
 - **`multiSignerExecuteAndSubmit`** — arbitrary contract call routed through the smart account's own `execute(target, target_fn, target_args)` entry point; the target contract sees the smart account as the invoker.
+- **`multiSignerAdminContractCall`**: a wallet change that no manager method builds, such as `upgrade` or `batch_add_signer`, signed by several signers.
 
 ### SelectedSigner
 
@@ -758,7 +755,7 @@ sealed class SelectedSigner {
         val transports: List<String>? = null         // e.g. listOf("internal", "hybrid")
     ) : SelectedSigner()
 
-    data class Wallet(val address: String) : SelectedSigner()    // G-address or C-address
+    data class Wallet(val address: String) : SelectedSigner()    // G-address
 
     data class Ed25519(                                          // External Ed25519 signer
         val verifierAddress: String,                             // C-address of the Ed25519 verifier
@@ -766,8 +763,6 @@ sealed class SelectedSigner {
     ) : SelectedSigner()
 }
 ```
-
-Each `Passkey` triggers one OS biometric prompt. Each `Wallet` and `Ed25519` entry is signed through the kit-owned `kit.externalSigners` manager (a wallet adapter may show its own UI).
 
 ```kotlin
 // WRONG: SelectedSigner.Passkey(credentialId = "abc...")
@@ -793,9 +788,6 @@ val passkeySigner = SelectedSigner.Passkey(
 Discover which signers are available on a rule by reading `ParsedContextRule.signers` and matching against local credentials/wallets:
 
 ```kotlin
-// Resolve wallet signing capability through the kit-owned manager. It returns true
-// for either an in-memory keypair (kit.externalSigners.addFromSecret) or a wallet
-// adapter supplied via config.externalWallet.
 val rule = kit.contextRuleManager.listContextRules().first { it.id == contextRuleId }
 
 // Build the list the UI will present. For a passkey signer, look up the
@@ -876,7 +868,9 @@ if (result.success) println("Multi-sig transfer ok: ${result.hash}")
 
 ### multiSignerContractCall
 
-Direct call to an external contract (authorized under a `CallContract` rule on the target).
+Direct call to an external contract (authorized under a `CallContract` rule on the target or a Default rule).
+
+`multiSignerContractCall` refuses wallet changes, including changes nested in the simulated authorization tree. Submit the wallet function directly through [multiSignerAdminContractCall](#multisigneradmincontractcall), under its admin signing rules.
 
 ```kotlin
 suspend fun multiSignerContractCall(
@@ -908,9 +902,26 @@ kit.multiSignerManager.multiSignerContractCall(
 )
 ```
 
+### multiSignerAdminContractCall
+
+```kotlin
+suspend fun multiSignerAdminContractCall(
+    target: String,                       // C-address; the smart account for a wallet change
+    targetFn: String,
+    targetArgs: List<SCValXdr> = emptyList(),
+    selectedSigners: List<SelectedSigner>,
+    forceMethod: SubmissionMethod? = null,
+    resolveContextRuleIds: ResolveContextRuleIds? = null
+): TransactionResult
+```
+
+The multi-signer form of [adminContractCall](./smart_accounts.md#admincontractcall): it signs a wallet change, such as `upgrade` or `batch_add_signer` on the smart account, under the same rules. `selectedSigners` lists every signer that must sign, as for `multiSignerContractCall`.
+
 ### multiSignerExecuteAndSubmit
 
 Routes the call through the smart account's `execute(target, target_fn, target_args)` entry point. The target contract sees `smart_account_contract_id` as `require_auth` caller, not the underlying signers. Use this for governance votes, multi-sig swaps, or any operation gated by a multi-signer rule on the smart account side.
+
+`multiSignerExecuteAndSubmit` signs on the admin path with `execute` as the one wallet change of the authorization entry; see [adminContractCall](./smart_accounts.md#admincontractcall), which also covers the connected wallet as `target`.
 
 ```kotlin
 suspend fun multiSignerExecuteAndSubmit(
@@ -948,10 +959,16 @@ typealias ResolveContextRuleIds = suspend (
 ) -> List<UInt>
 ```
 
-The SDK automatically picks which rule IDs each auth entry should invoke, using a three-tier match against `selectedSigners` (exact match, rule-subset, selected-subset — see `OZContextRuleManager.resolveContextRuleIdsForEntry`). Provide this callback when auto-resolution is ambiguous, or to force a specific choice.
+Without the callback, the SDK resolves one rule ID for each invocation context of an auth entry. The contexts are listed root first, then depth-first through the sub-invocations. A context that occurs twice is listed twice. A callback returns one ID per context in this order. The signers that sign are the connected passkey, or the `selectedSigners` of a multi-signer call.
+
+- The SDK leaves out every rule whose `validUntil` lies before the latest ledger. `listContextRules` still returns such rules, and a call that names one through the callback fails in the contract with 3002 `UnvalidatedContext`.
+- When exactly one rule for the context remains, the SDK uses it, whatever its signers.
+- With several rules for the context, three steps compare the rules with the signers that sign. First, a rule whose signers are exactly those signers. Second, a rule without policies whose signers are all among those signers. In these two steps, a rule for the specific context (`CallContract`, `CreateContract`, `CreateContractExternalRef`) is preferred over a `Default` rule. The first of these two steps that leaves exactly one rule decides. Third, when the second step finds no rule and at least one signer signs, the SDK looks at the rules with policies, a Default rule included. It takes the one whose signers include every signer that signs. Its policies decide on chain whether those signers suffice.
+
+`transfer`, `contractCall`, `adminContractCall`, `executeAndSubmit`, `submit`, and the multi-signer methods take the callback as the optional `resolveContextRuleIds` parameter, default `null`. The submitting methods of the signer, policy, and context rule managers take it too. Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution.
 
 ```kotlin
-// Force all auth entries to use rule 2
+// Use rule 2 for every auth entry of the smart account
 val forceRule2: ResolveContextRuleIds = { _, _ -> listOf(2u) }
 kit.multiSignerManager.multiSignerTransfer(
     tokenContract = tokenSac,
@@ -962,13 +979,20 @@ kit.multiSignerManager.multiSignerTransfer(
 )
 ```
 
-If the automatic resolver cannot find a unique rule, it throws `ValidationException.InvalidInput` with one of:
+When automatic resolution cannot choose one rule for a context, it throws `ValidationException.InvalidInput`. The message names the context as `ContextRuleType` prints it: `Default`, `CallContract:<contract address>`, `CreateContract:<WASM hash in lowercase hex>`, or `CreateContractExternalRef:<owner>:<tag>`.
 
-- `"No context rule matches <contextType>..."` — add a matching rule (or a Default).
-- `"Selected signers match multiple context rules: 1, 3, ..."` — use `resolveContextRuleIds` to disambiguate.
-- `"No context rule contains all selected signers."` — the selected signer set crosses rules; either restrict the selection to one rule's signers or pass `resolveContextRuleIds`.
+- No rule for the context remains. The SDK scans only rule IDs lower than `maxContextRuleScanId` of the configuration, 50 by default. For a rule at or above the bound, raise the bound or pass the rule ID through `resolveContextRuleIds`. Otherwise add a rule for the context, or a Default rule. When rules for the context were left out as expired, the message names them, as in the second line.
 
-A create-contract auth entry whose executable is a CAP-85 external reference matches a `CreateContractExternalRef` rule with the same owner and tag, or a Default rule. Before matching, the automatic resolver throws `ValidationException` for a Stellar Asset Contract executable (`"CreateContract invocation references a Stellar Asset Contract, not a WASM contract"`), which carries neither a WASM hash nor a reference. Such deployments always need explicit rule IDs through `resolveContextRuleIds`.
+  ```text
+  Invalid input for contextRuleIds: No context rule matches <context>. Add a rule for this context type or a Default rule.
+  Invalid input for contextRuleIds: No context rule matches <context>. Add a rule for this context type or a Default rule. Automatic resolution left out the rules that expired before ledger <ledger>: <ids>.
+  ```
+
+- Several rules remain and no step leaves exactly one. Pass the ID of the intended rule for each invocation context through `resolveContextRuleIds`.
+
+  ```text
+  Invalid input for contextRuleIds: Unable to resolve a unique context rule for <context>. Pass the rule IDs through resolveContextRuleIds. Matched <n> rules: <ids>.
+  ```
 
 ### External wallet requirements
 
@@ -999,12 +1023,12 @@ The adapter receives the Base64-encoded `HashIDPreimage::SorobanAuthorization` X
 
 ### Signing order and prompts
 
-Signatures are collected in the order `selectedSigners` is supplied. For each auth entry whose credentials match the smart account contract:
+For each auth entry whose credentials match the smart account contract, the passkey and Ed25519 signers sign first in list order, then the wallet signers in list order:
 
 1. Every `SelectedSigner.Passkey` triggers one WebAuthn prompt (the SDK passes its `credentialIdBytes` + `transports` as `allowCredentials` so the browser/OS routes to the correct passkey).
 2. Every `SelectedSigner.Wallet` produces a separate delegated auth entry (signed through `kit.externalSigners`) and a placeholder entry in the smart account's internal signature map.
 
-If a passkey signer cancels the biometric prompt, the call fails fast with `WebAuthnException.AuthenticationFailed` — remaining signers are not prompted.
+If a passkey signer dismisses the prompt, the call throws `WebAuthnException.Cancelled` (4004), and the remaining signers are not prompted.
 
 ---
 
@@ -1014,12 +1038,12 @@ Three worked end-to-end flows that combine the building blocks above. Each one a
 
 ### Passkey recovery via backup signer (lost device)
 
-**Preconditions.** A backup `DelegatedSigner(G-address)` was added earlier to the Default rule on a second device, and the user still controls the corresponding Stellar account (through an `ExternalWalletAdapter` configured on `OZSmartAccountConfig.externalWallet`). The original passkey is gone (lost device, reset browser profile, etc.). The smart account's contract ID is known (stored server-side, indexed, or backed up).
+**Preconditions.** A backup `DelegatedSigner(G-address)` was added earlier to the Default rule on a second device, the rule carries a threshold of 1 so that the backup signs alone, and the user still controls the corresponding Stellar account (through an `ExternalWalletAdapter` configured on `OZSmartAccountConfig.externalWallet`). The original passkey is gone (lost device, reset browser profile, etc.). The smart account's contract ID is known (stored server-side, indexed, or backed up).
 
-**Flow.** Register a fresh passkey on the new device, persist it locally with the known contract ID, connect directly to the contract using the new credential + contract pair, then add the new passkey on-chain authorized by the backup signer, and finally remove the old passkey signer.
+**Flow.** Register a fresh passkey on the new device and connect to the contract by its known address with `connectToContract`. Then add the new passkey on-chain, authorized by the backup signer, and finally remove the old passkey signer. A `connectWallet` with the new passkey and this contract throws `WalletException.ProvenanceUnverified` (`NOT_DERIVED_ADDRESS`) before any request, because the contract is not an address derived from the new passkey. The new passkey has no record on the device and cannot be confirmed without a passkey connection this device approved. So the app keeps signing for this wallet through `connectToContract` with `selectedSigners`.
 
 ```kotlin
-val contractId = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
+val knownContractId = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
 // The old credential ID must be available from out-of-band storage
 // (server-side record, encrypted backup, etc.) so step 5 can locate the
 // old passkey's signer entry on the Default rule.
@@ -1035,35 +1059,26 @@ val webauthn     = kit.config.webauthnProvider
     ?: error("webauthnProvider must be configured for recovery")
 val reg          = webauthn.register(challenge, userIdBytes, userName = "Recovery Device")
 val newCredBytes = reg.credentialId
-val newCredB64   = Util.base64urlEncode(newCredBytes)
 
-// 2. Direct connect using the known (credentialId, contractId) pair. When both
-//    are supplied, the kit skips session restore, skips WebAuthn, and skips
-//    storage lookup for the contract — it trusts the supplied contractId and
-//    verifies only that the contract exists on-chain. The new passkey is not
-//    yet on-chain, but that is fine: every subsequent call routes signing to
-//    the backup via `selectedSigners`.
+// 2. Connect by the known address. connectToContract checks that the contract
+//    exists and runs accepted code; it verifies neither the wallet's creation nor
+//    a passkey. The new passkey is not yet on-chain, so every subsequent call
+//    routes signing to the backup via `selectedSigners`.
 //
 //    IMPORTANT: verify `knownContractId` against at least two independent
-//    channels before this step — a deterministic address derivation check
-//    against the backup G-address plus an indexer lookup. If an attacker can
-//    inject a fake contractId, the user's fresh passkey is added to the
-//    attacker's contract.
-val connected = kit.walletOperations.connectWallet(
-    OZWalletOperations.ConnectWalletOptions(
-        credentialId = newCredB64,
-        contractId   = knownContractId
-    )
-) ?: error("Unable to reconnect to $knownContractId")
+//    channels before this step: a derivation of the wallet address from the
+//    deployer and the old passkey's credential ID, plus an indexer lookup.
+//    If an attacker can inject a fake contractId, the user's fresh passkey
+//    is added to the attacker's contract.
+val connected = kit.walletOperations.connectToContract(knownContractId)
 
 // 3. Identify the backup signer on the Default rule. For a delegated G-address
 //    held by the user's external wallet:
 val backup = SelectedSigner.Wallet("GBPHPX7SZKYEDV5CVOA5JOJE2RHJJDCJMRWMV4KBOIE5VSDJ6VAESR2W")
 
 // 4. Add the new passkey on-chain, authorized by the backup signer. The
-//    non-empty `selectedSigners` list is load-bearing: with an empty list the
-//    kit routes through single-signer auth and tries to sign with the (non-
-//    existent) new passkey, which fails simulation with 3016 UNAUTHORIZED_SIGNER.
+//    non-empty `selectedSigners` list is load-bearing: the connection holds no
+//    passkey, so with an empty list the call throws WalletException.HeadlessConnection.
 val addResult = kit.signerManager.addPasskey(
     contextRuleId   = 0u,
     publicKey       = reg.publicKey,
@@ -1088,7 +1103,7 @@ if (oldIdx >= 0) {
 }
 ```
 
-**Why this pattern.** A raw-Ed25519 backup added via `addEd25519` uses a different auth path (the kit's external-signer pipeline) and is not expressible as a `SelectedSigner.Wallet` — register the backup as a delegated G-address instead if you need the multi-signer flow shown here. Direct connect (both `credentialId` and `contractId` supplied) trusts the pair and only verifies contract presence on-chain, so the new credential does not need to be pre-saved locally.
+**Why this pattern.** `connectToContract` verifies only that the contract exists with accepted code. So it reaches a wallet that the new passkey cannot connect to by passkey, and the new credential needs no local record.
 
 ```kotlin
 // WRONG: calling webauthnProvider.authenticate on the new device to sign the
@@ -1100,14 +1115,18 @@ if (oldIdx >= 0) {
 
 ### Signer rotation (add new, then remove old)
 
-**Preconditions.** The user is connected with the current passkey and wants to move to a new hardware authenticator (replacement YubiKey, new device with a fresh platform passkey, etc.). The Default rule currently has one passkey signer and no policies.
+**Preconditions.** The user is connected with the current passkey and wants to move to a new hardware authenticator (replacement YubiKey, new device with a fresh platform passkey, etc.). The Default rule has one passkey signer and a threshold of 1 (`policyManager.addSimpleThreshold`), so the old and the new passkey each sign alone.
 
 **Flow.** Register the new passkey while the old passkey authorizes the add. Then re-connect using the new passkey, and remove the old one. Do the add first — never remove first.
 
 ```kotlin
-// 1. On the old device, register the new passkey and add it on-chain.
-//    addNewPasskeySigner runs register() + createPendingCredential() + add_signer
-//    in one call; the old passkey authorizes because selectedSigners is empty.
+// 1. On the old device, register the new passkey and add it on-chain. This needs
+//    a connection with a passkey this device approved, and an existing rule 0u.
+//    The old passkey authorizes because selectedSigners is empty. The new record
+//    carries the rule ID and stays PENDING until the rule holds the new signer.
+//    success = false with a hash can mean an unknown outcome: the addition may
+//    still land, and a later sync approves the record. A send or poll request
+//    that fails after sending throws.
 val added = kit.signerManager.addNewPasskeySigner(
     contextRuleId = 0u,
     userName      = "User name on new device"
@@ -1121,13 +1140,11 @@ val newCredentialId = added.credentialId   // Base64URL
 val oldCredentialId = kit.credentialId
     ?: error("No connected credential — old session already lost")
 
-// 3. Re-connect using the new passkey. `addNewPasskeySigner` already persisted
-//    the new credential in local storage with the correct contract ID, so
-//    connectWallet(credentialId = ...) resolves the contract from storage and
-//    sets the new credential as the active session — no WebAuthn prompt.
-//    (The `fresh` option has no effect when a `credentialId` is supplied;
-//    the direct-connect path skips both session and WebAuthn. If biometric
-//    re-verification is required, call `authenticatePasskey` separately.)
+// 3. Re-connect using the new passkey. `addNewPasskeySigner` stored its record
+//    with the contract ID and the rule ID, so connectWallet(credentialId = ...)
+//    resolves the contract from storage and connects without a WebAuthn prompt
+//    once the rule holds the new passkey. With `fresh = true` the connect
+//    prompts; a passkey without such a record on this device prompts too.
 val reconn = kit.walletOperations.connectWallet(
     OZWalletOperations.ConnectWalletOptions(
         credentialId = newCredentialId
@@ -1147,12 +1164,10 @@ kit.signerManager.removeSigner(
 )
 ```
 
-**Why this pattern.** Even if the contract's 3004 guard blocks a remove-first attempt, a failure between two transactions leaves no authorized signer — the account becomes unusable until recovery. Add-then-remove keeps authorization coverage at every step.
+**Why this pattern.** A remove-first attempt leaves the rule without a signer, so a failure between the two transactions leaves the account unusable until recovery. Add-then-remove keeps authorization coverage at every step.
 
 ```kotlin
-// WRONG: removeSigner(oldId) before addPasskey(...)  — rule briefly has 0 signers
-//        and 0 policies; contract rejects with 3004 NoSignersAndPolicies. Even
-//        if it didn't, you could brick the account on failure between the two txs.
+// WRONG: removeSigner(oldId) before addPasskey(...)  — the rule has 0 signers in between
 // CORRECT: add the new passkey first, reconnect, then remove the old one.
 ```
 
@@ -1166,7 +1181,7 @@ kit.signerManager.removeSigner(
 val amount = "100"
 try {
     kit.transactionOperations.transfer(
-        tokenContract = nativeSac,
+        tokenContract = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
         recipient     = recipient,
         amount        = "10"
     )
@@ -1212,17 +1227,17 @@ Signer, policy, and context-rule changes do not emit dedicated kit events; they 
 
 ## Contract Error Codes
 
-When the smart account contract rejects a call, the on-chain error code is surfaced as `TransactionException.SimulationFailed` (simulation) or `TransactionException.SubmissionFailed` (submit/poll). Look for the numeric code in the message; it matches the contract's `SmartAccountError` enum.
+When the smart account contract rejects a call, the simulation throws `TransactionException.SimulationFailed`; decode it as in [Debugging failed `__check_auth`](#debugging-failed-__check_auth-by-reading-contract-error-codes). A transaction that fails on chain returns `success = false`. The codes match the contract's `SmartAccountError` enum.
 
 ### Smart account errors (3000 range)
 
 | Code | Symbol | Meaning | Fix |
 |------|--------|---------|-----|
 | 3000 | ContextRuleNotFound | `contextRuleId` does not exist | Pass a valid ID from `listContextRules()`. IDs are never reused once removed. |
-| 3002 | UnvalidatedContext | No rule matches this operation's context type | Add a `CallContract` / `CreateContract` rule, or a `Default` rule. |
+| 3002 | UnvalidatedContext | The rule named for a context has expired or does not match the context type. Or it has no policies, and one of its signers did not sign. | Sign with every signer of a rule without policies. Or pass through `resolveContextRuleIds` a rule that matches the context and has not expired. When no rule matches, automatic resolution throws `ValidationException.InvalidInput` during signing, before submission ([ResolveContextRuleIds (advanced)](#resolvecontextruleids-advanced)). |
 | 3003 | ExternalVerificationFailed | Verifier contract rejected the signature | Signature or key data is wrong, or the verifier contract was upgraded. |
 | 3004 | NoSignersAndPolicies | Tried to create or reduce a rule to 0 signers and 0 policies | Supply at least one signer or one policy. |
-| 3005 | PastValidUntil | `validUntil` is <= current ledger | Compute `validUntil` from a future ledger sequence. |
+| 3005 | PastValidUntil | `validUntil` is before the current ledger | Compute `validUntil` from a future ledger sequence. |
 | 3006 | SignerNotFound | `signerId` not present on the rule | Use `ParsedContextRule.signerIds` to pick a valid ID. |
 | 3007 | DuplicateSigner | Signer already on the rule | Each signer (by `uniqueKey`) can appear at most once per rule. |
 | 3008 | PolicyNotFound | `policyId` not present on the rule | Use `ParsedContextRule.policyIds`. |
@@ -1231,7 +1246,7 @@ When the smart account contract rejects a call, the on-chain error code is surfa
 | 3011 | TooManyPolicies | >5 policies on a rule | Limit to `OZConstants.MAX_POLICIES = 5`. |
 | 3012 | MathOverflow | Internal ID counter hit `u32::MAX` | Extremely rare; the account has exhausted IDs — create a new account. |
 | 3013 | KeyDataTooLarge | External signer `keyData` > 256 bytes | secp256r1 pubkey (65) + credentialId must fit. |
-| 3014 | ContextRuleIdsLengthMismatch | SDK-side assembly bug | Report with reproduction — normally resolved by the auto-resolver. |
+| 3014 | ContextRuleIdsLengthMismatch | The count of rule IDs differs from the count of invocation contexts | Check the list your `resolveContextRuleIds` callback returns. |
 | 3015 | NameTooLong | Rule `name` > 20 UTF-8 bytes | Shorten the name. |
 | 3016 | UnauthorizedSigner | A signer in the auth payload is not on the selected rule | Either adjust `selectedSigners` to match the rule, or pass `resolveContextRuleIds` to select a different rule that includes those signers. |
 | 3017 | DelegatedSignerIsContextContract | A Delegated signer's address is the contract of a context being authorized | Remove that signer (`removeSigner`). |
@@ -1276,7 +1291,7 @@ try {
     val res = kit.policyManager.addSimpleThreshold(0u, policyAddress, threshold = 2u)
     if (!res.success) println("submit failed: ${res.error}")
 } catch (e: TransactionException.SimulationFailed) {
-    // The message can contain the contract error code
+    // decode with ContractErrorCodes.decodeFromSimulationFailure(e)
     println("simulation failed: ${e.message}")
 } catch (e: ValidationException.InvalidInput) {
     println("client-side validation: ${e.message}")

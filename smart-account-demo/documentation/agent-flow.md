@@ -240,7 +240,7 @@ connected. Tapping it pushes the **Approval Inbox** screen:
    reporting it back fails, the card offers **Retry report** — the call is never
    re-submitted, only the report-back is retried.
 
-Within a signer-matching tier, a specific rule takes precedence over a Default rule.
+Within each of the first two signer-matching tiers, a specific rule takes precedence over a Default rule.
 A lone candidate is chosen whatever its signers. If the SDK cannot select one rule
 (error 7003), this transaction is not submitted and the inbox request stays pending.
 
