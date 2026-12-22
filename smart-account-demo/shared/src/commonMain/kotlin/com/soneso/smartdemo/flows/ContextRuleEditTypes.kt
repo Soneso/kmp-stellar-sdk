@@ -23,6 +23,7 @@ import com.soneso.stellar.sdk.smartaccount.core.SmartAccountConstants
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
 import com.soneso.stellar.sdk.xdr.SCValXdr
+import kotlinx.coroutines.CancellationException
 
 /**
  * A signer in the edit form, tracking its on-chain state.
@@ -33,13 +34,13 @@ import com.soneso.stellar.sdk.xdr.SCValXdr
  * @property signer The signer object (DelegatedSigner or ExternalSigner).
  * @property onChainId The on-chain signer ID assigned by the contract, or null if newly added.
  * @property isOriginal True if this signer was loaded from the existing on-chain rule.
- * @property isPending True if this is a pending passkey credential (registered but not yet on-chain).
+ * @property registeredHere True if the form registered this passkey, not picked it from existing signers.
  */
 data class EditSignerEntry(
     val signer: SmartAccountSigner,
     val onChainId: UInt?,
     val isOriginal: Boolean,
-    val isPending: Boolean = false
+    val registeredHere: Boolean = false
 )
 
 /**
@@ -150,6 +151,9 @@ data class ContextRuleEditDiff(
  * @property authGuardMessage Message explaining the auth context guard, or null if not triggered.
  * @property error Error message if [success] is false.
  * @property failedStep Description of the step that failed, or null on success.
+ * @property confirmationOffers Passkeys the result card offers to let connect on this device: the
+ *   added passkeys the form registered, and removed passkeys whose record was deleted while another
+ *   rule still holds them.
  */
 data class ContextRuleEditResult(
     val success: Boolean,
@@ -159,8 +163,36 @@ data class ContextRuleEditResult(
     val authGuardMessage: String?,
     val error: String?,
     val failedStep: String?,
-    val transactionHashes: List<String> = emptyList()
+    val transactionHashes: List<String> = emptyList(),
+    val confirmationOffers: List<PasskeyConfirmationOffer> = emptyList()
 )
+
+/**
+ * What an edit has applied so far, updated after each completed step, so an edit that ends by
+ * cancellation still reports its completed operations, hashes and the passkeys to confirm.
+ */
+internal class ContextRuleEditProgress {
+    var completedOperations = 0
+    var currentStep: String? = null
+    val transactionHashes = mutableListOf<String>()
+    val removed = mutableListOf<SmartAccountSigner>()
+
+    /** Registered passkeys whose addition succeeded and that are not checked for an offer yet. */
+    val registeredAdded = mutableListOf<SmartAccountSigner>()
+
+    /** Removed passkeys whose record was deleted and whose other rules are not checked yet. */
+    val uncheckedDeletions = mutableListOf<SmartAccountSigner>()
+    val offers = mutableListOf<PasskeyConfirmationOffer>()
+
+    /** The activity log line for an edit of rule [ruleId], with [totalOperations] planned, that ended by cancellation. */
+    fun cancelledSummary(ruleId: UInt, totalOperations: Int): String = buildString {
+        append("Edit of context rule #$ruleId cancelled after $completedOperations of $totalOperations operation(s)")
+        if (transactionHashes.isNotEmpty()) append(". Transactions: ${transactionHashes.joinToString()}")
+        append(".")
+        val unchecked = (registeredAdded + uncheckedDeletions).mapNotNull { passkeyCredentialId(it)?.let(::passkeyLabel) }
+        accountSignersNote(offers.map { it.label } + unchecked)?.let { append(" ").append(it) }
+    }
+}
 
 /**
  * Converts a list of selected [SmartAccountSigner] objects from the signer picker into
@@ -190,7 +222,10 @@ suspend fun buildSelectedSigners(signers: List<SmartAccountSigner>): List<Select
                         // for credentials not in local storage.
                         val transports = try {
                             storage?.get(credIdStr)?.transports
-                        } catch (_: Exception) { null }
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            null
+                        }
                         result.add(
                             SelectedSigner.Passkey(
                                 credentialId = credIdStr,

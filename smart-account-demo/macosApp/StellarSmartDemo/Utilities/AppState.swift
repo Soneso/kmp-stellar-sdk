@@ -39,14 +39,20 @@ final class AppState: ObservableObject {
     /// Whether a smart account wallet is currently connected.
     @Published var isConnected: Bool = false
 
-    /// Whether the connected wallet's contract has been deployed on-chain.
-    @Published var isDeployed: Bool = false
-
     /// The connected wallet's contract address (C-address), or `nil` when disconnected.
     @Published var contractId: String? = nil
 
-    /// The active passkey credential ID (Base64URL-encoded), or `nil` when disconnected.
+    /// The active passkey credential ID (Base64URL-encoded), or `nil` when disconnected or
+    /// when the wallet was opened by its address.
     @Published var credentialId: String? = nil
+
+    /// The contract address of the wallet saved from a stored session that the start could not
+    /// restore, or `nil` when none is saved.
+    @Published var savedContractId: String? = nil
+
+    /// True while the app starts: the kit initializes and the saved session is restored. Every
+    /// creation and connection entry waits for it.
+    @Published var isStarting: Bool = false
 
     // MARK: - Balances
 
@@ -89,9 +95,9 @@ final class AppState: ObservableObject {
     /// - Parameter bridge: The shared `MacOSBridge` instance.
     func sync(from bridge: MacOSBridge) {
         isConnected = bridge.isConnected()
-        isDeployed = bridge.isWalletDeployed()
         contractId = bridge.getContractId()
         credentialId = bridge.getCredentialId()
+        savedContractId = bridge.getSavedContractId()
         xlmBalance = bridge.getBalance()
         demoTokenBalance = bridge.getDemoTokenBalance()
         demoTokenContractId = bridge.getDemoTokenContractId()

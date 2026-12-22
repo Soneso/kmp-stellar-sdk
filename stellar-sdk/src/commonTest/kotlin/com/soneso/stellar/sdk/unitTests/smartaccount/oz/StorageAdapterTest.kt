@@ -48,6 +48,46 @@ import kotlin.test.assertTrue
  */
 class StorageAdapterTest {
 
+    @Test
+    fun testDeploymentHash_updatePreservesAndReplacesStoredHash() = runTest {
+        val storage = newAdapter()
+        val original = fullCredential()
+        storage.save(original)
+        storage.update(original.credentialId, StoredCredentialUpdate(deploymentError = "no hash returned"))
+        assertEquals(original.deploymentTransactionHash, storage.get(original.credentialId)?.deploymentTransactionHash)
+        storage.update(original.credentialId, StoredCredentialUpdate(deploymentTransactionHash = "b".repeat(64)))
+        assertEquals("b".repeat(64), storage.get(original.credentialId)?.deploymentTransactionHash)
+    }
+
+    @Test
+    fun testInMemoryAdapter_storesAndReturnsCopies() = runTest {
+        val adapter = newAdapter()
+        val transports = mutableListOf("internal", "usb")
+        val passed = fullCredential().copy(transports = transports)
+        val expected = fullCredential()
+        adapter.save(passed)
+        passed.publicKey[1] = 0x7f
+        transports.add("nfc")
+        assertEquals(expected, adapter.get(expected.credentialId))
+        assertEquals(listOf(expected), adapter.getByContract(expected.contractId!!))
+        assertEquals(listOf(expected), adapter.getAll())
+
+        val reads: List<suspend () -> StoredCredential> = listOf(
+            { assertNotNull(adapter.get(expected.credentialId)) },
+            { adapter.getByContract(expected.contractId!!).single() },
+            { adapter.getAll().single() }
+        )
+        for (read in reads) {
+            read().publicKey[1] = 0x7f
+            assertEquals(expected, adapter.get(expected.credentialId))
+        }
+
+        val updated = mutableListOf("hybrid")
+        adapter.update(expected.credentialId, StoredCredentialUpdate(transports = updated))
+        updated.add("nfc")
+        assertEquals(listOf("hybrid"), adapter.get(expected.credentialId)?.transports)
+    }
+
     // MARK: - Test Data Helpers
 
     /**
@@ -78,7 +118,10 @@ class StorageAdapterTest {
         isPrimary = true,
         transports = listOf("internal", "usb"),
         deviceType = "multiDevice",
-        backedUp = true
+        backedUp = true,
+        deploymentTransactionHash = "a".repeat(64),
+        contextRuleId = 3u,
+        birthWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"
     )
 
     /**
@@ -605,12 +648,23 @@ class StorageAdapterTest {
         assertNull(adapter.getSession())
     }
 
-    // MARK: - Session: Expiry Auto-Clear
+    // MARK: - Credential: New Statuses
 
     @Test
-    fun testExpiredSessionAutoClearedOnGetSession() = runTest {
+    fun testDeployedAndOccupiedCredentialsRoundTrip() = runTest {
         val adapter = newAdapter()
-        // Create a session that expired in the past
+        for (status in listOf(CredentialDeploymentStatus.DEPLOYED, CredentialDeploymentStatus.OCCUPIED)) {
+            val stored = fullCredential().copy(deploymentStatus = status)
+            adapter.save(stored)
+            assertEquals(stored, adapter.get(stored.credentialId), status.name)
+        }
+    }
+
+    // MARK: - Session: Expired
+
+    @Test
+    fun testExpiredSessionIsReturnedAndKept() = runTest {
+        val adapter = newAdapter()
         val session = StoredSession(
             credentialId = "cred-expired",
             contractId = "CONTRACT_EXPIRED",
@@ -619,13 +673,9 @@ class StorageAdapterTest {
         )
         adapter.saveSession(session)
 
-        // getSession should detect expiry and return null
-        val result = adapter.getSession()
-        assertNull(result, "Expired session should be auto-cleared and return null")
-
-        // Verify the session was actually cleared (second call also returns null)
-        val secondResult = adapter.getSession()
-        assertNull(secondResult, "Session should remain cleared after auto-eviction")
+        // The kit clears an expired session itself, so the adapter returns it unchanged
+        assertEquals(session, adapter.getSession())
+        assertEquals(session, adapter.getSession())
     }
 
     @Test
@@ -1083,6 +1133,9 @@ class StorageAdapterTest {
         assertNotEquals(base, base.copy(transports = listOf("usb")))
         assertNotEquals(base, base.copy(deviceType = "singleDevice"))
         assertNotEquals(base, base.copy(backedUp = false))
+        assertNotEquals(base, base.copy(deploymentTransactionHash = "b".repeat(64)))
+        assertNotEquals(base, base.copy(contextRuleId = 0u))
+        assertNotEquals(base, base.copy(birthWasmHash = "c".repeat(64)))
     }
 
     @Test
@@ -1116,6 +1169,9 @@ class StorageAdapterTest {
         assertNotEquals(allOptionalsNull.hashCode(), allOptionalsNull.copy(transports = listOf("internal")).hashCode())
         assertNotEquals(allOptionalsNull.hashCode(), allOptionalsNull.copy(deviceType = "multiDevice").hashCode())
         assertNotEquals(allOptionalsNull.hashCode(), allOptionalsNull.copy(backedUp = true).hashCode())
+        assertNotEquals(allOptionalsNull.hashCode(), allOptionalsNull.copy(deploymentTransactionHash = "a".repeat(64)).hashCode())
+        assertNotEquals(allOptionalsNull.hashCode(), allOptionalsNull.copy(contextRuleId = 1u).hashCode())
+        assertNotEquals(allOptionalsNull.hashCode(), allOptionalsNull.copy(birthWasmHash = "a".repeat(64)).hashCode())
 
         val allOptionalsPopulated = allOptionalsNull.copy(
             contractId = "CONTRACT_H",
@@ -1155,6 +1211,8 @@ class StorageAdapterTest {
         assertEquals(listOf("internal", "usb"), dto.transports)
         assertEquals("multiDevice", dto.deviceType)
         assertEquals(true, dto.backedUp)
+        assertEquals(3u, dto.contextRuleId)
+        assertEquals("1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a", dto.birthWasmHash)
 
         val restored = dto.toStoredCredential()
         assertTrue(
@@ -1295,6 +1353,9 @@ class StorageAdapterTest {
         assertNotEquals(base, base.copy(transports = listOf("usb")))
         assertNotEquals(base, base.copy(deviceType = "singleDevice"))
         assertNotEquals(base, base.copy(backedUp = false))
+        assertNotEquals(base, base.copy(deploymentTransactionHash = "b".repeat(64)))
+        assertNotEquals(base, base.copy(contextRuleId = 0u))
+        assertNotEquals(base, base.copy(birthWasmHash = "c".repeat(64)))
     }
 
     // MARK: - Serialization: StoredSession Conversion
@@ -1350,8 +1411,12 @@ class StorageAdapterTest {
             encoded
         )
 
+        // A record written before the release has none of the newer fields and reads as unapproved
         val decoded = Json.decodeFromString(SerializableCredential.serializer(), encoded)
         assertEquals(dto, decoded)
+        assertNull(decoded.toStoredCredential().deploymentTransactionHash)
+        assertNull(decoded.toStoredCredential().contextRuleId)
+        assertNull(decoded.toStoredCredential().birthWasmHash)
         assertEquals(CredentialDeploymentStatus.PENDING, decoded.toStoredCredential().deploymentStatus)
     }
 

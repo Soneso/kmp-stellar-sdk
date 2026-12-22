@@ -28,7 +28,7 @@ class ConnectedWalletTest {
 
     private val validRpcUrl = "https://soroban-testnet.stellar.org"
     private val validPassphrase = "Test SDF Network ; September 2015"
-    private val validWasmHash = "a" + "0".repeat(63)
+    private val validWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"
     private val validVerifier = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
     private val validAccountAddress = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ"
     private val validAccountAddress2 = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7"

@@ -420,6 +420,9 @@ object SmartAccountAuth {
      * modification. Multiple calls on the same entry accumulate signatures in the credentials map,
      * enabling multi-signer flows.
      *
+     * This method does not check whether the entry changes the smart account; the signing pipelines
+     * of the kit make that check.
+     *
      * @param entry The authorization entry to sign.
      * @param signer The Smart Account signer whose slot receives the signature (delegated or external).
      * @param signature The [SmartAccountSignature] to attach (variant determines wire encoding).
@@ -523,6 +526,9 @@ object SmartAccountAuth {
      *
      * Used for delegated signer placeholders where the value is `Bytes(empty)`
      * rather than a double-XDR-encoded signature. Uses the v0.7.0 AuthPayload format.
+     *
+     * This method does not check whether the entry changes the smart account; the signing pipelines
+     * of the kit make that check.
      *
      * @param entry The auth entry to modify
      * @param signerKey The signer identity ScVal (map key)

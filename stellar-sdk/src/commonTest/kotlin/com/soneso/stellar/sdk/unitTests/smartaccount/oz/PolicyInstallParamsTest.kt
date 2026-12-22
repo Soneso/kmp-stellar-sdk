@@ -324,6 +324,15 @@ class PolicyInstallParamsTest {
         assertEquals(ULong.MAX_VALUE, parts.lo.value, "I128 max lo must be ULong.MAX_VALUE")
     }
 
+    @Test
+    fun testSpendingLimit_aboveI128Max_throwsInvalidInput() {
+        val aboveI128Max = BigInteger.parseString("170141183460469231731687303715884105728") // 2^127
+        val exception = assertFailsWith<ValidationException.InvalidInput> {
+            PolicyInstallParams.SpendingLimit(spendingLimit = aboveI128Max, periodLedgers = 1u).toScVal()
+        }
+        assertTrue(exception.message.contains("spendingLimit") && exception.message.contains("$aboveI128Max"), exception.message)
+    }
+
     // ========================================================================
     // SpendingLimit — validation error message content
     // ========================================================================
@@ -633,7 +642,7 @@ class PolicyInstallParamsTest {
     private fun buildOfflineConfig(): OZSmartAccountConfig = OZSmartAccountConfig(
         rpcUrl = "https://soroban-testnet.stellar.org",
         networkPassphrase = Network.TESTNET.networkPassphrase,
-        accountWasmHash = "a" + "0".repeat(63),
+        accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
         webauthnVerifierAddress = TEST_CONTRACT_ADDRESS
     )
 

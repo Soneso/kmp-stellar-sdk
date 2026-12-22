@@ -50,15 +50,16 @@ struct ApproveScreen: View {
 
     // MARK: - Signer state
 
-    @State private var availableSigners: [SignerInfoBridge] = []
-    @State private var signersLoaded = false
-    /// True when the signer fetch failed; distinguishes load-failed from loaded-empty
-    /// so the UI can warn that multi-signer routing is unavailable.
-    @State private var signerLoadFailed = false
+    /// The signers and the requirement loaded when the user submitted; the sheet shows them.
+    @State private var signerChoice: SignerChoiceBridge? = nil
+    /// Why the signers could not be loaded; nothing was submitted.
+    @State private var signerLoadError: String? = nil
 
     // MARK: - Signer picker
 
     @State private var showSignerPicker = false
+    /// Whether the signer sheet closed through its confirm button, which starts the submission.
+    @State private var signerPickerConfirmed = false
 
     // MARK: - Init
 
@@ -76,6 +77,11 @@ struct ApproveScreen: View {
     private var amountError: String? {
         guard !amount.isEmpty else { return nil }
         return FormValidation.validateAmount(amount)
+    }
+
+    /// Whether the approve can be submitted, from its button or from Try Again.
+    private var canApprove: Bool {
+        isFormValid && !isLoading && bridgeWrapper.isKitInitialized
     }
 
     private var isFormValid: Bool {
@@ -100,14 +106,14 @@ struct ApproveScreen: View {
                     infoCard
                     balanceCard
                     tokenContractCard
-                    if signerLoadFailed {
-                        signerLoadWarning
-                    }
                     spenderField
                     amountField
                     expirationPicker
                     if let error = errorMessage {
                         ErrorCard(message: error)
+                    }
+                    if let loadError = signerLoadError {
+                        SignerLoadErrorCard(message: loadError, onRetry: handleApproveTap, isEnabled: canApprove)
                     }
                     if txHash == nil {
                         approveButton
@@ -124,16 +130,21 @@ struct ApproveScreen: View {
         }
         .background(Material3Colors.background)
         .navigationToolbar(title: "Approve")
-        .task {
-            await loadSigners()
-        }
-        .sheet(isPresented: $showSignerPicker) {
+        .sheet(isPresented: $showSignerPicker, onDismiss: {
+            // Any close other than confirm, Escape included, submits nothing.
+            if !signerPickerConfirmed { isLoading = false }
+            signerPickerConfirmed = false
+        }) {
             SignerPickerSheet(
-                signers: availableSigners,
+                signers: KotlinInterop.toArray(signerChoice?.signers, as: SignerInfoBridge.self),
                 activeCredentialId: appState.credentialId,
                 description: "Choose which signers co-authorize this approval. " +
                     "For Stellar account signers, enter the secret key to enable signing.",
+                requirementRuleName: signerChoice?.requirementRuleName,
+                requiredIds: signerChoice?.requiredIdentifiers ?? [],
+                preselectedIds: signerChoice?.preselectedIdentifiers ?? [],
                 onConfirm: { selected, secretKeys, ed25519Secrets in
+                    signerPickerConfirmed = true
                     showSignerPicker = false
                     performMultiSignerApprove(
                         selected: selected,
@@ -141,9 +152,7 @@ struct ApproveScreen: View {
                         ed25519Secrets: ed25519Secrets
                     )
                 },
-                onDismiss: {
-                    showSignerPicker = false
-                },
+                onDismiss: { showSignerPicker = false },
                 bridge: bridgeWrapper.bridge
             )
         }
@@ -203,17 +212,6 @@ struct ApproveScreen: View {
         .cornerRadius(8)
     }
 
-    // MARK: - Signer load warning
-
-    /// Non-blocking notice that the signer list could not be loaded. Single-signer
-    /// approvals keep working; only the multi-signer picker is unavailable.
-    private var signerLoadWarning: some View {
-        Text("Could not load signers — multi-signer operations unavailable")
-            .font(.footnote)
-            .foregroundColor(Material3Colors.badgeExpiryText)
-            .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
     // MARK: - Spender field
 
     private var spenderField: some View {
@@ -269,7 +267,7 @@ struct ApproveScreen: View {
         LoadingButton(
             action: handleApproveTap,
             isLoading: isLoading,
-            isEnabled: isFormValid && !isLoading && bridgeWrapper.isKitInitialized,
+            isEnabled: canApprove,
             icon: "checkmark.seal",
             text: "Approve",
             loadingText: "Approving...",
@@ -372,34 +370,42 @@ struct ApproveScreen: View {
 
     // MARK: - Actions
 
-    /// Loads the available signers. On failure, single-signer approvals stay usable;
-    /// the load-failed flag drives the multi-signer-unavailable warning.
-    private func loadSigners() async {
-        guard appState.isConnected else { return }
-        let result = await SignerSelectionSupport.loadAvailableSigners(bridge: bridgeWrapper.bridge)
-        await MainActor.run {
-            if !result.loadFailed {
-                availableSigners = result.signers
-            }
-            signersLoaded = true
-            signerLoadFailed = result.loadFailed
-        }
-    }
-
     /// Called when the Approve button is tapped.
     ///
-    /// Routes to the single-signer path when there is at most one signer (or signers have not
-    /// yet been loaded), otherwise opens the signer picker sheet.
+    /// Disables the form at once, then loads the signers and the requirement of the
+    /// authorizing rule. The connected passkey alone signs without the sheet; any other
+    /// signer opens it. A failed load submits nothing and offers a retry.
     private func handleApproveTap() {
         guard !isLoading, isFormValid else { return }
-
-        if SignerSelectionSupport.usesSingleSignerPath(
-            signersLoaded: signersLoaded,
-            availableSigners: availableSigners
-        ) {
-            performSingleSignerApprove()
-        } else {
-            showSignerPicker = true
+        isLoading = true
+        errorMessage = nil
+        signerLoadError = nil
+        let tokenContract = resolveTokenContract()
+        Task {
+            let load = await SignerSelectionSupport.loadSignerChoice(
+                bridge: bridgeWrapper.bridge,
+                contractAddress: tokenContract,
+                action: "Approving"
+            )
+            await MainActor.run {
+                switch load {
+                case .loaded(let choice):
+                    if choice.connectedPasskeyOnly {
+                        performSingleSignerApprove()
+                    } else {
+                        signerChoice = choice
+                        showSignerPicker = true
+                    }
+                case .failed(let message):
+                    signerLoadError = message
+                    isLoading = false
+                case .needsPasskeyConnection(let message):
+                    errorMessage = message
+                    isLoading = false
+                case nil:
+                    isLoading = false
+                }
+            }
         }
     }
 
@@ -438,8 +444,9 @@ struct ApproveScreen: View {
                 }
             } catch {
                 await MainActor.run {
+                    defer { isLoading = false }
+                    guard KotlinInterop.operationError(error) != .cancelled else { return }
                     handleApproveError(error.localizedDescription)
-                    isLoading = false
                 }
             }
         }
@@ -464,9 +471,8 @@ struct ApproveScreen: View {
         isLoading = true
         errorMessage = nil
 
-        // Auth signers are existing on-chain signers, so isPending is always false here.
         let descriptors = selected.map { signer in
-            SignerDescriptor(type: signer.type, value: signer.identifier, isPending: false)
+            SignerDescriptor(type: signer.type, value: signer.identifier)
         }
 
         // Determine if only the connected passkey was selected — use the simple path.
@@ -520,8 +526,9 @@ struct ApproveScreen: View {
                 }
             } catch {
                 await MainActor.run {
+                    defer { isLoading = false }
+                    guard KotlinInterop.operationError(error) != .cancelled else { return }
                     handleApproveError(error.localizedDescription)
-                    isLoading = false
                 }
             }
         }
@@ -554,10 +561,16 @@ struct ApproveScreen: View {
     /// Fetches the current allowance after a successful approve and updates the UI.
     private func fetchCurrentAllowance(tokenContract: String, spenderAddress: String) {
         Task {
-            let allowance = try? await bridgeWrapper.bridge.fetchAllowance(
-                tokenContract: tokenContract,
-                spenderAddress: spenderAddress
-            )
+            let allowance: String?
+            do {
+                allowance = try await bridgeWrapper.bridge.fetchAllowance(
+                    tokenContract: tokenContract,
+                    spenderAddress: spenderAddress
+                )
+            } catch {
+                guard KotlinInterop.operationError(error) != .cancelled else { return }
+                allowance = nil
+            }
             await MainActor.run {
                 currentAllowance = allowance
                 allowanceFetched = true

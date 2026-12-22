@@ -18,12 +18,11 @@ package com.soneso.smartdemo.flows
 
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
-import com.soneso.smartdemo.util.SignerInfo
-import com.soneso.smartdemo.util.extractSignersFromRules
-import com.soneso.smartdemo.util.fetchAllContextRules
 import com.soneso.smartdemo.util.refreshAllBalances
+import com.soneso.smartdemo.util.withReadableRuleErrors
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -90,12 +89,14 @@ suspend fun transfer(
 
     // Call transactionOperations.transfer — this triggers the WebAuthn ceremony on the device
     // to sign the Soroban authorization entry, then submits the transaction to the network.
-    val result = kit.transactionOperations.transfer(
-        tokenContract = tokenContract,
-        recipient = recipient,
-        amount = amount,
-        decimals = decimals
-    )
+    val result = withReadableRuleErrors {
+        kit.transactionOperations.transfer(
+            tokenContract = tokenContract,
+            recipient = recipient,
+            amount = amount,
+            decimals = decimals
+        )
+    }
 
     if (result.success) {
         ActivityLogState.success("Transfer successful! Hash: ${result.hash ?: "unknown"}")
@@ -148,13 +149,15 @@ suspend fun multiSignerTransfer(
     // multiSignerTransfer collects signatures from all listed signers in order,
     // then submits the transaction. Passkey signers trigger WebAuthn prompts;
     // wallet signers sign via kit.externalSigners (in-memory keypair or wallet adapter).
-    val result = kit.multiSignerManager.multiSignerTransfer(
-        tokenContract = tokenContract,
-        recipient = recipient,
-        amount = amount,
-        decimals = decimals,
-        selectedSigners = selectedSigners
-    )
+    val result = withReadableRuleErrors {
+        kit.multiSignerManager.multiSignerTransfer(
+            tokenContract = tokenContract,
+            recipient = recipient,
+            amount = amount,
+            decimals = decimals,
+            selectedSigners = selectedSigners
+        )
+    }
 
     if (result.success) {
         ActivityLogState.success("Multi-signer transfer successful! Hash: ${result.hash ?: "unknown"}")
@@ -168,27 +171,6 @@ suspend fun multiSignerTransfer(
         hash = result.hash,
         error = result.error
     )
-}
-
-/**
- * Loads the available signers for the connected smart account by fetching context rules.
- *
- * On failure, returns an empty list so the caller can fall back to single-signer mode.
- *
- * @return List of [SignerInfo] with signing capability flags, or empty list on error.
- */
-suspend fun loadAvailableSigners(): List<SignerInfo> {
-    val kit = DemoState.kit ?: return emptyList()
-    return try {
-        val rules = fetchAllContextRules(kit)
-        extractSignersFromRules(
-            rules = rules,
-            connectedCredentialId = DemoState.credentialId,
-            externalSigners = kit.externalSigners
-        )
-    } catch (_: Exception) {
-        emptyList()
-    }
 }
 
 /**
@@ -256,6 +238,34 @@ suspend fun <T> withInProcessMultiSigner(
         block()
     } finally {
         clearInProcessEd25519Keys(ed25519Secrets.keys)
+        clearDelegatedKeypairs()
+    }
+}
+
+/**
+ * Runs [block] with a function that registers the in-process signing material of a dialog
+ * selection on the kit-owned manager, for an operation that may ask for signers more than once.
+ * A later registration replaces the delegated keypairs of an earlier one; everything registered
+ * is cleared when [block] ends, on success, failure or cancellation.
+ */
+suspend fun <T> withInProcessSelections(block: suspend (register: suspend (PickedSigners) -> Unit) -> T): T {
+    val ed25519Keys = mutableSetOf<Ed25519SignerIdentity>()
+    try {
+        return block { picked ->
+            ed25519Keys += picked.ed25519Secrets.keys
+            val kit = DemoState.kit
+            if (kit != null) {
+                for ((identity, seed) in picked.ed25519Secrets) {
+                    kit.externalSigners.addEd25519FromRawKey(
+                        secretKeyBytes = seed,
+                        verifierAddress = identity.verifierAddress
+                    )
+                }
+            }
+            registerDelegatedKeypairs(picked.delegatedKeyPairs)
+        }
+    } finally {
+        clearInProcessEd25519Keys(ed25519Keys)
         clearDelegatedKeypairs()
     }
 }

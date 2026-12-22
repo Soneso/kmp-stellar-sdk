@@ -64,6 +64,12 @@ tasks.register<Copy>("productionDist") {
     from(file("$projectDir/build/processedResources/js/main"))
     into(file("$projectDir/dist"))
     include("index.html")
+
+    // The token WASM that DemoTokenService loads from /wasm/; the source vite.config.js copies.
+    from("../shared/src/commonMain/resources/wasm") {
+        into("wasm")
+        include("*.wasm")
+    }
 }
 
 // Vite preview task

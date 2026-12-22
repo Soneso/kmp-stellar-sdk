@@ -7,6 +7,7 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
+import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.smartaccount.core.*
@@ -18,6 +19,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /**
@@ -35,6 +37,57 @@ import kotlin.test.assertTrue
  * All tests use in-memory state to avoid network dependencies.
  */
 class ExternalSignerManagerTest {
+    @Test
+    fun testCallerCancellationBoundaries() = runTest {
+        val verifier = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+        val keypair = KeyPair.random()
+        val rows: List<Pair<String, suspend (OZExternalSignerManager) -> Unit>> = listOf(
+            "addFromSecret" to { it.addFromSecret(keypair.getSecretSeed()!!.concatToString()) },
+            "canSignFor" to { it.canSignFor(OTHER_WALLET_ADDRESS) },
+            "get" to { it.get(OTHER_WALLET_ADDRESS) }, "getAll" to { it.getAll() },
+            "hasSigners" to { it.hasSigners() },
+            "signAuthEntry" to { it.signAuthEntry(OTHER_WALLET_ADDRESS, "preimage") },
+            "remove" to { it.remove(OTHER_WALLET_ADDRESS) }, "removeAll" to { it.removeAll() },
+            "addEd25519FromRawKey" to { it.addEd25519FromRawKey(ByteArray(32), verifier) },
+            "signEd25519AuthDigest" to { it.signEd25519AuthDigest(verifier, ByteArray(32), ByteArray(32)) },
+            "removeEd25519" to { it.removeEd25519(verifier, ByteArray(32)) }
+        )
+        val noDependency = setOf("addFromSecret", "addEd25519FromRawKey", "removeEd25519")
+        for ((name, call) in rows) for (onEntry in listOf(true, false)) {
+            if (!onEntry && name in noDependency) continue
+            var calls = 0
+            var cancel: () -> Unit = {}
+            fun reply() { calls++; cancel() }
+            val adapter = object : ExternalWalletAdapter by RecordingWalletAdapter() {
+                override fun canSignFor(address: String): Boolean {
+                    if (name != "signAuthEntry") reply()
+                    return true
+                }
+                override fun getWalletForAddress(address: String): ConnectedWallet? { reply(); return null }
+                override fun getConnectedWallets(): List<ConnectedWallet> { reply(); return emptyList() }
+                override suspend fun signAuthEntry(preimageXdr: String, options: SignAuthEntryOptions?): SignAuthEntryResult {
+                    reply()
+                    throw IllegalStateException("signing failed")
+                }
+                override suspend fun disconnectByAddress(address: String) { reply() }
+                override suspend fun disconnect() { reply() }
+            }
+            val ed25519 = object : OZExternalEd25519SignerAdapter {
+                override fun canSignFor(verifierAddress: String, publicKey: ByteArray) = true
+                override suspend fun signAuthDigest(authDigest: ByteArray, publicKey: ByteArray): ByteArray {
+                    reply()
+                    return ByteArray(64)
+                }
+            }
+            val manager = OZExternalSignerManager(Network.TESTNET.networkPassphrase, adapter, ed25519)
+            assertCallerCancellation { cancelCall ->
+                cancel = cancelCall
+                if (onEntry) cancel()
+                call(manager)
+            }
+            assertEquals(if (onEntry) 0 else 1, calls, name)
+        }
+    }
 
     // MARK: - Test Fixtures
 
@@ -294,6 +347,27 @@ class ExternalSignerManagerTest {
         assertEquals(1, manager.getAll().size)
     }
 
+    @Test
+    fun testRemove_whenCallerCancelled_clearsKeypairAndReportsCancellation() = runTest {
+        val manager = createManager()
+        val keypair = KeyPair.random()
+        val address = manager.addFromSecret(keypair.getSecretSeed()!!.concatToString())
+
+        assertTrue(manager.canSignFor(address))
+
+        assertCallerCancellation { cancel ->
+            cancel()
+            manager.remove(address)
+        }
+
+        assertFalse(
+            manager.canSignFor(address),
+            "remove must clear the in-memory keypair even when the caller is cancelled"
+        )
+        assertTrue(manager.getAll().isEmpty(), "getAll must be empty after cancelled remove")
+        assertFalse(manager.hasSigners(), "hasSigners must return false after cancelled remove")
+    }
+
     // MARK: - removeAll Tests
 
     @Test
@@ -322,6 +396,34 @@ class ExternalSignerManagerTest {
 
         // Should not throw
         manager.removeAll()
+    }
+
+    @Test
+    fun testRemoveAll_whenCallerCancelled_clearsInMemorySignersAndReportsCancellation() = runTest {
+        val manager = createManager()
+        val keypair = KeyPair.random()
+        val address = manager.addFromSecret(keypair.getSecretSeed()!!.concatToString())
+        val rawSeed = ByteArray(32) { (it + 11).toByte() }
+        val ed25519PublicKey = manager.addEd25519FromRawKey(rawSeed, VERIFIER_A)
+
+        assertTrue(manager.canSignFor(address))
+        assertTrue(manager.canSignEd25519For(VERIFIER_A, ed25519PublicKey))
+
+        assertCallerCancellation { cancel ->
+            cancel()
+            manager.removeAll()
+        }
+
+        assertFalse(
+            manager.canSignFor(address),
+            "removeAll must clear in-memory keypairs even when the caller is cancelled"
+        )
+        assertTrue(manager.getAll().isEmpty(), "getAll must be empty after cancelled removeAll")
+        assertFalse(manager.hasSigners(), "hasSigners must return false after cancelled removeAll")
+        assertFalse(
+            manager.canSignEd25519For(VERIFIER_A, ed25519PublicKey),
+            "removeAll must clear in-memory Ed25519 keys even when the caller is cancelled"
+        )
     }
 
     // MARK: - clearInMemorySigners Tests
@@ -396,13 +498,18 @@ class ExternalSignerManagerTest {
 
     @Test
     fun testSignAuthEntry_noSignerThrows() = runTest {
-        val manager = createManager()
-
-        assertFailsWith<SignerException.NotFound> {
-            manager.signAuthEntry(
-                address = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
-                authEntry = "AAAA" // dummy base64
-            )
+        val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val cases: List<Pair<kotlin.reflect.KClass<out Throwable>, suspend () -> Unit>> = listOf(
+            SignerException.NotFound::class to { createManager().signAuthEntry(seed, "preimage") },
+            TransactionException.SigningFailed::class to {
+                createManager(RecordingWalletAdapter(wallets = listOf(ConnectedWallet(seed, walletId = "test", walletName = "Test")), signFailure = IllegalStateException("adapter failed"))).signAuthEntry(seed, "preimage")
+            }
+        )
+        for ((type, action) in cases) {
+            val error = runCatching { action() }.exceptionOrNull()
+            assertTrue(error != null && error::class == type)
+            assertTrue(error.message?.contains(seed) == false)
+            assertTrue(error.message?.contains("a secret seed (S...)") == true)
         }
     }
 
@@ -493,6 +600,22 @@ class ExternalSignerManagerTest {
             adapter.signAuthEntryCallCount,
             "The adapter must not be asked to sign for an address it cannot sign for"
         )
+    }
+
+    @Test
+    fun testWalletAdapterCanSignForThrows_wrappedInSigningFailedWithCause() = runTest {
+        val failure = IllegalStateException("wallet extension unreachable")
+        val adapter = object : ExternalWalletAdapter by RecordingWalletAdapter() {
+            override fun canSignFor(address: String): Boolean = throw failure
+        }
+        val manager = createManager(walletAdapter = adapter)
+
+        for (call in listOf<suspend () -> Unit>(
+            { manager.canSignFor(OTHER_WALLET_ADDRESS) },
+            { manager.signAuthEntry(address = OTHER_WALLET_ADDRESS, authEntry = "AAAA") }
+        )) {
+            assertSame(failure, assertFailsWith<TransactionException.SigningFailed> { call() }.cause)
+        }
     }
 
     @Test

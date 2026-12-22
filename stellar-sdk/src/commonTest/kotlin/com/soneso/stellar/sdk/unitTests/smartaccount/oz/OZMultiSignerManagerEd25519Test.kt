@@ -9,11 +9,11 @@ package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
 import com.soneso.stellar.sdk.unitTests.smartaccount.SIMULATION_REACHED_SENTINEL
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountEntryXdr
-import com.soneso.stellar.sdk.unitTests.smartaccount.buildAccountThenSimulationErrorMockServer
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildAuthEntry
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildMinimalSorobanData
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildSequentialMockServer
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildSequentialMockServerWithSubmission
+import com.soneso.stellar.sdk.unitTests.smartaccount.buildSimulationErrorMockServer
 import com.soneso.stellar.sdk.unitTests.smartaccount.contractInstanceEntriesResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.latestLedgerResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.ledgerEntriesResponseJson
@@ -65,6 +65,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 // ---------------------------------------------------------------------------
@@ -84,13 +85,12 @@ private class ZeroBytesAdapter(private val targetPublicKey: ByteArray) : OZExter
 }
 
 // ---------------------------------------------------------------------------
-// Adapter that returns a wrong-length signature — causes KeyPair.verify to throw
+// Adapter that returns a wrong-length signature
 // ---------------------------------------------------------------------------
 
 /**
  * Adapter that claims it can sign for a specific public key but returns a signature of
- * wrong length (63 bytes). This causes [KeyPair.verify] to throw an exception rather
- * than return false, exercising the catch-block path in appendEd25519Signature.
+ * wrong length (63 bytes), which the external signer manager refuses.
  */
 private class WrongLengthSignatureAdapter(private val targetPublicKey: ByteArray) : OZExternalEd25519SignerAdapter {
     override fun canSignFor(verifierAddress: String, publicKey: ByteArray): Boolean =
@@ -141,7 +141,7 @@ private fun buildConfig(
 ): OZSmartAccountConfig = OZSmartAccountConfig(
     rpcUrl = "https://soroban-testnet.stellar.org",
     networkPassphrase = Network.TESTNET.networkPassphrase,
-    accountWasmHash = "a" + "0".repeat(63),
+    accountWasmHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a",
     webauthnVerifierAddress = VERIFIER_A,
     externalEd25519Adapter = externalEd25519Adapter,
     deployerKeypair = deployer
@@ -173,12 +173,10 @@ class OZMultiSignerManagerEd25519Test {
     @Test
     fun test_validateSelectedSigners_ed25519WithRegisteredSigner_passes() = runTest {
         val deployer = KeyPair.random()
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
 
-        // The scripted server answers the deployer account lookup and then fails simulation
-        // with a sentinel. Reaching the sentinel proves Ed25519 validation accepted the
+        // The scripted server fails the first simulation with a sentinel. Reaching the sentinel proves Ed25519 validation accepted the
         // registered signer, because simulation runs only after validateSelectedSigners.
-        val mockServer = buildAccountThenSimulationErrorMockServer(accountXdr)
+        val mockServer = buildSimulationErrorMockServer()
 
         val kit = OZSmartAccountKit.createWithServer(
             config = buildConfig(deployer = deployer),
@@ -258,22 +256,21 @@ class OZMultiSignerManagerEd25519Test {
     @Test
     fun test_validateSelectedSigners_ed25519InvalidVerifierAddress_throws() = runTest {
         val kit = OZSmartAccountKit.create(buildConfig())
-        val rawSeed = ByteArray(32) { (it + 1).toByte() }
-        val publicKey = kit.externalSigners.addEd25519FromRawKey(rawSeed, VERIFIER_A)
         kit.setConnectedState("test-credential-id", VERIFIER_B)
-
-        val manager = kit.multiSignerManager
-
-        assertFailsWith<ValidationException.InvalidInput> {
-            manager.submitWithMultipleSigners(
-                hostFunction = stubHostFunction(VERIFIER_B),
-                selectedSigners = listOf(
-                    SelectedSigner.Ed25519(
-                        verifierAddress = "G" + "A".repeat(55), // G-address, not a C-address
-                        publicKey = publicKey
-                    )
-                )
-            )
+        val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+        val cases: List<Pair<kotlin.reflect.KClass<out Throwable>, suspend () -> Unit>> = listOf(
+            ValidationException.InvalidInput::class to {
+                kit.multiSignerManager.submitWithMultipleSigners(stubHostFunction(VERIFIER_B), selectedSigners = listOf(SelectedSigner.Ed25519(seed, ByteArray(32))))
+            },
+            ValidationException.InvalidInput::class to {
+                kit.multiSignerManager.submitWithMultipleSigners(stubHostFunction(VERIFIER_B), selectedSigners = listOf(SelectedSigner.Wallet(seed)))
+            }
+        )
+        for ((type, action) in cases) {
+            val error = runCatching { action() }.exceptionOrNull()
+            assertTrue(error != null && error::class == type)
+            assertTrue(error.message?.contains(seed) == false)
+            assertTrue(error.message?.contains("a secret seed (S...)") == true)
         }
     }
 
@@ -305,9 +302,8 @@ class OZMultiSignerManagerEd25519Test {
         // registered (verifierAddress, publicKey) tuple, so the per-entry signing-source
         // check passes for both and control reaches simulation.
         val deployer = KeyPair.random()
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
 
-        val mockServer = buildAccountThenSimulationErrorMockServer(accountXdr)
+        val mockServer = buildSimulationErrorMockServer()
 
         val kit = OZSmartAccountKit.createWithServer(
             config = buildConfig(deployer = deployer),
@@ -443,14 +439,12 @@ class OZMultiSignerManagerEd25519Test {
         val deployer = KeyPair.random()
 
         // Build the pre-computed XDR values used by the mock RPC server.
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val authEntry = buildAuthEntry(VERIFIER_B)
         val authEntryXdr = authEntry.toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         val countZeroXdr = SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64()
 
         val mockServer = buildSequentialMockServer(
-            accountXdrBase64 = accountXdr,
             authEntryBase64 = authEntryXdr,
             sorobanDataBase64 = sorobanDataXdr,
             countXdrBase64 = countZeroXdr
@@ -602,9 +596,8 @@ class OZMultiSignerManagerEd25519Test {
         // An empty selectedSigners list contains no Ed25519 entries, so the Ed25519
         // signing-source loop has nothing to reject and control reaches simulation.
         val deployer = KeyPair.random()
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
 
-        val mockServer = buildAccountThenSimulationErrorMockServer(accountXdr)
+        val mockServer = buildSimulationErrorMockServer()
 
         val kit = OZSmartAccountKit.createWithServer(
             config = buildConfig(deployer = deployer),
@@ -749,31 +742,46 @@ class OZMultiSignerManagerEd25519Test {
         )
     }
 
+    @Test
+    fun test_validateSelectedSigners_ed25519AdapterCanSignForThrows_throwsSigningFailedWithCause() = runTest {
+        val failure = IllegalStateException("device unreachable")
+        val adapter = object : OZExternalEd25519SignerAdapter {
+            override fun canSignFor(verifierAddress: String, publicKey: ByteArray): Boolean = throw failure
+            override suspend fun signAuthDigest(authDigest: ByteArray, publicKey: ByteArray): ByteArray =
+                error("signAuthDigest must not be reached")
+        }
+        val kit = OZSmartAccountKit.create(buildConfig(externalEd25519Adapter = adapter))
+        kit.setConnectedState("test-credential-id", VERIFIER_B)
+
+        val ex = assertFailsWith<TransactionException.SigningFailed> {
+            kit.multiSignerManager.submitWithMultipleSigners(
+                hostFunction = stubHostFunction(VERIFIER_B),
+                selectedSigners = listOf(SelectedSigner.Ed25519(verifierAddress = VERIFIER_A, publicKey = ByteArray(32)))
+            )
+        }
+        assertSame(failure, ex.cause)
+    }
+
     // ========================================================================
-    // appendEd25519Signature — verify() throws due to wrong-length signature →
-    // caught and re-thrown as TransactionException.SigningFailed
+    // Wrong-length adapter signature → TransactionException.SigningFailed
     // ========================================================================
 
     @Test
-    fun test_submitWithMultipleSigners_ed25519_verifyThrowsException_wrappedInSigningFailed() = runTest {
-        // WrongLengthSignatureAdapter returns a 63-byte signature. Ed25519 verify
-        // must receive exactly 64 bytes; a wrong-length input causes the underlying
-        // crypto library to throw an exception rather than return false. The production
-        // catch block in appendEd25519Signature must wrap this as TransactionException.SigningFailed.
+    fun test_submitWithMultipleSigners_ed25519_wrongLengthSignature_throwsSigningFailed() = runTest {
+        // WrongLengthSignatureAdapter returns a 63-byte signature; the submission fails before
+        // the signature reaches the authorization entry.
         val deployer = KeyPair.random()
 
         val rawSeed = ByteArray(32) { (it + 43).toByte() }
         val signingKeypair = KeyPair.fromSecretSeed(rawSeed)
         val publicKey = signingKeypair.getPublicKey()
 
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val authEntry = buildAuthEntry(VERIFIER_B)
         val authEntryXdr = authEntry.toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         val countZeroXdr = SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64()
 
         val mockServer = buildSequentialMockServer(
-            accountXdrBase64 = accountXdr,
             authEntryBase64 = authEntryXdr,
             sorobanDataBase64 = sorobanDataXdr,
             countXdrBase64 = countZeroXdr
@@ -891,6 +899,28 @@ class OZMultiSignerManagerEd25519Test {
     }
 
     @Test
+    fun test_multiSignerContractCall_targetFnOver32Bytes_throwsInvalidInput() = runTest {
+        // A registered signer and a sentinel simulation: only the function name check can refuse.
+        suspend fun call(targetFn: String) {
+            val kit = OZSmartAccountKit.createWithServer(buildConfig(deployer = KeyPair.random()), buildSimulationErrorMockServer())
+            val publicKey = kit.externalSigners.addEd25519FromRawKey(ByteArray(32) { it.toByte() }, VERIFIER_A)
+            kit.setConnectedState("test-credential-id", VERIFIER_B)
+            kit.multiSignerManager.multiSignerContractCall(
+                target = VERIFIER_A,
+                targetFn = targetFn,
+                selectedSigners = listOf(SelectedSigner.Ed25519(verifierAddress = VERIFIER_A, publicKey = publicKey))
+            )
+        }
+
+        for (tooLong in listOf("f".repeat(33), "€".repeat(11))) {
+            val ex = assertFailsWith<ValidationException.InvalidInput> { call(tooLong) }
+            assertTrue(ex.message.contains("Function name cannot exceed 32 bytes, got: 33"), ex.message)
+        }
+        val ex = assertFailsWith<TransactionException.SimulationFailed> { call("f".repeat(32)) }
+        assertTrue(ex.message.contains(SIMULATION_REACHED_SENTINEL), ex.message)
+    }
+
+    @Test
     fun test_multiSignerContractCall_emptySelectedSigners_throwsInvalidInput() = runTest {
         val kit = OZSmartAccountKit.create(buildConfig())
         kit.setConnectedState("test-credential-id", VERIFIER_B)
@@ -926,9 +956,9 @@ class OZMultiSignerManagerEd25519Test {
                 )
             )
         }
-        assertTrue(
-            ex.message.contains("target must be a valid contract address"),
-            "The target-address guard must fire before any signer or network work; got: ${ex.message}"
+        assertEquals(
+            "Invalid address: target must be a contract (C...) address: \"not-a-contract-address\"",
+            ex.message
         )
     }
 
@@ -1018,12 +1048,10 @@ class OZMultiSignerManagerEd25519Test {
     @Test
     fun test_submitWithMultipleSigners_simulationWithEmptyResults_throwsSimulationFailed() = runTest {
         val deployer = KeyPair.random()
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
 
         val mockServer = buildScriptedMockServer(
             listOf(
-                ledgerEntriesResponseJson(accountXdr),
                 simulateNoResultsResponseJson(sorobanDataXdr)
             )
         )
@@ -1051,12 +1079,10 @@ class OZMultiSignerManagerEd25519Test {
     fun test_submitWithMultipleSigners_simulationResultWithoutAuth_throwsSimulationFailed() = runTest {
         // A read-only simulation result carries an xdr value but no auth array.
         val deployer = KeyPair.random()
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
 
         val mockServer = buildScriptedMockServer(
             listOf(
-                ledgerEntriesResponseJson(accountXdr),
                 simulateResultWithoutAuthResponseJson(sorobanDataXdr)
             )
         )
@@ -1098,10 +1124,8 @@ class OZMultiSignerManagerEd25519Test {
         // it, the pipeline must fail instead of sending a transaction that cannot succeed.
         val mockServer = buildScriptedMockServer(
             listOf(
-                ledgerEntriesResponseJson(accountXdr),
                 simulateWithAuthResponseJson(authEntryXdr, sorobanDataXdr),
                 contractInstanceEntriesResponseJson(VERIFIER_B),
-                ledgerEntriesResponseJson(accountXdr),
                 simulateCountResponseJson(countZeroXdr, sorobanDataXdr),
                 ledgerEntriesResponseJson(accountXdr),
                 simulateErrorResponseJson("HostError: Error(Auth, InvalidAction)")
@@ -1144,13 +1168,11 @@ class OZMultiSignerManagerEd25519Test {
         // neither the smart account nor any selected wallet signer, so nothing can sign it.
         val deployer = KeyPair.random()
 
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val foreignAuthEntryXdr = buildAuthEntry(TARGET_CONTRACT).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         val countZeroXdr = SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64()
 
         val mockServer = buildSequentialMockServer(
-            accountXdrBase64 = accountXdr,
             authEntryBase64 = foreignAuthEntryXdr,
             sorobanDataBase64 = sorobanDataXdr,
             countXdrBase64 = countZeroXdr
@@ -1196,13 +1218,11 @@ class OZMultiSignerManagerEd25519Test {
         // the caller must be told which parameter to supply instead.
         val deployer = KeyPair.random()
 
-        val accountXdr = buildAccountEntryXdr(deployer).toXdrBase64()
         val authEntryXdr = buildAuthEntry(VERIFIER_B).toXdrBase64()
         val sorobanDataXdr = buildMinimalSorobanData().toXdrBase64()
         val countZeroXdr = SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64()
 
         val mockServer = buildSequentialMockServer(
-            accountXdrBase64 = accountXdr,
             authEntryBase64 = authEntryXdr,
             sorobanDataBase64 = sorobanDataXdr,
             countXdrBase64 = countZeroXdr

@@ -17,7 +17,7 @@ import shared
 /// Expanding a card reveals the full signer and policy lists plus edit and remove actions.
 ///
 /// Rule loading and removal delegate to `MacOSBridge.loadContextRules()` and
-/// `MacOSBridge.removeContextRule(ruleId:)`. Removing the last rule is blocked by
+/// `MacOSBridge.removeContextRule(rule:)`. Removing the last rule is blocked by
 /// disabling the button and showing "Last Rule" text instead.
 struct ContextRulesScreen: View {
 
@@ -41,14 +41,16 @@ struct ContextRulesScreen: View {
     @State private var ruleToRemove: ParsedContextRule? = nil
     @State private var isRemoving = false
 
-    // Multi-signer state for rule removal
-    @State private var availableSigners: [SignerInfoBridge] = []
-    @State private var signersLoaded = false
-    /// True when the signer fetch failed; distinguishes load-failed from loaded-empty
-    /// so the UI can warn that multi-signer routing is unavailable.
-    @State private var signerLoadFailed = false
+    // Multi-signer state for rule removal: the signers and the requirement loaded when the user
+    // confirmed the removal, and why they could not be loaded.
+    @State private var signerChoice: SignerChoiceBridge? = nil
+    @State private var signerLoadError: String? = nil
     @State private var showRemoveSignerPicker = false
     @State private var ruleToRemoveWithSigners: ParsedContextRule? = nil
+    /// The running removal, cancelled when the screen disappears.
+    @State private var removeTask: Task<Void, Never>? = nil
+    /// Whether the signer sheet closed through its confirm button, which starts the removal.
+    @State private var removeSignerPickerConfirmed = false
 
     /// Scroll-into-view id for the error card.
     private let errorScrollAnchor = "contextRules.error"
@@ -67,12 +69,12 @@ struct ContextRulesScreen: View {
                 VStack(spacing: 16) {
                     descriptionCard
                     actionButtonsRow
-                    if signerLoadFailed {
-                        signerLoadWarning
-                    }
                     if let message = errorMessage {
                         ErrorCard(message: message, font: .callout)
                             .id(errorScrollAnchor)
+                    }
+                    if let loadError = signerLoadError, let rule = ruleToRemoveWithSigners {
+                        SignerLoadErrorCard(message: loadError, onRetry: { startRemove(rule: rule) })
                     }
                     if !appState.isConnected {
                         notConnectedCard
@@ -104,8 +106,8 @@ struct ContextRulesScreen: View {
             .navigationToolbar(title: "Context Rules")
             .task {
                 await loadRules()
-                await loadSigners()
             }
+            .onDisappear { removeTask?.cancel() }
             .onChange(of: errorMessage) { newValue in
                 guard newValue != nil else { return }
                 Task { @MainActor in
@@ -123,7 +125,7 @@ struct ContextRulesScreen: View {
                 Button("Remove", role: .destructive) {
                     if let rule = ruleToRemove {
                         ruleToRemove = nil
-                        Task { await performRemove(rule: rule) }
+                        startRemove(rule: rule)
                     }
                 }
                 Button("Cancel", role: .cancel) {
@@ -137,20 +139,30 @@ struct ContextRulesScreen: View {
                     )
                 }
             }
-            .sheet(isPresented: $showRemoveSignerPicker) {
+            .sheet(isPresented: $showRemoveSignerPicker, onDismiss: {
+                // Any close other than confirm, Escape included, removes nothing.
+                if !removeSignerPickerConfirmed {
+                    ruleToRemoveWithSigners = nil
+                    isRemoving = false
+                }
+                removeSignerPickerConfirmed = false
+            }) {
                 if let rule = ruleToRemoveWithSigners {
                     SignerPickerSheet(
-                        signers: availableSigners,
+                        signers: KotlinInterop.toArray(signerChoice?.signers, as: SignerInfoBridge.self),
                         activeCredentialId: appState.credentialId,
                         description: "Choose which signers co-authorize removing this context rule. " +
                             "For Stellar account signers, enter the secret key to enable signing.",
+                        requirementRuleName: signerChoice?.requirementRuleName,
+                        requiredIds: signerChoice?.requiredIdentifiers ?? [],
+                        preselectedIds: signerChoice?.preselectedIdentifiers ?? [],
                         onConfirm: { selected, secretKeys, ed25519Secrets in
+                            removeSignerPickerConfirmed = true
                             showRemoveSignerPicker = false
-                            // Auth signers are existing on-chain signers, so isPending is always false here.
-                            let signerDescs = selected.map { SignerDescriptor(type: $0.type, value: $0.identifier, isPending: false) }
+                            let signerDescs = selected.map { SignerDescriptor(type: $0.type, value: $0.identifier) }
                             let capturedRule = rule
                             ruleToRemoveWithSigners = nil
-                            Task {
+                            removeTask = Task {
                                 await performRemoveWithSigners(
                                     rule: capturedRule,
                                     signerDescs: signerDescs,
@@ -159,10 +171,7 @@ struct ContextRulesScreen: View {
                                 )
                             }
                         },
-                        onDismiss: {
-                            showRemoveSignerPicker = false
-                            ruleToRemoveWithSigners = nil
-                        },
+                        onDismiss: { showRemoveSignerPicker = false },
                         bridge: bridgeWrapper.bridge
                     )
                 }
@@ -223,17 +232,6 @@ struct ContextRulesScreen: View {
             .buttonStyle(.plain)
             .disabled(isLoading || isRemoving || !appState.isConnected)
         }
-    }
-
-    // MARK: - Signer load warning
-
-    /// Non-blocking notice that the signer list could not be loaded. Single-signer
-    /// rule removal keeps working; only the multi-signer picker is unavailable.
-    private var signerLoadWarning: some View {
-        Text("Could not load signers — multi-signer operations unavailable")
-            .font(.footnote)
-            .foregroundColor(Material3Colors.badgeExpiryText)
-            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - Not connected card
@@ -626,36 +624,71 @@ struct ContextRulesScreen: View {
         }
         do {
             let result = try await bridge.loadContextRules()
+            guard !Task.isCancelled else { return }
             let loaded = KotlinInterop.toArray(result, as: ParsedContextRule.self)
             await MainActor.run {
                 rules = loaded
                 isLoading = false
             }
         } catch {
+            guard !Task.isCancelled else { return }
             await MainActor.run {
+                defer { isLoading = false }
+                guard KotlinInterop.operationError(error) != .cancelled else { return }
                 errorMessage = "\(failureMessage): \(error.localizedDescription)"
-                isLoading = false
             }
         }
     }
 
-    private func performRemove(rule: ParsedContextRule) async {
-        // Check if multi-signer authorization is needed
-        let isSinglePasskey = !(signersLoaded && availableSigners.count > 1)
-
-        if !isSinglePasskey {
-            await MainActor.run {
-                ruleToRemoveWithSigners = rule
-                showRemoveSignerPicker = true
+    /// Starts a confirmed removal: the rule actions are disabled at once, then the signers and
+    /// the requirement of the authorizing rule load. The connected passkey alone signs without
+    /// the sheet; any other signer opens it. A failed load submits nothing and offers a retry.
+    private func startRemove(rule: ParsedContextRule) {
+        guard !isRemoving, let contractId = appState.contractId else { return }
+        isRemoving = true
+        errorMessage = nil
+        signerLoadError = nil
+        ruleToRemoveWithSigners = rule
+        removeTask = Task {
+            let load = await SignerSelectionSupport.loadSignerChoice(
+                bridge: bridgeWrapper.bridge,
+                contractAddress: contractId,
+                action: "Removing the rule"
+            )
+            guard !Task.isCancelled else { return }
+            switch load {
+            case .loaded(let choice):
+                if choice.connectedPasskeyOnly {
+                    await MainActor.run { ruleToRemoveWithSigners = nil }
+                    await performRemoveWithSigners(rule: rule, signerDescs: [], secretKeys: [:], ed25519Secrets: [:])
+                } else {
+                    await MainActor.run {
+                        signerChoice = choice
+                        showRemoveSignerPicker = true
+                    }
+                }
+            case .failed(let message):
+                await MainActor.run {
+                    signerLoadError = message
+                    isRemoving = false
+                }
+            case .needsPasskeyConnection(let message):
+                await MainActor.run {
+                    ruleToRemoveWithSigners = nil
+                    errorMessage = message
+                    isRemoving = false
+                }
+            case nil:
+                await MainActor.run {
+                    ruleToRemoveWithSigners = nil
+                    isRemoving = false
+                }
             }
-            return
         }
-
-        // Single-signer path
-        await performRemoveWithSigners(rule: rule, signerDescs: [], secretKeys: [:], ed25519Secrets: [:])
     }
 
-    /// Performs rule removal with optional multi-signer authorization.
+    /// Performs rule removal with optional multi-signer authorization. A cancelled task changes
+    /// nothing on the screen after the call.
     private func performRemoveWithSigners(
         rule: ParsedContextRule,
         signerDescs: [SignerDescriptor],
@@ -663,53 +696,46 @@ struct ContextRulesScreen: View {
         ed25519Secrets: [String: String]
     ) async {
         let bridge = bridgeWrapper.bridge
-        let ruleIdForBridge = Int32(bitPattern: rule.id)
         await MainActor.run {
             isRemoving = true
         }
         do {
-            let result = try await bridge.removeContextRule(
-                ruleId: ruleIdForBridge,
-                signerDescriptors: signerDescs,
-                delegatedSecretKeys: secretKeys,
-                ed25519SecretKeys: ed25519Secrets
-            )
+            let result = try await cancellableBridgeCall { cancellation in
+                try await bridge.removeContextRule(
+                    rule: rule,
+                    signerDescriptors: signerDescs,
+                    delegatedSecretKeys: secretKeys,
+                    ed25519SecretKeys: ed25519Secrets,
+                    cancellation: cancellation
+                )
+            }
+            guard !Task.isCancelled else { return }
             if result.success {
                 await loadRules(failureMessage: "Failed to refresh rules")
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     isRemoving = false
                 }
             } else {
                 let errMsg = result.error ?? "Unknown error"
                 await MainActor.run {
-                    errorMessage = "Failed to remove rule: \(errMsg)"
+                    errorMessage = bridge.isUserCancellation(message: errMsg)
+                        ? "Passkey authentication cancelled"
+                        : "Failed to remove rule: \(bridge.describeAuthorizationFailure(message: errMsg))"
                     isRemoving = false
                 }
             }
         } catch {
+            guard KotlinInterop.operationError(error) != .cancelled, !Task.isCancelled else { return }
             let msg = error.localizedDescription
             await MainActor.run {
+                defer { isRemoving = false }
                 if bridge.isUserCancellation(message: msg) {
                     errorMessage = "Passkey authentication cancelled"
                 } else {
-                    errorMessage = "Failed to remove rule: \(msg)"
+                    errorMessage = "Failed to remove rule: \(bridge.describeAuthorizationFailure(message: msg))"
                 }
-                isRemoving = false
             }
-        }
-    }
-
-    /// Loads the available signers. On failure, single-signer rule removal stays
-    /// usable; the load-failed flag drives the multi-signer-unavailable warning.
-    private func loadSigners() async {
-        guard appState.isConnected else { return }
-        let result = await SignerSelectionSupport.loadAvailableSigners(bridge: bridgeWrapper.bridge)
-        await MainActor.run {
-            if !result.loadFailed {
-                availableSigners = result.signers
-            }
-            signersLoaded = true
-            signerLoadFailed = result.loadFailed
         }
     }
 }

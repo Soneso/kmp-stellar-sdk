@@ -20,6 +20,7 @@ import com.soneso.stellar.sdk.smartaccount.core.StorageException
 import com.soneso.stellar.sdk.smartaccount.core.TransactionException
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
 import com.soneso.stellar.sdk.smartaccount.core.WalletException
+import com.soneso.stellar.sdk.smartaccount.core.WalletProvenanceReason
 import com.soneso.stellar.sdk.smartaccount.core.WebAuthnException
 import kotlin.test.Test
 import kotlin.test.assertContains
@@ -187,8 +188,20 @@ class SmartAccountErrorsTest {
     }
 
     @Test
-    fun testErrorCode_totalEnumEntries_is29() {
-        assertEquals(29, SmartAccountErrorCode.entries.size)
+    fun testErrorCode_walletCodeNotAccepted_is2005() {
+        assertEquals(2005, SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED.code)
+    }
+
+    @Test
+    fun testErrorCode_walletVerificationCodes_are2006To2008() {
+        assertEquals(2006, SmartAccountErrorCode.WALLET_PROVENANCE_UNVERIFIED.code)
+        assertEquals(2007, SmartAccountErrorCode.WALLET_OWNERSHIP_UNVERIFIED.code)
+        assertEquals(2008, SmartAccountErrorCode.WALLET_INDEXER_BEHIND.code)
+    }
+
+    @Test
+    fun testErrorCode_totalEnumEntries_is33() {
+        assertEquals(33, SmartAccountErrorCode.entries.size)
     }
 
     @Test
@@ -613,6 +626,110 @@ class SmartAccountErrorsTest {
     fun testWalletException_notFound_exactMessageFormat() {
         val ex = WalletException.notFound("wallet-42")
         assertEquals("Wallet not found: wallet-42", ex.message)
+    }
+
+    @Test
+    fun testWalletException_codeNotAccepted_withHash_setsCodeMessagePropertiesAndCause() {
+        val contractId = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+        val actualHash = "f".repeat(64)
+        val accepted = listOf("1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a")
+        val cause = RuntimeException("mismatch")
+
+        val ex = WalletException.codeNotAccepted(contractId, actualHash, accepted, cause)
+
+        assertEquals(SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED, ex.code)
+        assertEquals(2005, ex.code.code)
+        assertEquals(
+            "Smart account $contractId runs code $actualHash that is not in acceptedWasmHashes. If the account was upgraded on purpose, add this hash to acceptedWasmHashes.",
+            ex.message
+        )
+        assertEquals(contractId, ex.contractId)
+        assertEquals(actualHash, ex.actualWasmHash)
+        assertEquals(accepted, ex.acceptedWasmHashes)
+        assertSame(cause, ex.cause)
+    }
+
+    @Test
+    fun testWalletException_codeNotAccepted_withoutWasmCode_setsCodeMessagePropertiesAndCause() {
+        val contractId = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+        val accepted = listOf("1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a")
+        val cause = RuntimeException("no wasm")
+
+        val ex = WalletException.codeNotAccepted(contractId, null, accepted, cause)
+
+        assertEquals(SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED, ex.code)
+        assertEquals(2005, ex.code.code)
+        assertEquals(
+            "Smart account $contractId runs no WASM code, so it cannot match acceptedWasmHashes.",
+            ex.message
+        )
+        assertEquals(contractId, ex.contractId)
+        assertNull(ex.actualWasmHash)
+        assertEquals(accepted, ex.acceptedWasmHashes)
+        assertSame(cause, ex.cause)
+    }
+
+    @Test
+    fun testWalletException_provenanceUnverified_setsCodeMessagePropertiesAndCause() {
+        val contractId = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+        val cause = RuntimeException("410")
+
+        val ex = WalletException.provenanceUnverified(
+            contractId, WalletProvenanceReason.CREATION_HISTORY_UNAVAILABLE, "no history holds the creation", cause
+        )
+
+        assertEquals(SmartAccountErrorCode.WALLET_PROVENANCE_UNVERIFIED, ex.code)
+        assertEquals("Cannot verify the creation of smart account $contractId: no history holds the creation", ex.message)
+        assertEquals(contractId, ex.contractId)
+        assertEquals(WalletProvenanceReason.CREATION_HISTORY_UNAVAILABLE, ex.reason)
+        assertSame(cause, ex.cause)
+    }
+
+    @Test
+    fun testWalletException_ownershipUnverified_setsCodeMessagePropertiesAndCause() {
+        val contractId = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+        val cause = RuntimeException("3000")
+
+        val ex = WalletException.ownershipUnverified(contractId, "AQID", "rule 0 does not exist", cause)
+
+        assertEquals(SmartAccountErrorCode.WALLET_OWNERSHIP_UNVERIFIED, ex.code)
+        assertEquals("Cannot verify that passkey AQID controls smart account $contractId: rule 0 does not exist", ex.message)
+        assertEquals(contractId, ex.contractId)
+        assertEquals("AQID", ex.credentialId)
+        assertSame(cause, ex.cause)
+    }
+
+    @Test
+    fun testWalletException_indexerBehind_setsCodeMessageAndLedgers() {
+        val contractId = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+
+        val ex = WalletException.indexerBehind(contractId, indexedThroughLedger = 1000L, latestLedger = 1010L)
+
+        assertEquals(SmartAccountErrorCode.WALLET_INDEXER_BEHIND, ex.code)
+        assertEquals(
+            "The indexer has indexed through ledger 1000 of 1010 and does not list smart account $contractId yet; " +
+                "connect again once it has caught up.",
+            ex.message
+        )
+        assertEquals(contractId, ex.contractId)
+        assertEquals(1000L, ex.indexedThroughLedger)
+        assertEquals(1010L, ex.latestLedger)
+        assertNull(ex.cause)
+    }
+
+    @Test
+    fun testWalletProvenanceReason_permanentReasons() {
+        val permanent = WalletProvenanceReason.entries.filter { it.isPermanent }.toSet()
+        assertEquals(
+            setOf(
+                WalletProvenanceReason.NOT_TOP_LEVEL_CREATION,
+                WalletProvenanceReason.CREATION_HASH_UNKNOWN,
+                WalletProvenanceReason.CREATION_HISTORY_UNAVAILABLE,
+                WalletProvenanceReason.INDEXER_TARGET_MISSING
+            ),
+            permanent
+        )
+        assertEquals(13, WalletProvenanceReason.entries.size)
     }
 
     @Test

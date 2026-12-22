@@ -98,7 +98,9 @@ struct KeyEntryDraft {
 /// Modal sheet for selecting one or more signers during a multi-signer transfer.
 ///
 /// Displays available signers grouped by type: passkey, delegated, and Ed25519.
-/// The currently connected passkey is auto-selected on presentation. Delegated
+/// The currently connected passkey and `preselectedIds` are selected on
+/// presentation. With a `requirementRuleName` the sheet lists the required signers
+/// that are not selected and keeps Confirm disabled until all are. Delegated
 /// signers require the user to enter and verify a Stellar secret key before they
 /// can be selected. Ed25519 signers require the user to enter and verify a
 /// hex-encoded 32-byte seed whose derived public key must match the signer's
@@ -133,6 +135,14 @@ struct SignerPickerSheet: View {
     var title: String = "Select Signers"
     /// Explanatory text shown below the title, specific to the operation being authorized.
     var description: String = "Choose which signers to use for this transaction."
+    /// Name of the policy-free rule that authorizes the operation, or nil. Every one of its
+    /// signers (`requiredIds`) must be selected before the sheet confirms.
+    var requirementRuleName: String? = nil
+    /// Identifiers of the signers the operation must carry.
+    var requiredIds: [String] = []
+    /// Identifiers the sheet selects when it opens: the connected passkey and the required
+    /// passkeys this device stores.
+    var preselectedIds: [String] = []
     let onConfirm: ([SignerInfoBridge], [String: String], [String: String]) -> Void
     let onDismiss: () -> Void
 
@@ -168,6 +178,13 @@ struct SignerPickerSheet: View {
     }
 
     private var selectedCount: Int { selectedIds.count }
+
+    /// Required signers that are not selected yet, in the rule's order.
+    private var missingRequired: [SignerInfoBridge] {
+        requiredIds.filter { !selectedIds.contains($0) }.compactMap { id in
+            signers.first { $0.identifier == id }
+        }
+    }
 
     // MARK: - Body
 
@@ -221,6 +238,11 @@ struct SignerPickerSheet: View {
                         }
                     }
 
+                    if let ruleName = requirementRuleName, !missingRequired.isEmpty {
+                        missingRequiredSigners(ruleName: ruleName)
+                            .padding(16)
+                    }
+
                     if signers.isEmpty {
                         Text("No signers available for this context.")
                             .font(.callout)
@@ -240,7 +262,7 @@ struct SignerPickerSheet: View {
         .frame(width: 520)
         .background(Material3Colors.surface)
         .cornerRadius(12)
-        .onAppear { autoSelectActivePasskey() }
+        .onAppear { applyInitialSelection() }
     }
 
     // MARK: - Header
@@ -628,7 +650,7 @@ struct SignerPickerSheet: View {
             LoadingButton(
                 action: confirmSelection,
                 isLoading: false,
-                isEnabled: selectedCount > 0,
+                isEnabled: selectedCount > 0 && missingRequired.isEmpty,
                 text: "Confirm (\(selectedCount) selected)",
                 loadingText: "",
                 style: .filled
@@ -641,7 +663,7 @@ struct SignerPickerSheet: View {
 
     // MARK: - Actions
 
-    private func autoSelectActivePasskey() {
+    private func applyInitialSelection() {
         selectedIds.removeAll()
         verifiedSecretKeys.removeAll()
         verifiedEd25519Secrets.removeAll()
@@ -653,6 +675,31 @@ struct SignerPickerSheet: View {
                 selectedIds.insert(passkey.identifier)
             }
         }
+        for id in preselectedIds where signers.contains(where: { $0.identifier == id }) {
+            selectedIds.insert(id)
+        }
+    }
+
+    /// Lists the required signers that are not selected yet.
+    private func missingRequiredSigners(ruleName: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Rule \"\(ruleName)\" has no policies, so every one of its signers must sign. Also select:")
+                .font(.caption)
+                .foregroundColor(Material3Colors.onSurfaceVariant)
+            ForEach(missingRequired, id: \.identifier) { signer in
+                Text(Self.missingSignerLabel(signer))
+                    .font(.caption)
+                    .fontWeight(.semibold)
+                    .foregroundColor(Material3Colors.onSurfaceVariant)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Names a missing signer; a Stellar account signer also shows its address.
+    private static func missingSignerLabel(_ signer: SignerInfoBridge) -> String {
+        guard signer.type == "delegated" else { return signer.displayName }
+        return "\(signer.displayName) \(KotlinInterop.truncateAddress(signer.identifier, prefixLength: 6, suffixLength: 6))"
     }
 
     private func toggleSelection(_ id: String) {
@@ -694,6 +741,7 @@ struct SignerPickerSheet: View {
                     secretKeyEntry.error = "Secret key does not derive the expected account ID for this signer."
                 }
             } catch {
+                guard KotlinInterop.operationError(error) != .cancelled else { return }
                 secretKeyEntry.error = "Validation failed: \(error.localizedDescription)"
             }
         }
@@ -735,6 +783,7 @@ struct SignerPickerSheet: View {
                     ed25519SeedEntry.error = "Seed does not match this signer's public key. Verify you entered the correct seed."
                 }
             } catch {
+                guard KotlinInterop.operationError(error) != .cancelled else { return }
                 ed25519SeedEntry.error = "Validation failed: \(error.localizedDescription)"
             }
         }

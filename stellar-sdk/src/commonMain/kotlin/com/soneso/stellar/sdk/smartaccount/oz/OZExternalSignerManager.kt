@@ -7,12 +7,15 @@
 
 package com.soneso.stellar.sdk.smartaccount.oz
 
+import com.soneso.stellar.sdk.SecretSeedRedaction
 import com.soneso.stellar.sdk.smartaccount.core.*
 
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.crypto.getSha256Crypto
 import com.soneso.stellar.sdk.platformSynchronized
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 // MARK: - Ed25519 Adapter Interface
 
@@ -72,6 +75,9 @@ interface OZExternalEd25519SignerAdapter {
      */
     suspend fun signAuthDigest(authDigest: ByteArray, publicKey: ByteArray): ByteArray
 }
+
+/** Size in bytes of the SHA-256 auth digest an Ed25519 signer signs. */
+private const val AUTH_DIGEST_SIZE = 32
 
 // MARK: - Ed25519 Storage Key
 
@@ -143,6 +149,9 @@ data class ExternalSignerInfo(
 
 /**
  * Manager for external (non-passkey) signers for multi-signature smart account operations.
+ *
+ * A public suspend call whose coroutine is cancelled ends with
+ * [kotlin.coroutines.cancellation.CancellationException].
  *
  * OZExternalSignerManager provides a unified interface for managing Stellar account signers
  * that originate from Ed25519 secret keys or external wallet connections (e.g., Freighter,
@@ -252,7 +261,11 @@ class OZExternalSignerManager(
      * println("Added signer: $address")
      * ```
      */
-    suspend fun addFromSecret(secretKey: String): String {
+    suspend fun addFromSecret(secretKey: String): String = preserveCallerCancellation {
+        addFromSecretInternal(secretKey)
+    }
+
+    private suspend fun addFromSecretInternal(secretKey: String): String {
         // Validate and create keypair
         val keypair: KeyPair = try {
             KeyPair.fromSecretSeed(secretKey)
@@ -282,6 +295,8 @@ class OZExternalSignerManager(
      *
      * @param address The Stellar G-address to check
      * @return True if a keypair or connected wallet can sign for this address
+     * @throws TransactionException.SigningFailed if the wallet adapter throws, with its exception
+     *   as cause; a cancellation passes through
      *
      * Example:
      * ```kotlin
@@ -290,7 +305,11 @@ class OZExternalSignerManager(
      * }
      * ```
      */
-    suspend fun canSignFor(address: String): Boolean {
+    suspend fun canSignFor(address: String): Boolean = preserveCallerCancellation {
+        canSignForInternal(address)
+    }
+
+    private suspend fun canSignForInternal(address: String): Boolean {
         // Check keypair signers first
         val hasKeypair = platformSynchronized(registryLock) {
             keypairSigners.containsKey(address)
@@ -298,11 +317,7 @@ class OZExternalSignerManager(
         if (hasKeypair) return true
 
         // Check wallet adapter
-        if (walletAdapter?.canSignFor(address) == true) {
-            return true
-        }
-
-        return false
+        return walletAdapter != null && walletCanSignFor(walletAdapter, address)
     }
 
     /**
@@ -321,7 +336,11 @@ class OZExternalSignerManager(
      * }
      * ```
      */
-    suspend fun get(address: String): ExternalSignerInfo? {
+    suspend fun get(address: String): ExternalSignerInfo? = preserveCallerCancellation {
+        getInternal(address)
+    }
+
+    private suspend fun getInternal(address: String): ExternalSignerInfo? {
         // Check keypair signers
         val hasKeypair = platformSynchronized(registryLock) {
             keypairSigners.containsKey(address)
@@ -365,7 +384,11 @@ class OZExternalSignerManager(
      * }
      * ```
      */
-    suspend fun getAll(): List<ExternalSignerInfo> {
+    suspend fun getAll(): List<ExternalSignerInfo> = preserveCallerCancellation {
+        getAllInternal()
+    }
+
+    private suspend fun getAllInternal(): List<ExternalSignerInfo> {
         val signers = mutableListOf<ExternalSignerInfo>()
 
         // Add keypair signers (snapshot taken under the registry lock)
@@ -406,7 +429,11 @@ class OZExternalSignerManager(
      *
      * @return True if at least one signer is managed
      */
-    suspend fun hasSigners(): Boolean {
+    suspend fun hasSigners(): Boolean = preserveCallerCancellation {
+        hasSignersInternal()
+    }
+
+    private suspend fun hasSignersInternal(): Boolean {
         val hasKeypairs = platformSynchronized(registryLock) {
             keypairSigners.isNotEmpty()
         }
@@ -427,11 +454,16 @@ class OZExternalSignerManager(
      *
      * Keypair signers take precedence over wallet signers when both exist for the same address.
      *
+     * This method does not check whether the entry changes the smart account; the signing pipelines
+     * of the kit make that check.
+     *
      * @param address The G-address identifying which signer to use
      * @param authEntry Base64-encoded HashIdPreimage XDR to sign
      * @return The signing result containing the base64-encoded signature and signer address
      * @throws SignerException.NotFound if no signer is available for the address
-     * @throws TransactionException.SigningFailed if the signing operation fails
+     * @throws TransactionException.SigningFailed if the signing operation fails, or with the
+     *   adapter's exception as cause if a call to the wallet adapter throws; a cancellation passes
+     *   through
      *
      * Example:
      * ```kotlin
@@ -447,6 +479,13 @@ class OZExternalSignerManager(
     suspend fun signAuthEntry(
         address: String,
         authEntry: String
+    ): SignAuthEntryResult = preserveCallerCancellation {
+        signAuthEntryInternal(address, authEntry)
+    }
+
+    private suspend fun signAuthEntryInternal(
+        address: String,
+        authEntry: String
     ): SignAuthEntryResult {
         // Try keypair signer first
         val keypair = platformSynchronized(registryLock) {
@@ -458,19 +497,14 @@ class OZExternalSignerManager(
         }
 
         // Try wallet adapter
-        if (walletAdapter != null && walletAdapter.canSignFor(address)) {
-            val result = try {
+        if (walletAdapter != null && walletCanSignFor(walletAdapter, address)) {
+            val result = signingCall("External wallet signing failed for ${SecretSeedRedaction.keyPositionText(address)}") {
                 walletAdapter.signAuthEntry(
                     authEntry,
                     SignAuthEntryOptions(
                         networkPassphrase = networkPassphrase,
                         address = address
                     )
-                )
-            } catch (e: Exception) {
-                throw TransactionException.signingFailed(
-                    "External wallet signing failed for $address: ${e.message}",
-                    e
                 )
             }
 
@@ -480,7 +514,7 @@ class OZExternalSignerManager(
             )
         }
 
-        throw SignerException.notFound(address)
+        throw SignerException.notFound(SecretSeedRedaction.keyPositionText(address))
     }
 
     // MARK: - Remove Signers
@@ -492,6 +526,12 @@ class OZExternalSignerManager(
      * calls [ExternalWalletAdapter.disconnectByAddress] to clean up the adapter's
      * runtime state. Both types are cleaned up if present.
      *
+     * The in-memory keypair is removed even when the calling coroutine is already
+     * cancelled, so signing secrets are released on cancelled cleanup paths. The
+     * call still ends with [kotlin.coroutines.cancellation.CancellationException]
+     * afterwards, stopping before disconnecting the external wallet adapter when
+     * already cancelled.
+     *
      * @param address The G-address of the signer to remove
      *
      * Example:
@@ -501,13 +541,16 @@ class OZExternalSignerManager(
      * ```
      */
     suspend fun remove(address: String) {
-        // Remove from keypair signers
+        // Remove from keypair signers before checking cancellation so in-memory signing
+        // material is released even when the caller is cancelled.
         platformSynchronized(registryLock) {
             keypairSigners.remove(address)
         }
 
         // Disconnect from wallet adapter
-        walletAdapter?.disconnectByAddress(address)
+        preserveCallerCancellation {
+            walletAdapter?.disconnectByAddress(address)
+        }
     }
 
     /**
@@ -516,6 +559,12 @@ class OZExternalSignerManager(
      * Clears all keypair signers and all Ed25519 registrations from memory and
      * disconnects all external wallets.
      *
+     * All in-memory signing material is cleared even when the calling coroutine is
+     * already cancelled, so signing secrets are released on cancelled cleanup paths.
+     * The call still ends with [kotlin.coroutines.cancellation.CancellationException]
+     * afterwards, stopping before disconnecting external wallets when already
+     * cancelled.
+     *
      * Example:
      * ```kotlin
      * manager.removeAll()
@@ -523,10 +572,14 @@ class OZExternalSignerManager(
      * ```
      */
     suspend fun removeAll() {
+        // Clear in-memory signing material before checking cancellation so secrets are
+        // released even when the caller is cancelled.
         clearInMemorySigners()
 
         // Disconnect all wallets
-        walletAdapter?.disconnect()
+        preserveCallerCancellation {
+            walletAdapter?.disconnect()
+        }
     }
 
     /**
@@ -568,7 +621,11 @@ class OZExternalSignerManager(
      * @throws ValidationException.InvalidInput when [secretKeyBytes] is not exactly 32 bytes.
      * @throws SignerException.Invalid when keypair construction fails.
      */
-    suspend fun addEd25519FromRawKey(secretKeyBytes: ByteArray, verifierAddress: String): ByteArray {
+    suspend fun addEd25519FromRawKey(secretKeyBytes: ByteArray, verifierAddress: String): ByteArray = preserveCallerCancellation {
+        addEd25519FromRawKeyInternal(secretKeyBytes, verifierAddress)
+    }
+
+    private suspend fun addEd25519FromRawKeyInternal(secretKeyBytes: ByteArray, verifierAddress: String): ByteArray {
         if (secretKeyBytes.size != SmartAccountConstants.ED25519_SECRET_KEY_SIZE) {
             throw ValidationException.invalidInput(
                 "secretKeyBytes",
@@ -610,10 +667,12 @@ class OZExternalSignerManager(
      * @param verifierAddress The C-strkey of the Ed25519 verifier contract.
      * @param publicKey The 32-byte Ed25519 public key identifying the signer slot.
      * @return `true` when a signing source is available for this signer.
+     * @throws TransactionException.SigningFailed if the adapter throws, with its exception as
+     *   cause; a cancellation passes through
      */
     fun canSignEd25519For(verifierAddress: String, publicKey: ByteArray): Boolean {
         val adapter = ed25519Adapter
-        if (adapter != null && adapter.canSignFor(verifierAddress, publicKey)) {
+        if (adapter != null && ed25519AdapterCanSignFor(adapter, verifierAddress, publicKey)) {
             return true
         }
         val storeKey = Ed25519SignerKey(
@@ -637,30 +696,54 @@ class OZExternalSignerManager(
      * [OZExternalEd25519SignerAdapter.signAuthDigest] is awaited, preventing deadlock with
      * adapters that may call back into the manager.
      *
+     * This method does not check whether the entry changes the smart account; the signing pipelines
+     * of the kit make that check. It does not verify the signature; the multi-signer submission
+     * does.
+     *
      * @param verifierAddress The C-strkey of the Ed25519 verifier contract.
      * @param publicKey The 32-byte Ed25519 public key identifying the signer slot.
      * @param authDigest The 32-byte auth digest to sign.
      * @return The 64-byte raw Ed25519 signature over [authDigest].
-     * @throws ValidationException.InvalidInput when no signing source is registered.
-     * @throws TransactionException.SigningFailed when the adapter or in-memory keypair fails.
+     * @throws ValidationException.InvalidInput when [authDigest] is not 32 bytes, checked before
+     *   the adapter is called, or when no signing source is registered.
+     * @throws TransactionException.SigningFailed when the in-memory keypair is public-only, with
+     *   the keypair's exception as cause when its signing throws, when the adapter returns a
+     *   signature that is not 64 bytes, or with the adapter's exception as cause when an adapter
+     *   call throws; a cancellation passes through.
      */
     suspend fun signEd25519AuthDigest(
         verifierAddress: String,
         publicKey: ByteArray,
         authDigest: ByteArray,
+    ): ByteArray = preserveCallerCancellation {
+        signEd25519AuthDigestInternal(verifierAddress, publicKey, authDigest)
+    }
+
+    private suspend fun signEd25519AuthDigestInternal(
+        verifierAddress: String,
+        publicKey: ByteArray,
+        authDigest: ByteArray
     ): ByteArray {
+        if (authDigest.size != AUTH_DIGEST_SIZE) {
+            throw ValidationException.invalidInput(
+                "authDigest",
+                "Auth digest must be exactly $AUTH_DIGEST_SIZE bytes, got ${authDigest.size}"
+            )
+        }
         val adapter = ed25519Adapter
 
-        if (adapter != null && adapter.canSignFor(verifierAddress, publicKey)) {
+        if (adapter != null && ed25519AdapterCanSignFor(adapter, verifierAddress, publicKey)) {
             // The registry lock is NOT held during the adapter await — the adapter may take
             // several seconds (e.g. user confirmation on a hardware device) and may itself call
             // back into this manager. Holding the lock across the suspend point would deadlock.
-            val rawSignature: ByteArray = try {
+            val verifier = SecretSeedRedaction.keyPositionText(verifierAddress)
+            val rawSignature = signingCall("Ed25519 adapter signing failed for verifier $verifier") {
                 adapter.signAuthDigest(authDigest, publicKey)
-            } catch (e: Exception) {
+            }
+            if (rawSignature.size != SmartAccountConstants.ED25519_SIGNATURE_SIZE) {
                 throw TransactionException.signingFailed(
-                    "Ed25519 adapter signing failed for verifier $verifierAddress: ${e.message}",
-                    e
+                    "Ed25519 adapter signature for verifier $verifier must be exactly " +
+                        "${SmartAccountConstants.ED25519_SIGNATURE_SIZE} bytes, got ${rawSignature.size}"
                 )
             }
             return rawSignature
@@ -671,12 +754,13 @@ class OZExternalSignerManager(
             publicKeyHex = Util.bytesToHex(publicKey)
         )
         val keypair = platformSynchronized(registryLock) { ed25519Signers[storeKey] }
+        val prefix = SecretSeedRedaction.seedKind(verifierAddress)
+            ?: (verifierAddress.take(SmartAccountConstants.ADDRESS_PREFIX_LENGTH) + "...")
 
         if (keypair == null) {
-            val prefix = verifierAddress.take(SmartAccountConstants.ADDRESS_PREFIX_LENGTH)
             throw ValidationException.invalidInput(
                 "selectedSigners",
-                "Ed25519 signer (verifier=${prefix}...) has no registered keypair or adapter. " +
+                "Ed25519 signer (verifier=$prefix) has no registered keypair or adapter. " +
                     "Register an in-memory key via kit.externalSigners.addEd25519FromRawKey(...), " +
                     "or supply config.externalEd25519Adapter when constructing the kit."
             )
@@ -688,7 +772,7 @@ class OZExternalSignerManager(
             )
         }
 
-        return keypair.sign(authDigest)
+        return signingCall("Ed25519 signing failed for verifier $prefix") { keypair.sign(authDigest) }
     }
 
     /**
@@ -696,6 +780,11 @@ class OZExternalSignerManager(
      *
      * Clears the keypair stored under `(verifierAddress, publicKey)`. No-op when no keypair
      * is registered for that pair. The adapter is not affected by this call.
+     *
+     * The in-memory keypair is removed even when the calling coroutine is already
+     * cancelled, so signing secrets are released on cancelled cleanup paths. The
+     * call still ends with [kotlin.coroutines.cancellation.CancellationException]
+     * afterwards.
      *
      * @param verifierAddress The C-strkey of the Ed25519 verifier contract.
      * @param publicKey The 32-byte Ed25519 public key identifying the signer slot to remove.
@@ -708,9 +797,25 @@ class OZExternalSignerManager(
         platformSynchronized(registryLock) {
             ed25519Signers.remove(storeKey)
         }
+        currentCoroutineContext().ensureActive()
     }
 
     // MARK: - Private Signing Helpers
+
+    private fun walletCanSignFor(adapter: ExternalWalletAdapter, address: String): Boolean =
+        signingCall("External wallet canSignFor failed for ${SecretSeedRedaction.keyPositionText(address)}") {
+            adapter.canSignFor(address)
+        }
+
+    private fun ed25519AdapterCanSignFor(
+        adapter: OZExternalEd25519SignerAdapter,
+        verifierAddress: String,
+        publicKey: ByteArray
+    ): Boolean = signingCall(
+        "Ed25519 adapter canSignFor failed for verifier ${SecretSeedRedaction.keyPositionText(verifierAddress)}"
+    ) {
+        adapter.canSignFor(verifierAddress, publicKey)
+    }
 
     /**
      * Signs an auth entry preimage with an Ed25519 keypair.

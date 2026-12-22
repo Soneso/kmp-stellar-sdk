@@ -13,8 +13,9 @@ package com.soneso.smartdemo.flows
  *   from the stored base64 `SCValXdr` arguments that are actually re-submitted, NOT from
  *   the server-supplied display-only `amount`.
  * - [approveRequest] — rebuild the agent's EXACT call from the stored arguments and
- *   re-submit it under the user's Default rule (single-signer passkey path, gasless via
- *   the relayer when configured), then report the resulting transaction hash back.
+ *   sign with the owner's passkey and let the SDK select the authorizing context rule
+ *   (gasless via the relayer), then report the transaction hash back.
+ *   If selection fails (7003), this transaction is not submitted and the request stays pending.
  * - [retryReport] — re-report a previously confirmed on-chain approval whose report-back
  *   failed, WITHOUT re-submitting on-chain.
  * - [rejectRequest] — decline the escalation with an optional note.
@@ -24,25 +25,30 @@ package com.soneso.smartdemo.flows
  * network or a live testnet.
  */
 
+import com.ionspin.kotlin.bignum.integer.BigInteger
 import com.soneso.smartdemo.config.DemoConfig
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.util.CoordinationClient
 import com.soneso.smartdemo.util.CoordinationException
 import com.soneso.smartdemo.util.CoordinationRequest
+import com.soneso.smartdemo.util.PASSKEY_CANCELLED_MESSAGE
+import com.soneso.smartdemo.util.describeAuthorizationFailure
 import com.soneso.smartdemo.util.formatBaseUnitsAsDecimal
 import com.soneso.smartdemo.util.isUserCancellation
 import com.soneso.smartdemo.util.truncateAddress
+import com.soneso.smartdemo.util.withReadableRuleErrors
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.core.ContractErrorCodes
+import com.soneso.stellar.sdk.smartaccount.core.SmartAccountBuilders
+import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
 import com.soneso.stellar.sdk.xdr.SCValTypeXdr
 import com.soneso.stellar.sdk.xdr.SCValXdr
 import com.soneso.stellar.sdk.xdr.XdrReader
-import com.ionspin.kotlin.bignum.integer.BigInteger
-import kotlinx.coroutines.CancellationException
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
+import kotlinx.coroutines.CancellationException
 
 /**
  * Maps an on-chain contract error [reason] code to a human-readable name.
@@ -205,7 +211,7 @@ fun approvedEntryFor(
     )
 }
 
-/** Result of a single-signer contract-call submission under the Default rule. */
+/** Result of a contract call signed with the owner's passkey under an SDK-selected rule. */
 data class ContractCallOutcome(
     val success: Boolean,
     val hash: String?,
@@ -213,7 +219,7 @@ data class ContractCallOutcome(
 )
 
 /**
- * Submits a single-signer contract call under the connected account's Default rule.
+ * Submits a contract call signed with the owner's passkey; the SDK selects the authorizing rule.
  *
  * The production adapter wraps `OZSmartAccountKit.transactionOperations`; tests inject a
  * fake that returns canned [ContractCallOutcome]s or throws.
@@ -261,6 +267,11 @@ object DemoStateConfirmedHashStore : ConfirmedHashStore {
  *   Defaults to [resolveSpendingLimitDecimals], which resolves the native and demo tokens
  *   without a network call and fetches any other token's `decimals()` over RPC. Injected in
  *   tests to supply a deterministic scale.
+ * @param loadSigners Loads the signers and the requirement of the rule that authorizes a call
+ *   in a context. Defaults to [loadSignerChoice]; injected in tests.
+ * @param connectedCredentialId Returns the credential id of the connected passkey.
+ * @param takeFailedPasskey Returns, once, the credential id of the passkey whose prompt failed
+ *   in the last authentication; a failed approval names it.
  */
 class ApprovalInboxFlow(
     private val coordination: CoordinationClient,
@@ -268,6 +279,9 @@ class ApprovalInboxFlow(
     private val resolveConnectedAccount: () -> String?,
     private val confirmedHashStore: ConfirmedHashStore = DemoStateConfirmedHashStore,
     private val resolveDecimals: suspend (tokenContract: String) -> Int = { resolveSpendingLimitDecimals(it) },
+    private val loadSigners: suspend (ContextRuleType) -> SignerChoice = { loadSignerChoice(it) },
+    private val connectedCredentialId: () -> String? = { DemoState.credentialId },
+    private val takeFailedPasskey: () -> ByteArray? = { DemoState.takeFailedPasskeyCredentialId() },
 ) {
     /** True while an approve call is executing, guarding against concurrent in-flight submissions. */
     private var isApproving = false
@@ -434,6 +448,13 @@ class ApprovalInboxFlow(
             // a different smart account than the connected one.
             val connectedAccount = resolveConnectedAccount()
                 ?: return ApprovalResult(success = false, error = NO_WALLET_ERROR)
+
+            // The inbox signs with the connected passkey only, which a wallet opened by its
+            // address does not have.
+            if (connectedCredentialId() == null) {
+                return ApprovalResult(success = false, error = PASSKEY_REQUIRED_ERROR)
+            }
+
             if (connectedAccount != request.smartAccount) {
                 ActivityLogState.error(ACCOUNT_MISMATCH_ERROR)
                 return ApprovalResult(success = false, error = ACCOUNT_MISMATCH_ERROR)
@@ -443,6 +464,11 @@ class ApprovalInboxFlow(
                 decodeArgs(request.args)
             } catch (_: Throwable) {
                 val message = "Cannot decode the stored call arguments. Do not approve."
+                ActivityLogState.error(message)
+                return ApprovalResult(success = false, error = message)
+            }
+
+            connectedPasskeyOnlyError(request.target)?.let { message ->
                 ActivityLogState.error(message)
                 return ApprovalResult(success = false, error = message)
             }
@@ -469,12 +495,16 @@ class ApprovalInboxFlow(
                 "Approving agent call ${request.targetFn} on ${truncateAddress(request.target)}"
             )
 
+            // A passkey failure an earlier operation recorded does not belong to this call.
+            takeFailedPasskey()
             val result: ContractCallOutcome = try {
-                contractCall.contractCall(
-                    target = request.target,
-                    targetFn = request.targetFn,
-                    targetArgs = targetArgs,
-                )
+                withReadableRuleErrors {
+                    contractCall.contractCall(
+                        target = request.target,
+                        targetFn = request.targetFn,
+                        targetArgs = targetArgs,
+                    )
+                }
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 val msg = e.message ?: "Unknown error"
@@ -483,13 +513,20 @@ class ApprovalInboxFlow(
                     return ApprovalResult(success = false, error = "Passkey authentication cancelled")
                 }
                 ActivityLogState.error("Approval failed: $msg")
-                return ApprovalResult(success = false, error = msg)
+                return ApprovalResult(success = false, error = describeAuthorizationFailure(msg, takeFailedPasskey()))
             }
 
             if (!result.success) {
-                val message = "Approval failed: ${result.error ?: "Unknown error"}"
-                ActivityLogState.error(message)
-                return ApprovalResult(success = false, error = message)
+                val error = result.error ?: "Unknown error"
+                if (isUserCancellation(error)) {
+                    ActivityLogState.info(PASSKEY_CANCELLED_MESSAGE)
+                    return ApprovalResult(success = false, error = PASSKEY_CANCELLED_MESSAGE)
+                }
+                ActivityLogState.error("Approval failed: $error")
+                return ApprovalResult(
+                    success = false,
+                    error = "Approval failed: ${describeAuthorizationFailure(error, takeFailedPasskey())}"
+                )
             }
 
             val hash = result.hash ?: ""
@@ -510,6 +547,32 @@ class ApprovalInboxFlow(
         } finally {
             isApproving = false
         }
+    }
+
+    /**
+     * Returns why the connected passkey alone cannot authorize a call to [target], or null when
+     * it can. The inbox submits with the connected passkey only; when the rule that authorizes
+     * the call has no policies, every one of its signers must sign, so a rule with further
+     * signers would refuse the call on-chain.
+     */
+    private suspend fun connectedPasskeyOnlyError(target: String): String? {
+        val choice = try {
+            loadSigners(ContextRuleType.CallContract(target))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            return "The signers could not be loaded, so nothing was submitted: ${e.message ?: e}. " +
+                "Tap Approve to try again."
+        }
+        val requirement = choice.requirement ?: return null
+        val connected = connectedCredentialId()
+        val others = requirement.signers.filterNot { signer ->
+            connected != null && SmartAccountBuilders.signerMatchesCredentialId(signer, connected)
+        }
+        if (others.isEmpty()) return null
+        return "Rule \"${requirement.ruleName}\" has no policies, so this call also needs a signature from " +
+            "${others.joinToString(", ") { signerLabel(it) }}. This demo approves inbox requests with " +
+            "the connected passkey only."
     }
 
     /**
@@ -738,6 +801,9 @@ class ApprovalInboxFlow(
         const val CONFIRMED_NO_HASH_REPORT = "confirmed-on-chain-without-hash"
 
         const val NO_WALLET_ERROR = "No wallet connected. Connect a wallet to approve."
+
+        /** Shown in place of Approve, and returned by [approveRequest], without a connected passkey. */
+        val PASSKEY_REQUIRED_ERROR = passkeyConnectionRequiredMessage("Approving")
         const val ACCOUNT_MISMATCH_ERROR =
             "This escalation targets a different smart account than the one you are connected to."
     }
@@ -745,10 +811,10 @@ class ApprovalInboxFlow(
 
 /**
  * Builds a [ContractCallSubmitter] over the connected kit's single-signer contract-call
- * path under the Default rule, or null when no wallet is connected.
+ * path with the owner's passkey and SDK rule selection, or null when no wallet is connected.
  *
  * The empty-signer single-signer path signs with the connected passkey and submits
- * through the relayer (gasless) when one is configured on the kit.
+ * through the kit's relayer (gasless).
  */
 fun kitContractCallSubmitter(): ContractCallSubmitter? {
     val kit = DemoState.kit ?: return null

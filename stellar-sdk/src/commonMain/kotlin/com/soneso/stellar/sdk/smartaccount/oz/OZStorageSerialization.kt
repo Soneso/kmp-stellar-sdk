@@ -26,13 +26,16 @@ internal data class SerializableCredential(
     val contractId: String? = null,
     val deploymentStatus: String = CredentialDeploymentStatus.PENDING.name,
     val deploymentError: String? = null,
+    val deploymentTransactionHash: String? = null,
     val createdAt: Long,
     val lastUsedAt: Long? = null,
     val nickname: String? = null,
     val isPrimary: Boolean = false,
     val transports: List<String>? = null,
     val deviceType: String? = null,
-    val backedUp: Boolean? = null
+    val backedUp: Boolean? = null,
+    val contextRuleId: UInt? = null,
+    val birthWasmHash: String? = null
 )
 
 /**
@@ -65,13 +68,16 @@ internal fun StoredCredential.toSerializable(): SerializableCredential = Seriali
     contractId = contractId,
     deploymentStatus = deploymentStatus.name,
     deploymentError = deploymentError,
+    deploymentTransactionHash = deploymentTransactionHash,
     createdAt = createdAt,
     lastUsedAt = lastUsedAt,
     nickname = nickname,
     isPrimary = isPrimary,
     transports = transports,
     deviceType = deviceType,
-    backedUp = backedUp
+    backedUp = backedUp,
+    contextRuleId = contextRuleId,
+    birthWasmHash = birthWasmHash
 )
 
 /**
@@ -85,13 +91,16 @@ internal fun SerializableCredential.toStoredCredential(): StoredCredential = Sto
     contractId = contractId,
     deploymentStatus = CredentialDeploymentStatus.valueOf(deploymentStatus),
     deploymentError = deploymentError,
+    deploymentTransactionHash = deploymentTransactionHash,
     createdAt = createdAt,
     lastUsedAt = lastUsedAt,
     nickname = nickname,
     isPrimary = isPrimary,
     transports = transports,
     deviceType = deviceType,
-    backedUp = backedUp
+    backedUp = backedUp,
+    contextRuleId = contextRuleId,
+    birthWasmHash = birthWasmHash
 )
 
 /**

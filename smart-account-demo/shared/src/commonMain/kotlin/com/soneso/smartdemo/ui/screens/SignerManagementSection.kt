@@ -27,15 +27,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -47,6 +42,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -56,8 +53,11 @@ import com.soneso.smartdemo.flows.buildDelegatedSigner
 import com.soneso.smartdemo.flows.buildEd25519Signer
 import com.soneso.smartdemo.flows.loadAvailablePasskeySigners
 import com.soneso.smartdemo.flows.registerPasskeySigner
+import com.soneso.smartdemo.flows.signerLabel
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
+import com.soneso.smartdemo.ui.components.AnnouncedChoices
+import com.soneso.smartdemo.ui.components.AnnouncedOption
 import com.soneso.smartdemo.ui.components.SignerIdentityChip
 import com.soneso.smartdemo.ui.components.signerChipColor
 import com.soneso.smartdemo.util.formatSignerForDisplay
@@ -68,6 +68,7 @@ import com.soneso.stellar.sdk.smartaccount.core.ExternalSigner
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountBuilders
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
 import com.soneso.stellar.sdk.smartaccount.oz.OZConstants
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -86,6 +87,7 @@ import kotlinx.coroutines.launch
  * @param onEditSignerEntriesChanged Callback when edit entries change (edit mode).
  * @param existingSigners All signers from all on-chain rules for the reuse picker (edit mode).
  * @param connectedCredentialId Credential ID of the connected wallet's passkey (edit mode).
+ * @param onPasskeyRegistered Called with each passkey the form registers and stages.
  */
 @Composable
 fun SignerManagementSection(
@@ -118,6 +120,7 @@ fun SignerManagementSection(
     onEditSignerEntriesChanged: ((List<EditSignerEntry>) -> Unit)? = null,
     existingSigners: List<SmartAccountSigner> = emptyList(),
     connectedCredentialId: String? = null,
+    onPasskeyRegistered: (ExternalSigner) -> Unit = {},
     captionModifier: Modifier = Modifier
 ) {
     // --- Signer Header Card ---
@@ -277,7 +280,7 @@ fun SignerManagementSection(
                         },
                         label = { Text("Stellar Address (G-address)") },
                         placeholder = { Text("GABC...") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Stellar Address (G-address)" },
                         singleLine = true,
                         enabled = !isSubmitting,
                         isError = fieldErrors.containsKey("delegatedAddress"),
@@ -301,9 +304,12 @@ fun SignerManagementSection(
                                             // Ephemeral connection — fetch address only, then clean up
                                             try {
                                                 DemoState.walletConnector?.disconnect(connection.address)
-                                            } catch (_: Exception) { }
+                                            } catch (e: Exception) {
+                                                if (e is CancellationException) throw e
+                                            }
                                         }
                                     } catch (e: Exception) {
+                                        if (e is CancellationException) throw e
                                         onFieldErrorsChanged(
                                             fieldErrors + ("delegatedAddress" to
                                                     "Failed to get address from wallet: ${e.message}")
@@ -383,7 +389,7 @@ fun SignerManagementSection(
                         },
                         label = { Text("Ed25519 Public Key (hex)") },
                         placeholder = { Text("64 hex characters") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Ed25519 Public Key (hex)" },
                         singleLine = true,
                         enabled = !isSubmitting,
                         isError = fieldErrors.containsKey("ed25519PublicKey"),
@@ -521,8 +527,8 @@ fun SignerManagementSection(
                             }
 
                             // Load passkey signers from on-chain context rules, excluding
-                            // the wallet owner's passkey (it's on the Default rule and adding
-                            // it to another rule has no effect — Default already authorizes it).
+                            // the wallet owner's passkey to keep this picker focused on additional
+                            // signers. The SDK selects the authorizing rule for each operation.
                             // In edit mode, existingSigners are already displayed above, so
                             // this button loads passkey signers not already covered.
                             if (!isEditing) {
@@ -532,16 +538,14 @@ fun SignerManagementSection(
                                         scope.launch {
                                             onIsLoadingPasskeysChanged(true)
                                             try {
-                                                val loaded = loadAvailablePasskeySigners(
-                                                    excludeCredentialId = connectedCredentialIdForLoad
-                                                )
+                                                val loaded = loadReusablePasskeys(fieldErrors, onFieldErrorsChanged) {
+                                                    loadAvailablePasskeySigners(excludeCredentialId = connectedCredentialIdForLoad)
+                                                } ?: return@launch
                                                 onAvailablePasskeysChanged(loaded)
                                                 onPasskeysLoadedChanged(true)
                                                 if (loaded.isEmpty()) {
                                                     ActivityLogState.info("No additional passkey signers found")
                                                 }
-                                            } catch (e: Throwable) {
-                                                ActivityLogState.error("Failed to load passkeys: ${e.message}")
                                             } finally {
                                                 onIsLoadingPasskeysChanged(false)
                                             }
@@ -618,7 +622,7 @@ fun SignerManagementSection(
                                 onValueChange = onNewPasskeyNameChanged,
                                 label = { Text("Passkey Name") },
                                 placeholder = { Text("e.g., Recovery Key") },
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Passkey Name" },
                                 singleLine = true,
                                 enabled = !isRegistering && !isSubmitting
                             )
@@ -638,8 +642,7 @@ fun SignerManagementSection(
                                                     val newEntry = EditSignerEntry(
                                                         signer = newSigner,
                                                         onChainId = null,
-                                                        isOriginal = false,
-                                                        isPending = true
+                                                        isOriginal = false
                                                     )
                                                     onEditSignerEntriesChanged?.invoke(editSignerEntries + newEntry)
                                                     onSignersChanged((editSignerEntries + newEntry).map { it.signer })
@@ -647,6 +650,7 @@ fun SignerManagementSection(
                                                     onSignersChanged(signers + newSigner)
                                                 }
                                                 onFieldErrorsChanged(fieldErrors - "signers")
+                                                onPasskeyRegistered(newSigner)
                                                 // Also add to available list so it shows as "already added"
                                                 onAvailablePasskeysChanged(availablePasskeys + newSigner)
                                                 onPasskeysLoadedChanged(true)
@@ -654,6 +658,7 @@ fun SignerManagementSection(
                                                 ActivityLogState.success("Registered and added new passkey signer")
                                             }
                                         } catch (e: Throwable) {
+                                            if (e is CancellationException) throw e
                                             val message = e.message ?: "Unknown error"
                                             if (isUserCancellation(message)) {
                                                 ActivityLogState.info("Passkey registration cancelled")
@@ -686,61 +691,49 @@ fun SignerManagementSection(
     }
 }
 
+/**
+ * Loads the passkeys the "Reuse Signer" button offers. Each attempt first clears the "signers"
+ * error of [fieldErrors]; a failure sets it, logs it and returns null. Cancellation propagates
+ * without an error.
+ */
+internal suspend fun loadReusablePasskeys(
+    fieldErrors: Map<String, String>,
+    onFieldErrorsChanged: (Map<String, String>) -> Unit,
+    load: suspend () -> List<ExternalSigner>
+): List<ExternalSigner>? {
+    onFieldErrorsChanged(fieldErrors - "signers")
+    return try {
+        load()
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        val message = "Failed to load passkeys: ${e.message}"
+        onFieldErrorsChanged(fieldErrors + ("signers" to message))
+        ActivityLogState.error(message)
+        null
+    }
+}
+
 // ============================================================================
 // Sub-Components
 // ============================================================================
 
 /**
- * Mode selector for adding different signer types.
+ * Signer type options for adding a signer. The options stay in the layout: a popup menu took the
+ * form out of the web build's accessibility tree.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SignerModeSelector(
     selectedMode: SignerAddMode,
     onModeSelected: (SignerAddMode) -> Unit,
     enabled: Boolean = true
 ) {
-    var expanded by remember { mutableStateOf(false) }
-
-    ExposedDropdownMenuBox(
-        expanded = expanded,
-        onExpandedChange = { if (enabled) expanded = it }
-    ) {
-        OutlinedTextField(
-            value = selectedMode.displayName,
-            onValueChange = {},
-            readOnly = true,
-            enabled = enabled,
-            label = { Text("Signer Type") },
-            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-            modifier = Modifier
-                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                .fillMaxWidth()
-        )
-        ExposedDropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false }
-        ) {
-            SignerAddMode.entries.forEach { mode ->
-                DropdownMenuItem(
-                    text = {
-                        Column {
-                            Text(mode.displayName, style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                mode.description,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    },
-                    onClick = {
-                        onModeSelected(mode)
-                        expanded = false
-                    }
-                )
-            }
-        }
-    }
+    AnnouncedChoices(
+        label = "Signer Type",
+        options = SignerAddMode.entries.map { AnnouncedOption(it, it.displayName, it.description) },
+        selected = selectedMode,
+        enabled = enabled,
+        onSelect = onModeSelected
+    )
 }
 
 /**
@@ -778,7 +771,7 @@ internal fun SignerCard(
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
-                        contentDescription = "Remove signer",
+                        contentDescription = removeSignerName(signer),
                         tint = MaterialTheme.colorScheme.error,
                         modifier = Modifier.size(18.dp)
                     )
@@ -826,7 +819,7 @@ internal fun EditSignerCard(
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
-                        contentDescription = "Remove signer",
+                        contentDescription = removeSignerName(entry.signer),
                         tint = MaterialTheme.colorScheme.error,
                         modifier = Modifier.size(18.dp)
                     )
@@ -846,6 +839,9 @@ internal fun EditSignerCard(
 // ============================================================================
 // Helpers
 // ============================================================================
+
+/** The accessible name of the button that removes [signer], which names the signer. */
+internal fun removeSignerName(signer: SmartAccountSigner): String = "Remove signer ${signerLabel(signer)}"
 
 /**
  * Returns true if [newSigner] is already present in [signers] by identity,
@@ -896,7 +892,7 @@ private fun isConnectedWalletSigner(
 // ============================================================================
 
 /**
- * Signer add mode options for the dropdown selector.
+ * Signer add mode options of the signer type selector.
  */
 enum class SignerAddMode(
     val displayName: String,

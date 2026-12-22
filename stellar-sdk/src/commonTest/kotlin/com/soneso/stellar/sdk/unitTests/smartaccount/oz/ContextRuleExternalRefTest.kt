@@ -76,9 +76,14 @@ class ContextRuleExternalRefTest {
         listOf(Scv.toSymbol("CreateContractExternalRef"), Scv.toAddress(Address(ownerAddress).toSCAddress()), Scv.toString(tag))
     )
 
-    private fun externalRefExecutable(ownerAddress: String, tag: String) = ContractExecutableXdr.ExternalRef(
-        ContractExecutableExternalRefXdr(Address(ownerAddress).toSCAddress(), tag.encodeToByteArray())
+    private fun externalRefExecutable(ownerAddress: String, tag: String) = externalRefExecutable(ownerAddress, tag.encodeToByteArray())
+
+    private fun externalRefExecutable(ownerAddress: String, tag: ByteArray) = ContractExecutableXdr.ExternalRef(
+        ContractExecutableExternalRefXdr(Address(ownerAddress).toSCAddress(), tag)
     )
+
+    /** `61 FF`: "a" and a byte that is not UTF-8, which a lossy decode reads as "a" and U+FFFD. */
+    private val invalidUtf8Tag = byteArrayOf(0x61, 0xFF.toByte())
 
     private val contractIdPreimage = ContractIDPreimageXdr.FromAddress(
         ContractIDPreimageFromAddressXdr(Address(wallet).toSCAddress(), Uint256Xdr(ByteArray(32)))
@@ -182,8 +187,14 @@ class ContextRuleExternalRefTest {
             parsedRule(2u, ContextRuleType.CreateContractExternalRef(owner, "account-v2")),
             parsedRule(3u, ContextRuleType.CreateContractExternalRef(owner, "account-v1"))
         )
-        val ids = manager().resolveContextRuleIdsForEntry(entry(createV1(externalRefExecutable(owner, "account-v1"))), emptyList(), rules)
+        val ids = manager().resolveContextRuleIdsForEntry(entry(createV1(externalRefExecutable(owner, "account-v1"))), emptyList(), rules, latestLedger = null)
         assertEquals(listOf(3u), ids)
+
+        // A leading byte order mark is part of the tag: it matches only the rule that keeps it.
+        val bomTag = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + "account-v1".encodeToByteArray()
+        val bomRules = rules + parsedRule(4u, ContextRuleType.CreateContractExternalRef(owner, "\uFEFFaccount-v1"))
+        val bomIds = manager().resolveContextRuleIdsForEntry(entry(createV1(externalRefExecutable(owner, bomTag))), emptyList(), bomRules, latestLedger = null)
+        assertEquals(listOf(4u), bomIds)
     }
 
     @Test
@@ -192,7 +203,7 @@ class ContextRuleExternalRefTest {
             parsedRule(4u, ContextRuleType.CreateContractExternalRef(owner, "account-v1")),
             parsedRule(5u, ContextRuleType.CallContract(owner))
         )
-        val ids = manager().resolveContextRuleIdsForEntry(entry(createV2(externalRefExecutable(owner, "account-v1"))), emptyList(), rules)
+        val ids = manager().resolveContextRuleIdsForEntry(entry(createV2(externalRefExecutable(owner, "account-v1"))), emptyList(), rules, latestLedger = null)
         assertEquals(listOf(4u), ids)
     }
 
@@ -206,7 +217,8 @@ class ContextRuleExternalRefTest {
         val ids = manager().resolveContextRuleIdsForEntry(
             entry(call, listOf(SorobanAuthorizedInvocationXdr(createV2(externalRefExecutable(owner, "account-v1")), emptyList()))),
             emptyList(),
-            rules
+            rules,
+            latestLedger = null
         )
         assertEquals(listOf(6u, 7u), ids)
     }
@@ -218,7 +230,7 @@ class ContextRuleExternalRefTest {
             ContractExecutableExternalRefXdr(malformedOwner, "account-v1".encodeToByteArray())
         )
         val ex = assertFailsWith<ValidationException.InvalidInput> {
-            manager().resolveContextRuleIdsForEntry(entry(createV1(executable)), emptyList(), listOf(parsedRule(1u, ContextRuleType.Default)))
+            manager().resolveContextRuleIdsForEntry(entry(createV1(executable)), emptyList(), listOf(parsedRule(1u, ContextRuleType.Default)), latestLedger = null)
         }
         assertTrue(ex.message.contains("Invalid input for executable: Failed to parse the executable reference owner"), ex.message)
         assertTrue(ex.message.contains("got 31"), "Message names the owner's length: ${ex.message}")
@@ -232,19 +244,33 @@ class ContextRuleExternalRefTest {
             parsedRule(3u, ContextRuleType.CreateContract(ByteArray(32)))
         )
         val ex = assertFailsWith<ValidationException.InvalidInput> {
-            manager().resolveContextRuleIdsForEntry(entry(createV1(externalRefExecutable(owner, "account-v1"))), emptyList(), rules)
+            manager().resolveContextRuleIdsForEntry(entry(createV1(externalRefExecutable(owner, "account-v1"))), emptyList(), rules, latestLedger = null)
         }
         assertTrue(
-            ex.message.contains("No context rule matches CreateContractExternalRef(owner=$owner, tag=account-v1)"),
+            ex.message.contains("No context rule matches CreateContractExternalRef:$owner:account-v1"),
             ex.message
+        )
+
+        // A tag that is not UTF-8 matches no external-ref rule, also not the one its lossy decode spells.
+        val invalidTagRules = listOf(parsedRule(4u, ContextRuleType.CreateContractExternalRef(owner, "a\uFFFD")))
+        val invalidTagError = assertFailsWith<ValidationException.InvalidInput> {
+            manager().resolveContextRuleIdsForEntry(entry(createV1(externalRefExecutable(owner, invalidUtf8Tag))), emptyList(), invalidTagRules, latestLedger = null)
+        }
+        assertTrue(
+            invalidTagError.message.contains("No context rule matches CreateContractExternalRef:$owner:invalid UTF-8 tag 61ff."),
+            invalidTagError.message
         )
     }
 
     @Test
     fun resolve_externalRefWithOnlyADefaultRule_usesTheDefault() = runTest {
         val rules = listOf(parsedRule(9u, ContextRuleType.Default))
-        val ids = manager().resolveContextRuleIdsForEntry(entry(createV1(externalRefExecutable(owner, "account-v1"))), emptyList(), rules)
+        val ids = manager().resolveContextRuleIdsForEntry(entry(createV1(externalRefExecutable(owner, "account-v1"))), emptyList(), rules, latestLedger = null)
         assertEquals(listOf(9u), ids)
+
+        val invalidTagRules = rules + parsedRule(8u, ContextRuleType.CreateContractExternalRef(owner, "a\uFFFD"))
+        val invalidTagIds = manager().resolveContextRuleIdsForEntry(entry(createV1(externalRefExecutable(owner, invalidUtf8Tag))), emptyList(), invalidTagRules, latestLedger = null)
+        assertEquals(listOf(9u), invalidTagIds)
     }
 
     @Test
@@ -254,13 +280,13 @@ class ContextRuleExternalRefTest {
             parsedRule(1u, ContextRuleType.CreateContractExternalRef(owner, "account-v1")),
             parsedRule(2u, ContextRuleType.CreateContract(ByteArray(32) { 7 }))
         )
-        assertEquals(listOf(2u), manager().resolveContextRuleIdsForEntry(entry(wasmCreate), emptyList(), rules))
+        assertEquals(listOf(2u), manager().resolveContextRuleIdsForEntry(entry(wasmCreate), emptyList(), rules, latestLedger = null))
     }
 
     @Test
     fun resolve_stellarAssetCreate_stillThrows() = runTest {
         val ex = assertFailsWith<ValidationException.InvalidInput> {
-            manager().resolveContextRuleIdsForEntry(entry(createV1(ContractExecutableXdr.Void)), emptyList(), listOf(parsedRule(1u, ContextRuleType.Default)))
+            manager().resolveContextRuleIdsForEntry(entry(createV1(ContractExecutableXdr.Void)), emptyList(), listOf(parsedRule(1u, ContextRuleType.Default)), latestLedger = null)
         }
         assertTrue(ex.message.contains("Stellar Asset Contract"), ex.message)
     }

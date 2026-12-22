@@ -28,8 +28,9 @@ object OZBuilders {
     /**
      * Creates a Default context rule type.
      *
-     * Default rules apply to any operation that does not match a more specific
-     * CallContract, CreateContract or CreateContractExternalRef rule.
+     * Default rules match any operation. Within tier 1 or tier 2 of automatic resolution, a
+     * Default rule is dropped when the same tier also has a specific rule. An earlier tier takes
+     * precedence, and tier 3 has no such preference.
      *
      * @return A [ContextRuleType.Default] for default authorization
      *
@@ -69,7 +70,8 @@ object OZBuilders {
      *
      * @param wasmHashHex The WASM hash as a hex string (64 characters, optionally prefixed with "0x")
      * @return A [ContextRuleType.CreateContract] for contract creation authorization
-     * @throws ValidationException.InvalidInput if the hex string (after removing optional "0x" prefix) is not 64 characters
+     * @throws ValidationException.InvalidInput if the hex string (after removing optional "0x" prefix) is not 64 characters,
+     *   or holds a character outside 0-9, a-f and A-F
      *
      * Example:
      * ```kotlin
@@ -84,7 +86,11 @@ object OZBuilders {
                 "WASM hash must be 32 bytes (64 hex characters), got: ${cleanHash.length} characters"
             )
         }
-        val hashBytes = Util.hexToBytes(cleanHash)
+        val hashBytes = try {
+            Util.hexToBytes(cleanHash)
+        } catch (e: IllegalArgumentException) {
+            throw ValidationException.invalidInput("wasmHash", "WASM hash is not hex: ${e.message}", e)
+        }
         return ContextRuleType.CreateContract(hashBytes)
     }
 

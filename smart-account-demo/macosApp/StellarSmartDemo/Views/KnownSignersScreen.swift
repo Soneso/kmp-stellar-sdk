@@ -23,6 +23,8 @@ private struct SignerViewModel: Identifiable {
     let identifier: String
     /// The context rules this signer belongs to.
     let rules: [RuleMembership]
+    /// True for a passkey that connects to the wallet on this device only after a confirmation.
+    let needsConfirmation: Bool
 }
 
 /// A single context rule that a signer belongs to.
@@ -56,6 +58,10 @@ struct KnownSignersScreen: View {
     @State private var isLoading = false
     @State private var errorMessage: String? = nil
     @State private var signerViewModels: [SignerViewModel] = []
+    /// Credential ID of the passkey whose confirmation runs, or nil.
+    @State private var confirmingId: String? = nil
+    /// The running confirmation, cancelled when the screen disappears.
+    @State private var confirmTask: Task<Void, Never>? = nil
 
     // MARK: - Body
 
@@ -91,6 +97,7 @@ struct KnownSignersScreen: View {
             guard appState.isConnected else { return }
             await loadSigners()
         }
+        .onDisappear { confirmTask?.cancel() }
     }
 
     // MARK: - Description card
@@ -171,7 +178,9 @@ struct KnownSignersScreen: View {
                         .background(Material3Colors.outline.opacity(0.3))
                         .padding(.vertical, 0)
                 }
-                SignerEntryRow(viewModel: vm)
+                SignerEntryRow(viewModel: vm, confirmingId: confirmingId) {
+                    confirmTask = Task { await confirmOnThisDevice(credentialId: vm.identifier) }
+                }
             }
         }
         .padding(16)
@@ -205,6 +214,7 @@ struct KnownSignersScreen: View {
         }
         do {
             let rawResult = try await bridgeWrapper.bridge.loadAccountSigners()
+            guard !Task.isCancelled else { return }
             let entries = KotlinInterop.toArray(rawResult, as: SignerEntryBridge.self)
             let viewModels = entries.map { entry in
                 buildSignerViewModel(entry: entry)
@@ -216,11 +226,35 @@ struct KnownSignersScreen: View {
             }
         } catch {
             await MainActor.run {
+                defer {
+                    appState.syncActivityLog(from: bridgeWrapper.bridge)
+                    isLoading = false
+                }
+                guard KotlinInterop.operationError(error) != .cancelled else { return }
                 errorMessage = "Failed to load signers: \(error.localizedDescription)"
-                appState.syncActivityLog(from: bridgeWrapper.bridge)
-                isLoading = false
             }
         }
+    }
+
+    /// Confirms the passkey on this device, then reloads the list so its button goes away. A
+    /// cancelled task changes nothing after the call.
+    private func confirmOnThisDevice(credentialId: String) async {
+        await MainActor.run { confirmingId = credentialId }
+        let bridge = bridgeWrapper.bridge
+        do {
+            _ = try await cancellableBridgeCall {
+                try await bridge.confirmPasskeyOnThisDevice(credentialId: credentialId, cancellation: $0)
+            }
+        } catch {
+            guard KotlinInterop.operationError(error) != .cancelled else { return }
+            ActivityLogState.shared.error(message: "Failed to confirm passkey: \(error.localizedDescription)")
+        }
+        guard !Task.isCancelled else { return }
+        await MainActor.run {
+            confirmingId = nil
+            appState.syncActivityLog(from: bridgeWrapper.bridge)
+        }
+        await loadSigners()
     }
 
     // MARK: - Kotlin interop helpers
@@ -245,7 +279,8 @@ struct KnownSignersScreen: View {
             id: "\(info.type):\(info.identifier)",
             signerType: info.type,
             identifier: info.identifier,
-            rules: ruleMemberships
+            rules: ruleMemberships,
+            needsConfirmation: entry.needsConfirmation
         )
     }
 }
@@ -256,10 +291,23 @@ struct KnownSignersScreen: View {
 private struct SignerEntryRow: View {
 
     let viewModel: SignerViewModel
+    /// Credential ID of the passkey whose confirmation runs, or nil.
+    let confirmingId: String?
+    let onConfirm: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             signerTypeAndIdentifier
+            if viewModel.needsConfirmation {
+                LoadingButton(
+                    action: onConfirm,
+                    isLoading: confirmingId == viewModel.identifier,
+                    isEnabled: confirmingId == nil,
+                    text: "Confirm on this device",
+                    loadingText: "Confirming...",
+                    style: .outlined
+                )
+            }
             ruleMembershipsSection
         }
     }

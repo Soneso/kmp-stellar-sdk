@@ -27,14 +27,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -44,7 +40,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,6 +47,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -61,19 +58,24 @@ import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import com.soneso.smartdemo.config.DemoConfig
 import com.soneso.stellar.sdk.StrKey
-import com.soneso.smartdemo.flows.Ed25519SignerIdentity
-import com.soneso.smartdemo.flows.buildSelectedSigners
-import com.soneso.smartdemo.flows.isSinglePasskeyTransfer
-import com.soneso.smartdemo.flows.loadAvailableSigners
-import com.soneso.smartdemo.flows.multiSignerTransferWithEd25519
+import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
+import com.soneso.smartdemo.flows.SignedSubmission
+import com.soneso.smartdemo.flows.SignerSelection
+import com.soneso.smartdemo.flows.multiSignerTransfer
 import com.soneso.smartdemo.flows.transfer
+import com.soneso.smartdemo.flows.withSelectedSigners
 import com.soneso.smartdemo.platform.getClipboard
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
+import com.soneso.smartdemo.ui.components.AnnouncedChoices
+import com.soneso.smartdemo.ui.components.AnnouncedOption
+import com.soneso.smartdemo.ui.components.PasskeyRequiredCard
+import com.soneso.smartdemo.ui.components.SignerLoadErrorCard
 import com.soneso.smartdemo.ui.components.SignerPickerDialog
-import com.soneso.smartdemo.util.SignerInfo
+import com.soneso.smartdemo.util.describeAuthorizationFailure
 import com.soneso.smartdemo.util.isUserCancellation
 import com.ionspin.kotlin.bignum.decimal.BigDecimal
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 class TransferScreen : Screen {
@@ -93,21 +95,15 @@ class TransferScreen : Screen {
 
         // Form state
         var selectedTokenOption by remember { mutableStateOf(TOKEN_OPTION_XLM) }
-        var tokenDropdownExpanded by remember { mutableStateOf(false) }
         var recipient by remember { mutableStateOf("") }
         var amount by remember { mutableStateOf("") }
 
-        // Loading / result state
-        var isLoading by remember { mutableStateOf(false) }
+        // Submission / result state. The submission is busy from the tap until it ends, so the
+        // form is disabled before the signers load.
+        val submission = remember { SignedSubmission(scope, action = "Transferring") }
+        val isLoading = submission.busy
         var errorMessage by remember { mutableStateOf<String?>(null) }
         var txHash by remember { mutableStateOf<String?>(null) }
-
-        // Multi-signer state: available signers loaded from context rules
-        var availableSigners by remember { mutableStateOf<List<SignerInfo>>(emptyList()) }
-        var signersLoaded by remember { mutableStateOf(false) }
-
-        // Signer picker dialog visibility
-        var showSignerPicker by remember { mutableStateOf(false) }
 
         val tokenLabel = if (selectedTokenOption == TOKEN_OPTION_XLM) "XLM" else "DEMO"
 
@@ -142,17 +138,8 @@ class TransferScreen : Screen {
                 errorMessage = "Passkey authentication cancelled"
                 ActivityLogState.info("Passkey authentication cancelled")
             } else {
-                errorMessage = "Transfer failed: $message"
+                errorMessage = "Transfer failed: ${describeAuthorizationFailure(message, DemoState.takeFailedPasskeyCredentialId())}"
                 ActivityLogState.error(message)
-            }
-        }
-
-        // Load available signers from context rules when the wallet is connected.
-        // This determines whether to show the single-signer or multi-signer path.
-        LaunchedEffect(DemoState.isConnected, DemoState.kit) {
-            if (DemoState.isConnected && DemoState.kit != null) {
-                availableSigners = loadAvailableSigners()
-                signersLoaded = true
             }
         }
 
@@ -269,49 +256,21 @@ class TransferScreen : Screen {
                     }
                 }
 
-                // Token Selection
-                ExposedDropdownMenuBox(
-                    expanded = tokenDropdownExpanded && !isLoading && txHash == null,
-                    onExpandedChange = {
-                        if (!isLoading && txHash == null) tokenDropdownExpanded = it
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    OutlinedTextField(
-                        value = if (selectedTokenOption == TOKEN_OPTION_XLM) "XLM (Native)" else "Demo Token (DEMO)",
-                        onValueChange = {},
-                        readOnly = true,
-                        label = { Text("Token") },
-                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = tokenDropdownExpanded) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .menuAnchor(MenuAnchorType.PrimaryNotEditable),
-                        enabled = !isLoading && txHash == null,
-                        colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
-                    )
-                    ExposedDropdownMenu(
-                        expanded = tokenDropdownExpanded && !isLoading && txHash == null,
-                        onDismissRequest = { tokenDropdownExpanded = false }
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("XLM (Native)") },
-                            onClick = {
-                                selectedTokenOption = TOKEN_OPTION_XLM
-                                tokenDropdownExpanded = false
-                                errorMessage = null
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Demo Token (DEMO)") },
-                            onClick = {
-                                selectedTokenOption = TOKEN_OPTION_DEMO
-                                tokenDropdownExpanded = false
-                                errorMessage = null
-                            },
-                            enabled = DemoState.demoTokenContractId != null
-                        )
+                // Token Selection. The options stay in the layout: a popup menu took the form
+                // out of the web build's accessibility tree.
+                AnnouncedChoices(
+                    label = "Token",
+                    options = listOf(
+                        AnnouncedOption(TOKEN_OPTION_XLM, "XLM (Native)"),
+                        AnnouncedOption(TOKEN_OPTION_DEMO, "Demo Token (DEMO)", enabled = DemoState.demoTokenContractId != null)
+                    ),
+                    selected = selectedTokenOption,
+                    enabled = !isLoading && txHash == null,
+                    onSelect = { option ->
+                        selectedTokenOption = option
+                        errorMessage = null
                     }
-                }
+                )
 
                 // Recipient Address Input
                 OutlinedTextField(
@@ -322,7 +281,7 @@ class TransferScreen : Screen {
                     },
                     label = { Text("Recipient Address") },
                     placeholder = { Text("G... or C... address") },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Recipient Address" },
                     enabled = !isLoading && txHash == null,
                     singleLine = true,
                     isError = trimmedRecipient.isNotBlank() && recipientError != null,
@@ -344,7 +303,7 @@ class TransferScreen : Screen {
                     },
                     label = { Text("Amount") },
                     placeholder = { Text("e.g. 10.0") },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Amount" },
                     enabled = !isLoading && txHash == null,
                     singleLine = true,
                     isError = amount.isNotBlank() && amountError != null,
@@ -376,48 +335,65 @@ class TransferScreen : Screen {
                     }
                 }
 
+                val canSubmitTransfer = !isLoading && isFormValid && DemoState.kit != null
+                val submitTransfer: () -> Unit = {
+                    errorMessage = null
+                    val capturedToken = tokenContract
+                    val capturedRecipient = trimmedRecipient
+                    val capturedAmount = amount
+                    val capturedDecimals = tokenDecimals
+                    val capturedLabel = tokenLabel
+                    submission.start(ContextRuleType.CallContract(capturedToken)) { selection ->
+                        try {
+                            val signerCount = (selection as? SignerSelection.Picked)?.picked?.signers?.size ?: 1
+                            ActivityLogState.info(
+                                "Transferring $capturedAmount $capturedLabel to ${capturedRecipient.take(8)}..." +
+                                    if (signerCount > 1) " ($signerCount signers)" else ""
+                            )
+                            val result = withSelectedSigners(
+                                selection,
+                                single = {
+                                    transfer(
+                                        tokenContract = capturedToken,
+                                        recipient = capturedRecipient,
+                                        amount = capturedAmount,
+                                        decimals = capturedDecimals
+                                    )
+                                },
+                                multi = { selected ->
+                                    multiSignerTransfer(
+                                        tokenContract = capturedToken,
+                                        recipient = capturedRecipient,
+                                        amount = capturedAmount,
+                                        decimals = capturedDecimals,
+                                        selectedSigners = selected
+                                    )
+                                }
+                            )
+                            if (result.success) {
+                                txHash = result.hash
+                            } else {
+                                throw Exception(result.error ?: "Transfer failed")
+                            }
+                        } catch (e: Throwable) {
+                            if (e is CancellationException) throw e
+                            handleTransferError(e.message ?: "Unknown error")
+                        }
+                    }
+                }
+
+                submission.loadError?.let { message ->
+                    // Loads the signers again with the form as it is now, validated like the submit button.
+                    SignerLoadErrorCard(message = message, onRetry = submitTransfer, enabled = canSubmitTransfer)
+                }
+                submission.passkeyRequired?.let { PasskeyRequiredCard(message = it) }
+
                 // Transfer Button — shown when txHash is null (no completed transfer yet)
                 if (txHash == null) {
                     Button(
-                        onClick = {
-                            // If only 1 signer (or signers not yet loaded), do a simple transfer.
-                            // If multiple signers are available, show the signer picker first.
-                            if (!signersLoaded || availableSigners.size <= 1) {
-                                // Single-signer path: trigger passkey auth and submit directly
-                                scope.launch {
-                                    isLoading = true
-                                    errorMessage = null
-
-                                    try {
-                                        ActivityLogState.info(
-                                            "Transferring $amount $tokenLabel to ${trimmedRecipient.take(8)}..."
-                                        )
-
-                                        val result = transfer(
-                                            tokenContract = tokenContract,
-                                            recipient = trimmedRecipient,
-                                            amount = amount,
-                                            decimals = tokenDecimals
-                                        )
-
-                                        if (result.success) {
-                                            txHash = result.hash
-                                        } else {
-                                            throw Exception(result.error ?: "Transfer failed")
-                                        }
-                                    } catch (e: Throwable) {
-                                        handleTransferError(e.message ?: "Unknown error")
-                                    } finally {
-                                        isLoading = false
-                                    }
-                                }
-                            } else {
-                                // Multi-signer path: show signer picker to collect signers
-                                showSignerPicker = true
-                            }
-                        },
+                        onClick = submitTransfer,
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = !isLoading && isFormValid && DemoState.kit != null
+                        enabled = canSubmitTransfer
                     ) {
                         if (isLoading) {
                             CircularProgressIndicator(
@@ -567,75 +543,14 @@ class TransferScreen : Screen {
             }
         }
 
-        // Signer picker dialog — shown when multiple signers are available.
-        // The dialog handles secret key entry for delegated signers (Stellar keypairs).
-        // On confirm, keypairs are registered in the external signer manager via
-        // registerDelegatedKeypairs(), then multiSignerTransfer() is called.
-        if (showSignerPicker) {
+        // Signer dialog of a running submission, shown when signers other than the connected
+        // passkey can authorize the transfer.
+        submission.pickerRequest?.let { request ->
             SignerPickerDialog(
-                isOpen = true,
-                onDismiss = { showSignerPicker = false },
-                availableSigners = availableSigners.map { it.signer },
-                activeCredentialId = DemoState.credentialId,
+                request = request,
                 title = "Select Signers",
                 description = "Choose which signers co-authorize this transfer. " +
-                    "For Stellar account signers, enter the secret key to enable signing.",
-                onConfirm = { selectedSigners, delegatedKeyPairs, ed25519Secrets ->
-                    showSignerPicker = false
-
-                    scope.launch {
-                        isLoading = true
-                        errorMessage = null
-
-                        try {
-                            if (isSinglePasskeyTransfer(selectedSigners)) {
-                                ActivityLogState.info(
-                                    "Transferring $amount $tokenLabel to ${trimmedRecipient.take(8)}..."
-                                )
-
-                                val result = transfer(
-                                    tokenContract = tokenContract,
-                                    recipient = trimmedRecipient,
-                                    amount = amount,
-                                    decimals = tokenDecimals
-                                )
-
-                                if (result.success) {
-                                    txHash = result.hash
-                                } else {
-                                    throw Exception(result.error ?: "Transfer failed")
-                                }
-                            } else {
-                                val selected = buildSelectedSigners(selectedSigners)
-
-                                ActivityLogState.info(
-                                    "Multi-signer transfer: $amount $tokenLabel to ${trimmedRecipient.take(8)}... " +
-                                        "(${selected.size} signer(s))"
-                                )
-
-                                val result = multiSignerTransferWithEd25519(
-                                    tokenContract = tokenContract,
-                                    recipient = trimmedRecipient,
-                                    amount = amount,
-                                    decimals = tokenDecimals,
-                                    selectedSigners = selected,
-                                    delegatedKeyPairs = delegatedKeyPairs,
-                                    ed25519Secrets = ed25519Secrets
-                                )
-
-                                if (result.success) {
-                                    txHash = result.hash
-                                } else {
-                                    throw Exception(result.error ?: "Transfer failed")
-                                }
-                            }
-                        } catch (e: Throwable) {
-                            handleTransferError(e.message ?: "Unknown error")
-                        } finally {
-                            isLoading = false
-                        }
-                    }
-                }
+                    "For Stellar account signers, enter the secret key to enable signing."
             )
         }
     }

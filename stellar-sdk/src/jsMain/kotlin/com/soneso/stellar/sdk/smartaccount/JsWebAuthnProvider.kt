@@ -92,14 +92,9 @@ private fun ArrayBuffer.toByteArray(): ByteArray {
  * in a browser environment. It requests ES256 (secp256r1, algorithm -7) keys and returns
  * the public key as an uncompressed 65-byte secp256r1 point (0x04 prefix + X + Y).
  *
- * For public key extraction during registration, three strategies are used in order
- * of preference:
- * 1. `response.getPublicKey()` -- returns SubjectPublicKeyInfo (SPKI); the last 65 bytes
- *    are the uncompressed secp256r1 point. Preferred because it is the most direct path.
- * 2. Parse `authenticatorData` from the CBOR-encoded attestation object to locate the
- *    COSE key structure and extract the X/Y coordinates.
- * 3. Pattern-match the raw `attestationObject` bytes for the COSE ES256 key prefix
- *    (`a5 01 02 03 26 20 01 21 58 20`) and extract X/Y coordinates.
+ * Registration takes the public key from `response.getPublicKey()`, a P-256
+ * SubjectPublicKeyInfo, and in a browser without that method from the COSE key in the
+ * attestation object (see [SmartAccountUtils.extractPublicKeyFromRegistration]).
  *
  * This class is only usable in browser environments. Attempting to use it in Node.js
  * (where `navigator.credentials` is not available) will throw [WebAuthnException.NotSupported].
@@ -140,7 +135,7 @@ class JsWebAuthnProvider(
      *
      * Calls `navigator.credentials.create()` with [PublicKeyCredentialCreationOptions]
      * configured for ES256 (algorithm -7, secp256r1). The resulting credential's public
-     * key is extracted using three fallback strategies and returned as an uncompressed
+     * key is extracted as described in the class documentation and returned as an uncompressed
      * 65-byte secp256r1 key with 0x04 prefix.
      *
      * The authenticator flags in the attestation data are parsed to determine the device
@@ -222,7 +217,6 @@ class JsWebAuthnProvider(
         val attestationObjectBuffer = response.attestationObject.unsafeCast<ArrayBuffer>()
         val attestationObjectBytes = attestationObjectBuffer.toByteArray()
 
-        // Extract public key with three fallback strategies
         val extractedPublicKey = extractPublicKey(response, attestationObjectBytes)
 
         // Extract transport hints (may not be available in all browsers)
@@ -357,122 +351,44 @@ class JsWebAuthnProvider(
     }
 
     // ---------------------------------------------------------------------------
-    // Public Key Extraction (3 strategies)
+    // Public Key Extraction
     // ---------------------------------------------------------------------------
 
     /**
-     * Extracts the 65-byte uncompressed secp256r1 public key from a WebAuthn
-     * registration response using three fallback strategies in order of preference.
-     *
-     * Strategy 1: `response.getPublicKey()` -- returns SubjectPublicKeyInfo (SPKI).
-     *   The last 65 bytes are the uncompressed point (0x04 + X + Y).
-     *
-     * Strategy 2: Parse the CBOR-encoded authenticator data from the attestation object
-     *   to extract the COSE key X/Y coordinates.
-     *
-     * Strategy 3: Pattern-match the raw attestation object bytes for the 10-byte COSE
-     *   ES256 key prefix and extract X/Y coordinates.
+     * Extracts the 65-byte uncompressed secp256r1 public key from a WebAuthn registration
+     * response: from `response.getPublicKey()`, a P-256 SubjectPublicKeyInfo, and in a browser
+     * without that method, from the COSE key in the attestation object.
      *
      * @param response The AuthenticatorAttestationResponse from the browser
-     * @param attestationObjectBytes Raw attestation object bytes (used by strategies 2 and 3)
+     * @param attestationObjectBytes Raw attestation object bytes
      * @return Uncompressed 65-byte secp256r1 public key (0x04 prefix + 32-byte X + 32-byte Y)
-     * @throws WebAuthnException.RegistrationFailed if no strategy can extract the key
+     * @throws WebAuthnException.RegistrationFailed if the key cannot be extracted
      */
-    private fun extractPublicKey(response: dynamic, attestationObjectBytes: ByteArray): ByteArray {
-        // Strategy 1: response.getPublicKey() (preferred, supported in modern browsers)
-        val spkiKey = tryGetPublicKeyFromResponse(response)
-        if (spkiKey != null) return spkiKey
-
-        // Strategy 2: Parse authenticator data from CBOR attestation object
-        val authDataKey = tryExtractFromAuthenticatorData(attestationObjectBytes)
-        if (authDataKey != null) return authDataKey
-
-        // Strategy 3: Pattern match for COSE key in attestation object
-        val patternKey = tryExtractFromAttestationPattern(attestationObjectBytes)
-        if (patternKey != null) return patternKey
-
+    private fun extractPublicKey(response: dynamic, attestationObjectBytes: ByteArray): ByteArray = try {
+        SmartAccountUtils.extractPublicKeyFromRegistration(
+            publicKey = subjectPublicKeyInfo(response),
+            attestationObject = attestationObjectBytes
+        )
+    } catch (e: Throwable) {
         throw WebAuthnException.registrationFailed(
-            "Could not extract secp256r1 public key from attestation response. " +
-                "None of the three extraction strategies succeeded."
+            "Could not extract the secp256r1 public key from the registration response: ${e.message}",
+            e
         )
     }
 
     /**
-     * Strategy 1: Use `response.getPublicKey()` which returns SubjectPublicKeyInfo (SPKI).
-     *
-     * The SPKI for an EC P-256 key is typically 91 bytes. The last 65 bytes contain
-     * the uncompressed public key (0x04 prefix + 32-byte X + 32-byte Y).
-     *
-     * This method is available in modern browsers (Chrome 67+, Firefox 60+, Safari 14+).
-     *
-     * @return The 65-byte uncompressed public key, or null if the method is not available
-     *         or does not return a valid key
+     * Returns the SubjectPublicKeyInfo bytes of `response.getPublicKey()`, or null when the
+     * browser does not provide the method.
      */
-    private fun tryGetPublicKeyFromResponse(response: dynamic): ByteArray? {
-        return try {
-            // Check if getPublicKey exists on the response object
-            val hasGetPublicKey = js(
-                "(function(r) { return typeof r.getPublicKey === 'function'; })"
-            )(response).unsafeCast<Boolean>()
+    private fun subjectPublicKeyInfo(response: dynamic): ByteArray? {
+        val hasGetPublicKey = js(
+            "(function(r) { return typeof r.getPublicKey === 'function'; })"
+        )(response).unsafeCast<Boolean>()
+        if (!hasGetPublicKey) return null
 
-            if (!hasGetPublicKey) return null
-
-            val spkiBuffer = js(
-                "(function(r) { return r.getPublicKey(); })"
-            )(response)
-
-            if (spkiBuffer == null || spkiBuffer == undefined) return null
-
-            val spkiBytes = spkiBuffer.unsafeCast<ArrayBuffer>().toByteArray()
-            if (spkiBytes.isEmpty()) return null
-
-            WebAuthnCborParser.extractPublicKeyFromSpki(spkiBytes)
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    /**
-     * Strategy 2: Parse the authenticator data embedded in the CBOR-encoded
-     * attestation object to extract X/Y coordinates from the COSE key structure.
-     *
-     * Delegates to [WebAuthnCborParser.extractAuthenticatorDataFromAttestation] to locate
-     * the raw authenticator data within the attestation object, then delegates to
-     * [SmartAccountUtils.extractPublicKeyFromAuthenticatorData] to extract the COSE key.
-     *
-     * @return The 65-byte uncompressed public key, or null if the authenticator data
-     *         cannot be located or does not contain a valid key
-     */
-    private fun tryExtractFromAuthenticatorData(attestationObjectBytes: ByteArray): ByteArray? {
-        return try {
-            val authData = WebAuthnCborParser.extractAuthenticatorDataFromAttestation(attestationObjectBytes)
-                ?: return null
-            SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData)
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    /**
-     * Strategy 3: Pattern-match the raw attestation object for the COSE ES256 key
-     * structure prefix and extract X/Y coordinates.
-     *
-     * Delegates to [SmartAccountUtils.extractPublicKeyFromAttestationObject], which searches
-     * for the 10-byte COSE key prefix for ES256 (secp256r1) and validates both the
-     * Y-coordinate marker and that the extracted point lies on the secp256r1 curve.
-     *
-     * This is the most resilient strategy because it does not depend on the surrounding
-     * CBOR structure being well-formed.
-     *
-     * @return The 65-byte uncompressed public key, or null if the COSE prefix is not found
-     *         or validation fails
-     */
-    private fun tryExtractFromAttestationPattern(attestationObjectBytes: ByteArray): ByteArray? {
-        return try {
-            SmartAccountUtils.extractPublicKeyFromAttestationObject(attestationObjectBytes)
-        } catch (_: Throwable) {
-            null
-        }
+        val spkiBuffer = js("(function(r) { return r.getPublicKey(); })")(response)
+        if (spkiBuffer == null || spkiBuffer == undefined) return null
+        return spkiBuffer.unsafeCast<ArrayBuffer>().toByteArray()
     }
 
     // ---------------------------------------------------------------------------

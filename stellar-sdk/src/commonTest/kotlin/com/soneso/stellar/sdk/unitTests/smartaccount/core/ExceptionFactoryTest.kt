@@ -18,6 +18,7 @@ import com.soneso.stellar.sdk.smartaccount.core.WalletException
 import com.soneso.stellar.sdk.smartaccount.core.WebAuthnException
 import kotlin.test.Test
 import kotlin.test.assertContains
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -107,6 +108,16 @@ class ExceptionFactoryTest {
         val ex = WalletException.notConnected(details)
         assertNotNull(ex.message)
         assertContains(ex.message!!, details)
+    }
+
+    @Test
+    fun testWalletException_codeNotAccepted_returnsCodeNotAcceptedType() {
+        val ex = WalletException.codeNotAccepted(
+            contractId = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+            actualWasmHash = "f".repeat(64),
+            acceptedWasmHashes = listOf("1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a")
+        )
+        assertIs<WalletException.CodeNotAccepted>(ex)
     }
 
     // ========================================================================
@@ -314,6 +325,11 @@ class ExceptionFactoryTest {
         val ex = CredentialException.notFound(id)
         assertNotNull(ex.message)
         assertContains(ex.message!!, id)
+
+        val seed = "SDJHRQF4GCMIIKAAAQ6IHY42X73FQFLHUULAPSKKD4DFDM7UXWWCRHBE"
+        val seedMessage = CredentialException.notFound(seed).message!!
+        assertFalse(seedMessage.contains(seed), seedMessage)
+        assertContains(seedMessage, "a secret seed (S...)")
     }
 
     @Test

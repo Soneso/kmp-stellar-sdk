@@ -50,6 +50,7 @@ class OZIndexerIntegrationTest {
         withContext(Dispatchers.Default) {
             val client = client()
             try {
+                assumeIndexerReachable(assertNotNull(OZIndexerClient.getDefaultUrl(Network.TESTNET.networkPassphrase)))
                 assertTrue(client.isHealthy(), "the default testnet indexer must report healthy")
             } finally {
                 client.close()
@@ -62,6 +63,7 @@ class OZIndexerIntegrationTest {
         withContext(Dispatchers.Default) {
             val client = client()
             try {
+                assumeIndexerReachable(assertNotNull(OZIndexerClient.getDefaultUrl(Network.TESTNET.networkPassphrase)))
                 val stats = client.getStats().stats
                 assertTrue(stats.totalEvents > 0, "the indexer must have processed events, got: ${stats.totalEvents}")
                 assertTrue(stats.uniqueContracts > 0, "the indexer must have indexed contracts, got: ${stats.uniqueContracts}")
@@ -72,15 +74,18 @@ class OZIndexerIntegrationTest {
     }
 
     @Test
-    fun testLookupByUnknownCredentialId_returnsWellFormedEmptyResult() = runTest(timeout = 60.seconds) {
+    fun testLookupByUnknownCredentialId_returnsWellFormedSchema2EmptyResult() = runTest(timeout = 60.seconds) {
         withContext(Dispatchers.Default) {
             val client = client()
             try {
+                assumeIndexerReachable(assertNotNull(OZIndexerClient.getDefaultUrl(Network.TESTNET.networkPassphrase)))
                 // The client takes a base64url credential ID and queries the API by its hex form,
                 // which the response echoes.
                 val credentialBytes = Random.nextBytes(16)
                 val response = client.lookupByCredentialId(Util.base64urlEncode(credentialBytes))
                 assertEquals(credentialBytes.toHex(), response.credentialId, "response must echo the queried credential ID as hex")
+                assertEquals(2, response.schema, "the live answer is a schema-2 answer")
+                assertTrue(response.indexedThroughLedger >= 1, "got indexed_through_ledger ${response.indexedThroughLedger}")
                 assertEquals(0, response.count)
                 assertTrue(response.contracts.isEmpty())
             } finally {
@@ -94,6 +99,7 @@ class OZIndexerIntegrationTest {
         withContext(Dispatchers.Default) {
             val client = client()
             try {
+                assumeIndexerReachable(assertNotNull(OZIndexerClient.getDefaultUrl(Network.TESTNET.networkPassphrase)))
                 val address = KeyPair.random().getAccountId()
                 val response = client.lookupByAddress(address)
                 assertEquals(address, response.signerAddress, "response must echo the queried address")
@@ -110,6 +116,7 @@ class OZIndexerIntegrationTest {
         withContext(Dispatchers.Default) {
             val client = client()
             try {
+                assumeIndexerReachable(assertNotNull(OZIndexerClient.getDefaultUrl(Network.TESTNET.networkPassphrase)))
                 val contractId = StrKey.encodeContract(Random.nextBytes(32))
                 assertFailsWith<IndexerException> {
                     client.getContract(contractId)

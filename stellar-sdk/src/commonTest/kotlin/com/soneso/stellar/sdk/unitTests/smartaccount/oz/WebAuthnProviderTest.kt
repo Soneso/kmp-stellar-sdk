@@ -131,17 +131,9 @@ class WebAuthnProviderTest {
     }
 
     /**
-     * Builds a minimal attestation object containing a COSE key.
-     *
-     * The attestation object is a CBOR map with the COSE key embedded.
-     * This simulates the pattern that extractPublicKeyFromAttestationObject()
-     * searches for: the COSE key prefix followed by X/Y coordinates.
-     *
-     * @param preamble Optional bytes before the COSE key (simulates CBOR map overhead)
+     * Builds a CBOR attestation object whose authenticator data carries the test COSE key.
      */
-    private fun buildAttestationObject(preamble: ByteArray = ByteArray(0)): ByteArray {
-        return preamble + buildCoseKey()
-    }
+    private fun buildAttestationObject(): ByteArray = buildCborAttestationObject(buildAuthenticatorData())
 
     /**
      * Builds a minimal authenticator data structure with attested credential data.
@@ -231,7 +223,7 @@ class WebAuthnProviderTest {
     }
 
     // =========================================================================
-    // extractPublicKeyFromAttestationObject Tests (Pattern Matching Strategy)
+    // extractPublicKeyFromAttestationObject Tests
     // =========================================================================
 
     @Test
@@ -248,16 +240,6 @@ class WebAuthnProviderTest {
             expectedPublicKey, extracted,
             "Extracted public key must match expected X/Y coordinates"
         )
-    }
-
-    @Test
-    fun testExtractPublicKey_withPreambleBeforeCoseKey_extractsCorrectKey() {
-        // Simulate real attestation objects that have CBOR map overhead before the COSE key
-        val preamble = ByteArray(50) { 0x00 }
-        val attestationObject = buildAttestationObject(preamble)
-        val extracted = SmartAccountUtils.extractPublicKeyFromAttestationObject(attestationObject)
-
-        assertContentEquals(expectedPublicKey, extracted)
     }
 
     @Test
@@ -286,13 +268,12 @@ class WebAuthnProviderTest {
     }
 
     @Test
-    fun testExtractPublicKey_truncatedAfterPrefix_throwsValidationException() {
-        // COSE key prefix present but not enough bytes for X + separator + Y
+    fun testExtractPublicKey_bareCoseKeyWithoutAttestationMap_throwsValidationException() {
+        // COSE key bytes alone are no attestation object
         val truncated = coseKeyPrefix + testXCoordinate + coseKeySeparator
-        // Missing Y coordinate entirely
 
         assertFailsWith<ValidationException.InvalidInput>(
-            "Must throw when there is insufficient data after COSE key prefix"
+            "Must throw when the data is not an attestation object"
         ) {
             SmartAccountUtils.extractPublicKeyFromAttestationObject(truncated)
         }
@@ -333,7 +314,6 @@ class WebAuthnProviderTest {
         val authData = buildAuthenticatorData()
         val extracted = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData)
 
-        assertNotNull(extracted, "Should extract public key from valid authenticator data")
         assertEquals(65, extracted.size)
         assertEquals(0x04.toByte(), extracted[0])
         assertContentEquals(expectedPublicKey, extracted)
@@ -346,7 +326,6 @@ class WebAuthnProviderTest {
             val authData = buildAuthenticatorData(credentialIdLength = credIdLen)
             val extracted = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData)
 
-            assertNotNull(extracted, "Should extract key with credentialId length $credIdLen")
             assertContentEquals(
                 expectedPublicKey, extracted,
                 "Public key must be correct for credentialId length $credIdLen"
@@ -355,31 +334,32 @@ class WebAuthnProviderTest {
     }
 
     @Test
-    fun testExtractFromAuthData_noATFlag_returnsNull() {
+    fun testExtractFromAuthData_noATFlag_throws() {
         // Flags byte without AT flag (bit 6) set
         val authData = buildAuthenticatorData(flags = 0x01) // UP only, no AT
-        val extracted = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData)
-
-        assertNull(extracted, "Should return null when AT flag is not set")
+        assertFailsWith<ValidationException.InvalidInput>("Must throw when AT flag is not set") {
+            SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData)
+        }
     }
 
     @Test
-    fun testExtractFromAuthData_tooShort_returnsNull() {
+    fun testExtractFromAuthData_tooShort_throws() {
         // Less than 55 bytes (minimum for attested credential data header)
         val shortData = ByteArray(37) // rpIdHash(32) + flags(1) + signCount(4) only
-        val extracted = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(shortData)
-
-        assertNull(extracted, "Should return null for authenticator data shorter than 55 bytes")
+        assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.extractPublicKeyFromAuthenticatorData(shortData)
+        }
     }
 
     @Test
-    fun testExtractFromAuthData_emptyInput_returnsNull() {
-        val extracted = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(ByteArray(0))
-        assertNull(extracted)
+    fun testExtractFromAuthData_emptyInput_throws() {
+        assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.extractPublicKeyFromAuthenticatorData(ByteArray(0))
+        }
     }
 
     @Test
-    fun testExtractFromAuthData_truncatedCoseKey_returnsNull() {
+    fun testExtractFromAuthData_truncatedCoseKey_throws() {
         // Valid header but truncated after credential ID (no COSE key data)
         val rpIdHash = ByteArray(32) { 0xAA.toByte() }
         val flagsByte = byteArrayOf(0x41.toByte()) // UP + AT
@@ -390,12 +370,11 @@ class WebAuthnProviderTest {
         // No COSE key after credential ID
 
         val authData = rpIdHash + flagsByte + signCount + aaguid + credIdLen + credentialId
-        val extracted = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData)
-
-        assertNull(
-            extracted,
-            "Should return null when authenticator data is truncated before COSE key"
-        )
+        assertFailsWith<ValidationException.InvalidInput>(
+            "Must throw when authenticator data is truncated before COSE key"
+        ) {
+            SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData)
+        }
     }
 
     // =========================================================================
@@ -537,19 +516,18 @@ class WebAuthnProviderTest {
     }
 
     @Test
-    fun testExtractFromRegistration_strategy1_publicKeyWrappedInSpki() {
-        // SPKI-wrapped key: the last 65 bytes are the uncompressed point
-        val spkiHeader = ByteArray(26) { 0x30.toByte() } // Simulated DER/SPKI header
-        val spkiKey = spkiHeader + expectedPublicKey
+    fun testExtractFromRegistration_strategy1_publicKeyAsP256Spki() {
+        val spkiHeader = byteArrayOf(
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86.toByte(), 0x48, 0xce.toByte(), 0x3d, 0x02,
+            0x01, 0x06, 0x08, 0x2a, 0x86.toByte(), 0x48, 0xce.toByte(), 0x3d, 0x03, 0x01, 0x07, 0x03,
+            0x42, 0x00
+        )
 
         val result = SmartAccountUtils.extractPublicKeyFromRegistration(
-            publicKey = spkiKey
+            publicKey = spkiHeader + expectedPublicKey
         )
 
-        assertContentEquals(
-            expectedPublicKey, result,
-            "Should extract last 65 bytes from SPKI-wrapped key"
-        )
+        assertContentEquals(expectedPublicKey, result)
     }
 
     @Test
@@ -573,37 +551,32 @@ class WebAuthnProviderTest {
     }
 
     @Test
-    fun testExtractFromRegistration_fallbackOrder_strategy1To2() {
-        // Invalid public key (wrong prefix) should fall through to strategy 2
-        val invalidPublicKey = ByteArray(65) { 0x00 } // Wrong prefix (0x00 instead of 0x04)
+    fun testExtractFromRegistration_invalidPublicKey_noFallThrough() {
+        // A public key with the wrong prefix is refused although valid authenticator data follows
+        val invalidPublicKey = ByteArray(65) { 0x00 }
         val authData = buildAuthenticatorData()
 
-        val result = SmartAccountUtils.extractPublicKeyFromRegistration(
-            publicKey = invalidPublicKey,
-            authenticatorData = authData
-        )
-
-        assertContentEquals(
-            expectedPublicKey, result,
-            "Should fall through to authenticator data when public key is invalid"
-        )
+        assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.extractPublicKeyFromRegistration(
+                publicKey = invalidPublicKey,
+                authenticatorData = authData
+            )
+        }
     }
 
     @Test
-    fun testExtractFromRegistration_fallbackOrder_strategy2To3() {
-        // Invalid authenticator data (no AT flag) should fall through to strategy 3
-        val invalidAuthData = ByteArray(37) // Too short for attested credential data
+    fun testExtractFromRegistration_invalidAuthenticatorData_noFallThrough() {
+        // Authenticator data without attested credential data is refused although a valid
+        // attestation object follows
+        val invalidAuthData = ByteArray(37)
         val attestationObj = buildAttestationObject()
 
-        val result = SmartAccountUtils.extractPublicKeyFromRegistration(
-            authenticatorData = invalidAuthData,
-            attestationObject = attestationObj
-        )
-
-        assertContentEquals(
-            expectedPublicKey, result,
-            "Should fall through to attestation object when authenticator data extraction fails"
-        )
+        assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.extractPublicKeyFromRegistration(
+                authenticatorData = invalidAuthData,
+                attestationObject = attestationObj
+            )
+        }
     }
 
     @Test
@@ -733,7 +706,7 @@ class WebAuthnProviderTest {
 
         // Build DER with explicit leading zero on r
         val rWithPadding = byteArrayOf(0x00) + r
-        val derSig = buildDerSignatureRaw(rWithPadding, s)
+        val derSig = buildDerSignatureRaw(rWithPadding, byteArrayOf(0x01))
 
         val compact = SmartAccountUtils.normalizeSignature(derSig)
         assertEquals(64, compact.size)
@@ -749,7 +722,7 @@ class WebAuthnProviderTest {
         val s = ByteArray(32) { 0x80.toByte() } // High bit set
 
         val sWithPadding = byteArrayOf(0x00) + s
-        val derSig = buildDerSignatureRaw(r, sWithPadding)
+        val derSig = buildDerSignatureRaw(byteArrayOf(0x01), sWithPadding)
 
         val compact = SmartAccountUtils.normalizeSignature(derSig)
         assertEquals(64, compact.size)
@@ -774,7 +747,7 @@ class WebAuthnProviderTest {
         val s = ByteArray(32)
         s[31] = 0x01
 
-        val derSig = buildDerSignatureRaw(shortR, s)
+        val derSig = buildDerSignatureRaw(shortR, byteArrayOf(0x01))
         val compact = SmartAccountUtils.normalizeSignature(derSig)
 
         val expectedR = ByteArray(32)
@@ -1259,37 +1232,29 @@ class WebAuthnProviderTest {
     // =========================================================================
 
     @Test
-    fun testCborAttestationObject_extractionViaStrategy2() {
-        // Build a proper CBOR attestation object with embedded authenticator data
+    fun testCborAttestationObject_extractsKeyFromAuthData() {
         val authData = buildAuthenticatorData(flags = 0x41) // UP + AT
         val cborAttestation = buildCborAttestationObject(authData)
 
-        // Strategy 2 via extractPublicKeyFromRegistration with authenticator data
-        // should work when extracting from the attestation object via strategy 3
         val result = SmartAccountUtils.extractPublicKeyFromRegistration(
             attestationObject = cborAttestation
         )
 
-        // The COSE key pattern should still be found in the CBOR attestation object
-        // because strategy 3 (pattern matching) searches the entire byte sequence
         assertContentEquals(expectedPublicKey, result)
     }
 
     @Test
-    fun testCborAttestationObject_shortAuthData_fallsToPattern() {
-        // Build authenticator data without AT flag (strategy 2 will fail)
-        // But the COSE key is still in the attestation object bytes (strategy 3 succeeds)
+    fun testCborAttestationObject_keyOutsideAuthData_throws() {
+        // The authenticator data has no attested credential data; a COSE key appended after
+        // the attestation map is not part of it and is not read
         val authDataNoAT = ByteArray(37) { 0xAA.toByte() }
         authDataNoAT[32] = 0x01 // UP only, no AT
 
-        // Append the COSE key pattern separately in the overall attestation object
         val cborAttestation = buildCborAttestationObject(authDataNoAT) + buildCoseKey()
 
-        val result = SmartAccountUtils.extractPublicKeyFromRegistration(
-            attestationObject = cborAttestation
-        )
-
-        assertContentEquals(expectedPublicKey, result)
+        assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.extractPublicKeyFromRegistration(attestationObject = cborAttestation)
+        }
     }
 
     // =========================================================================
@@ -1321,12 +1286,13 @@ class WebAuthnProviderTest {
      *
      * DER format: 0x30 [total_len] 0x02 [r_len] [r_bytes] 0x02 [s_len] [s_bytes]
      */
-    private fun buildDerSignature(r: ByteArray, s: ByteArray): ByteArray {
-        // Add 0x00 prefix if high bit is set
-        val rPadded = if (r[0].toInt() and 0x80 != 0) byteArrayOf(0x00) + r else r
-        val sPadded = if (s[0].toInt() and 0x80 != 0) byteArrayOf(0x00) + s else s
+    private fun buildDerSignature(r: ByteArray, s: ByteArray): ByteArray =
+        buildDerSignatureRaw(minimalDerInteger(r), minimalDerInteger(s))
 
-        return buildDerSignatureRaw(rPadded, sPadded)
+    /** Drops leading zero bytes and adds the one 0x00 byte DER needs before a high bit. */
+    private fun minimalDerInteger(value: ByteArray): ByteArray {
+        val digits = value.dropWhile { it == 0.toByte() }.toByteArray()
+        return if (digits.isEmpty() || digits[0].toInt() and 0x80 != 0) byteArrayOf(0x00) + digits else digits
     }
 
     /**

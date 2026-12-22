@@ -87,15 +87,7 @@ class Agent private constructor(
             val publicKey = agentKeypair.getPublicKey()
             val signerAdapter = AgentEd25519Adapter()
 
-            val ozConfig = OZSmartAccountConfig(
-                rpcUrl = config.rpcUrl,
-                networkPassphrase = config.networkPassphrase,
-                accountWasmHash = config.accountWasmHash,
-                webauthnVerifierAddress = config.webauthnVerifierAddress,
-                relayerUrl = config.relayerUrl.ifEmpty { null },
-                storage = InMemoryStorageAdapter(),
-                externalEd25519Adapter = signerAdapter,
-            )
+            val ozConfig = buildAgentKitConfig(config, signerAdapter)
             val kit = OZSmartAccountKit.create(ozConfig)
 
             val httpClient = HttpClient(CIO)
@@ -119,4 +111,27 @@ class Agent private constructor(
             return Agent(runner, kit, httpClient)
         }
     }
+}
+
+internal fun buildAgentKitConfig(
+    config: AgentConfig,
+    signerAdapter: AgentEd25519Adapter = AgentEd25519Adapter()
+): OZSmartAccountConfig {
+    val hash = config.accountWasmHash.lowercase()
+    val acceptedHashes = if (hash in AgentDefaults.ACCEPTED_WASM_HASHES) {
+        AgentDefaults.ACCEPTED_WASM_HASHES
+    } else {
+        listOf(hash) + AgentDefaults.ACCEPTED_WASM_HASHES
+    }
+    return OZSmartAccountConfig(
+        rpcUrl = config.rpcUrl,
+        networkPassphrase = config.networkPassphrase,
+        accountWasmHash = config.accountWasmHash,
+        acceptedWasmHashes = acceptedHashes,
+        authDigestSchemes = AgentDefaults.AUTH_DIGEST_SCHEMES,
+        webauthnVerifierAddress = config.webauthnVerifierAddress,
+        relayerUrl = config.relayerUrl.ifEmpty { null },
+        storage = InMemoryStorageAdapter(),
+        externalEd25519Adapter = signerAdapter,
+    )
 }

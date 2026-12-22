@@ -16,7 +16,9 @@ import com.soneso.stellar.sdk.rpc.exception.SorobanRpcException
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.core.AuthDigestScheme
 import com.soneso.stellar.sdk.smartaccount.core.ConfigurationException
+import com.soneso.stellar.sdk.smartaccount.core.SmartAccountErrorCode
 import com.soneso.stellar.sdk.smartaccount.core.TransactionException
+import com.soneso.stellar.sdk.smartaccount.core.WalletException
 import com.soneso.stellar.sdk.smartaccount.oz.OZConstants
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
@@ -71,16 +73,22 @@ class AuthDigestSchemeSelectionTest {
     private val otherContract = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
     private val verifier = "CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY"
 
+    private val defaultHash = "1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a"
+    private val v073Hash = "203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f"
     private val v08Hash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
     private val ownHash = "1f".repeat(32)
     private val unmappedHash = "0".repeat(64)
 
-    private fun config(authDigestSchemes: Map<String, AuthDigestScheme> = emptyMap()) = OZSmartAccountConfig(
+    private fun config(
+        authDigestSchemes: Map<String, AuthDigestScheme> = emptyMap(),
+        acceptedWasmHashes: List<String>? = null
+    ) = OZSmartAccountConfig(
         rpcUrl = "https://soroban-testnet.stellar.org",
         networkPassphrase = Network.TESTNET.networkPassphrase,
-        accountWasmHash = "a" + "0".repeat(63),
+        accountWasmHash = defaultHash,
         webauthnVerifierAddress = verifier,
-        authDigestSchemes = authDigestSchemes
+        authDigestSchemes = authDigestSchemes,
+        acceptedWasmHashes = acceptedWasmHashes
     )
 
     private fun wasm(hex: String): ContractExecutableXdr = ContractExecutableXdr.WasmHash(HashXdr(Util.hexToBytes(hex)))
@@ -109,8 +117,11 @@ class AuthDigestSchemeSelectionTest {
         )
     }
 
-    private fun kit(rpc: RecordingRpc, authDigestSchemes: Map<String, AuthDigestScheme> = emptyMap()) =
-        OZSmartAccountKit.createWithServer(config(authDigestSchemes), rpc.server)
+    private fun kit(
+        rpc: RecordingRpc,
+        authDigestSchemes: Map<String, AuthDigestScheme> = emptyMap(),
+        acceptedWasmHashes: List<String>? = null
+    ) = OZSmartAccountKit.createWithServer(config(authDigestSchemes, acceptedWasmHashes), rpc.server)
 
     private val rpcErrorJson = """{"jsonrpc":"2.0","id":"test-id","error":{"code":-32603,"message":"instance read failed"}}"""
 
@@ -120,29 +131,51 @@ class AuthDigestSchemeSelectionTest {
     // MARK: - Tables
 
     @Test
-    fun authDigestSchemeFor_builtInV08Build_isPreimage() {
-        assertEquals(AuthDigestScheme.PREIMAGE_V1, config().authDigestSchemeFor(v08Hash))
-        assertEquals(AuthDigestScheme.PREIMAGE_V1, config().authDigestSchemeFor(v08Hash.uppercase()))
+    fun acceptedCodeSchemes_builtInBuilds_matchTableInAnyCase() {
+        val lower = config(acceptedWasmHashes = listOf(defaultHash, v073Hash, v08Hash))
+        assertEquals(AuthDigestScheme.LEGACY_CONCAT, lower.acceptedCodeSchemes[defaultHash])
+        assertEquals(AuthDigestScheme.LEGACY_CONCAT, lower.acceptedCodeSchemes[v073Hash])
+        assertEquals(AuthDigestScheme.PREIMAGE_V1, lower.acceptedCodeSchemes[v08Hash])
+
+        val upper = config(acceptedWasmHashes = listOf(defaultHash.uppercase(), v073Hash.uppercase(), v08Hash.uppercase()))
+        assertEquals(AuthDigestScheme.LEGACY_CONCAT, upper.acceptedCodeSchemes[defaultHash])
+        assertEquals(AuthDigestScheme.LEGACY_CONCAT, upper.acceptedCodeSchemes[v073Hash])
+        assertEquals(AuthDigestScheme.PREIMAGE_V1, upper.acceptedCodeSchemes[v08Hash])
     }
 
     @Test
-    fun authDigestSchemeFor_unmappedHash_isLegacy() {
-        assertEquals(AuthDigestScheme.LEGACY_CONCAT, config().authDigestSchemeFor(unmappedHash))
-        assertEquals(AuthDigestScheme.LEGACY_CONCAT, config().authDigestSchemeFor(ownHash))
+    fun acceptedCodeSchemes_unmappedHash_throwsInvalidConfig() {
+        for (hash in listOf(unmappedHash, ownHash)) {
+            val ex = assertFailsWith<ConfigurationException.InvalidConfig> {
+                config(acceptedWasmHashes = listOf(defaultHash, hash))
+            }
+            assertTrue(ex.message.contains(hash), "Message names the hash: ${ex.message}")
+        }
     }
 
     @Test
-    fun authDigestSchemeFor_configuredOwnBuild_isPreimageInAnyCase() {
-        val config = config(mapOf(ownHash.uppercase() to AuthDigestScheme.PREIMAGE_V1))
-        assertEquals(AuthDigestScheme.PREIMAGE_V1, config.authDigestSchemeFor(ownHash))
-        assertEquals(AuthDigestScheme.PREIMAGE_V1, config.authDigestSchemeFor(ownHash.uppercase()))
-        assertEquals(AuthDigestScheme.PREIMAGE_V1, config.authDigestSchemeFor(v08Hash), "The built-in entry stays")
+    fun acceptedCodeSchemes_configuredOwnBuild_isPreimageInAnyCase() {
+        val lowerListed = config(
+            authDigestSchemes = mapOf(ownHash.uppercase() to AuthDigestScheme.PREIMAGE_V1),
+            acceptedWasmHashes = listOf(defaultHash, ownHash, v08Hash)
+        )
+        assertEquals(AuthDigestScheme.PREIMAGE_V1, lowerListed.acceptedCodeSchemes[ownHash])
+        assertEquals(AuthDigestScheme.PREIMAGE_V1, lowerListed.acceptedCodeSchemes[v08Hash], "The built-in entry stays")
+
+        val upperListed = config(
+            authDigestSchemes = mapOf(ownHash to AuthDigestScheme.PREIMAGE_V1),
+            acceptedWasmHashes = listOf(defaultHash, ownHash.uppercase())
+        )
+        assertEquals(AuthDigestScheme.PREIMAGE_V1, upperListed.acceptedCodeSchemes[ownHash])
     }
 
     @Test
-    fun authDigestSchemeFor_configuredOverrideOfBuiltIn_isLegacy() {
-        val config = config(mapOf(v08Hash to AuthDigestScheme.LEGACY_CONCAT))
-        assertEquals(AuthDigestScheme.LEGACY_CONCAT, config.authDigestSchemeFor(v08Hash))
+    fun acceptedCodeSchemes_configuredOverrideOfBuiltIn_isLegacy() {
+        val config = config(
+            authDigestSchemes = mapOf(v08Hash to AuthDigestScheme.LEGACY_CONCAT),
+            acceptedWasmHashes = listOf(defaultHash, v08Hash)
+        )
+        assertEquals(AuthDigestScheme.LEGACY_CONCAT, config.acceptedCodeSchemes[v08Hash])
     }
 
     @Test
@@ -163,8 +196,11 @@ class AuthDigestSchemeSelectionTest {
         }
         assertTrue(ex.message.contains(ownHash), "Message names the hash: ${ex.message}")
 
-        val agreeing = config(mapOf(ownHash to AuthDigestScheme.PREIMAGE_V1, ownHash.uppercase() to AuthDigestScheme.PREIMAGE_V1))
-        assertEquals(AuthDigestScheme.PREIMAGE_V1, agreeing.authDigestSchemeFor(ownHash))
+        val agreeing = config(
+            authDigestSchemes = mapOf(ownHash to AuthDigestScheme.PREIMAGE_V1, ownHash.uppercase() to AuthDigestScheme.PREIMAGE_V1),
+            acceptedWasmHashes = listOf(defaultHash, ownHash)
+        )
+        assertEquals(AuthDigestScheme.PREIMAGE_V1, agreeing.acceptedCodeSchemes[ownHash])
     }
 
     @Test
@@ -173,12 +209,15 @@ class AuthDigestSchemeSelectionTest {
         val config = OZSmartAccountConfig.Builder(
             rpcUrl = "https://soroban-testnet.stellar.org",
             networkPassphrase = Network.TESTNET.networkPassphrase,
-            accountWasmHash = "a" + "0".repeat(63),
+            accountWasmHash = defaultHash,
             webauthnVerifierAddress = verifier
-        ).authDigestSchemes(schemes).build()
+        )
+            .authDigestSchemes(schemes)
+            .acceptedWasmHashes(listOf(defaultHash, ownHash))
+            .build()
 
         assertEquals(schemes, config.authDigestSchemes)
-        assertEquals(AuthDigestScheme.PREIMAGE_V1, config.authDigestSchemeFor(ownHash))
+        assertEquals(AuthDigestScheme.PREIMAGE_V1, config.acceptedCodeSchemes[ownHash])
     }
 
     // MARK: - Instance read
@@ -187,7 +226,7 @@ class AuthDigestSchemeSelectionTest {
     fun resolveAuthDigestScheme_readsThePersistentInstanceOfTheWallet() = runTest {
         val rpc = RecordingRpc(listOf(contractInstanceEntriesResponseJson(wallet, wasm(v08Hash), latestLedger = 4242)))
 
-        val read = kit(rpc).resolveAuthDigestScheme(wallet)
+        val read = kit(rpc, acceptedWasmHashes = listOf(defaultHash, v08Hash)).resolveAuthDigestScheme(wallet)
 
         assertEquals(AuthDigestScheme.PREIMAGE_V1, read.scheme)
         assertEquals(4242L, read.latestLedger)
@@ -205,51 +244,85 @@ class AuthDigestSchemeSelectionTest {
         val preimage = RecordingRpc(listOf(contractInstanceEntriesResponseJson(wallet, wasm(ownHash))))
         assertEquals(
             AuthDigestScheme.PREIMAGE_V1,
-            kit(preimage, mapOf(ownHash to AuthDigestScheme.PREIMAGE_V1)).resolveAuthDigestScheme(wallet).scheme
+            kit(
+                preimage,
+                mapOf(ownHash to AuthDigestScheme.PREIMAGE_V1),
+                acceptedWasmHashes = listOf(defaultHash, ownHash)
+            ).resolveAuthDigestScheme(wallet).scheme
         )
 
         val legacy = RecordingRpc(listOf(contractInstanceEntriesResponseJson(wallet, wasm(v08Hash))))
         assertEquals(
             AuthDigestScheme.LEGACY_CONCAT,
-            kit(legacy, mapOf(v08Hash to AuthDigestScheme.LEGACY_CONCAT)).resolveAuthDigestScheme(wallet).scheme
+            kit(
+                legacy,
+                mapOf(v08Hash to AuthDigestScheme.LEGACY_CONCAT),
+                acceptedWasmHashes = listOf(defaultHash, v08Hash)
+            ).resolveAuthDigestScheme(wallet).scheme
         )
     }
 
     @Test
-    fun resolveAuthDigestScheme_unmappedHash_isLegacy() = runTest {
+    fun resolveAuthDigestScheme_unmappedHash_throwsCodeNotAccepted() = runTest {
         val rpc = RecordingRpc(listOf(contractInstanceEntriesResponseJson(wallet, wasm(unmappedHash))))
-        assertEquals(AuthDigestScheme.LEGACY_CONCAT, kit(rpc).resolveAuthDigestScheme(wallet).scheme)
+        val ex = assertFailsWith<WalletException.CodeNotAccepted> {
+            kit(rpc).resolveAuthDigestScheme(wallet)
+        }
+        assertEquals(SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED, ex.code)
+        assertEquals(wallet, ex.contractId)
+        assertEquals(unmappedHash, ex.actualWasmHash)
+        assertEquals(listOf(defaultHash), ex.acceptedWasmHashes)
     }
 
     @Test
-    fun resolveAuthDigestScheme_externalReferenceExecutable_isLegacy() = runTest {
+    fun resolveAuthDigestScheme_externalReferenceExecutable_throwsCodeNotAccepted() = runTest {
         val externalRef = ContractExecutableXdr.ExternalRef(
             ContractExecutableExternalRefXdr(Address(otherContract).toSCAddress(), "account-v1".encodeToByteArray())
         )
         val rpc = RecordingRpc(listOf(contractInstanceEntriesResponseJson(wallet, externalRef)))
-        assertEquals(AuthDigestScheme.LEGACY_CONCAT, kit(rpc, mapOf(v08Hash to AuthDigestScheme.PREIMAGE_V1)).resolveAuthDigestScheme(wallet).scheme)
+        val ex = assertFailsWith<WalletException.CodeNotAccepted> {
+            kit(rpc, mapOf(v08Hash to AuthDigestScheme.PREIMAGE_V1)).resolveAuthDigestScheme(wallet)
+        }
+        assertEquals(SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED, ex.code)
+        assertEquals(wallet, ex.contractId)
+        assertNull(ex.actualWasmHash)
+        assertEquals(listOf(defaultHash), ex.acceptedWasmHashes)
     }
 
     @Test
-    fun resolveAuthDigestScheme_stellarAssetExecutable_isLegacy() = runTest {
+    fun resolveAuthDigestScheme_stellarAssetExecutable_throwsCodeNotAccepted() = runTest {
         val rpc = RecordingRpc(listOf(contractInstanceEntriesResponseJson(wallet, ContractExecutableXdr.Void)))
-        assertEquals(AuthDigestScheme.LEGACY_CONCAT, kit(rpc).resolveAuthDigestScheme(wallet).scheme)
+        val ex = assertFailsWith<WalletException.CodeNotAccepted> {
+            kit(rpc).resolveAuthDigestScheme(wallet)
+        }
+        assertEquals(SmartAccountErrorCode.WALLET_CODE_NOT_ACCEPTED, ex.code)
+        assertEquals(wallet, ex.contractId)
+        assertNull(ex.actualWasmHash)
+        assertEquals(listOf(defaultHash), ex.acceptedWasmHashes)
     }
 
     @Test
-    fun resolveAuthDigestScheme_missingInstanceEntry_isLegacyAtTheReportedLedger() = runTest {
+    fun resolveAuthDigestScheme_missingInstanceEntry_throwsSigningFailed() = runTest {
         val rpc = RecordingRpc(listOf(emptyLedgerEntriesResponseJson()))
-        val read = kit(rpc).resolveAuthDigestScheme(wallet)
-        assertEquals(AuthDigestScheme.LEGACY_CONCAT, read.scheme)
-        assertEquals(100L, read.latestLedger)
+        val ex = assertFailsWith<TransactionException.SigningFailed> {
+            kit(rpc).resolveAuthDigestScheme(wallet)
+        }
+        assertEquals(
+            "Transaction signing failed: Smart account $wallet has no contract instance entry, so its code cannot be checked before signing",
+            ex.message
+        )
     }
 
     @Test
-    fun resolveAuthDigestScheme_responseWithoutEntries_isLegacyAtTheReportedLedger() = runTest {
+    fun resolveAuthDigestScheme_responseWithoutEntries_throwsSigningFailed() = runTest {
         val rpc = RecordingRpc(listOf("""{"jsonrpc":"2.0","id":"test-id","result":{"latestLedger":321}}"""))
-        val read = kit(rpc).resolveAuthDigestScheme(wallet)
-        assertEquals(AuthDigestScheme.LEGACY_CONCAT, read.scheme)
-        assertEquals(321L, read.latestLedger)
+        val ex = assertFailsWith<TransactionException.SigningFailed> {
+            kit(rpc).resolveAuthDigestScheme(wallet)
+        }
+        assertEquals(
+            "Transaction signing failed: Smart account $wallet has no contract instance entry, so its code cannot be checked before signing",
+            ex.message
+        )
     }
 
     @Test
@@ -301,11 +374,11 @@ class AuthDigestSchemeSelectionTest {
     fun resolveAuthDigestScheme_upgradeBetweenOperations_changesTheScheme() = runTest {
         val rpc = RecordingRpc(
             listOf(
-                contractInstanceEntriesResponseJson(wallet, wasm(unmappedHash)),
+                contractInstanceEntriesResponseJson(wallet, wasm(v073Hash)),
                 contractInstanceEntriesResponseJson(wallet, wasm(v08Hash))
             )
         )
-        val kit = kit(rpc)
+        val kit = kit(rpc, acceptedWasmHashes = listOf(defaultHash, v073Hash, v08Hash))
         assertEquals(AuthDigestScheme.LEGACY_CONCAT, kit.resolveAuthDigestScheme(wallet).scheme)
         assertEquals(AuthDigestScheme.PREIMAGE_V1, kit.resolveAuthDigestScheme(wallet).scheme)
     }
@@ -315,11 +388,12 @@ class AuthDigestSchemeSelectionTest {
     @Test
     fun prepareSigningOperation_walletEntries_readTheInstanceOnceAndExpireFromItsLedger() = runTest {
         val rpc = RecordingRpc(listOf(contractInstanceEntriesResponseJson(wallet, wasm(v08Hash), latestLedger = 5000)))
-        val kit = kit(rpc)
+        val kit = kit(rpc, acceptedWasmHashes = listOf(defaultHash, v08Hash))
 
         val state = kit.prepareSigningOperation(
             wallet,
-            listOf(foreignEntry(), buildAuthEntry(wallet), buildAuthEntry(wallet))
+            listOf(foreignEntry(), buildAuthEntry(wallet), buildAuthEntry(wallet)),
+            walletMutationHostFunction = null
         )
 
         assertEquals(AuthDigestScheme.PREIMAGE_V1, state.authDigestScheme)
@@ -333,7 +407,11 @@ class AuthDigestSchemeSelectionTest {
         val kit = kit(rpc)
         val sourceAccountEntry = buildAuthEntry(wallet).copy(credentials = SorobanCredentialsXdr.Void)
 
-        val state = kit.prepareSigningOperation(wallet, listOf(foreignEntry(), sourceAccountEntry, buildAuthEntry(otherContract)))
+        val state = kit.prepareSigningOperation(
+            wallet,
+            listOf(foreignEntry(), sourceAccountEntry, buildAuthEntry(otherContract)),
+            walletMutationHostFunction = null
+        )
 
         assertNull(state.authDigestScheme)
         assertEquals((7000 + kit.config.signatureExpirationLedgers).toUInt(), state.expirationLedger)
@@ -342,13 +420,13 @@ class AuthDigestSchemeSelectionTest {
 
     @Test
     fun signingOperationState_schemeForWalletEntry_returnsTheReadScheme() {
-        val state = SigningOperationState(AuthDigestScheme.PREIMAGE_V1, 10u)
+        val state = SigningOperationState(AuthDigestScheme.PREIMAGE_V1, 10u, 9u)
         assertEquals(AuthDigestScheme.PREIMAGE_V1, state.schemeForWalletEntry(wallet))
     }
 
     @Test
     fun signingOperationState_withoutScheme_refusesAWalletEntryNamingTheWallet() {
-        val state = SigningOperationState(authDigestScheme = null, expirationLedger = 10u)
+        val state = SigningOperationState(authDigestScheme = null, expirationLedger = 10u, latestLedger = 9u)
         val ex = assertFailsWith<IllegalStateException> { state.schemeForWalletEntry(wallet) }
         assertEquals("No digest scheme was resolved for the auth entry of $wallet", ex.message)
     }
@@ -357,7 +435,7 @@ class AuthDigestSchemeSelectionTest {
     fun prepareSigningOperation_instanceReadFails_propagatesTheRpcError() = runTest {
         val rpc = RecordingRpc(listOf(rpcErrorJson))
         assertFailsWith<SorobanRpcException> {
-            kit(rpc).prepareSigningOperation(wallet, listOf(buildAuthEntry(wallet)))
+            kit(rpc).prepareSigningOperation(wallet, listOf(buildAuthEntry(wallet)), walletMutationHostFunction = null)
         }
         assertEquals(listOf("getLedgerEntries"), rpc.methods)
     }
@@ -367,14 +445,21 @@ class AuthDigestSchemeSelectionTest {
         val rpc = RecordingRpc(listOf(contractInstanceEntriesResponseJson(wallet, latestLedger = 900)))
         val kit = OZSmartAccountKit.createWithServer(config().copy(signatureExpirationLedgers = 17), rpc.server)
 
-        val state = kit.prepareSigningOperation(wallet, listOf(buildAuthEntry(wallet)))
+        val state = kit.prepareSigningOperation(wallet, listOf(buildAuthEntry(wallet)), walletMutationHostFunction = null)
 
         assertEquals(917u, state.expirationLedger)
         assertEquals(AuthDigestScheme.LEGACY_CONCAT, state.authDigestScheme)
     }
 
     @Test
-    fun knownAuthDigestSchemes_mapsOnlyTheV08Build() {
-        assertEquals(mapOf(v08Hash to AuthDigestScheme.PREIMAGE_V1), OZConstants.KNOWN_AUTH_DIGEST_SCHEMES)
+    fun knownAuthDigestSchemes_mapsTheThreeBuiltInBuilds() {
+        assertEquals(
+            mapOf(
+                defaultHash to AuthDigestScheme.LEGACY_CONCAT,
+                v073Hash to AuthDigestScheme.LEGACY_CONCAT,
+                v08Hash to AuthDigestScheme.PREIMAGE_V1
+            ),
+            OZConstants.KNOWN_AUTH_DIGEST_SCHEMES
+        )
     }
 }

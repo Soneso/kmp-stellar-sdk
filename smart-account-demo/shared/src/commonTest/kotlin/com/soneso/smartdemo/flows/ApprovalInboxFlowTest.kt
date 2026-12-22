@@ -1,10 +1,19 @@
 package com.soneso.smartdemo.flows
 
+import com.soneso.smartdemo.util.isUserCancellation
+import com.soneso.stellar.sdk.smartaccount.core.SmartAccountBuilders
+import com.soneso.stellar.sdk.smartaccount.core.ValidationException
+import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
+import kotlinx.coroutines.CancellationException
+import kotlin.test.assertFailsWith
+import kotlin.test.assertSame
 import com.ionspin.kotlin.bignum.integer.BigInteger
 import com.soneso.smartdemo.config.DemoConfig
 import com.soneso.smartdemo.util.CoordinationClient
 import com.soneso.smartdemo.util.CoordinationException
 import com.soneso.smartdemo.util.CoordinationRequest
+import com.soneso.smartdemo.util.PASSKEY_CANCELLED_MESSAGE
+import com.soneso.smartdemo.util.UNVALIDATED_CONTEXT_MESSAGE
 import com.soneso.smartdemo.util.truncateAddress
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.StrKey
@@ -38,6 +47,9 @@ class ApprovalInboxFlowTest {
         val OTHER_ACCOUNT = StrKey.encodeEd25519PublicKey(ByteArray(32) { 2 })
         val RECIPIENT = StrKey.encodeEd25519PublicKey(ByteArray(32) { 3 })
         val TOKEN = DemoConfig.NATIVE_TOKEN_CONTRACT
+        val CONNECTED_PASSKEY = passkeySigner(1)
+        val OTHER_PASSKEY = passkeySigner(2)
+        val CONNECTED_CREDENTIAL = SmartAccountBuilders.getCredentialIdStringFromSigner(CONNECTED_PASSKEY)!!
     }
 
     // -------------------------------------------------------------------------
@@ -147,13 +159,84 @@ class ApprovalInboxFlowTest {
         connectedAccount: String? = ACCOUNT,
         store: ConfirmedHashStore = InMemoryHashStore(),
         resolveDecimals: suspend (String) -> Int = { 7 },
+        loadSigners: suspend (ContextRuleType) -> SignerChoice = { SignerChoice(emptyList(), null, emptySet()) },
+        failedPasskey: ByteArray? = null,
+        takeFailedPasskey: () -> ByteArray? = { failedPasskey },
+        connectedCredential: String? = CONNECTED_CREDENTIAL,
     ): ApprovalInboxFlow = ApprovalInboxFlow(
         coordination = coordination,
         resolveContractCall = { submitter },
         resolveConnectedAccount = { connectedAccount },
         confirmedHashStore = store,
         resolveDecimals = resolveDecimals,
+        loadSigners = loadSigners,
+        connectedCredentialId = { connectedCredential },
+        takeFailedPasskey = takeFailedPasskey,
     )
+
+    @Test
+    fun ambiguousRuleErrorIsReadableAndNeverReported() = runTest {
+        assertRuleError(
+            "Unable to resolve a unique context rule for <context>. " +
+                "Pass the rule IDs through resolveContextRuleIds. Matched 2 rules: 1, 3."
+        )
+    }
+
+    @Test
+    fun missingRuleErrorIsReadableAndNeverReported() = runTest {
+        assertRuleError("No context rule matches <context>. Add a rule for this context type or a Default rule.")
+    }
+
+    private suspend fun assertRuleError(reason: String) {
+        val req = request()
+        val sdkError = ValidationException.invalidInput("contextRuleIds", reason)
+        val submitter = FakeSubmitter(throwable = sdkError)
+        val coord = FakeCoordination().apply { getResult = { req } }
+        val store = InMemoryHashStore().apply { put("other-request", "KEEP") }
+        val result = flow(coord, submitter, store = store).approveRequest(req)
+        assertFalse(result.success)
+        val message = result.error!!
+        assertTrue(message.startsWith(
+            "The SDK could not select one context rule for this operation. This transaction was not submitted."
+        ))
+        assertTrue(message.contains(reason))
+        assertFalse(isUserCancellation(message))
+        assertEquals(1, submitter.calls)
+        assertTrue(coord.approveCalls.isEmpty())
+        assertTrue(coord.rejectCalls.isEmpty())
+        assertNull(store.get(req.id))
+        assertEquals("KEEP", store.get("other-request"))
+    }
+
+    @Test
+    fun userCancellationKeepsReadablePasskeyMessage() = runTest {
+        val req = request()
+        val coord = FakeCoordination().apply { getResult = { req } }
+        val result = flow(coord, FakeSubmitter(throwable = Exception("The operation was cancelled")))
+            .approveRequest(req)
+        assertFalse(result.success)
+        assertEquals("Passkey authentication cancelled", result.error)
+    }
+
+    @Test
+    fun coroutineCancellationPropagatesUnchanged() = runTest {
+        val req = request()
+        val coord = FakeCoordination().apply { getResult = { req } }
+        val error = CancellationException("cancelled")
+        assertSame(error, assertFailsWith<CancellationException> {
+            flow(coord, FakeSubmitter(throwable = error)).approveRequest(req)
+        })
+    }
+
+    @Test
+    fun unrelatedInvalidInputKeepsSdkMessage() = runTest {
+        val req = request()
+        val coord = FakeCoordination().apply { getResult = { req } }
+        val error = ValidationException.invalidInput("amount", "Must be positive")
+        val result = flow(coord, FakeSubmitter(throwable = error)).approveRequest(req)
+        assertFalse(result.success)
+        assertEquals(error.message, result.error)
+    }
 
     // -------------------------------------------------------------------------
     // Decode
@@ -266,6 +349,37 @@ class ApprovalInboxFlowTest {
         val result = f.approveRequest(request())
         assertFalse(result.success)
         assertEquals(ApprovalInboxFlow.NO_WALLET_ERROR, result.error)
+    }
+
+    @Test
+    fun approveRefusesWithoutAConnectedPasskeyBeforeAnyCall() = runTest {
+        val submitter = FakeSubmitter()
+        val coord = FakeCoordination()
+        var signerLoads = 0
+        val f = flow(coord, submitter = submitter, loadSigners = {
+            signerLoads++
+            SignerChoice(emptyList(), null, emptySet())
+        }, connectedCredential = null)
+
+        // getRequest is not configured: a re-check before the refusal would fail differently.
+        val result = f.approveRequest(request())
+
+        assertFalse(result.success)
+        assertEquals("Approving needs a connection with a passkey.", result.error)
+        assertEquals(0, signerLoads)
+        assertEquals(0, submitter.calls)
+        assertTrue(coord.approveCalls.isEmpty())
+    }
+
+    @Test
+    fun rejectWorksWithoutAConnectedPasskey() = runTest {
+        val coord = FakeCoordination()
+        val f = flow(coord, connectedCredential = null)
+
+        val result = f.rejectRequest(request(id = "a"))
+
+        assertTrue(result.success)
+        assertEquals(listOf<Pair<String, String?>>("a" to null), coord.rejectCalls)
     }
 
     @Test
@@ -498,5 +612,117 @@ class ApprovalInboxFlowTest {
 
         assertEquals("spam", coord.rejectCalls[0].second)
         assertNull(coord.rejectCalls[1].second)
+    }
+
+    // -------------------------------------------------------------------------
+    // Required signers: the inbox signs with the connected passkey only
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun approveRefusesWithTheNeededSignersWhenAPolicyFreeRuleRequiresMore() = runTest {
+        val coordination = FakeCoordination().apply { getResult = { request() } }
+        val submitter = FakeSubmitter()
+        val contexts = mutableListOf<ContextRuleType>()
+        val requirement = SignerRequirement(0u, "Default", listOf(CONNECTED_PASSKEY, OTHER_PASSKEY))
+        val result = flow(coordination, submitter, loadSigners = { context ->
+            contexts += context
+            SignerChoice(listOf(CONNECTED_PASSKEY, OTHER_PASSKEY), requirement, emptySet())
+        }).approveRequest(request())
+
+        assertFalse(result.success)
+        assertEquals(
+            "Rule \"Default\" has no policies, so this call also needs a signature from " +
+                "${signerLabel(OTHER_PASSKEY)}. This demo approves inbox requests with the connected passkey only.",
+            result.error
+        )
+        assertEquals(listOf<ContextRuleType>(ContextRuleType.CallContract(TOKEN)), contexts)
+        assertEquals(0, submitter.calls)
+    }
+
+    @Test
+    fun approveSubmitsWhenTheRequirementHoldsOnlyTheConnectedPasskey() = runTest {
+        val coordination = FakeCoordination().apply { getResult = { request() } }
+        val submitter = FakeSubmitter()
+        val requirement = SignerRequirement(0u, "Default", listOf(CONNECTED_PASSKEY))
+        val result = flow(coordination, submitter, loadSigners = {
+            SignerChoice(listOf(CONNECTED_PASSKEY), requirement, emptySet())
+        }).approveRequest(request())
+
+        assertTrue(result.success)
+        assertEquals(1, submitter.calls)
+    }
+
+    @Test
+    fun approveSubmitsNothingWhenTheSignersFailToLoad() = runTest {
+        val coordination = FakeCoordination().apply { getResult = { request() } }
+        val submitter = FakeSubmitter()
+        val result = flow(coordination, submitter, loadSigners = { throw IllegalStateException("rpc down") })
+            .approveRequest(request())
+
+        assertFalse(result.success)
+        assertEquals(
+            "The signers could not be loaded, so nothing was submitted: rpc down. Tap Approve to try again.",
+            result.error
+        )
+        assertEquals(0, submitter.calls)
+    }
+
+    @Test
+    fun aThrownUnvalidatedContextIsExplained() = runTest {
+        val coordination = FakeCoordination().apply { getResult = { request() } }
+        val submitter = FakeSubmitter(throwable = IllegalStateException("HostError: Error(Contract, #3002)"))
+        val result = flow(coordination, submitter, failedPasskey = byteArrayOf(1)).approveRequest(request())
+        assertFalse(result.success)
+        assertEquals(UNVALIDATED_CONTEXT_MESSAGE, result.error)
+    }
+
+    @Test
+    fun aThrownPasskeyFailureNamesThePasskey() = runTest {
+        val coordination = FakeCoordination().apply { getResult = { request() } }
+        val submitter = FakeSubmitter(throwable = IllegalStateException("The operation is not allowed."))
+        val result = flow(coordination, submitter, failedPasskey = ByteArray(20) { it.toByte() }).approveRequest(request())
+        assertEquals("Passkey AAECAwQFBgcICQoL... did not sign: The operation is not allowed.", result.error)
+    }
+
+    @Test
+    fun aPasskeyFailureRecordedBeforeTheCallIsNotNamed() = runTest {
+        val coordination = FakeCoordination().apply { getResult = { request() } }
+        val submitter = FakeSubmitter(throwable = IllegalStateException("Simulation failed"))
+        val records = mutableListOf<ByteArray?>(byteArrayOf(1))
+        val result = flow(coordination, submitter, takeFailedPasskey = { records.removeFirstOrNull() })
+            .approveRequest(request())
+        assertEquals("Simulation failed", result.error)
+    }
+
+    @Test
+    fun aThrownCancellationNamesNoPasskey() = runTest {
+        val coordination = FakeCoordination().apply { getResult = { request() } }
+        val submitter = FakeSubmitter(throwable = IllegalStateException("The operation was cancelled"))
+        val result = flow(coordination, submitter, failedPasskey = byteArrayOf(1)).approveRequest(request())
+        assertEquals(PASSKEY_CANCELLED_MESSAGE, result.error)
+    }
+
+    @Test
+    fun anUnsuccessfulCancellationNamesNoPasskey() = runTest {
+        val coordination = FakeCoordination().apply { getResult = { request() } }
+        val submitter = FakeSubmitter(outcome = ContractCallOutcome(false, null, "The operation was cancelled"))
+        val result = flow(coordination, submitter, failedPasskey = byteArrayOf(1)).approveRequest(request())
+        assertEquals(PASSKEY_CANCELLED_MESSAGE, result.error)
+    }
+
+    @Test
+    fun anUnsuccessfulPasskeyFailureNamesThePasskey() = runTest {
+        val coordination = FakeCoordination().apply { getResult = { request() } }
+        val submitter = FakeSubmitter(outcome = ContractCallOutcome(false, null, "The operation is not allowed."))
+        val result = flow(coordination, submitter, failedPasskey = ByteArray(20) { it.toByte() }).approveRequest(request())
+        assertEquals("Approval failed: Passkey AAECAwQFBgcICQoL... did not sign: The operation is not allowed.", result.error)
+    }
+
+    @Test
+    fun anUnsuccessfulResultWithUnvalidatedContextIsExplained() = runTest {
+        val coordination = FakeCoordination().apply { getResult = { request() } }
+        val submitter = FakeSubmitter(outcome = ContractCallOutcome(false, null, "Error(Contract, #3002)"))
+        val result = flow(coordination, submitter).approveRequest(request())
+        assertEquals("Approval failed: $UNVALIDATED_CONTEXT_MESSAGE", result.error)
     }
 }

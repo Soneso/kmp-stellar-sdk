@@ -7,6 +7,8 @@
 
 package com.soneso.stellar.sdk.unitTests.smartaccount
 
+import com.ionspin.kotlin.bignum.integer.BigInteger
+import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.smartaccount.core.WebAuthnException
 import com.soneso.stellar.sdk.smartaccount.oz.WebAuthnAuthenticationResult
 import com.soneso.stellar.sdk.smartaccount.oz.AllowCredential
@@ -145,13 +147,35 @@ class MockWebAuthnProvider : WebAuthnProvider {
 
     companion object {
         /**
-         * Creates a test public key (65 bytes, uncompressed secp256r1 format starting with 0x04).
+         * Creates a test public key on the P-256 curve (65 bytes, uncompressed, 0x04 prefix); each seed gives another key.
          */
         fun testPublicKey(seed: Int = 0): ByteArray {
-            return ByteArray(65) { i ->
-                if (i == 0) 0x04.toByte()
-                else ((i + seed) % 256).toByte()
+            // The first P-256 point whose X is at least seed + 1. Since p = 3 (mod 4), a square
+            // root of the curve equation's right side is that value to the power (p + 1) / 4.
+            var x = BigInteger(seed + 1)
+            while (true) {
+                val rhs = (x.pow(3) - x * 3 + P256_B).mod(P256_P)
+                val y = modPow(rhs, (P256_P + 1) / 4, P256_P)
+                if ((y * y).mod(P256_P) == rhs) {
+                    return byteArrayOf(0x04) + Util.hexToBytes(x.toString(16).padStart(64, '0') + y.toString(16).padStart(64, '0'))
+                }
+                x += 1
             }
+        }
+
+        private val P256_P = BigInteger.parseString("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff", 16)
+        private val P256_B = BigInteger.parseString("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b", 16)
+
+        private fun modPow(base: BigInteger, exponent: BigInteger, modulus: BigInteger): BigInteger {
+            var result = BigInteger.ONE
+            var power = base.mod(modulus)
+            var remaining = exponent
+            while (remaining > BigInteger.ZERO) {
+                if (remaining.mod(BigInteger.TWO) == BigInteger.ONE) result = (result * power).mod(modulus)
+                power = (power * power).mod(modulus)
+                remaining /= BigInteger.TWO
+            }
+            return result
         }
 
         /**

@@ -6,13 +6,13 @@ package com.soneso.smartdemo.ui.screens
  *
  * When autoSubmit=false, the passkey is registered but the contract is not deployed on-chain.
  * In this case the screen shows an info card with a "Deploy Now" button instead of the full
- * success card with balances.
+ * success card with balances. A confirmed deployment with a later failure shows its error
+ * without a Deploy action. The card always follows this creation's result.
  */
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
-import androidx.compose.material3.Checkbox
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -50,20 +50,27 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import cafe.adriel.voyager.core.screen.Screen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
+import com.soneso.smartdemo.flows.WalletCreationCardState
 import com.soneso.smartdemo.flows.WalletCreationResult
 import com.soneso.smartdemo.flows.createWallet
 import com.soneso.smartdemo.flows.deployPendingAndProvision
+import com.soneso.smartdemo.flows.walletCreationCardState
 import com.soneso.smartdemo.platform.Clipboard
 import com.soneso.smartdemo.platform.getClipboard
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
-import com.soneso.smartdemo.util.isUserCancellation
+import com.soneso.smartdemo.ui.components.AnnouncedCheckboxRow
+import com.soneso.smartdemo.util.WalletOperationError
+import com.soneso.smartdemo.util.classifyWalletOperationError
+import com.soneso.smartdemo.util.runWalletOperation
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -147,7 +154,7 @@ class WalletCreationScreen : Screen {
                     value = username,
                     onValueChange = { username = it },
                     label = { Text("Passkey Name") },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Passkey Name" },
                     enabled = !isLoading && createResult == null,
                     singleLine = true
                 )
@@ -216,20 +223,11 @@ class WalletCreationScreen : Screen {
 
                 // Auto-submit checkbox
                 if (createResult == null && !isLoading) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Checkbox(
-                            checked = autoSubmit,
-                            onCheckedChange = { autoSubmit = it }
-                        )
-                        Text(
-                            text = "Auto-deploy after passkey registration",
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.clickable { autoSubmit = !autoSubmit }
-                        )
-                    }
+                    AnnouncedCheckboxRow(
+                        label = "Auto-deploy after passkey registration",
+                        checked = autoSubmit,
+                        onCheckedChange = { autoSubmit = it }
+                    )
                 }
 
                 // Create Wallet Button
@@ -241,14 +239,14 @@ class WalletCreationScreen : Screen {
                                 errorMessage = null
                                 infoMessage = null
 
-                                try {
+                                runWalletOperation(call = {
                                     val result = createWallet(username, autoSubmit) { progressMessage = it }
                                     createResult = result
                                     // If deployed, mark as such for the result card
-                                    deployedSuccessfully = DemoState.isDeployed
-                                } catch (e: Throwable) {
+                                    deployedSuccessfully = result.transactionHash != null
+                                }, onFailure = { e ->
                                     val message = e.message ?: "Unknown error"
-                                    if (isUserCancellation(message)) {
+                                    if (classifyWalletOperationError(e, message) == WalletOperationError.DISMISSED) {
                                         infoMessage = "Passkey registration cancelled by user"
                                         ActivityLogState.info("User cancelled passkey registration")
                                     } else {
@@ -258,13 +256,13 @@ class WalletCreationScreen : Screen {
                                             "to retry the deployment."
                                         ActivityLogState.error(message)
                                     }
-                                } finally {
+                                }, cleanup = {
                                     isLoading = false
-                                }
+                                })
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = username.isNotBlank() && DemoState.kit != null
+                        enabled = username.isNotBlank() && DemoState.kit != null && !DemoState.isStarting
                     ) {
                         Text("Create Wallet")
                     }
@@ -273,8 +271,9 @@ class WalletCreationScreen : Screen {
                 // Result Section
                 if (createResult != null) {
                     val result = createResult!!
+                    val cardState = walletCreationCardState(result, deployedSuccessfully, DemoState.contractId)
 
-                    if (deployedSuccessfully) {
+                    if (cardState == WalletCreationCardState.PROVISIONED) {
                         // Deployed: show full success card with balances
                         DeployedResultCard(
                             result = result,
@@ -283,9 +282,10 @@ class WalletCreationScreen : Screen {
                             scope = scope
                         )
                     } else {
-                        // Not deployed: show passkey-registered card with deploy option
+                        // Pending or confirmed without provisioning; only pending results offer deployment.
                         UndeployedResultCard(
                             result = result,
+                            cardState = cardState,
                             clipboard = clipboard,
                             snackbarHostState = snackbarHostState,
                             scope = scope,
@@ -295,7 +295,7 @@ class WalletCreationScreen : Screen {
                                 scope.launch {
                                     isDeploying = true
                                     deployErrorMessage = null
-                                    try {
+                                    runWalletOperation(call = {
                                         val provisionResult = deployPendingAndProvision(
                                             credentialId = result.credentialId,
                                             onProgress = { progressMessage = it }
@@ -304,18 +304,21 @@ class WalletCreationScreen : Screen {
                                             deployedSuccessfully = true
                                             createResult = result.copy(
                                                 xlmBalance = provisionResult.xlmBalance,
-                                                demoTokenBalance = provisionResult.demoTokenBalance
+                                                demoTokenBalance = provisionResult.demoTokenBalance,
+                                                demoMintError = provisionResult.demoMintError
                                             )
+                                        } else if (provisionResult.deploymentConfirmed) {
+                                            createResult = result.copy(laterStepError = provisionResult.error)
                                         } else {
                                             deployErrorMessage = "Deployment failed: ${provisionResult.error}"
                                             ActivityLogState.error("Deployment failed: ${provisionResult.error}")
                                         }
-                                    } catch (e: Throwable) {
+                                    }, onFailure = { e ->
                                         deployErrorMessage = "Deployment failed: ${e.message}"
                                         ActivityLogState.error("Deployment failed: ${e.message}")
-                                    } finally {
+                                    }, cleanup = {
                                         isDeploying = false
-                                    }
+                                    })
                                 }
                             }
                         )
@@ -406,6 +409,13 @@ class WalletCreationScreen : Screen {
                             color = MaterialTheme.colorScheme.onPrimaryContainer
                         )
                     }
+                    if (result.demoMintError != null) {
+                        Text(
+                            text = result.demoMintError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
             }
         }
@@ -414,6 +424,7 @@ class WalletCreationScreen : Screen {
     @Composable
     private fun UndeployedResultCard(
         result: WalletCreationResult,
+        cardState: WalletCreationCardState,
         clipboard: Clipboard,
         snackbarHostState: SnackbarHostState,
         scope: CoroutineScope,
@@ -436,7 +447,7 @@ class WalletCreationScreen : Screen {
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "Passkey Registered",
+                    text = if (cardState == WalletCreationCardState.CONFIRMED) "Deployment Confirmed" else "Passkey Registered",
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSecondaryContainer
                 )
@@ -451,7 +462,7 @@ class WalletCreationScreen : Screen {
                 )
 
                 ResultField(
-                    label = "Contract Address (derived)",
+                    label = if (cardState == WalletCreationCardState.CONFIRMED) "Contract Address" else "Contract Address (derived)",
                     value = result.contractId,
                     clipboard = clipboard,
                     snackbarHostState = snackbarHostState,
@@ -459,19 +470,21 @@ class WalletCreationScreen : Screen {
                     textColor = MaterialTheme.colorScheme.onSecondaryContainer
                 )
 
-                // Warning message
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = warningContainerColor
-                    )
-                ) {
-                    Text(
-                        text = "The wallet contract has not been deployed to the network yet. Deploy it now or later from the Connect Wallet screen.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = warningTextColor,
-                        modifier = Modifier.padding(12.dp)
-                    )
+                if (result.laterStepError != null || cardState == WalletCreationCardState.PENDING) {
+                    // Warning message
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(
+                            containerColor = warningContainerColor
+                        )
+                    ) {
+                        Text(
+                            text = result.laterStepError ?: "The wallet contract has not been deployed to the network yet. Deploy it now or later from the Connect Wallet screen.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = warningTextColor,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
                 }
 
                 // Deploy error
@@ -513,13 +526,15 @@ class WalletCreationScreen : Screen {
                     }
                 }
 
-                // Deploy Now button
-                Button(
-                    onClick = onDeploy,
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = !isDeploying
-                ) {
-                    Text(if (isDeploying) "Deploying..." else "Deploy Now")
+                if (cardState == WalletCreationCardState.PENDING) {
+                    // Deploy Now button
+                    Button(
+                        onClick = onDeploy,
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !isDeploying
+                    ) {
+                        Text(if (isDeploying) "Deploying..." else "Deploy Now")
+                    }
                 }
             }
         }

@@ -10,19 +10,24 @@ package com.soneso.stellar.sdk.integrationTests
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.rpc.exception.SimulationFailureDetails
+import com.soneso.stellar.sdk.smartaccount.core.AuthDigestScheme
 import com.soneso.stellar.sdk.smartaccount.core.ContractErrorCodes
 import com.soneso.stellar.sdk.smartaccount.core.TransactionException
+import com.soneso.stellar.sdk.smartaccount.core.ValidationException
+import com.soneso.stellar.sdk.smartaccount.oz.CredentialDeploymentStatus
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
 import com.soneso.stellar.sdk.smartaccount.oz.PolicyInstallParams
 import com.soneso.stellar.sdk.smartaccount.oz.WebAuthnRegistrationResult
 import com.soneso.stellar.sdk.unitTests.smartaccount.MockWebAuthnProvider
+import com.soneso.stellar.sdk.xdr.SCValXdr
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -47,6 +52,9 @@ class OZConstructorPoliciesIntegrationTest {
 
     /** SimpleThreshold policy contract deployed on testnet. */
     private val thresholdPolicy = "CAZJ3UVRY3R3S5C5BH32GMYBRSN23N75ZEEXEOLXOUUAHDFIMVP4AXUC"
+
+    private fun thresholdPolicies(threshold: UInt): Map<String, SCValXdr> =
+        mapOf(thresholdPolicy to PolicyInstallParams.SimpleThreshold(threshold = threshold).toScVal())
 
     /** Uncompressed secp256r1 generator point: a valid on-curve public key. */
     private val p256GeneratorPubKey: ByteArray = (
@@ -76,7 +84,10 @@ class OZConstructorPoliciesIntegrationTest {
                 accountWasmHash = accountWasmHash,
                 webauthnVerifierAddress = webauthnVerifier,
                 webauthnProvider = provider,
-                deployerKeypair = deployer
+                deployerKeypair = deployer,
+                authDigestSchemes = mapOf(accountWasmHash to AuthDigestScheme.LEGACY_CONCAT),
+                // Every device verifies a wallet's creation against these constructor policy maps.
+                acceptedPolicySets = listOf(thresholdPolicies(1u), thresholdPolicies(2u))
             )
         )
     }
@@ -91,9 +102,7 @@ class OZConstructorPoliciesIntegrationTest {
                 val result = kit.walletOperations.createWallet(
                     userName = "Constructor Policy Test",
                     autoSubmit = true,
-                    policies = mapOf(
-                        thresholdPolicy to PolicyInstallParams.SimpleThreshold(threshold = 1u).toScVal()
-                    )
+                    policies = thresholdPolicies(1u)
                 )
                 assertNotNull(result.contractId, "deploy must yield a contract address")
 
@@ -120,9 +129,7 @@ class OZConstructorPoliciesIntegrationTest {
                 kit.walletOperations.createWallet(
                     userName = "Constructor Policy Negative Test",
                     autoSubmit = false,
-                    policies = mapOf(
-                        thresholdPolicy to PolicyInstallParams.SimpleThreshold(threshold = 2u).toScVal()
-                    )
+                    policies = thresholdPolicies(2u)
                 )
             }
             val decoded = ContractErrorCodes.decodeFromMessage(exception.message)
@@ -135,6 +142,43 @@ class OZConstructorPoliciesIntegrationTest {
                 ContractErrorCodes.decodeFromSimulationFailure(assertIs<SimulationFailureDetails>(exception)),
                 "the reported contract error must name the same policy error"
             )
+        } finally {
+            kit.close()
+        }
+    }
+
+    @Test
+    fun testDeployPendingCredential_connectsAfterConfirmedDeployment() = runTest(timeout = 300.seconds) {
+        // Keep confirmation waits on wall-clock time, outside the test dispatcher.
+        withContext(Dispatchers.Default) {
+            val kit = createKit()
+            try {
+                val created = kit.walletOperations.createWallet(autoSubmit = false)
+                assertFalse(kit.isConnected)
+
+                val result = kit.walletOperations.deployPendingCredential(created.credentialId)
+
+                assertTrue(kit.isConnected)
+                assertEquals(result.contractId, kit.contractId)
+                assertEquals(created.contractId, result.contractId)
+                val record = assertNotNull(kit.credentialManager.getCredential(created.credentialId))
+                assertEquals(CredentialDeploymentStatus.DEPLOYED, record.deploymentStatus)
+                assertEquals(accountWasmHash, record.birthWasmHash)
+            } finally {
+                kit.close()
+            }
+        }
+    }
+
+    @Test
+    fun testPerCallPoliciesOutsideTheAcceptedSets_areRefusedBeforeTheCeremony() = runTest(timeout = 300.seconds) {
+        val kit = createKit()
+        try {
+            val error = assertFailsWith<ValidationException.InvalidInput> {
+                kit.walletOperations.createWallet(autoSubmit = false, policies = thresholdPolicies(3u))
+            }
+            assertTrue(error.message!!.contains("acceptedPolicySets"), error.message)
+            assertEquals(0, (kit.config.webauthnProvider as MockWebAuthnProvider).registerCallCount)
         } finally {
             kit.close()
         }

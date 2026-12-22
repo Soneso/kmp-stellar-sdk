@@ -6,6 +6,7 @@
 //
 
 package com.soneso.stellar.sdk.smartaccount.oz
+import com.soneso.stellar.sdk.SecretSeedRedaction
 import com.soneso.stellar.sdk.smartaccount.core.*
 
 import com.soneso.stellar.sdk.Address
@@ -19,6 +20,8 @@ import com.soneso.stellar.sdk.xdr.ContractExecutableXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizationEntryXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizedFunctionXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizedInvocationXdr
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * Type of context rule that determines which operations it applies to.
@@ -45,18 +48,27 @@ import com.soneso.stellar.sdk.xdr.SorobanAuthorizedInvocationXdr
  * // Rule for deploying contracts from an executable reference
  * val refRule = ContextRuleType.CreateContractExternalRef(owner = "CDEF5678...", tag = "account-v1")
  * ```
+ *
+ * `toString` returns a short key that error messages use to name a context: `Default`,
+ * `CallContract:<contract address>`, `CreateContract:<WASM hash in lowercase hex>` and
+ * `CreateContractExternalRef:<owner>:<tag>`. A deployment whose reference tag is not valid
+ * UTF-8 is named `CreateContractExternalRef:<owner>:invalid UTF-8 tag <tag bytes in lowercase hex>`.
  */
 sealed class ContextRuleType {
     /**
      * Matches any operation (fallback/default rule).
      */
-    object Default : ContextRuleType()
+    object Default : ContextRuleType() {
+        override fun toString(): String = "Default"
+    }
 
     /**
      * Matches invocations to a specific contract address.
      * @property contractAddress Contract address (C-address, 56 characters)
      */
-    data class CallContract(val contractAddress: String) : ContextRuleType()
+    data class CallContract(val contractAddress: String) : ContextRuleType() {
+        override fun toString(): String = "CallContract:$contractAddress"
+    }
 
     /**
      * Matches contract deployments using a specific WASM hash.
@@ -75,6 +87,8 @@ sealed class ContextRuleType {
         override fun hashCode(): Int {
             return wasmHash.contentHashCode()
         }
+
+        override fun toString(): String = "CreateContract:${Util.bytesToHex(wasmHash)}"
     }
 
     /**
@@ -85,10 +99,15 @@ sealed class ContextRuleType {
      * to keep the reference pointing at acceptable code. An account build without this rule
      * kind, such as stellar-accounts 0.7, rejects it during simulation.
      *
+     * A deployment matches when its reference tag is the UTF-8 encoding of [tag]. A reference
+     * tag that is not valid UTF-8 matches no rule of this kind, only a [ContextRuleType.Default] rule.
+     *
      * @property owner Contract address (C-address) that stores the executable reference
      * @property tag The tag the reference is stored under
      */
-    data class CreateContractExternalRef(val owner: String, val tag: String) : ContextRuleType()
+    data class CreateContractExternalRef(val owner: String, val tag: String) : ContextRuleType() {
+        override fun toString(): String = "CreateContractExternalRef:$owner:$tag"
+    }
 
     /**
      * Converts the context rule type to its on-chain ScVal representation.
@@ -122,7 +141,7 @@ sealed class ContextRuleType {
                         Scv.toAddress(scAddress)
                     ))
                 } catch (e: Exception) {
-                    throw ValidationException.invalidAddress(contractAddress, e)
+                    throw ValidationException.invalidAddress(SecretSeedRedaction.keyPositionText(contractAddress), e)
                 }
             }
 
@@ -137,7 +156,7 @@ sealed class ContextRuleType {
                 val scAddress = try {
                     Address(owner).toSCAddress()
                 } catch (e: Exception) {
-                    throw ValidationException.invalidAddress(owner, e)
+                    throw ValidationException.invalidAddress(SecretSeedRedaction.keyPositionText(owner), e)
                 }
                 Scv.toVec(listOf(
                     Scv.toSymbol("CreateContractExternalRef"),
@@ -162,7 +181,7 @@ sealed class ContextRuleType {
  * @property signerIds Positionally-aligned signer IDs corresponding to [signers]
  * @property policies List of policy contract addresses that constrain operations
  * @property policyIds Positionally-aligned policy IDs corresponding to [policies]
- * @property validUntil Optional ledger number when this rule expires (null = no expiration)
+ * @property validUntil The last ledger at which the rule applies (null = no expiration)
  */
 data class ParsedContextRule(
     val id: UInt,
@@ -176,7 +195,24 @@ data class ParsedContextRule(
 )
 
 /**
+ * Whether this rule has expired at [latestLedger]. A rule valid until ledger N still authorizes
+ * in ledger N.
+ */
+internal fun ParsedContextRule.isExpiredAt(latestLedger: Long): Boolean =
+    validUntil.let { it != null && it.toLong() < latestLedger }
+
+/** How many times this rule holds [signer]. */
+internal fun ParsedContextRule.countOf(signer: SmartAccountSigner): Int =
+    signers.count { SmartAccountBuilders.signersEqual(it, signer) }
+
+/**
  * Manages context rules for OpenZeppelin Smart Accounts.
+ *
+ * A public suspend call whose coroutine is cancelled ends with
+ * [kotlin.coroutines.cancellation.CancellationException].
+ * Work already started may complete; cancellation does not undo a submitted transaction.
+ * [SmartAccountEvent.TransactionSubmitted] carries its hash for
+ * [addContextRule], [updateName], [updateValidUntil], and [removeContextRule].
  *
  * Context rules define authorization requirements for different types of operations.
  * Each rule specifies:
@@ -184,7 +220,7 @@ data class ParsedContextRule(
  * - Name: A human-readable identifier for the rule
  * - Signers: Who can authorize operations matching this context
  * - Policies: What constraints apply (spending limits, time locks, multi-sig thresholds, etc.)
- * - Valid until: Optional expiration ledger number
+ * - Valid until: Optional last ledger at which the rule applies
  *
  * The smart account evaluates transactions against context rules to determine:
  * 1. Which signers are required to authorize the transaction
@@ -193,7 +229,7 @@ data class ParsedContextRule(
  * All state-changing methods accept an optional [selectedSigners] parameter for multi-signer
  * authorization. When empty (default), the operation uses single-signer auth with the
  * connected passkey. When non-empty, signatures are collected from all listed signers
- * via [OZMultiSignerManager.submitWithMultipleSigners].
+ * through the multi-signer admin signing pipeline.
  *
  * Contract limits:
  * - Maximum 15 signers per context rule
@@ -254,7 +290,7 @@ class OZContextRuleManager internal constructor(
      *
      * @param contextType The type of context this rule applies to
      * @param name A human-readable name for the rule (e.g., "DefaultRule", "TokenTransfers")
-     * @param validUntil Optional ledger number when this rule expires (null = no expiration)
+     * @param validUntil The last ledger at which the rule applies (null = no expiration)
      * @param signers List of signers who can authorize operations matching this context.
      *   Delegated signers must be G-addresses other than the shared default deployer.
      * @param policies Map of policy contract addresses to their installation parameters
@@ -263,7 +299,11 @@ class OZContextRuleManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException if validation fails
      * @throws TransactionException if transaction submission fails
      *
@@ -275,7 +315,7 @@ class OZContextRuleManager internal constructor(
      *     validUntil = 12345678u,
      *     signers = listOf(webAuthnSigner, delegatedSigner),
      *     policies = mapOf(
-     *         thresholdPolicyAddress to Scv.toU32(2u),
+     *         thresholdPolicyAddress to PolicyInstallParams.SimpleThreshold(2u).toScVal(),
      *         spendingLimitPolicyAddress to limitScVal
      *     )
      * )
@@ -291,8 +331,10 @@ class OZContextRuleManager internal constructor(
         signers: List<SmartAccountSigner>,
         policies: Map<String, SCValXdr> = emptyMap(),
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         val (_, contractId) = kit.requireConnected()
 
         // Validate inputs
@@ -357,9 +399,9 @@ class OZContextRuleManager internal constructor(
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod)
+            kit.transactionOperations.submitWithIntent(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod)
+            kit.multiSignerManager.submitWithMultipleSignersWithIntent(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         }
     }
 
@@ -387,21 +429,102 @@ class OZContextRuleManager internal constructor(
      * ```
      */
     suspend fun getContextRule(id: UInt): SCValXdr {
+        currentCoroutineContext().ensureActive()
         val (_, contractId) = kit.requireConnected()
 
-        // Build invocation
-        val functionArgs: List<SCValXdr> = listOf(Scv.toUint32(id))
+        // Query operation - simulate to get return value
+        return kit.transactionOperations.simulateAndExtractResult(hostFunction = getContextRuleCall(contractId, id))
+    }
 
-        val invokeArgs = InvokeContractArgsXdr(
+    private fun getContextRuleCall(contractId: String, id: UInt): HostFunctionXdr = HostFunctionXdr.InvokeContract(
+        InvokeContractArgsXdr(
             contractAddress = Address(contractId).toSCAddress(),
             functionName = SCSymbolXdr("get_context_rule"),
-            args = functionArgs
+            args = listOf(Scv.toUint32(id))
         )
+    )
 
-        val hostFunction = HostFunctionXdr.InvokeContract(invokeArgs)
+    /**
+     * Reads context rule [ruleId] of [contractId] by simulation, without a connected wallet, and
+     * checks the passkey's signer in it: the rule must be unexpired at the latest ledger of the
+     * simulation and hold the External signer of the configured WebAuthn verifier with
+     * [publicKey] followed by [credentialIdBytes] exactly once. Other signers do not matter.
+     *
+     * @param credentialId The passkey's credential ID, for the error
+     * @throws WalletException.OwnershipUnverified if the rule does not exist (contract error
+     *   #3000), does not decode, has expired, or does not hold that signer exactly once
+     * @throws TransactionException.SimulationFailed for any other simulation failure
+     */
+    internal suspend fun requireLiveSigner(
+        contractId: String,
+        ruleId: UInt,
+        credentialId: String,
+        publicKey: ByteArray,
+        credentialIdBytes: ByteArray
+    ) {
+        fun refuse(details: String): Nothing =
+            throw WalletException.ownershipUnverified(contractId, credentialId, details)
 
-        // Query operation - simulate to get return value
-        return kit.transactionOperations.simulateAndExtractResult(hostFunction = hostFunction)
+        val read = readRule(contractId, ruleId) ?: refuse("context rule $ruleId does not exist")
+        val rule = try {
+            parseContextRule(read.rule ?: throw ValidationException.invalidInput("contextRule", "No return value"))
+        } catch (e: ValidationException) {
+            refuse("context rule $ruleId does not decode: ${e.message}")
+        }
+        if (rule.isExpiredAt(read.latestLedger)) {
+            refuse("context rule $ruleId expired at ledger ${rule.validUntil}, before the latest ledger ${read.latestLedger}")
+        }
+        val signer = ExternalSigner(kit.config.webauthnVerifierAddress, publicKey + credentialIdBytes)
+        val matches = rule.countOf(signer)
+        if (matches != 1) refuse("context rule $ruleId holds the passkey's signer $matches times")
+    }
+
+    /**
+     * Whether context rule [ruleId] of [contractId] passes [requireLiveSigner]; a missing,
+     * undecodable or expired rule, or one without the passkey's signer exactly once, does not.
+     *
+     * @throws TransactionException.SimulationFailed for any other simulation failure
+     */
+    internal suspend fun holdsLiveSigner(
+        contractId: String,
+        ruleId: UInt,
+        credentialId: String,
+        publicKey: ByteArray,
+        credentialIdBytes: ByteArray
+    ): Boolean = try {
+        requireLiveSigner(contractId, ruleId, credentialId, publicKey, credentialIdBytes)
+        true
+    } catch (_: WalletException.OwnershipUnverified) {
+        false
+    }
+
+    /**
+     * A context rule as read by simulation, null when the simulation returned no value, and the
+     * latest ledger of that simulation.
+     */
+    internal class RuleRead(val rule: SCValXdr?, val latestLedger: Long) {
+        /** The rule value; a simulation without one is a failed read. */
+        fun requireRule(): SCValXdr = rule ?: throw TransactionException.simulationFailed("No return value in simulation result")
+    }
+
+    /**
+     * Reads context rule [ruleId] of [contractId] by simulation, without a connected wallet.
+     *
+     * @return The rule, or null when the wallet holds no rule with this ID (contract error #3000)
+     * @throws TransactionException.SimulationFailed for any other simulation failure, or a
+     *   simulation without a latest ledger
+     */
+    internal suspend fun readRule(contractId: String, ruleId: UInt): RuleRead? {
+        val simulation = kit.transactionOperations.simulate(getContextRuleCall(contractId, ruleId))
+        if (simulation.error != null) {
+            if (simulation.reportedContractError()?.code == ContractErrorCodes.CONTEXT_RULE_NOT_FOUND.toUInt()) return null
+            throw TransactionException.simulationFailed(
+                "Simulation error: ${simulation.error}", simulation.events.orEmpty(), simulation.reportedContractError()
+            )
+        }
+        val latestLedger = simulation.latestLedger
+            ?: throw TransactionException.simulationFailed("The rule simulation reported no latest ledger")
+        return RuleRead(simulation.results?.firstOrNull()?.parseXdr(), latestLedger)
     }
 
     // MARK: - Get Context Rules Count
@@ -426,8 +549,12 @@ class OZContextRuleManager internal constructor(
      * ```
      */
     suspend fun getContextRulesCount(): UInt {
+        currentCoroutineContext().ensureActive()
         val (_, contractId) = kit.requireConnected()
+        return rulesCount(contractId)
+    }
 
+    private suspend fun rulesCount(contractId: String): UInt {
         // Build invocation (no arguments)
         val invokeArgs = InvokeContractArgsXdr(
             contractAddress = Address(contractId).toSCAddress(),
@@ -454,43 +581,55 @@ class OZContextRuleManager internal constructor(
     // MARK: - Get All Context Rules
 
     /**
-     * Retrieves all active context rules as raw ScVal objects.
+     * Retrieves the context rules with an ID lower than [maxScanId], expired ones included, as raw ScVal objects.
      *
      * The contract uses monotonically increasing IDs. When a rule is removed, its
      * ID slot becomes empty but is never reused, creating gaps. This method iterates
-     * IDs from 0 upward until all active rules (per [getContextRulesCount]) have been
-     * found, with [maxScanId] as a safety bound.
+     * IDs from 0 upward until all existing rules (per [getContextRulesCount]) have been
+     * found, with [maxScanId] as a safety bound. An ID without a rule (contract error #3000) is
+     * skipped; any other failed read throws.
      *
      * @param maxScanId Upper bound on rule IDs to scan. Defaults to
      *   [OZSmartAccountConfig.maxContextRuleScanId].
-     * @return List of raw ScVal objects, one per active context rule.
-     * @throws TransactionException if simulation fails
+     * @return List of raw ScVal objects, one per context rule found.
+     * @throws TransactionException if a simulation fails other than for a missing rule
      * @throws ValidationException if the count result cannot be parsed
      */
     suspend fun getAllContextRules(maxScanId: UInt = kit.config.maxContextRuleScanId): List<SCValXdr> {
-        val activeCount = getContextRulesCount()
+        currentCoroutineContext().ensureActive()
+        val (_, contractId) = kit.requireConnected()
+        return scanRules(contractId, maxScanId).rules.map { it.requireRule() }
+    }
 
-        if (activeCount == 0u) return emptyList()
+    /**
+     * The context rules of a wallet found below a scan bound, and the number of rules the wallet
+     * reports, which exceeds the rules found when some lie at or above the bound.
+     */
+    internal class RuleScan(val count: UInt, val rules: List<RuleRead>)
 
-        val result = mutableListOf<SCValXdr>()
-
-        for (id in 0u until maxScanId) {
-            if (result.size.toUInt() >= activeCount) break
-            try {
-                val ruleScVal = getContextRule(id)
-                result.add(ruleScVal)
-            } catch (_: TransactionException.SimulationFailed) {
-                // Gap from removed rule — skip
-            }
+    /**
+     * Reads the context rules of [contractId] with an ID lower than [maxScanId] until all
+     * [rulesCount] rules are found, skipping IDs without a rule.
+     *
+     * @throws TransactionException if a simulation fails other than for a missing rule
+     * @throws ValidationException if the count result cannot be parsed
+     */
+    internal suspend fun scanRules(contractId: String, maxScanId: UInt): RuleScan {
+        val count = rulesCount(contractId)
+        val rules = mutableListOf<RuleRead>()
+        var id = 0u
+        // Removed rules leave gaps, since IDs are never reused.
+        while (rules.size.toUInt() < count && id < maxScanId) {
+            readRule(contractId, id)?.let { rules.add(it) }
+            id++
         }
-
-        return result
+        return RuleScan(count, rules)
     }
 
     // MARK: - List Context Rules
 
     /**
-     * Lists all active context rules as parsed objects.
+     * Lists the context rules with an ID lower than [maxScanId] as parsed objects, expired ones included.
      *
      * Fetches all raw ScVal rules via [getAllContextRules] and parses each one.
      * This is the primary method for rule discovery.
@@ -498,7 +637,7 @@ class OZContextRuleManager internal constructor(
      * @param maxScanId Upper bound on rule IDs to scan
      * @return List of parsed context rules
      * @throws ValidationException if a rule ScVal cannot be parsed
-     * @throws TransactionException if simulation fails
+     * @throws TransactionException if a simulation fails other than for a missing rule
      */
     suspend fun listContextRules(maxScanId: UInt = kit.config.maxContextRuleScanId): List<ParsedContextRule> {
         return getAllContextRules(maxScanId).map { scVal -> parseContextRule(scVal) }
@@ -510,7 +649,9 @@ class OZContextRuleManager internal constructor(
      * The Soroban named struct serializes as ScVal::Map with Symbol-keyed entries
      * sorted lexicographically. Fields are looked up by key name, not by position.
      * Expected keys (alphabetical): context_type, id, name, policies, policy_ids,
-     * signer_ids, signers, valid_until.
+     * signer_ids, signers, valid_until. Every key must be one of these symbols, present once; every
+     * field is required except signer_ids and policy_ids, which builds before stellar-contracts
+     * 1e513890 lack and which then read as empty.
      *
      * @param scVal The raw ScVal containing the context rule data
      * @return The parsed context rule
@@ -520,11 +661,12 @@ class OZContextRuleManager internal constructor(
         val mapEntries = (scVal as? SCValXdr.Map)?.value?.value
             ?: throw ValidationException.invalidInput("contextRule", "Expected Map ScVal for context rule")
 
-        // Build a lookup by symbol key; a key that is not valid UTF-8 names no field
         val fields = mutableMapOf<String, SCValXdr>()
         for (entry in mapEntries) {
-            val key = (entry.key as? SCValXdr.Sym)?.let { Util.utf8OrNull(it.value.bytes) } ?: continue
-            fields[key] = entry.`val`
+            val key = (entry.key as? SCValXdr.Sym)?.let { Util.utf8OrNull(it.value.bytes) }
+            if (key == null || key !in CONTEXT_RULE_FIELDS || fields.put(key, entry.`val`) != null) {
+                throw ValidationException.invalidInput("contextRule", "Unexpected or repeated key in context rule: ${entry.key}")
+            }
         }
 
         // Parse id (U32)
@@ -551,7 +693,7 @@ class OZContextRuleManager internal constructor(
                 throw ValidationException.invalidInput("signers", "Expected Vec for signers: ${e.message}")
             }
             signerVec.map { parseSigner(it) }
-        } ?: emptyList()
+        } ?: throw ValidationException.invalidInput("contextRule", "Missing required field: signers")
 
         // Parse signer_ids (Vec of U32)
         val signerIds = fields["signer_ids"]?.let { signerIdsScVal ->
@@ -575,7 +717,7 @@ class OZContextRuleManager internal constructor(
                     throw ValidationException.invalidInput("policies", "Expected Address entries in policies: ${e.message}")
                 }
             }
-        } ?: emptyList()
+        } ?: throw ValidationException.invalidInput("contextRule", "Missing required field: policies")
 
         // Parse policy_ids (Vec of U32)
         val policyIds = fields["policy_ids"]?.let { policyIdsScVal ->
@@ -590,12 +732,12 @@ class OZContextRuleManager internal constructor(
         } ?: emptyList()
 
         // Parse valid_until (Option<U32>: void = null, U32 = value)
-        val validUntil = fields["valid_until"]?.let { validUntilScVal ->
-            when (validUntilScVal) {
-                is SCValXdr.Void -> null
-                else -> try { Scv.fromUint32(validUntilScVal) } catch (e: Exception) {
-                    throw ValidationException.invalidInput("valid_until", "Expected U32 or Void for valid_until: ${e.message}")
-                }
+        val validUntilScVal = fields["valid_until"]
+            ?: throw ValidationException.invalidInput("contextRule", "Missing required field: valid_until")
+        val validUntil = when (validUntilScVal) {
+            is SCValXdr.Void -> null
+            else -> try { Scv.fromUint32(validUntilScVal) } catch (e: Exception) {
+                throw ValidationException.invalidInput("valid_until", "Expected U32 or Void for valid_until: ${e.message}")
             }
         }
 
@@ -717,84 +859,78 @@ class OZContextRuleManager internal constructor(
     // MARK: - Resolve Context Rule IDs
 
     /**
-     * Resolves context rule IDs for a given auth entry.
+     * Resolves context rule IDs for a given auth entry against a pre-fetched rules list.
      *
      * Analyzes the auth entry's invocations to determine which context types are needed,
-     * then matches those against the account's active rules. The resolution algorithm:
-     * 1. Filter rules by context type match
-     * 2. If 1 candidate: use it
-     * 3. Tier 1 — Exact signer match: same signers and same count in both directions
-     * 4. If 1 match: use it
-     * 5. Tier 2 — Rule subset: all rule signers appear in selected signers, no policies
-     * 6. If 1 match: use it
-     * 7. Tier 3 — Selected subset: all selected signers appear in the rule (handles
-     *    threshold scenarios where the user picks fewer signers than the rule has)
-     * 8. If 1 match: use it
-     * 9. Otherwise: throw error (no match, or ambiguous multi-match)
+     * then matches those against [rules]. Fetch the rules once via [listContextRules] and
+     * pass them here for every auth entry of the transaction. The resolution algorithm:
+     * 1. With [latestLedger], drop every rule whose `validUntil` lies before that ledger.
+     *    A rule whose `validUntil` equals the latest ledger is still valid, as the contract
+     *    judges it. Without [latestLedger] no rule is dropped.
+     * 2. Filter rules by context type match
+     * 3. If 1 candidate: use it, whatever its signers
+     * 4. Tier 1, exact signer match: same signers and same count in both directions
+     * 5. Tier 2, rule subset: all rule signers appear in selected signers, no policies
+     * 6. In tiers 1 and 2, when the matches hold a rule whose context type is not
+     *    [ContextRuleType.Default], the Default rules are dropped from that tier's matches.
+     *    A rule for the exact context is preferred over a Default rule that matches
+     *    equally, so the policies of the specific rule are checked.
+     * 7. Tier 1 decides when exactly 1 match remains, tier 2 when tier 1 does not decide and
+     *    exactly 1 match remains. The preference holds per tier: when the specific rules of
+     *    tier 1 tie, tier 2 can still choose a Default rule. Two or more remaining tier 2
+     *    matches throw the error of step 9.
+     * 8. Tier 3, when tier 2 has no match and [selectedSigners] is not empty: the candidates
+     *    that have at least one policy and whose signers include every selected signer.
+     *    Exactly 1 such rule decides, whatever its context type; several, a specific and a
+     *    Default rule included, throw the error of step 9. The chosen rule's policies decide
+     *    on chain whether the selected signers suffice.
+     * 9. Otherwise: throw an error. With several candidates it lists them and asks the
+     *    caller to pass the rule IDs. Without a candidate it names the rules step 1 dropped
+     *    for the context.
      *
      * @param entry The auth entry to resolve rules for
      * @param selectedSigners The signers that will sign this entry
-     * @return Ordered list of context rule IDs, one per invocation context
-     * @throws ValidationException if no unique context rule can be resolved for any context
-     * @throws TransactionException if simulation fails while fetching rules
-     */
-    internal suspend fun resolveContextRuleIdsForEntry(
-        entry: SorobanAuthorizationEntryXdr,
-        selectedSigners: List<SmartAccountSigner>
-    ): List<UInt> {
-        val rules = listContextRules()
-        return resolveContextRuleIdsForEntry(entry, selectedSigners, rules)
-    }
-
-    /**
-     * Resolves context rule IDs using a pre-fetched rules list.
-     *
-     * Use this overload to avoid redundant RPC calls when resolving multiple auth entries
-     * in the same transaction. Fetch rules once via [listContextRules] and pass them here.
-     *
-     * @param entry The auth entry to resolve rules for
-     * @param selectedSigners The signers that will sign this entry
-     * @param rules Pre-fetched list of active context rules
+     * @param rules Pre-fetched list of context rules
+     * @param latestLedger The latest ledger of the signing operation, or null to keep expired rules
      * @return Ordered list of context rule IDs, one per invocation context
      * @throws ValidationException if no unique context rule can be resolved for any context
      */
     internal fun resolveContextRuleIdsForEntry(
         entry: SorobanAuthorizationEntryXdr,
         selectedSigners: List<SmartAccountSigner>,
-        rules: List<ParsedContextRule>
+        rules: List<ParsedContextRule>,
+        latestLedger: UInt?
     ): List<UInt> {
         val contexts = buildInvocationContextTypes(entry)
+        val (activeRules, expiredRules) = rules.partition { rule ->
+            latestLedger == null || !rule.isExpiredAt(latestLedger.toLong())
+        }
 
-        return contexts.map { contextType ->
-            val candidates = rules.filter { rule ->
-                contextRuleTypeMatches(rule.contextType, contextType)
+        return contexts.map { context ->
+            val candidates = activeRules.filter { rule ->
+                contextRuleTypeMatches(rule.contextType, context)
             }
 
             if (candidates.size == 1) {
                 return@map candidates[0].id
             }
 
-            // Tier 1: Exact signer match — same number of signers and all match bidirectionally
-            val exactSignerMatches = candidates.filter { rule ->
+            // Tier 1: exact signer match, the same number of signers and all match in both directions
+            val exactSignerMatches = preferSpecificRules(candidates.filter { rule ->
                 if (rule.signers.size != selectedSigners.size) return@filter false
 
-                selectedSigners.all { selected ->
-                    rule.signers.any { ruleSigner ->
-                        SmartAccountBuilders.signersEqual(ruleSigner, selected)
-                    }
-                } && rule.signers.all { ruleSigner ->
+                everySelectedInRule(rule, selectedSigners) && rule.signers.all { ruleSigner ->
                     selectedSigners.any { selected ->
                         SmartAccountBuilders.signersEqual(ruleSigner, selected)
                     }
                 }
-            }
-
+            })
             if (exactSignerMatches.size == 1) {
                 return@map exactSignerMatches[0].id
             }
 
             // Tier 2: Rule signers subset of selected (all rule signers in selectedSigners, no policies)
-            val signerSubsetMatches = candidates.filter { rule ->
+            val signerSubsetMatches = preferSpecificRules(candidates.filter { rule ->
                 if (rule.policies.isNotEmpty()) return@filter false
 
                 rule.signers.all { ruleSigner ->
@@ -802,53 +938,44 @@ class OZContextRuleManager internal constructor(
                         SmartAccountBuilders.signersEqual(ruleSigner, selected)
                     }
                 }
-            }
-
+            })
             if (signerSubsetMatches.size == 1) {
                 return@map signerSubsetMatches[0].id
             }
 
-            // Tier 3: Selected signers subset of rule (all selected signers exist in the rule).
-            // Handles threshold scenarios where the user picks fewer signers than the rule has.
-            val selectedSubsetMatches = candidates.filter { rule ->
-                selectedSigners.all { selected ->
-                    rule.signers.any { ruleSigner ->
-                        SmartAccountBuilders.signersEqual(ruleSigner, selected)
-                    }
+            // Tier 3: the rule has policies and its signers include every selected signer. A tie in
+            // tier 2 skips it, and so does an empty selection, which every rule would include.
+            if (signerSubsetMatches.isEmpty() && selectedSigners.isNotEmpty()) {
+                val selectedSubsetMatches = candidates.filter { rule ->
+                    rule.policies.isNotEmpty() && everySelectedInRule(rule, selectedSigners)
                 }
-            }
-
-            if (selectedSubsetMatches.size == 1) {
-                return@map selectedSubsetMatches[0].id
+                if (selectedSubsetMatches.size == 1) {
+                    return@map selectedSubsetMatches[0].id
+                }
             }
 
             if (candidates.isEmpty()) {
-                throw ValidationException.invalidInput(
-                    "contextRuleIds",
-                    "No context rule matches $contextType. Add a rule for this context type or a Default rule."
-                )
-            }
-
-            // Collect all rules that contain ALL selected signers (from tiers 1-3)
-            val allMatchingRules = candidates.filter { rule ->
-                selectedSigners.all { selected ->
-                    rule.signers.any { ruleSigner ->
-                        SmartAccountBuilders.signersEqual(ruleSigner, selected)
-                    }
+                val expiredIds = expiredRules
+                    .filter { rule -> contextRuleTypeMatches(rule.contextType, context) }
+                    .joinToString(", ") { it.id.toString() }
+                // The public listing still returns expired rules, so the error says why they did not count.
+                val expiredNote = if (expiredIds.isEmpty()) {
+                    ""
+                } else {
+                    " Automatic resolution left out the rules that expired before ledger $latestLedger: $expiredIds."
                 }
-            }
-
-            if (allMatchingRules.size > 1) {
-                val ids = allMatchingRules.joinToString(", ") { it.id.toString() }
                 throw ValidationException.invalidInput(
                     "contextRuleIds",
-                    "Selected signers match multiple context rules: $ids."
+                    "No context rule matches $context. Add a rule for this context type or a Default rule.$expiredNote"
                 )
             }
 
+            val ids = candidates.joinToString(", ") { it.id.toString() }
             throw ValidationException.invalidInput(
                 "contextRuleIds",
-                "No context rule contains all selected signers."
+                "Unable to resolve a unique context rule for $context. " +
+                    "Pass the rule IDs through resolveContextRuleIds. " +
+                    "Matched ${candidates.size} rules: $ids."
             )
         }
     }
@@ -856,19 +983,19 @@ class OZContextRuleManager internal constructor(
     // MARK: - Build Invocation Context Types
 
     /**
-     * Extracts context types from an auth entry's invocation tree.
+     * Extracts the contexts an auth entry's invocation tree requires.
      *
-     * Walks the invocation tree recursively and extracts the context type for each invocation:
+     * Walks the invocation tree recursively and extracts the context of each invocation:
      * - ContractFn invocations produce [ContextRuleType.CallContract] with the contract address
      * - Create contract invocations produce [ContextRuleType.CreateContract] with the WASM hash,
      *   or [ContextRuleType.CreateContractExternalRef] with the owner and tag of an executable
-     *   reference
+     *   reference; a tag that is not valid UTF-8 gives a context without a type
      *
      * @param entry The auth entry whose invocation tree to traverse
-     * @return Ordered list of context types, one per invocation node (depth-first)
+     * @return Ordered list of contexts, one per invocation node (depth-first)
      */
-    private fun buildInvocationContextTypes(entry: SorobanAuthorizationEntryXdr): List<ContextRuleType> {
-        val result = mutableListOf<ContextRuleType>()
+    private fun buildInvocationContextTypes(entry: SorobanAuthorizationEntryXdr): List<InvocationContext> {
+        val result = mutableListOf<InvocationContext>()
         collectInvocationContextTypes(entry.rootInvocation.function, result)
         collectSubInvocationContextTypes(entry.rootInvocation.subInvocations, result)
         return result
@@ -876,7 +1003,7 @@ class OZContextRuleManager internal constructor(
 
     private fun collectInvocationContextTypes(
         function: SorobanAuthorizedFunctionXdr,
-        result: MutableList<ContextRuleType>
+        result: MutableList<InvocationContext>
     ) {
         when (function) {
             is SorobanAuthorizedFunctionXdr.ContractFn -> {
@@ -888,7 +1015,7 @@ class OZContextRuleManager internal constructor(
                         "Failed to parse contract address from ContractFn invocation: ${e.message}"
                     )
                 }
-                result.add(ContextRuleType.CallContract(contractAddress))
+                result.add(InvocationContext(ContextRuleType.CallContract(contractAddress)))
             }
             is SorobanAuthorizedFunctionXdr.CreateContractHostFn ->
                 result.add(createContractContextType(function.value.executable))
@@ -899,7 +1026,7 @@ class OZContextRuleManager internal constructor(
 
     private fun collectSubInvocationContextTypes(
         subInvocations: List<SorobanAuthorizedInvocationXdr>,
-        result: MutableList<ContextRuleType>
+        result: MutableList<InvocationContext>
     ) {
         for (subInvocation in subInvocations) {
             collectInvocationContextTypes(subInvocation.function, result)
@@ -908,13 +1035,15 @@ class OZContextRuleManager internal constructor(
     }
 
     /**
-     * Maps the executable of a create-contract invocation to the context type the contract
-     * matches: [ContextRuleType.CreateContract] for a WASM hash,
-     * [ContextRuleType.CreateContractExternalRef] for an executable reference.
+     * Maps the executable of a create-contract invocation to the context the contract matches:
+     * [ContextRuleType.CreateContract] for a WASM hash, [ContextRuleType.CreateContractExternalRef]
+     * for an executable reference. The reference's tag is the text its bytes spell in strict
+     * UTF-8, a leading byte order mark kept. A tag that is not valid UTF-8 gives a context
+     * without a type, named with the owner and the tag bytes in hex.
      */
-    private fun createContractContextType(executable: ContractExecutableXdr): ContextRuleType {
+    private fun createContractContextType(executable: ContractExecutableXdr): InvocationContext {
         return when (executable) {
-            is ContractExecutableXdr.WasmHash -> ContextRuleType.CreateContract(executable.value.value)
+            is ContractExecutableXdr.WasmHash -> InvocationContext(ContextRuleType.CreateContract(executable.value.value))
             is ContractExecutableXdr.ExternalRef -> {
                 val owner = try {
                     Address.fromSCAddress(executable.value.executableOwner).toString()
@@ -924,7 +1053,11 @@ class OZContextRuleManager internal constructor(
                         "Failed to parse the executable reference owner of a CreateContract invocation: ${e.message}"
                     )
                 }
-                ContextRuleType.CreateContractExternalRef(owner, executable.value.tag.decodeToString())
+                val tagBytes = executable.value.tag
+                val tag = Util.utf8OrNull(tagBytes) ?: return InvocationContext(
+                    null, "CreateContractExternalRef:$owner:invalid UTF-8 tag ${Util.bytesToHex(tagBytes)}"
+                )
+                InvocationContext(ContextRuleType.CreateContractExternalRef(owner, tag))
             }
             is ContractExecutableXdr.Void -> throw ValidationException.invalidInput(
                 "executable",
@@ -936,18 +1069,52 @@ class OZContextRuleManager internal constructor(
     // MARK: - Context Rule Type Matching
 
     /**
-     * Checks if a rule's context type matches a required context type.
+     * Checks if a rule's context type matches the context an invocation requires.
      *
-     * [ContextRuleType.Default] matches any required context type, acting as a fallback.
-     * Other types require an exact equality match.
+     * [ContextRuleType.Default] matches any required context, acting as a fallback, also one
+     * without a type. Other types require an exact equality match.
      *
      * @param ruleType The context type defined in the rule
-     * @param requiredType The context type required by the invocation
-     * @return true if the rule's context type matches the required type
+     * @param required The context required by the invocation
+     * @return true if the rule's context type matches the required context
      */
-    private fun contextRuleTypeMatches(ruleType: ContextRuleType, requiredType: ContextRuleType): Boolean {
+    private fun contextRuleTypeMatches(ruleType: ContextRuleType, required: InvocationContext): Boolean {
         if (ruleType is ContextRuleType.Default) return true
-        return ruleType == requiredType
+        return ruleType == required.type
+    }
+
+    /**
+     * The context one invocation needs a rule for.
+     *
+     * @property type The context type the rules of this type match; null for a deployment from an
+     *   executable reference whose tag bytes are not valid UTF-8. The contract compares tag
+     *   bytes and a rule's tag is a string, so only a Default rule matches such a context.
+     * @property label The printed form of the context in error messages
+     */
+    private class InvocationContext(val type: ContextRuleType?, private val label: String = type.toString()) {
+        override fun toString(): String = label
+    }
+
+    /**
+     * Drops the Default rules from [matches], the matches of tier 1 or tier 2, when they
+     * hold a rule for the exact context.
+     *
+     * Within such a tier a rule for the exact context is preferred over a Default rule that
+     * matches equally, so the policies of the specific rule are checked. A later tier can
+     * still choose a Default rule. Tier 3 has no such preference.
+     */
+    private fun preferSpecificRules(matches: List<ParsedContextRule>): List<ParsedContextRule> {
+        val specific = matches.filter { it.contextType !is ContextRuleType.Default }
+        return specific.ifEmpty { matches }
+    }
+
+    /** Whether every signer in [selectedSigners] is one of the signers of [rule]; tiers 1 and 3 check it. */
+    private fun everySelectedInRule(rule: ParsedContextRule, selectedSigners: List<SmartAccountSigner>): Boolean {
+        return selectedSigners.all { selected ->
+            rule.signers.any { ruleSigner ->
+                SmartAccountBuilders.signersEqual(ruleSigner, selected)
+            }
+        }
     }
 
     // MARK: - Update Context Rule Name
@@ -976,7 +1143,11 @@ class OZContextRuleManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException if validation fails
      * @throws TransactionException if transaction submission fails
      *
@@ -995,8 +1166,10 @@ class OZContextRuleManager internal constructor(
         id: UInt,
         name: String,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         val (_, contractId) = kit.requireConnected()
 
         // Validate input
@@ -1018,19 +1191,19 @@ class OZContextRuleManager internal constructor(
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod)
+            kit.transactionOperations.submitWithIntent(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod)
+            kit.multiSignerManager.submitWithMultipleSignersWithIntent(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         }
     }
 
     // MARK: - Update Context Rule Valid Until
 
     /**
-     * Updates the expiration ledger of an existing context rule.
+     * Updates the last ledger at which an existing context rule applies.
      *
-     * Changes the ledger number at which the context rule expires. After expiration,
-     * the rule will no longer apply to transactions. Pass null to remove the expiration.
+     * After that ledger the rule no longer applies to transactions. Pass null to remove the
+     * expiration.
      *
      * Flow:
      * 1. Builds contract invocation for update_context_rule_valid_until
@@ -1043,19 +1216,23 @@ class OZContextRuleManager internal constructor(
      * The user will be prompted for biometric authentication.
      *
      * @param id The ID of the context rule to update
-     * @param validUntil The new expiration ledger number, or null for no expiration
+     * @param validUntil The last ledger at which the rule applies, or null for no expiration
      * @param selectedSigners Optional list of signers for multi-signer authorization.
      *   When empty (default), uses single-signer auth with the connected passkey.
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws ValidationException if the wallet is not connected
      * @throws TransactionException if transaction submission fails
      *
      * Example:
      * ```kotlin
-     * // Set expiration to ledger 12345678
+     * // The rule applies through ledger 12345678
      * val result = contextMgr.updateValidUntil(
      *     id = 2u,
      *     validUntil = 12345678u
@@ -1072,8 +1249,10 @@ class OZContextRuleManager internal constructor(
         id: UInt,
         validUntil: UInt?,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         val (_, contractId) = kit.requireConnected()
 
         // Build valid_until ScVal (Option<u32>)
@@ -1099,9 +1278,9 @@ class OZContextRuleManager internal constructor(
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod)
+            kit.transactionOperations.submitWithIntent(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod)
+            kit.multiSignerManager.submitWithMultipleSignersWithIntent(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         }
     }
 
@@ -1130,7 +1309,11 @@ class OZContextRuleManager internal constructor(
      *   When non-empty, coordinates signatures from all listed signers.
      * @param forceMethod Optional submission method override. When null (default), uses the
      *   configured submission method (relayer if available, RPC otherwise).
+     * @param resolveContextRuleIds Optional callback to resolve context rule IDs per auth entry.
      * @return TransactionResult indicating success or failure
+     * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
+     *   deployer would source the envelope (RPC submission, or a source-account entry on the
+     *   relayer route); after signing if a custom deployer that signs the envelope has no account
      * @throws TransactionException if the rule doesn't exist or transaction submission fails
      *
      * Example:
@@ -1144,8 +1327,10 @@ class OZContextRuleManager internal constructor(
     suspend fun removeContextRule(
         id: UInt,
         selectedSigners: List<SelectedSigner> = emptyList(),
-        forceMethod: SubmissionMethod? = null
+        forceMethod: SubmissionMethod? = null,
+        resolveContextRuleIds: ResolveContextRuleIds? = null
     ): TransactionResult {
+        currentCoroutineContext().ensureActive()
         val (_, contractId) = kit.requireConnected()
 
         // Build invocation
@@ -1161,9 +1346,14 @@ class OZContextRuleManager internal constructor(
 
         // Route to single-signer or multi-signer submission
         return if (selectedSigners.isEmpty()) {
-            kit.transactionOperations.submit(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod)
+            kit.transactionOperations.submitWithIntent(hostFunction = hostFunction, auth = emptyList(), forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         } else {
-            kit.multiSignerManager.submitWithMultipleSigners(hostFunction, selectedSigners, forceMethod = forceMethod)
+            kit.multiSignerManager.submitWithMultipleSignersWithIntent(hostFunction, selectedSigners, forceMethod = forceMethod, resolveContextRuleIds = resolveContextRuleIds, mutationIntent = OZMutationIntent.ADMIN)
         }
     }
 }
+
+/** The fields of the context rule struct. */
+private val CONTEXT_RULE_FIELDS = setOf(
+    "context_type", "id", "name", "policies", "policy_ids", "signer_ids", "signers", "valid_until"
+)

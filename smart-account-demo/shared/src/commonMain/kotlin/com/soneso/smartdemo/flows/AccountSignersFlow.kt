@@ -17,6 +17,7 @@ package com.soneso.smartdemo.flows
  */
 
 import com.soneso.smartdemo.state.ActivityLogState
+import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.util.fetchAllContextRules
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountBuilders
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
@@ -28,10 +29,13 @@ import com.soneso.stellar.sdk.smartaccount.oz.ParsedContextRule
  * @property signer The signer object (DelegatedSigner or ExternalSigner).
  * @property contextRules All [ParsedContextRule] objects this signer appears in.
  *   A signer may appear in multiple rules if it was added to more than one context.
+ * @property needsConfirmation True for a passkey that connects to the wallet on this device only
+ *   after [confirmPasskeyOnThisDevice] (see [needsConfirmation]).
  */
 data class SignerEntry(
     val signer: SmartAccountSigner,
-    val contextRules: List<ParsedContextRule>
+    val contextRules: List<ParsedContextRule>,
+    val needsConfirmation: Boolean = false
 )
 
 /**
@@ -45,17 +49,23 @@ data class SignerEntry(
  *    compute a stable string key for each signer (independent of signer type).
  * 3. Use a linked map to deduplicate: for each key, keep the first signer instance
  *    and accumulate all rules that contain it.
- * 4. Return the aggregated list as [SignerEntry] objects.
+ * 4. Mark each passkey that needs a confirmation to connect on this device.
+ * 5. Return the aggregated list as [SignerEntry] objects.
  *
  * The insertion order of the linked map preserves the order signers were first encountered
  * across the sorted rule list, so the display is deterministic.
  *
+ * @param loadRules Loads the context rules of the connected wallet.
+ * @param passkeys Reads the passkey records for the confirmation check.
  * @return List of [SignerEntry], each with a unique signer and its rule memberships.
  * @throws IllegalStateException if the kit is not initialized.
  */
-suspend fun loadAccountSigners(): List<SignerEntry> {
+suspend fun loadAccountSigners(
+    loadRules: suspend () -> List<ParsedContextRule> = { fetchAllContextRules() },
+    passkeys: PasskeyConfirmationSource = kitPasskeyConfirmationSource()
+): List<SignerEntry> {
     // fetchAllContextRules reads the kit from DemoState and returns all parsed rules.
-    val rules = fetchAllContextRules()
+    val rules = loadRules()
 
     // Deduplicate signers across all rules using their stable string key.
     // LinkedHashMap preserves insertion order so the list is deterministic.
@@ -78,7 +88,11 @@ suspend fun loadAccountSigners(): List<SignerEntry> {
     }
 
     val entries = signerMap.values.map { (signer, ruleList) ->
-        SignerEntry(signer = signer, contextRules = ruleList)
+        SignerEntry(
+            signer = signer,
+            contextRules = ruleList,
+            needsConfirmation = needsConfirmationOrLog(signer, DemoState.contractId, DemoState.credentialId, passkeys)
+        )
     }
 
     ActivityLogState.info("Loaded ${entries.size} unique signer(s) from ${rules.size} context rule(s)")

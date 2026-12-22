@@ -8,10 +8,16 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import io.ktor.http.headersOf
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -26,6 +32,47 @@ import kotlin.test.assertTrue
 class CoordinationClientTest {
 
     private val jsonHeaders = headersOf(HttpHeaders.ContentType, "application/json")
+
+    private fun assertRequestCancellation(call: suspend (CoordinationClient) -> Unit) = runTest {
+        val started = CompletableDeferred<Unit>()
+        val api = client(MockEngine {
+            started.complete(Unit)
+            awaitCancellation()
+        })
+        var caught: Throwable? = null
+        var returned = false
+        try {
+            val job = launch {
+                try {
+                    call(api)
+                    returned = true
+                } catch (error: Throwable) {
+                    caught = error
+                }
+            }
+            started.await()
+            job.cancel(CancellationException("screen closed"))
+            job.join()
+
+            // A cancelled Job alone does not prove that the HTTP wrapper preserved cancellation.
+            assertIs<CancellationException>(caught)
+            assertFalse(returned)
+        } finally {
+            api.close()
+        }
+    }
+
+    @Test
+    fun cancelledListingPropagatesCancellation() = assertRequestCancellation { it.listPending() }
+
+    @Test
+    fun cancelledRequestLookupPropagatesCancellation() = assertRequestCancellation { it.getRequest("req-1") }
+
+    @Test
+    fun cancelledApprovalPropagatesCancellation() = assertRequestCancellation { it.approve("req-1", "HASH") }
+
+    @Test
+    fun cancelledRejectionPropagatesCancellation() = assertRequestCancellation { it.reject("req-1") }
 
     private fun client(engine: MockEngine): HttpCoordinationClient =
         HttpCoordinationClient(

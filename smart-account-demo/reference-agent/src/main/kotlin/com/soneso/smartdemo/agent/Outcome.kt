@@ -48,8 +48,8 @@ object ContractErrorClassifier {
      * Policy and authorization denial codes the OZ context-rule pipeline emits
      * when a correctly installed policy rejects an otherwise-valid call, mapped to
      * their symbolic names. These are the only codes the agent escalates: a human
-     * reviewer can approve and re-submit the call under their own (Default-rule)
-     * authority, which is not bound by the agent's scoped policy.
+     * reviewer can approve and sign with the owner's passkey; the SDK selects
+     * the authorizing context rule.
      *
      * Sourced from the OZ policy contracts (`OpenZeppelin/stellar-contracts`,
      * `packages/accounts`), each raised from a policy's `enforce` step: the

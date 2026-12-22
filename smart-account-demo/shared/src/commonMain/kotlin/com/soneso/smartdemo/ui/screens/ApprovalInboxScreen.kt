@@ -8,8 +8,8 @@ package com.soneso.smartdemo.ui.screens
  * account, target contract, function, the decoded rejection reason, and — as the
  * authoritative consent data — the recipient and on-chain amount DECODED from the call
  * arguments that actually execute (never the server-supplied display amount). Approving
- * rebuilds the agent's exact call and re-submits it under the user's Default rule
- * (single-signer passkey), then reports the resulting transaction hash back.
+ * rebuilds the agent's exact call and signs with the owner's passkey. The SDK selects
+ * the authorizing context rule; a successful submission reports its transaction hash back.
  *
  * All SDK and HTTP interaction is delegated to [ApprovalInboxFlow]. This screen never
  * references SDK kit classes or the HTTP client directly.
@@ -62,6 +62,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -69,6 +71,7 @@ import androidx.compose.ui.unit.sp
 import cafe.adriel.voyager.core.screen.Screen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
+import com.soneso.smartdemo.flows.ApprovalInboxFlow
 import com.soneso.smartdemo.flows.ApprovedEntry
 import com.soneso.smartdemo.flows.DecodedCall
 import com.soneso.smartdemo.flows.DecodedCallKind
@@ -81,6 +84,7 @@ import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.util.CoordinationException
 import com.soneso.smartdemo.util.CoordinationRequest
 import com.soneso.smartdemo.util.truncateAddress
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 class ApprovalInboxScreen : Screen {
@@ -132,6 +136,7 @@ class ApprovalInboxScreen : Screen {
             } catch (e: CoordinationException) {
                 loadError = "Could not reach the coordination server: ${e.message}"
             } catch (e: Throwable) {
+                if (e is CancellationException) throw e
                 loadError = "Could not load pending approvals: ${e.message ?: "Unknown error"}"
             } finally {
                 isLoading = false
@@ -236,7 +241,7 @@ class ApprovalInboxScreen : Screen {
                             value = rejectNote,
                             onValueChange = { rejectNote = it },
                             label = { Text("Note (optional)") },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Note (optional)" },
                             singleLine = true
                         )
                     }
@@ -302,8 +307,9 @@ class ApprovalInboxScreen : Screen {
                         )
                         Text(
                             text = "Calls the agent attempted that its on-chain policy rejected. Approving " +
-                                "re-submits the exact call under your Default rule (single-signer passkey); " +
-                                "rejecting declines it. The recipient and amount shown are decoded from the " +
+                                "signs the exact call with your owner passkey; the SDK selects the authorizing context rule. " +
+                                "If selection fails (7003), this transaction is not submitted and the request stays pending. " +
+                                "Rejecting declines it. The recipient and amount shown are decoded from the " +
                                 "call that executes.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -422,6 +428,7 @@ class ApprovalInboxScreen : Screen {
                                 decoded = decoded,
                                 busy = busyIds.contains(request.id),
                                 enabled = !actionInFlight,
+                                canApprove = DemoState.credentialId != null,
                                 needsReport = reportPending.contains(request.id),
                                 onApprove = { approve(request) },
                                 onReject = {
@@ -521,14 +528,18 @@ class ApprovalInboxScreen : Screen {
                 ) {
                     OutlinedButton(
                         onClick = { onCopy(hash) },
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier
+                            .weight(1f)
+                            .semantics { contentDescription = approvedResultActionName("Copy", hash) }
                     ) {
                         Text("Copy", style = MaterialTheme.typography.labelSmall)
                     }
                     entry.explorerUrl?.let { url ->
                         OutlinedButton(
                             onClick = { onView(url) },
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .semantics { contentDescription = approvedResultActionName("View on Explorer", hash) }
                         ) {
                             Text("View on Explorer", style = MaterialTheme.typography.labelSmall)
                         }
@@ -550,6 +561,7 @@ class ApprovalInboxScreen : Screen {
         decoded: DecodedCall,
         busy: Boolean,
         enabled: Boolean,
+        canApprove: Boolean,
         needsReport: Boolean,
         onApprove: () -> Unit,
         onReject: () -> Unit,
@@ -603,25 +615,40 @@ class ApprovalInboxScreen : Screen {
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    val retryText = if (busy) "Reporting..." else "Retry report"
                     Button(
                         onClick = onRetryReport,
                         enabled = enabled && !busy,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics { contentDescription = requestActionName(retryText, request) }
                     ) {
-                        Text(if (busy) "Reporting..." else "Retry report")
+                        Text(retryText)
                     }
                 } else {
-                    val canApprove = enabled && !busy && decoded.kind != DecodedCallKind.UNDECODABLE
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Button(
-                            onClick = onApprove,
-                            enabled = canApprove,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(if (busy) "Approving..." else "Approve")
+                        if (canApprove) {
+                            val approveText = if (busy) "Approving..." else "Approve"
+                            Button(
+                                onClick = onApprove,
+                                enabled = enabled && !busy && decoded.kind != DecodedCallKind.UNDECODABLE,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .semantics { contentDescription = requestActionName(approveText, request) }
+                            ) {
+                                Text(approveText)
+                            }
+                        } else {
+                            Text(
+                                text = ApprovalInboxFlow.PASSKEY_REQUIRED_ERROR,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
                         }
                         OutlinedButton(
                             onClick = onReject,
@@ -629,7 +656,9 @@ class ApprovalInboxScreen : Screen {
                             colors = ButtonDefaults.outlinedButtonColors(
                                 contentColor = MaterialTheme.colorScheme.error
                             ),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .semantics { contentDescription = requestActionName("Reject", request) }
                         ) {
                             Text("Reject")
                         }
@@ -709,3 +738,16 @@ class ApprovalInboxScreen : Screen {
         }
     }
 }
+
+/**
+ * The accessible name of an [action] button of a pending request's card: the visible text, then
+ * the called function and the start of the request id, so the buttons of different requests differ.
+ */
+internal fun requestActionName(action: String, request: CoordinationRequest): String =
+    "$action ${request.targetFn} request ${request.id.take(8)}"
+
+/**
+ * The accessible name of an [action] button of an approved call's result: the visible text, then
+ * the start of the transaction [hash], so the buttons of different results differ.
+ */
+internal fun approvedResultActionName(action: String, hash: String): String = "$action transaction ${hash.take(8)}"

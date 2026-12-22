@@ -20,6 +20,14 @@ import shared
 /// `KotlinByteArray`) and never invoke suspend functions, network calls, or business logic.
 enum KotlinInterop {
 
+    /// Preserves Kotlin exception types so coroutine cancellation is handled neutrally.
+    static func operationError(_ error: Error) -> WalletOperationError {
+        ErrorUtilsKt.classifyWalletOperationError(
+            error: (error as NSError).kotlinException as? KotlinThrowable,
+            fallbackMessage: error.localizedDescription
+        )
+    }
+
     // MARK: - Collection Conversion
 
     /// Converts a Kotlin `List<T>` to a typed Swift array.

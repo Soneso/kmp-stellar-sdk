@@ -1,5 +1,7 @@
 package com.soneso.smartdemo.agent
 
+import com.soneso.stellar.sdk.smartaccount.core.ConfigurationException
+import com.soneso.stellar.sdk.smartaccount.core.AuthDigestScheme
 import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -17,6 +19,42 @@ class AgentConfigTest {
         agentSecretSeed = validSeed,
         destinationAddress = randomGAddress(),
     )
+
+    private val legacyHash = "86b49fe03f7df0ad1c2a28bd8361b923ab57096e09f397f92f0c00ae3bd06d28"
+
+    @Test
+    fun kitConfigAcceptsBothDemoBuilds() {
+        val config = buildAgentKitConfig(AgentConfig())
+        val expected = listOf("c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1", legacyHash)
+        assertEquals(expected, config.acceptedWasmHashes)
+        assertEquals(expected, config.resolvedAcceptedWasmHashes)
+        assertEquals(AuthDigestScheme.LEGACY_CONCAT, config.authDigestSchemes[legacyHash])
+    }
+
+    @Test
+    fun uppercaseExistingBuildIsNotAddedAgain() {
+        val config = buildAgentKitConfig(AgentConfig(accountWasmHash = legacyHash.uppercase()))
+        assertEquals(2, config.acceptedWasmHashes!!.size)
+        assertEquals(2, config.resolvedAcceptedWasmHashes.size)
+        assertEquals(AgentDefaults.ACCEPTED_WASM_HASHES, config.acceptedWasmHashes)
+    }
+
+    @Test
+    fun knownSdkBuildIsPrependedToAgentDefaults() {
+        val hash = "203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f"
+        val config = buildAgentKitConfig(AgentConfig(accountWasmHash = hash))
+        assertEquals(listOf(hash) + AgentDefaults.ACCEPTED_WASM_HASHES, config.acceptedWasmHashes)
+        assertEquals(3, config.resolvedAcceptedWasmHashes.size)
+        assertEquals(hash, config.resolvedAcceptedWasmHashes.first())
+    }
+
+    @Test
+    fun unknownBuildRequiresDigestMapEntry() {
+        val error = assertFailsWith<ConfigurationException> {
+            buildAgentKitConfig(AgentConfig(accountWasmHash = "ab".repeat(32)))
+        }
+        assertTrue(error.message!!.contains("authDigestSchemes"))
+    }
 
     // MARK: - defaults
 
