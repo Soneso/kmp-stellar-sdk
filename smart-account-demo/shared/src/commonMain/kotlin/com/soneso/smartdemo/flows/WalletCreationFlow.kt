@@ -78,7 +78,8 @@ fun walletCreationCardState(
  * disconnected. Steps 3 and 4 are skipped. The pending wallet can be deployed from its
  * creation result or Connect Wallet, Pending Deployments, via [deployPendingAndProvision].
  * The kit connects only after creation is confirmed and the wallet runs an accepted build.
- * A returned funding failure keeps that connection and skips balance refresh and DEMO provisioning.
+ * When the creation call fails after that, or the funding failed, the connection stays, the XLM
+ * balance is loaded and DEMO provisioning is skipped.
  *
  * The passkey is created using the platform's WebAuthn provider:
  * - Android: Credential Manager
@@ -146,28 +147,30 @@ internal suspend fun createWalletWithConnection(
         val credential = DemoState.credentialId
         // A preserved older connection does not prove that this creation confirmed.
         if (contract == null || credential == null || contract == previousContract) throw e
+        val laterStepError = deploymentConfirmedError(e)
         return@withLock WalletCreationResult(
             credentialId = credential,
             contractId = contract,
             transactionHash = null,
             nickname = username,
-            xlmBalance = "0.0",
+            xlmBalance = loadXlmBalance(contract, fetchBalance),
             demoTokenBalance = null,
-            laterStepError = deploymentConfirmedError(e)
+            laterStepError = laterStepError
         )
     }
 
     // A funding failure follows confirmed deployment, so keep the connection and stop provisioning.
     val funding = result.fundResult
     if (funding?.success == false) {
+        val fundingError = deploymentConfirmedError(funding.error ?: Exception("Funding failed"))
         return@withLock WalletCreationResult(
             credentialId = result.credentialId,
             contractId = result.contractId,
             transactionHash = result.transactionHash,
             nickname = result.nickname,
-            xlmBalance = "0.0",
+            xlmBalance = loadXlmBalance(result.contractId, fetchBalance),
             demoTokenBalance = null,
-            laterStepError = deploymentConfirmedError(funding.error ?: Exception("Funding failed"))
+            laterStepError = fundingError
         )
     }
 
@@ -191,14 +194,7 @@ internal suspend fun createWalletWithConnection(
     if (autoSubmit) {
         // Step 3: Fetch the initial XLM balance via the Stellar Asset Contract (SAC).
         // The wallet was funded with XLM via Friendbot.
-        try {
-            xlmBalance = fetchBalance(result.contractId)
-            DemoState.updateBalance(xlmBalance)
-            ActivityLogState.info("Balance: $xlmBalance XLM")
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            ActivityLogState.error("Failed to fetch balance: ${e.message}")
-        }
+        xlmBalance = loadXlmBalance(result.contractId, fetchBalance)
 
         // Step 4: Deploy the DEMO token (idempotent) and mint 10,000 DEMO to the new wallet.
         // The DEMO token is a demo-only Soroban token used to showcase token transfers.
@@ -236,6 +232,19 @@ internal suspend fun createWalletWithConnection(
         demoMintError = demoMintError
     )
 }
+
+/** Shows the XLM balance of the deployed wallet [contractId] and returns it; a failed read is logged and returns "0.0". */
+internal suspend fun loadXlmBalance(contractId: String, fetchBalance: suspend (contractId: String) -> String): String =
+    try {
+        val balance = fetchBalance(contractId)
+        DemoState.updateBalance(balance)
+        ActivityLogState.info("Balance: $balance XLM")
+        balance
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        ActivityLogState.error("Failed to fetch balance: ${e.message}")
+        "0.0"
+    }
 
 /** The message the creation result shows when the DEMO deploy or mint failed with [error]. */
 internal fun demoMintFailure(error: Throwable): String = "DEMO mint failed: ${error.message ?: error}"

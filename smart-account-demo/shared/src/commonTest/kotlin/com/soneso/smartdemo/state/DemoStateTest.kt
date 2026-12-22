@@ -8,6 +8,7 @@ import com.soneso.smartdemo.flows.disconnectWithConnection
 import com.soneso.smartdemo.flows.initializeKit
 import com.soneso.smartdemo.flows.loadPendingCredentials
 import com.soneso.smartdemo.token.DemoTokenResult
+import com.soneso.smartdemo.util.BalanceReader
 import com.soneso.smartdemo.util.ConnectRetryLaterException
 import com.soneso.stellar.sdk.smartaccount.core.TransactionException
 import com.soneso.stellar.sdk.smartaccount.core.WalletException
@@ -43,6 +44,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlin.test.fail
 
 class DemoStateTest {
     private val currentHash = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
@@ -101,6 +103,9 @@ class DemoStateTest {
         assertEquals(credential, DemoState.credentialId)
         assertFalse(DemoState.openedByAddress)
     }
+
+    /** Reads the XLM balance through [xlm] and fails the test on a DEMO balance read. */
+    private fun xlmOnly(xlm: suspend (String) -> String) = BalanceReader(xlm = xlm, demo = { fail("no DEMO balance read") })
 
     private fun assertOneConfirmedError(message: String?, detail: String = "funding failed") {
         assertEquals("Deployment confirmed. A later step failed: $detail", message)
@@ -204,7 +209,7 @@ class DemoStateTest {
         val connection = Connection()
         val error = Exception("creation failed")
         assertSame(error, assertFailsWith<Exception> {
-            createWalletWithConnection("user", true, {}, { throw error }, connection::read)
+            createWalletWithConnection("user", true, {}, { throw error }, connection::read, fetchBalance = { fail("no balance read") })
         })
         assertConnected("CX", "credX")
         assertEquals("12.0", DemoState.balance)
@@ -225,14 +230,15 @@ class DemoStateTest {
                 relayerPayload = RelayerDeploymentPayload("func", listOf("auth")),
                 fundResult = FundWalletResult(false, error = TransactionException.SubmissionFailed("funding failed"))
             )
-        }, connection::read)
+        }, connection::read, fetchBalance = { contract -> assertEquals("CY", contract); "0.5" }, provisionDemo = { fail("no DEMO provisioning") })
         assertConnected("CY", "credY")
-        assertClearedBalances()
+        assertEquals("0.5", DemoState.balance)
+        assertNull(DemoState.demoTokenBalance)
         assertEquals("CY", result.contractId)
         assertEquals("credY", result.credentialId)
         assertEquals("new user", result.nickname)
         assertEquals("deployment-hash", result.transactionHash)
-        assertEquals("0.0", result.xlmBalance)
+        assertEquals("0.5", result.xlmBalance)
         assertNull(result.demoTokenBalance)
         assertOneConfirmedError(result.laterStepError)
         assertTrue(ActivityLogState.entries.none { it.level == LogLevel.SUCCESS })
@@ -330,15 +336,116 @@ class DemoStateTest {
                 relayerPayload = RelayerDeploymentPayload("func", listOf("auth")),
                 fundResult = FundWalletResult(false, error = TransactionException.SubmissionFailed("funding failed"))
             )
-        }, readConnection = connection::read)
+        }, readConnection = connection::read, balances = xlmOnly { contract -> assertEquals("CY", contract); "0.5" })
         assertFalse(result.success)
         assertTrue(result.deploymentConfirmed)
         assertOneConfirmedError(result.error)
         assertConnected("CY", "credY")
-        assertClearedBalances()
+        assertEquals("0.5", DemoState.balance)
+        assertNull(DemoState.demoTokenBalance)
         assertTrue(ActivityLogState.entries.none { it.level == LogLevel.SUCCESS })
-        assertEquals("0.0", result.xlmBalance)
+        assertEquals("0.5", result.xlmBalance)
         assertNull(result.demoTokenBalance)
+    }
+
+    /** Runs a creation and a retry whose deployment confirmed without funding and whose balance read throws [failure]. */
+    private suspend fun forEachUnfundedDeployment(failure: Exception, check: suspend (flow: suspend () -> String?) -> Unit) {
+        val funding = FundWalletResult(false, error = TransactionException.SubmissionFailed("funding failed"))
+        val flows = listOf<suspend (Connection) -> String?>(
+            { connection ->
+                createWalletWithConnection("new user", true, {}, {
+                    connection.set("CY", "credY")
+                    CreateWalletResult(
+                        "credY", "CY", byteArrayOf(),
+                        relayerPayload = RelayerDeploymentPayload("func", listOf("auth")), fundResult = funding
+                    )
+                }, connection::read, fetchBalance = { throw failure }).laterStepError
+            },
+            { connection ->
+                deployPendingAndProvision("credY", sdkCall = {
+                    connection.set("CY", "credY")
+                    DeployPendingResult("CY", fundResult = funding)
+                }, readConnection = connection::read, balances = xlmOnly { throw failure }).error
+            }
+        )
+        for (flow in flows) {
+            DemoState.reset()
+            ActivityLogState.clear()
+            check { flow(Connection(null, null)) }
+        }
+    }
+
+    @Test
+    fun aFailedBalanceReadAfterAFundingFailureIsLoggedAndKeepsTheFundingFailure() = runTest {
+        forEachUnfundedDeployment(IllegalStateException("rpc unreachable")) { flow ->
+            assertOneConfirmedError(flow())
+            assertEquals(1, ActivityLogState.entries.count {
+                it.level == LogLevel.ERROR && it.message == "Failed to fetch balance: rpc unreachable"
+            })
+            assertConnected("CY", "credY")
+            assertNull(DemoState.balance)
+        }
+    }
+
+    @Test
+    fun aCancelledBalanceReadAfterAFundingFailureThrowsTheSameCancellation() = runTest {
+        val cancellation = CancellationException("cancelled")
+        forEachUnfundedDeployment(cancellation) { flow ->
+            assertSame(cancellation, assertFailsWith<CancellationException> { flow() })
+            assertTrue(ActivityLogState.entries.none { it.message.startsWith("Failed to fetch balance") })
+        }
+    }
+
+    @Test
+    fun creationReadsAndLogsAFailedBalanceReadOnce() = runTest {
+        val connection = Connection(null, null)
+        var reads = 0
+        val result = createWalletWithConnection("new user", true, {}, {
+            connection.set("CY", "credY")
+            CreateWalletResult(
+                "credY", "CY", byteArrayOf(),
+                relayerPayload = RelayerDeploymentPayload("func", listOf("auth")), fundResult = FundWalletResult(true)
+            )
+        }, connection::read, fetchBalance = { reads++; throw IllegalStateException("rpc unreachable") }, provisionDemo = {
+            DemoTokenResult(tokenContractId = "CTOKEN", amountMinted = 100_000_000_000L, alreadyExisted = true)
+        })
+        assertEquals(1, reads)
+        assertEquals(
+            listOf("Failed to fetch balance: rpc unreachable"),
+            ActivityLogState.entries.filter { it.level == LogLevel.ERROR }.map { it.message }
+        )
+        assertNull(result.laterStepError)
+        assertEquals("0.0", result.xlmBalance)
+        assertEquals("10000.0", result.demoTokenBalance)
+    }
+
+    @Test
+    fun retryReadsAndLogsAFailedBalanceReadOnce() = runTest {
+        val cancellation = CancellationException("cancelled")
+        for (failure in listOf(IllegalStateException("rpc unreachable"), cancellation)) {
+            DemoState.reset()
+            ActivityLogState.clear()
+            val connection = Connection(null, null)
+            var reads = 0
+            suspend fun retry() = deployPendingAndProvision("credY", sdkCall = {
+                connection.set("CY", "credY")
+                DeployPendingResult("CY", fundResult = FundWalletResult(true))
+            }, readConnection = connection::read, balances = xlmOnly { reads++; throw failure })
+            if (failure === cancellation) {
+                assertSame(cancellation, assertFailsWith<CancellationException> { retry() })
+                assertTrue(ActivityLogState.entries.none { it.level == LogLevel.ERROR })
+            } else {
+                val result = retry()
+                assertFalse(result.success)
+                assertTrue(result.deploymentConfirmed)
+                assertEquals("0.0", result.xlmBalance)
+                assertOneConfirmedError(result.error, "rpc unreachable")
+                assertEquals(1, ActivityLogState.entries.count { it.level == LogLevel.ERROR })
+            }
+            assertEquals(1, reads)
+            assertConnected("CY", "credY")
+            assertNull(DemoState.balance)
+        }
     }
 
     @Test
@@ -347,8 +454,11 @@ class DemoStateTest {
         val result = createWalletWithConnection("new user", true, {}, {
             connection.set("CY", "credY")
             throw IllegalStateException("session storage failed")
-        }, connection::read)
+        }, connection::read, fetchBalance = { contract -> assertEquals("CY", contract); "0.5" }, provisionDemo = { fail("no DEMO provisioning") })
         assertConnected("CY", "credY")
+        assertEquals("0.5", DemoState.balance)
+        assertEquals("0.5", result.xlmBalance)
+        assertNull(result.demoTokenBalance)
         assertOneConfirmedError(result.laterStepError, "session storage failed")
         // Classification must use the reconciled IDs, with no second read after failure.
         assertEquals(2, connection.readCount)
@@ -360,8 +470,11 @@ class DemoStateTest {
         val result = deployPendingAndProvision("credY", sdkCall = {
             connection.set("CY", "credY")
             throw IllegalStateException("session storage failed")
-        }, readConnection = connection::read)
+        }, readConnection = connection::read, balances = xlmOnly { contract -> assertEquals("CY", contract); "0.5" })
         assertConnected("CY", "credY")
+        assertEquals("0.5", DemoState.balance)
+        assertEquals("0.5", result.xlmBalance)
+        assertNull(result.demoTokenBalance)
         assertFalse(result.success)
         assertTrue(result.deploymentConfirmed)
         assertOneConfirmedError(result.error, "session storage failed")
@@ -378,12 +491,12 @@ class DemoStateTest {
                     false, error = TransactionException.SubmissionFailed("funding failed")
                 )
             )
-        }, readConnection = connection::read)
+        }, readConnection = connection::read, balances = xlmOnly { "13.0" })
         assertFalse(result.success)
         assertTrue(result.deploymentConfirmed)
         assertOneConfirmedError(result.error)
         assertConnected("CX", "credX")
-        assertEquals("12.0", DemoState.balance)
+        assertEquals("13.0", DemoState.balance)
         assertEquals("34.0", DemoState.demoTokenBalance)
         assertTrue(ActivityLogState.entries.none { it.level == LogLevel.SUCCESS })
     }
@@ -422,7 +535,7 @@ class DemoStateTest {
         val connection = Connection()
         val result = deployPendingAndProvision("credX", sdkCall = {
             throw Exception("deployment failed")
-        }, readConnection = connection::read)
+        }, readConnection = connection::read, balances = xlmOnly { fail("no balance read") })
         assertFalse(result.success)
         assertFalse(result.deploymentConfirmed)
         assertEquals("deployment failed", result.error)
@@ -540,7 +653,7 @@ class DemoStateTest {
                         false, error = TransactionException.SubmissionFailed("funding failed")
                     )
                 )
-            }, readConnection = connection::read)
+            }, readConnection = connection::read, balances = xlmOnly { "0.5" })
         }
         connected.await()
         var disconnectEntered = false

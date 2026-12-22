@@ -31,7 +31,6 @@ import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.state.SavedWallet
 import com.soneso.smartdemo.token.DemoTokenService
-import com.soneso.smartdemo.util.fetchXlmBalance
 import com.soneso.smartdemo.util.formatStroopsAsXlm
 import com.soneso.smartdemo.util.isUserCancellation
 import com.soneso.smartdemo.util.BalanceReader
@@ -375,9 +374,8 @@ internal suspend fun connectToSavedWallet(
  * Retries a pending wallet deployment for a stored credential.
  *
  * A "pending" credential exists when a wallet creation registered the passkey on the
- * device but the deployment did not complete. Runs [sdkCall], reconciles [DemoState]
- * with the SDK through [readConnection] whether the call succeeds or throws, and
- * refreshes the balances only when funding has not failed.
+ * device but the deployment did not complete. Runs [sdkCall] and reconciles [DemoState]
+ * with the SDK through [readConnection] whether the call succeeds or throws.
  *
  * The caller holds `connectionFlowMutex`; the Mutex is not reentrant.
  *
@@ -394,11 +392,10 @@ internal suspend fun retryPendingDeploy(
     ActivityLogState.info("Retrying deployment for ${credentialId.take(16)}...")
     val result = reconcileConnection(readConnection, sdkCall)
 
-    // Funding failure still confirms deployment; return it before success logs or balance I/O.
+    // Funding failure still confirms deployment; return it before the success log.
     if (result.fundResult?.success == false) return result
 
     ActivityLogState.success("Successfully deployed contract: ${result.contractId}")
-    refreshAllBalances(result.contractId)
 
     return result
 }
@@ -426,7 +423,9 @@ private suspend fun deployPendingCredential(
  * 4. Update [DemoState] with DEMO token contract and balance.
  *
  * DEMO minting is non-fatal: if it fails, the result still indicates success with the
- * XLM balance. This matches the [createWallet] provisioning pattern.
+ * XLM balance. This matches the [createWallet] provisioning pattern. When the SDK
+ * call fails after the confirmed deployment, or the funding failed, only the XLM balance is
+ * loaded, and the result reports the failure.
  *
  * @param credentialId The Base64URL-encoded credential ID of the pending deployment.
  * @param onProgress Callback for progress messages shown in the UI.
@@ -449,51 +448,58 @@ internal suspend fun deployPendingAndProvision(
     credentialId: String,
     onProgress: (String) -> Unit = {},
     sdkCall: suspend () -> DeployPendingResult,
-    readConnection: () -> Pair<String?, String?>
+    readConnection: () -> Pair<String?, String?>,
+    balances: BalanceReader = BalanceReader()
 ): DeployAndProvisionResult = connectionFlowMutex.withLock {
     // Reconcile the kit's confirmed connection before balance refresh and provisioning.
     val (previousContract, _) = readConnection()
     val connectionResult: DeployPendingResult
+    var deployed = false
     try {
         onProgress("Deploying contract...")
         connectionResult = retryPendingDeploy(credentialId, sdkCall, readConnection)
+        deployed = true
+        if (connectionResult.fundResult?.success != false) refreshAllBalances(connectionResult.contractId, balances)
     } catch (e: Exception) {
         if (e is CancellationException) throw e
         val contract = DemoState.contractId
         val connectedCredential = DemoState.credentialId
         val confirmed = contract != null && contract != previousContract && connectedCredential == credentialId
+        val error = if (confirmed) deploymentConfirmedError(e) else e.message ?: "Deployment failed"
         return@withLock DeployAndProvisionResult(
             success = false,
             deploymentConfirmed = confirmed,
-            xlmBalance = "0.0",
+            // Once deployed, the balance read itself failed and is not repeated.
+            xlmBalance = if (confirmed && !deployed) loadXlmBalance(contract, balances.xlm) else "0.0",
             demoTokenBalance = null,
-            error = if (confirmed) deploymentConfirmedError(e) else e.message ?: "Deployment failed"
+            error = error
         )
     }
 
     // The returned funding outcome proves confirmation even if this wallet was already connected.
     val funding = connectionResult.fundResult
     if (funding?.success == false) {
+        val fundingError = deploymentConfirmedError(funding.error ?: Exception("Funding failed"))
         return@withLock DeployAndProvisionResult(
             success = false,
             deploymentConfirmed = true,
-            xlmBalance = "0.0",
+            xlmBalance = loadXlmBalance(connectionResult.contractId, balances.xlm),
             demoTokenBalance = null,
-            error = deploymentConfirmedError(funding.error ?: Exception("Funding failed"))
+            error = fundingError
         )
     }
 
-    // Step 2: Fetch the XLM balance. retryPendingDeploy already called
+    // Step 2: Fetch the XLM balance. The deployment step already called
     // refreshAllBalances which updates DemoState, but we need the value
     // for the result. Fetch it explicitly so we return an accurate value.
     var xlmBalance = "0.0"
     try {
-        xlmBalance = fetchXlmBalance(connectionResult.contractId)
+        xlmBalance = balances.xlm(connectionResult.contractId)
         DemoState.updateBalance(xlmBalance)
     } catch (e: Exception) {
         if (e is CancellationException) throw e
         // Balance fetch failure is non-fatal; DemoState was already updated
-        // by refreshAllBalances in retryPendingDeploy.
+        // by refreshAllBalances in the deployment step.
         xlmBalance = DemoState.balance ?: "0.0"
     }
 
