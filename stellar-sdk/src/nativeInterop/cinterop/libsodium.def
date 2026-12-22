@@ -2,6 +2,9 @@ headers = sodium.h
 headerFilter = sodium.h sodium/**
 package = libsodium
 
+# Internal functions that the headers declare and the libsodium dylib does not export
+excludedFunctions = _sodium_alloc_init _sodium_runtime_get_cpu_features
+
 # macOS - Use system libsodium via Homebrew (dynamic linking)
 # Users must install: brew install libsodium
 compilerOpts.osx = -I/opt/homebrew/include -I/usr/local/include
