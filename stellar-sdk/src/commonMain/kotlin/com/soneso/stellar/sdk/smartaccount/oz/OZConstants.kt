@@ -48,8 +48,9 @@ object OZConstants {
     const val WEBAUTHN_TIMEOUT_MS = 60_000L
 
     /**
-     * XLM amount retained in the temporary account as minimum balance reserve
-     * when transferring Friendbot funds to a smart account wallet.
+     * XLM amount retained in the temporary account, in addition to the estimated fee of the
+     * transfer, when transferring Friendbot funds to a smart account wallet. It covers the account's
+     * minimum balance of 1 XLM and a fee that rises between the two simulations of the transfer.
      */
     const val FRIENDBOT_RESERVE_XLM = 5
 

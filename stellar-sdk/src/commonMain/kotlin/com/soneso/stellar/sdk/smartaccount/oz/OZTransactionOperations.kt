@@ -36,8 +36,11 @@ import com.soneso.stellar.sdk.xdr.SCSymbolXdr
 import com.soneso.stellar.sdk.xdr.SCValXdr
 import com.soneso.stellar.sdk.xdr.SorobanAddressCredentialsXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizationEntryXdr
+import com.soneso.stellar.sdk.xdr.SorobanAuthorizedFunctionXdr
+import com.soneso.stellar.sdk.xdr.SorobanAuthorizedInvocationXdr
 import com.soneso.stellar.sdk.xdr.SorobanCredentialsXdr
 import com.soneso.stellar.sdk.xdr.Uint32Xdr
+import com.soneso.stellar.sdk.xdr.XdrWriter
 import com.soneso.stellar.sdk.scval.Scv
 import com.ionspin.kotlin.bignum.integer.BigInteger
 import kotlinx.coroutines.CancellationException
@@ -946,18 +949,19 @@ class OZTransactionOperations internal constructor(
     /**
      * Funds the smart account wallet using Friendbot (testnet only).
      *
-     * Creates a temporary keypair, funds it via Friendbot, then transfers the balance
-     * (minus reserve) to the smart account contract. Supports relayer fee sponsoring
-     * by converting source_account auth entries to address-bearing credentials.
+     * Creates a temporary keypair, funds it via Friendbot, then transfers the balance to the
+     * smart account contract, less [OZConstants.FRIENDBOT_RESERVE_XLM] (5 XLM) and the estimated
+     * fee of the transfer. Both are kept back also when a relayer pays the fee. Supports relayer
+     * fee sponsoring by converting source_account auth entries to address-bearing credentials.
      *
      * Flow:
      * 1. Generate random temporary keypair
      * 2. Fund temp account via Friendbot HTTP GET
      * 3. Poll the Soroban RPC until the funded temp account is visible to simulation
      * 4. Query temp account balance via native token contract simulation
-     * 5. Calculate transfer amount (balance - reserve)
-     * 6. Build transfer from temp to smart account
-     * 7. Simulate to get auth entries
+     * 5. Build transfer of the balance less the reserve from temp to smart account
+     * 6. Simulate to get the fee and the auth entries
+     * 7. Lower the amount by the fee, in the transfer and in its auth entries
      * 8. Convert source_account auth entries to address-bearing credentials (for relayer)
      * 9. Sign auth entries with temp keypair
      * 10. Re-simulate with signed auth entries
@@ -1071,8 +1075,7 @@ class OZTransactionOperations internal constructor(
         // STEP 4: Get temp account
         val tempAccount = kit.sorobanServer.getAccount(tempKeypair.getAccountId())
 
-        // STEP 5: Calculate transfer amount
-        // Reserve for account minimum balance
+        // STEP 5: Read the balance to transfer
         val reserveStroops = BigInteger.fromLong(OZConstants.FRIENDBOT_RESERVE_XLM.toLong() * Util.STROOPS_PER_XLM)
 
         // Query temp account balance via contract simulation
@@ -1100,29 +1103,24 @@ class OZTransactionOperations internal constructor(
             throw TransactionException.submissionFailed("Insufficient balance after Friendbot funding")
         }
 
-        val transferStroops: BigInteger = balanceStroops - reserveStroops
-
-        // STEP 6: Build transfer from temp account to smart account
+        // STEP 6: Build transfer from temp account to smart account. Its fee is known only after
+        // the simulation, so the simulated amount still contains it.
         val fromAddress = Address(tempKeypair.getAccountId()).toSCAddress()
         val toAddress = Address(contractId).toSCAddress()
-        val amountScVal = Util.stroopsToI128ScVal(transferStroops)
-
-        val functionArgs = listOf(
-            Scv.toAddress(fromAddress),
-            Scv.toAddress(toAddress),
-            amountScVal
-        )
-
-        val invokeArgs = InvokeContractArgsXdr(
+        fun transferCall(stroops: BigInteger) = InvokeContractArgsXdr(
             contractAddress = Address(nativeTokenContract).toSCAddress(),
             functionName = SCSymbolXdr("transfer"),
-            args = functionArgs
+            args = listOf(
+                Scv.toAddress(fromAddress),
+                Scv.toAddress(toAddress),
+                Util.stroopsToI128ScVal(stroops)
+            )
         )
 
-        val hostFunction = HostFunctionXdr.InvokeContract(invokeArgs)
-        val operation = InvokeHostFunctionOperation(hostFunction, emptyList())
+        val provisionalCall = transferCall(balanceStroops - reserveStroops)
+        val operation = InvokeHostFunctionOperation(HostFunctionXdr.InvokeContract(provisionalCall), emptyList())
 
-        // STEP 7: Simulate to get auth entries
+        // STEP 7: Simulate to get the fee and the auth entries
         val transaction = TransactionBuilder(tempAccount, Network(kit.config.networkPassphrase))
             .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
             .addOperation(operation)
@@ -1143,8 +1141,21 @@ class OZTransactionOperations internal constructor(
             )
         }
 
+        // The network charges the fee before the transfer runs, so the amount must leave it in the account.
+        val feeStroops = BigInteger.fromLong(transaction.fee + (simulation.minResourceFee ?: 0L))
+        val transferStroops = balanceStroops - reserveStroops - feeStroops
+        if (transferStroops <= BigInteger.ZERO) {
+            throw TransactionException.submissionFailed("Insufficient balance after Friendbot funding")
+        }
+        val finalCall = transferCall(transferStroops)
+        val hostFunction = HostFunctionXdr.InvokeContract(finalCall)
+
         // Extract auth entries from simulation
-        val simulatedAuthEntries = simulation.results?.firstOrNull()?.parseAuth() ?: emptyList()
+        val simulatedAuthEntries = replaceRootCall(
+            authEntries = simulation.results?.firstOrNull()?.parseAuth() ?: emptyList(),
+            from = provisionalCall,
+            to = finalCall
+        )
 
         // STEP 8: Convert source_account auth entries to address-bearing credentials.
         // This allows the Relayer to use its own channel accounts for fee sponsoring.
@@ -1309,6 +1320,28 @@ class OZTransactionOperations internal constructor(
     }
 
     // MARK: - Private Helpers
+
+    /**
+     * Returns [authEntries] with [to] as the root invocation of every entry whose root invocation
+     * is exactly [from], without sub-invocations. Other entries stay unchanged.
+     */
+    private fun replaceRootCall(
+        authEntries: List<SorobanAuthorizationEntryXdr>,
+        from: InvokeContractArgsXdr,
+        to: InvokeContractArgsXdr
+    ): List<SorobanAuthorizationEntryXdr> {
+        fun rootOf(call: InvokeContractArgsXdr) =
+            SorobanAuthorizedInvocationXdr(SorobanAuthorizedFunctionXdr.ContractFn(call), emptyList())
+
+        // Compared as XDR, because equality of the XDR types compares their byte arrays by reference.
+        fun encode(invocation: SorobanAuthorizedInvocationXdr) =
+            XdrWriter().also { invocation.encode(it) }.toByteArray()
+
+        val fromBytes = encode(rootOf(from))
+        return authEntries.map { entry ->
+            if (encode(entry.rootInvocation).contentEquals(fromBytes)) entry.copy(rootInvocation = rootOf(to)) else entry
+        }
+    }
 
     /**
      * Converts source_account auth entries to address-bearing credentials and signs them.

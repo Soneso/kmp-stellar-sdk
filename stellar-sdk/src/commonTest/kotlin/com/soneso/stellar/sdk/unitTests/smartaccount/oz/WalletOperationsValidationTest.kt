@@ -682,7 +682,7 @@ class WalletOperationsValidationTest {
         """.trimIndent()
     }
 
-    /** The balance read of the funding: 1005 XLM, which leaves 1000 XLM above the reserve. */
+    /** The balance read of the funding: 1005 XLM, which leaves 1000 XLM less the fee above the reserve. */
     private fun fundingBalanceSimulationJson(): String = deploySimulationJson().replace(
         "\"xdr\": null",
         "\"xdr\":\"${Scv.toInt128(com.ionspin.kotlin.bignum.integer.BigInteger.fromLong(1005L * Util.STROOPS_PER_XLM)).toXdrBase64()}\""
@@ -2211,7 +2211,8 @@ class WalletOperationsValidationTest {
                         assertEquals(if (outcome == "transport") null else fundingHash, result.transactionHash)
                         assertEquals(outcome == "success", result.success)
                         if (result.success) {
-                            assertEquals("1000", result.amount)
+                            // 1000 XLM less the inclusion fee of 100 and the resource fee of 12,345 stroops.
+                            assertEquals("999.9987555", result.amount)
                             assertNull(result.error)
                         } else {
                             assertNull(result.amount)
