@@ -1,10 +1,10 @@
 # SEP-0029 (Account Memo Requirements) Compatibility Matrix
 
-**Generated:** 2026-12-11 00:40:42
+**Generated:** 2026-12-22 16:16:21
 
 **SEP Version:** 0.5.0  
 **SEP Status:** Active  
-**SDK Version:** 1.20.0  
+**SDK Version:** 1.21.0  
 **SEP URL:** https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0029.md
 
 ## SEP Summary

@@ -6,7 +6,7 @@ A Kotlin Multiplatform demo application showcasing the Stellar SDK's capabilitie
 
 This demo app demonstrates real-world usage of the Stellar SDK, including key generation, account management, payments, trustlines, and smart contract interactions. The demo's primary purpose is to showcase SDK functionality for developers learning how to use the SDK. The app follows a modern KMP architecture with shared business logic and platform-specific UIs.
 
-**Note for External Developers**: This demo uses project dependencies (`api(project(":stellar-sdk"))`) to showcase advanced native Swift interop in the macOS app. Most developers should use Maven artifacts (`implementation("com.soneso.stellar:stellar-sdk:1.20.0")`) which work perfectly for Compose Multiplatform and standard KMP apps. See [docs/platforms/](../docs/platforms/) for platform-specific setup instructions.
+**Note for External Developers**: This demo uses project dependencies (`api(project(":stellar-sdk"))`) to showcase advanced native Swift interop in the macOS app. Most developers should use Maven artifacts (`implementation("com.soneso.stellar:stellar-sdk:1.21.0")`) which work perfectly for Compose Multiplatform and standard KMP apps. See [docs/platforms/](../docs/platforms/) for platform-specific setup instructions.
 
 ## Screenshots
 
@@ -359,7 +359,7 @@ The desktop app runs on macOS, Windows, and Linux with the same Compose UI as An
 
 # Development server with Vite (hot reload) - RECOMMENDED
 ./gradlew :demo:webApp:viteDev
-# Opens at http://localhost:8081
+# Opens at http://localhost:9002
 
 # Production build (creates optimized bundle)
 ./gradlew :demo:webApp:productionDist
@@ -559,8 +559,8 @@ brew list libsodium  # Verify installation
 
 ### Web
 
-**Port 8081 in use**:
-Edit `demo/webApp/build.gradle.kts` and change the port.
+**Port 9002 in use**:
+Edit `demo/webApp/vite.config.js` and change the port.
 
 **Canvas not rendering**:
 - Check browser supports WebGL 2.0: https://get.webgl.org/webgl2/

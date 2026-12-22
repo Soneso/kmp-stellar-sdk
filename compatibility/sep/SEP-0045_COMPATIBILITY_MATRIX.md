@@ -1,10 +1,10 @@
 # SEP-0045 (Stellar Web Authentication for Contract Accounts) Compatibility Matrix
 
-**Generated:** 2026-12-11 00:40:44
+**Generated:** 2026-12-22 16:16:24
 
 **SEP Version:** 0.1.1  
 **SEP Status:** Draft  
-**SDK Version:** 1.20.0  
+**SDK Version:** 1.21.0  
 **SEP URL:** https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0045.md
 
 ## SEP Summary
