@@ -23,6 +23,8 @@ import com.soneso.stellar.sdk.unitTests.smartaccount.buildAuthEntry
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildConfig
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildMinimalSorobanData
 import com.soneso.stellar.sdk.unitTests.smartaccount.buildNoRpcMockServer
+import com.soneso.stellar.sdk.unitTests.smartaccount.buildSimulationErrorMockServer
+import com.soneso.stellar.sdk.unitTests.smartaccount.SIMULATION_REACHED_SENTINEL
 import com.soneso.stellar.sdk.unitTests.smartaccount.contractInstanceEntriesResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.emptyLedgerEntriesResponseJson
 import com.soneso.stellar.sdk.unitTests.smartaccount.invalidUtf8AccountEntryXdrBase64
@@ -63,6 +65,8 @@ import com.soneso.stellar.sdk.smartaccount.core.SubmissionMethod
 import com.soneso.stellar.sdk.smartaccount.core.TransactionException
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
 import com.soneso.stellar.sdk.smartaccount.core.WalletException
+import com.soneso.stellar.sdk.smartaccount.core.WebAuthnException
+import com.soneso.stellar.sdk.smartaccount.oz.AllowCredential
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectedWallet
 import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
 import com.soneso.stellar.sdk.smartaccount.oz.ExternalWalletAdapter
@@ -139,6 +143,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.reflect.KClass
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -150,6 +155,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /**
@@ -847,6 +853,48 @@ class TransactionOperationsValidationTest {
     }
 
     // ========================================================================
+    // contractCall() and executeAndSubmit() - Function Name Byte Limit
+    // ========================================================================
+
+    /**
+     * Calls [call] with a 33-byte ASCII name and an 11-character name of 33 UTF-8 bytes, which
+     * must be refused, and with a 32-byte name, which must reach the sentinel simulation.
+     */
+    private suspend fun assertFunctionNameByteLimit(call: suspend (OZSmartAccountKit, String) -> Unit) {
+        for (tooLong in listOf("f".repeat(33), "€".repeat(11))) {
+            val ex = assertFailsWith<ValidationException.InvalidInput> { call(createKitReachingSimulation(), tooLong) }
+            assertTrue(ex.message.contains("Function name cannot exceed 32 bytes, got: 33"), ex.message)
+        }
+        val ex = assertFailsWith<TransactionException.SimulationFailed> {
+            call(createKitReachingSimulation(), "f".repeat(32))
+        }
+        assertTrue(ex.message.contains(SIMULATION_REACHED_SENTINEL), ex.message)
+    }
+
+    private suspend fun createKitReachingSimulation(): OZSmartAccountKit {
+        val kit = OZSmartAccountKit.createWithServer(
+            buildConfig().copy(deployerKeypair = KeyPair.random()),
+            buildSimulationErrorMockServer()
+        )
+        kit.setConnectedState("test-credential-id", validContractAddress2)
+        return kit
+    }
+
+    @Test
+    fun contractCall_functionNameOver32Bytes_throwsInvalidInput() = runTest {
+        assertFunctionNameByteLimit { kit, targetFn ->
+            kit.transactionOperations.contractCall(target = validContractAddress, targetFn = targetFn)
+        }
+    }
+
+    @Test
+    fun executeAndSubmit_functionNameOver32Bytes_throwsInvalidInput() = runTest {
+        assertFunctionNameByteLimit { kit, targetFn ->
+            kit.transactionOperations.executeAndSubmit(target = validContractAddress, targetFn = targetFn)
+        }
+    }
+
+    // ========================================================================
     // TransactionResult - Construction and Defaults
     // ========================================================================
 
@@ -1284,7 +1332,8 @@ class TransactionOperationsValidationTest {
 
     private fun simulateAuthResponseJson(
         authEntriesBase64: List<String>,
-        sorobanDataBase64: String
+        sorobanDataBase64: String,
+        minResourceFee: Long = 100L
     ): String {
         val entries = authEntriesBase64.joinToString(",") { "\"$it\"" }
         return """
@@ -1293,7 +1342,7 @@ class TransactionOperationsValidationTest {
           "id": "test-id",
           "result": {
             "transactionData": "$sorobanDataBase64",
-            "minResourceFee": 100,
+            "minResourceFee": $minResourceFee,
             "results": [ { "auth": [$entries], "xdr": null } ],
             "latestLedger": 100
           }
@@ -2314,6 +2363,38 @@ class TransactionOperationsValidationTest {
     }
 
     @Test
+    fun contractCall_passkeyProviderFailure_wrapsOnlyAPlainError() = runTest {
+        val sorobanData = buildMinimalSorobanData().toXdrBase64()
+        val simulateAuth = simulateAuthResponseJson(listOf(buildAuthEntry(validContractAddress2).toXdrBase64()), sorobanData)
+        val countZero = simulateValueResponseJson(SCValXdr.U32(Uint32Xdr(0u)).toXdrBase64(), sorobanData)
+        val plain = IllegalStateException("provider failed")
+        for (failure in listOf(plain, WebAuthnException.cancelled(), CancellationException("provider cancelled"))) {
+            val provider = object : WebAuthnProvider {
+                override suspend fun register(challenge: ByteArray, userId: ByteArray, userName: String):
+                    WebAuthnRegistrationResult = error("register must not be reached")
+                override suspend fun authenticate(challenge: ByteArray, allowCredentials: List<AllowCredential>?):
+                    WebAuthnAuthenticationResult = throw failure
+            }
+            val kit = createSigningKit(
+                deployer = KeyPair.random(),
+                responses = listOf(simulateAuth, walletInstanceResponse(), countZero),
+                webauthnProvider = provider,
+                withStoredCredential = true
+            )
+            val error = runCatching {
+                kit.transactionOperations.contractCall(validContractAddress, "increment", resolveContextRuleIds = { _, _ -> listOf(0u) })
+            }.exceptionOrNull()
+            if (failure === plain) {
+                assertIs<WebAuthnException.AuthenticationFailed>(error)
+                assertSame(plain, error.cause)
+            } else {
+                assertSame(failure, error)
+            }
+            kit.close()
+        }
+    }
+
+    @Test
     fun contractCall_credentialIdNotBase64Url_throwsCredentialInvalid() = runTest {
         val deployer = KeyPair.random()
         val sorobanData = buildMinimalSorobanData().toXdrBase64()
@@ -3021,7 +3102,8 @@ class TransactionOperationsValidationTest {
     private suspend fun createSubmissionKit(
         deployer: KeyPair,
         sendResponse: String,
-        pollResponse: String? = null
+        pollResponse: String? = null,
+        onRequest: ((index: Int, body: String) -> Unit)? = null
     ): OZSmartAccountKit {
         val accountJson = ledgerEntriesResponseJson(buildAccountEntryXdr(deployer).toXdrBase64())
         val simulateNoAuth = simulateAuthResponseJson(emptyList(), buildMinimalSorobanData().toXdrBase64())
@@ -3030,7 +3112,8 @@ class TransactionOperationsValidationTest {
             responses = listOf(simulateNoAuth, accountJson, simulateNoAuth, sendResponse),
             trailingResponse = pollResponse,
             webauthnProvider = passkeyProvider(),
-            withStoredCredential = true
+            withStoredCredential = true,
+            onRequest = onRequest
         )
     }
 
@@ -3059,20 +3142,28 @@ class TransactionOperationsValidationTest {
     }
 
     @Test
-    fun executeAndSubmit_networkRejectsWithoutDetail_returnsDefaultRejectionMessage() = runTest {
-        val kit = createSubmissionKit(
-            deployer = KeyPair.random(),
-            sendResponse = sendTransactionResponseJson(status = "ERROR")
-        )
+    fun executeAndSubmit_networkRejectsWithoutHash_returnsSentTransactionHash() = runTest {
+        for ((status, message) in listOf(
+            "ERROR" to "Transaction rejected by network",
+            "TRY_AGAIN_LATER" to "Network is congested. Try again later."
+        )) for (rpcHash in listOf(null, "")) {
+            var sendBody: String? = null
+            val kit = createSubmissionKit(
+                deployer = KeyPair.random(),
+                sendResponse = sendTransactionResponseJson(status = status, hash = rpcHash),
+                onRequest = { _, body -> if (rpcMethodOf(body) == "sendTransaction") sendBody = body }
+            )
 
-        val result = kit.transactionOperations.executeAndSubmit(
-            target = validContractAddress,
-            targetFn = "increment"
-        )
+            val result = kit.transactionOperations.executeAndSubmit(
+                target = validContractAddress,
+                targetFn = "increment"
+            )
 
-        assertFalse(result.success)
-        assertEquals("", result.hash, "A rejection without a hash reports an empty hash")
-        assertEquals("Transaction rejected by network", result.error)
+            assertFalse(result.success)
+            assertEquals(submittedTransaction(assertNotNull(sendBody)).hashHex(), result.hash, "$status, RPC hash $rpcHash")
+            assertEquals(message, result.error)
+            kit.close()
+        }
     }
 
     @Test
@@ -3414,6 +3505,9 @@ class TransactionOperationsValidationTest {
 
     private val friendbotReserveStroops = OZConstants.FRIENDBOT_RESERVE_XLM.toLong() * Util.STROOPS_PER_XLM
 
+    /** 1005 XLM funded less the 5 XLM reserve and the fee: 100 stroops inclusion fee, 100 stroops resource fee. */
+    private val fundedAmount = "999.99998"
+
     /**
      * Scripted [SorobanServer] whose [MockEngine] runs its request handler on
      * [kotlinx.coroutines.Dispatchers.Unconfined] instead of the engine's default IO dispatcher.
@@ -3427,10 +3521,13 @@ class TransactionOperationsValidationTest {
      * keeps the whole request on the coroutine already suspended under the test scheduler,
      * eliminating the race. Scoped to fundWallet() tests only, since no other test in this file
      * combines a scripted RPC mock with a `delay()`-based poll.
+     *
+     * An answer of [respond], built from the request, goes before the one scripted in [responses].
      */
     private fun buildFundWalletMockServer(
         responses: List<String>,
         trailingResponse: String? = null,
+        respond: ((index: Int, body: String) -> String?)? = null,
         onRequest: ((index: Int, body: String) -> Unit)? = null
     ): SorobanServer {
         var requestIndex = 0
@@ -3438,8 +3535,10 @@ class TransactionOperationsValidationTest {
             dispatcher = Dispatchers.Unconfined
             addHandler { request ->
                 val index = requestIndex++
-                onRequest?.invoke(index, request.body.toByteArray().decodeToString())
-                val body = responses.getOrNull(index)
+                val requestBody = request.body.toByteArray().decodeToString()
+                onRequest?.invoke(index, requestBody)
+                val body = respond?.invoke(index, requestBody)
+                    ?: responses.getOrNull(index)
                     ?: trailingResponse
                     ?: error("Unexpected RPC request at index $index")
                 respond(
@@ -3452,7 +3551,7 @@ class TransactionOperationsValidationTest {
         return SorobanServer("https://soroban-testnet.stellar.org", buildMockHttpClient(engine))
     }
 
-    /** Builds a kit connected to [contractId], scripted by [responses] via [buildFundWalletMockServer]. */
+    /** Builds a kit connected to [contractId], scripted by [responses] and [respond] via [buildFundWalletMockServer]. */
     private suspend fun createFundWalletKit(
         deployer: KeyPair,
         responses: List<String>,
@@ -3461,7 +3560,8 @@ class TransactionOperationsValidationTest {
         relayerClient: OZRelayerClient? = null,
         useUpgradedAuth: Boolean = true,
         onRequest: ((index: Int, body: String) -> Unit)? = null,
-        deployerSigner: OZDeployerSigner? = null
+        deployerSigner: OZDeployerSigner? = null,
+        respond: ((index: Int, body: String) -> String?)? = null
     ): OZSmartAccountKit {
         val kit = OZSmartAccountKit.createWithServer(
             config = buildSigningConfig(
@@ -3471,7 +3571,7 @@ class TransactionOperationsValidationTest {
                 useUpgradedAuth = useUpgradedAuth,
                 deployerSigner = deployerSigner
             ),
-            sorobanServer = buildFundWalletMockServer(responses, trailingResponse, onRequest),
+            sorobanServer = buildFundWalletMockServer(responses, trailingResponse, respond, onRequest),
             relayerClient = relayerClient
         )
         kit.setConnectedState(credentialId, contractId)
@@ -3727,8 +3827,9 @@ class TransactionOperationsValidationTest {
 
     @Test
     fun fundWallet_fractionalTransferAmount_returnsTrimmedXlmString() = runTest {
-        // 1006.25 XLM funded minus the 5 XLM reserve leaves 1001.25 XLM, whose stroop remainder
-        // must be rendered without the trailing zeros of the 7-decimal scale.
+        // 1006.25 XLM funded minus the 5 XLM reserve and the fee of 200 stroops leaves
+        // 1001.24998 XLM, whose stroop remainder must be rendered without the trailing zeros of
+        // the 7-decimal scale.
         FriendBot.httpClientOverride = buildFriendbotSuccessClient()
         val deployer = KeyPair.random()
         val tempAccountJson = ledgerEntriesResponseJson(buildAccountEntryXdr(KeyPair.random()).toXdrBase64())
@@ -3762,7 +3863,7 @@ class TransactionOperationsValidationTest {
         )
 
         assertEquals(
-            "1001.25",
+            "1001.24998",
             kit.transactionOperations.fundWallet(nativeTokenContract = validContractAddress)
         )
     }
@@ -3778,8 +3879,8 @@ class TransactionOperationsValidationTest {
         val tempAccountJson = ledgerEntriesResponseJson(buildAccountEntryXdr(KeyPair.random()).toXdrBase64())
         val sorobanData = buildMinimalSorobanData().toXdrBase64()
 
-        // 1005 XLM funded, 5 XLM held back as reserve -> exactly 1000 XLM transferred.
-        val fundedBalanceStroops = 1_005L * Util.STROOPS_PER_XLM
+        // 5 XLM are held back as reserve and 200 stroops for the fee -> exactly 1000 XLM transferred.
+        val fundedBalanceStroops = 1_005L * Util.STROOPS_PER_XLM + 200L
         val balanceJson = simulateValueResponseJson(
             Scv.toInt128(BigInteger.fromLong(fundedBalanceStroops)).toXdrBase64(),
             sorobanData
@@ -3809,9 +3910,141 @@ class TransactionOperationsValidationTest {
             trailingResponse = getTransactionResponseJson("SUCCESS", ledger = 1001L)
         )
 
-        val fundedAmount = kit.transactionOperations.fundWallet(nativeTokenContract = validContractAddress)
+        assertEquals("1000", kit.transactionOperations.fundWallet(nativeTokenContract = validContractAddress))
+    }
 
-        assertEquals("1000", fundedAmount)
+    // ========================================================================
+    // fundWallet() - Fee of the Transfer
+    //
+    // The temporary account pays the fee before the transfer runs, so the amount leaves out the
+    // inclusion fee and the resource fee of the first simulation, in the call and in the
+    // authorization entries that carry it.
+    // ========================================================================
+
+    /** The transfer call carried by a simulate or send request [body]. */
+    private fun transferCallOf(body: String): InvokeContractArgsXdr =
+        assertIs<HostFunctionXdr.InvokeContract>(submittedHostFunction(body)).value
+
+    private fun transferAmountOf(call: InvokeContractArgsXdr): BigInteger = Scv.fromInt128(call.args[2])
+
+    /** A source-account entry that authorizes [call] as its root invocation, with [subInvocations]. */
+    private fun sourceAccountEntryFor(
+        call: InvokeContractArgsXdr,
+        subInvocations: List<SorobanAuthorizedInvocationXdr> = emptyList()
+    ) = SorobanAuthorizationEntryXdr(
+        credentials = SorobanCredentialsXdr.Void,
+        rootInvocation = SorobanAuthorizedInvocationXdr(SorobanAuthorizedFunctionXdr.ContractFn(call), subInvocations)
+    )
+
+    @Test
+    fun fundWallet_feeAboveReserve_transfersBalanceLessReserveAndFee() = runTest {
+        val bodies = mutableListOf<String>()
+        val kit = createFundingKit(
+            onRequest = { _, body -> bodies.add(body) },
+            balanceStroops = 10_000L * Util.STROOPS_PER_XLM,
+            transferFee = 166_459_000L,
+            reSimFee = 166_500_000L,
+            callAuth = { call ->
+                assertEquals(
+                    BigInteger.fromLong(99_950_000_000L), transferAmountOf(call),
+                    "the first simulation carries the balance less the reserve"
+                )
+                listOf(sourceAccountEntryFor(call))
+            }
+        )
+
+        // 10,000 XLM less 5 XLM, 16.6459 XLM resource fee and 100 stroops inclusion fee.
+        assertEquals("9978.35409", kit.transactionOperations.fundWallet(validContractAddress))
+
+        val body = sendBody(bodies)
+        val call = transferCallOf(body)
+        assertEquals(BigInteger.fromLong(99_783_540_900L), transferAmountOf(call), "the transferred stroops")
+        assertEquals(
+            AbstractTransaction.MIN_BASE_FEE + 166_500_000L,
+            submittedTransaction(body).fee,
+            "the fee is the base fee plus the re-simulated resource fee"
+        )
+
+        val entry = submittedAuthEntries(body).single()
+        assertContentEquals(
+            invocationXdr(sourceAccountEntryFor(call).rootInvocation),
+            invocationXdr(entry.rootInvocation),
+            "the authorization entry carries the submitted call"
+        )
+        val (publicKey, signature) = ed25519SignatureFields(
+            assertIs<SorobanCredentialsXdr.AddressV2>(entry.credentials).value.signature
+        )
+        val payloadHash = SmartAccountAuth.buildAuthPayloadHash(
+            entry = entry,
+            expirationLedger = expirationLedger,
+            networkPassphrase = Network.TESTNET.networkPassphrase
+        )
+        assertTrue(
+            KeyPair.fromPublicKey(publicKey).verify(payloadHash, signature),
+            "the signature covers the entry with the submitted amount"
+        )
+    }
+
+    @Test
+    fun fundWallet_balanceAtReservePlusFee_refusedAndOneStroopMoreIsTransferred() = runTest {
+        val resourceFee = 166_459_000L
+        val keptBack = friendbotReserveStroops + AbstractTransaction.MIN_BASE_FEE + resourceFee
+        suspend fun fundingKit(balanceStroops: Long, bodies: MutableList<String>) = createFundingKit(
+            onRequest = { _, body -> bodies.add(body) },
+            balanceStroops = balanceStroops,
+            transferFee = resourceFee,
+            reSimFee = resourceFee,
+            callAuth = { listOf(sourceAccountEntryFor(it)) }
+        )
+
+        val refusedBodies = mutableListOf<String>()
+        val ex = assertFailsWith<TransactionException.SubmissionFailed> {
+            fundingKit(keptBack, refusedBodies).transactionOperations.fundWallet(validContractAddress)
+        }
+        assertEquals("Transaction submission failed: Insufficient balance after Friendbot funding", ex.message)
+        assertEquals(
+            listOf("getLedgerEntries", "getLedgerEntries", "simulateTransaction", "simulateTransaction"),
+            refusedBodies.map { rpcMethodOf(it) },
+            "the refusal follows the first transfer simulation, before signing, re-simulation and send"
+        )
+
+        val bodies = mutableListOf<String>()
+        assertEquals(
+            "0.0000001",
+            fundingKit(keptBack + 1L, bodies).transactionOperations.fundWallet(validContractAddress)
+        )
+        assertEquals(BigInteger.ONE, transferAmountOf(transferCallOf(sendBody(bodies))))
+    }
+
+    @Test
+    fun fundWallet_onlyEntriesOfTheSimulatedCall_carryTheFinalCall() = runTest {
+        // Beside the entry of the simulated call, one entry authorizes another amount and one the
+        // simulated call together with a sub-invocation.
+        var otherEntries = emptyList<SorobanAuthorizationEntryXdr>()
+        val bodies = mutableListOf<String>()
+        val kit = createFundingKit(
+            onRequest = { _, body -> bodies.add(body) },
+            callAuth = { call ->
+                val otherAmount = call.copy(args = call.args.dropLast(1) + Scv.toInt128(BigInteger.ONE))
+                otherEntries = listOf(
+                    sourceAccountEntryFor(otherAmount),
+                    sourceAccountEntryFor(call, listOf(sourceAccountAuthEntry().rootInvocation))
+                )
+                listOf(sourceAccountEntryFor(call)) + otherEntries
+            }
+        )
+
+        assertEquals(fundedAmount, kit.transactionOperations.fundWallet(validContractAddress))
+
+        val body = sendBody(bodies)
+        val expected = listOf(sourceAccountEntryFor(transferCallOf(body))) + otherEntries
+        val submitted = submittedAuthEntries(body)
+        assertEquals(expected.size, submitted.size)
+        for ((index, entry) in expected.withIndex()) {
+            assertContentEquals(
+                invocationXdr(entry.rootInvocation), invocationXdr(submitted[index].rootInvocation), "entry $index"
+            )
+        }
     }
 
     // ========================================================================
@@ -3860,7 +4093,7 @@ class TransactionOperationsValidationTest {
             onRequest = { _, body -> if (rpcMethodOf(body) == "sendTransaction") sendBody = body }
         )
 
-        assertEquals("1000", kit.transactionOperations.fundWallet(nativeTokenContract = validContractAddress))
+        assertEquals(fundedAmount, kit.transactionOperations.fundWallet(nativeTokenContract = validContractAddress))
 
         val submitted = submittedAuthEntries(assertNotNull(sendBody)).single()
         val credentials = assertIs<SorobanCredentialsXdr.AddressV2>(
@@ -3946,7 +4179,7 @@ class TransactionOperationsValidationTest {
             }
         )
 
-        assertEquals("1000", kit.transactionOperations.fundWallet(nativeTokenContract = validContractAddress))
+        assertEquals(fundedAmount, kit.transactionOperations.fundWallet(nativeTokenContract = validContractAddress))
 
         assertEquals(
             listOf(false, false, false),
@@ -4051,7 +4284,7 @@ class TransactionOperationsValidationTest {
             onRequest = { _, body -> if (rpcMethodOf(body) == "sendTransaction") sendBody = body }
         )
 
-        assertEquals("1000", kit.transactionOperations.fundWallet(nativeTokenContract = validContractAddress))
+        assertEquals(fundedAmount, kit.transactionOperations.fundWallet(nativeTokenContract = validContractAddress))
 
         val submitted = submittedAuthEntries(assertNotNull(sendBody)).single()
         val credentials = assertIs<SorobanCredentialsXdr.Address>(submitted.credentials).value
@@ -4088,33 +4321,48 @@ class TransactionOperationsValidationTest {
     // whose key is public, never becomes that source.
     // ========================================================================
 
-    private fun sharedDeployerRefusal(shared: KeyPair) =
-        "Transaction submission failed: The shared default deployer ${shared.getAccountId()} must never be a " +
-            "transaction source or fee payer because its signing key is public. Use a relayer (the relayer or " +
-            "channel account sources and pays) or configure a dedicated `deployerKeypair` you control for this path."
+    /** The refusal [opening], with the advice for a call with or without [sourceAccountAuth] entries. */
+    private fun envelopeRefusal(opening: String, sourceAccountAuth: Boolean) =
+        "Transaction submission failed: $opening " + if (sourceAccountAuth) {
+            "This call needs the deployer's source-account authorization, which a relayer cannot replace: " +
+                "set a `deployerKeypair` with its secret key."
+        } else {
+            "Configure a `relayerUrl` and submit through the relayer."
+        }
 
-    private fun keylessDeployerRefusal(accountId: String) =
-        "Transaction submission failed: The deployer $accountId holds no secret key, so it cannot sign a " +
-            "transaction envelope. Use a relayer (the relayer or channel account sources and pays) or configure " +
-            "a `deployerKeypair` with its secret key for this path."
+    private fun sharedDeployerRefusal(shared: KeyPair, sourceAccountAuth: Boolean) = envelopeRefusal(
+        "The shared default deployer ${shared.getAccountId()} must never be a transaction source or fee payer " +
+            "because its signing key is public.",
+        sourceAccountAuth
+    )
+
+    private fun keylessDeployerRefusal(accountId: String, sourceAccountAuth: Boolean) = envelopeRefusal(
+        "The deployer $accountId holds no secret key, so it cannot sign a transaction envelope.",
+        sourceAccountAuth
+    )
 
     /** A deployer configuration that never sources an envelope: [keypair] alone, or behind [signer]. */
-    private class RefusedDeployer(val name: String, val keypair: KeyPair, val signer: OZDeployerSigner?, val refusal: String)
+    private class RefusedDeployer(
+        val name: String,
+        val keypair: KeyPair,
+        val signer: OZDeployerSigner?,
+        val refusal: (sourceAccountAuth: Boolean) -> String
+    )
 
     private suspend fun refusedDeployers(): List<RefusedDeployer> {
         val shared = OZSmartAccountConfig.createDefaultDeployer()
         val signerKey = KeyPair.random()
         val publicOnly = KeyPair.fromAccountId(KeyPair.random().getAccountId())
         return listOf(
-            RefusedDeployer("shared", shared, null, sharedDeployerRefusal(shared)),
-            RefusedDeployer(
-                "deployerSigner", signerKey, KeyPairDeployerSigner(signerKey),
-                "Transaction submission failed: The `deployerSigner` deployer ${signerKey.getAccountId()} must never be " +
-                    "a transaction source or fee payer because it only signs deployment authorizations. Use a relayer " +
-                    "(the relayer or channel account sources and pays) or configure a dedicated `deployerKeypair` you " +
-                    "control for this path."
-            ),
-            RefusedDeployer("public-only", publicOnly, null, keylessDeployerRefusal(publicOnly.getAccountId()))
+            RefusedDeployer("shared", shared, null) { sharedDeployerRefusal(shared, it) },
+            RefusedDeployer("deployerSigner", signerKey, KeyPairDeployerSigner(signerKey)) {
+                envelopeRefusal(
+                    "The `deployerSigner` deployer ${signerKey.getAccountId()} must never be a transaction source or " +
+                        "fee payer because it only signs deployment authorizations.",
+                    it
+                )
+            },
+            RefusedDeployer("public-only", publicOnly, null) { keylessDeployerRefusal(publicOnly.getAccountId(), it) }
         )
     }
 
@@ -4206,7 +4454,7 @@ class TransactionOperationsValidationTest {
                     relayerClient = relayer?.client, onRequest = { _, _ -> requests++ }, deployerSigner = deployer.signer
                 )
                 val thrown = runCatching { call(kit, forceMethod) }.exceptionOrNull()
-                val refused = thrown is TransactionException.SubmissionFailed && thrown.message == deployer.refusal
+                val refused = thrown is TransactionException.SubmissionFailed && thrown.message == deployer.refusal(false)
                 val untouched = requests == 0 && provider.authenticateCallCount == 0 && provider.registerCallCount == 0 &&
                     relayer?.requestBodies.isNullOrEmpty()
                 if (!refused || !untouched) failures.add("${deployer.name}, $route, $name: $thrown, $requests requests")
@@ -4450,7 +4698,7 @@ class TransactionOperationsValidationTest {
             )
 
             val ex = assertFailsWith<TransactionException.SubmissionFailed>(case) { call(kit) }
-            assertEquals(deployer.refusal, ex.message, case)
+            assertEquals(deployer.refusal(true), ex.message, case)
             assertEquals(List(1 + registrations) { "simulateTransaction" }, methods, "$case: nothing after the simulation")
             assertEquals(registrations, provider.registerCallCount, case)
             assertEquals(0, provider.authenticateCallCount, "$case: no authorization prompt")
@@ -4510,7 +4758,7 @@ class TransactionOperationsValidationTest {
         )
 
         val ex = assertFailsWith<TransactionException.SubmissionFailed> { submitWalletCall(kit, false) }
-        assertEquals(sharedDeployerRefusal(shared), ex.message)
+        assertEquals(sharedDeployerRefusal(shared, true), ex.message)
         assertEquals(listOf("simulateTransaction"), methods)
         kit.close()
     }
@@ -4559,9 +4807,9 @@ class TransactionOperationsValidationTest {
 
                 val ex = assertFailsWith<TransactionException.SubmissionFailed>(case) { submitWalletCall(kit, multiple) }
                 assertEquals(
-                    "Transaction submission failed: The fee-paying source account ${deployer.getAccountId()} must exist " +
-                        "on-chain to submit this transaction. Use a relayer (fee sponsoring) so a sponsor account sources " +
-                        "fees, or configure a dedicated `deployerKeypair` you control and fund that account.",
+                    "Transaction submission failed: The transaction's source account ${deployer.getAccountId()} must " +
+                        "exist on-chain. Fund this account. A call that does not need this account's authorization can " +
+                        "go through a relayer instead.",
                     ex.message,
                     case
                 )
@@ -4576,7 +4824,11 @@ class TransactionOperationsValidationTest {
     fun submitMultiSignerTransaction_sharedDeployer_refusesToSignTheEnvelope() = runTest {
         // The backstop checks the envelope signer: the deployer of a signer holds no secret key.
         for (deployer in refusedDeployers()) {
-            val refusal = if (deployer.signer != null) keylessDeployerRefusal(deployer.keypair.getAccountId()) else deployer.refusal
+            val refusal = if (deployer.signer != null) {
+                keylessDeployerRefusal(deployer.keypair.getAccountId(), false)
+            } else {
+                deployer.refusal(false)
+            }
             var requests = 0
             val kit = createSigningKit(deployer.keypair, emptyList(), onRequest = { _, _ -> requests++ }, deployerSigner = deployer.signer)
             val hostFunction = stubHostFunction(validContractAddress)
@@ -4613,7 +4865,7 @@ class TransactionOperationsValidationTest {
                 deployerSigner = signer
             )
 
-            assertEquals("1000", kit.transactionOperations.fundWallet(validContractAddress))
+            assertEquals(fundedAmount, kit.transactionOperations.fundWallet(validContractAddress))
             assertEquals(
                 SACClient.READ_ONLY_SOURCE_ACCOUNT_ID to 1L,
                 requestTransactionSource(bodies.first { rpcMethodOf(it) == "simulateTransaction" }),
@@ -4883,7 +5135,7 @@ class TransactionOperationsValidationTest {
                 onRequest = { _, body -> bodies.add(body) }
             )
 
-            assertEquals("1000", kit.transactionOperations.fundWallet(validContractAddress, forceMethod))
+            assertEquals(fundedAmount, kit.transactionOperations.fundWallet(validContractAddress, forceMethod))
 
             assertTrue(relayer.requestBodies.isEmpty(), "forceMethod=$forceMethod: the relayer gets no request")
             val submitted = submittedTransaction(sendBody(bodies))
@@ -4961,9 +5213,10 @@ class TransactionOperationsValidationTest {
         )
         kit.events.addListener { observed.add(it) }
 
-        val fundedAmount = kit.transactionOperations.fundWallet(validContractAddress, SubmissionMethod.RELAYER)
-
-        assertEquals("1000", fundedAmount)
+        assertEquals(
+            fundedAmount,
+            kit.transactionOperations.fundWallet(validContractAddress, SubmissionMethod.RELAYER)
+        )
         assertFalse(
             rpcMethods.contains("sendTransaction"),
             "a forced relayer funding is relayed rather than submitted to the RPC; saw $rpcMethods"
@@ -5079,40 +5332,52 @@ class TransactionOperationsValidationTest {
      * A fundWallet() kit whose transfer simulation returns [transferAuth] and whose
      * re-simulation returns [reSimAuth]; unless [relayed] the RPC also accepts the send.
      * Friendbot adds the funded temporary account to [fundedAccounts]. The kit's deployer is
-     * [deployer], a random one by default.
+     * [deployer], a random one by default. With [callAuth] the transfer simulation returns the
+     * entries it builds from the simulated call instead of [transferAuth]. The transfer simulation
+     * reports the resource fee [transferFee], the re-simulation [reSimFee].
      */
     private suspend fun createFundingKit(
-        transferAuth: List<SorobanAuthorizationEntryXdr>,
+        transferAuth: List<SorobanAuthorizationEntryXdr> = emptyList(),
         reSimAuth: List<SorobanAuthorizationEntryXdr> = emptyList(),
         relayer: MockRelayer? = null,
         relayed: Boolean = relayer != null,
         fundedAccounts: MutableList<String>? = null,
         deployer: KeyPair? = null,
         onRequest: ((index: Int, body: String) -> Unit)? = null,
-        deployerSigner: OZDeployerSigner? = null
+        deployerSigner: OZDeployerSigner? = null,
+        balanceStroops: Long = 1_005L * Util.STROOPS_PER_XLM,
+        transferFee: Long = 100L,
+        reSimFee: Long = 100L,
+        callAuth: ((call: InvokeContractArgsXdr) -> List<SorobanAuthorizationEntryXdr>)? = null
     ): OZSmartAccountKit {
         FriendBot.httpClientOverride = buildFriendbotSuccessClient(fundedAccounts)
         val tempAccountJson = ledgerEntriesResponseJson(buildAccountEntryXdr(KeyPair.random()).toXdrBase64())
         val sorobanData = buildMinimalSorobanData().toXdrBase64()
         val balanceJson = simulateValueResponseJson(
-            Scv.toInt128(BigInteger.fromLong(1_005L * Util.STROOPS_PER_XLM)).toXdrBase64(),
+            Scv.toInt128(BigInteger.fromLong(balanceStroops)).toXdrBase64(),
             sorobanData
         )
+        fun transferSimulation(auth: List<SorobanAuthorizationEntryXdr>) =
+            simulateAuthResponseJson(auth.map { it.toXdrBase64() }, sorobanData, transferFee)
         return createFundWalletKit(
             deployer = deployer ?: KeyPair.random(),
             responses = listOf(
                 tempAccountJson,
                 tempAccountJson,
                 balanceJson,
-                simulateAuthResponseJson(transferAuth.map { it.toXdrBase64() }, sorobanData),
+                transferSimulation(transferAuth),
                 latestLedgerResponseJson(latestLedgerSequence),
                 tempAccountJson,
-                simulateAuthResponseJson(reSimAuth.map { it.toXdrBase64() }, sorobanData)
+                simulateAuthResponseJson(reSimAuth.map { it.toXdrBase64() }, sorobanData, reSimFee)
             ) + listOfNotNull(sendTransactionResponseJson("PENDING", hash = submittedTxHash).takeIf { !relayed }),
             trailingResponse = getTransactionResponseJson("SUCCESS", ledger = 1001L),
             relayerClient = relayer?.client,
             onRequest = onRequest,
-            deployerSigner = deployerSigner
+            deployerSigner = deployerSigner,
+            respond = { index, body ->
+                // The visibility poll, the account read and the balance read precede the transfer simulation.
+                if (callAuth != null && index == 3) transferSimulation(callAuth(transferCallOf(body))) else null
+            }
         )
     }
 
@@ -5398,7 +5663,7 @@ class TransactionOperationsValidationTest {
             submit = { firstAuth, reSimAuth, relayer, bodies ->
                 val kit = createFundingKit(firstAuth, reSimAuth, relayer, onRequest = { _, body -> bodies.add(body) })
                 val forceMethod = if (relayer != null) SubmissionMethod.RELAYER else null
-                assertEquals("1000", kit.transactionOperations.fundWallet(validContractAddress, forceMethod))
+                assertEquals(fundedAmount, kit.transactionOperations.fundWallet(validContractAddress, forceMethod))
             },
             assertSigned = { firstAuth, signed ->
                 // Funding converts each source-account entry to an ADDRESS_V2 entry of the temporary account.

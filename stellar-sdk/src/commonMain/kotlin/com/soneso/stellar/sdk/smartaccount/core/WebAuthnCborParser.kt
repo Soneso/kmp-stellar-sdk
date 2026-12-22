@@ -7,6 +7,8 @@
 
 package com.soneso.stellar.sdk.smartaccount.core
 
+import com.soneso.stellar.sdk.Util
+
 /**
  * Pure Kotlin CBOR parsing utilities for WebAuthn attestation and authenticator data.
  *
@@ -394,12 +396,12 @@ internal object WebAuthnCborParser {
      * - 1-byte length prefix (additional info 24)
      * - 2-byte big-endian length prefix (additional info 25)
      *
-     * The raw bytes are decoded as UTF-8 via [decodeToString].
+     * The raw bytes are decoded as strict UTF-8.
      *
      * @param data The CBOR-encoded byte array.
      * @param offset Byte offset of the CBOR text string header.
      * @return A [Pair] of (decoded string, offset after the text string), or null if
-     *   the data is truncated or the major type is not 3.
+     *   the data is truncated, the major type is not 3, or the bytes are not valid UTF-8.
      */
     fun readCborTextString(data: ByteArray, offset: Int): Pair<String, Int>? {
         if (offset >= data.size) return null
@@ -434,7 +436,7 @@ internal object WebAuthnCborParser {
 
         if (length > data.size - dataStart) return null
 
-        val text = data.copyOfRange(dataStart, dataStart + length).decodeToString()
+        val text = Util.utf8OrNull(data.copyOfRange(dataStart, dataStart + length)) ?: return null
         return Pair(text, dataStart + length)
     }
 

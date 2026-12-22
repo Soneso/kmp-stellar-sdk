@@ -103,7 +103,7 @@ class LocalStorageAdapter(
     override suspend fun delete(credentialId: String): Unit = mutex.withLock {
         val storage = requireLocalStorage()
         val key = credentialKey(credentialId)
-        storage.removeItem(key)
+        writing("credential:$credentialId") { storage.removeItem(key) }
         removeFromIndex(storage, credentialId)
     }
 
@@ -128,13 +128,15 @@ class LocalStorageAdapter(
     override suspend fun clear(): Unit = mutex.withLock {
         val storage = requireLocalStorage()
         val credentialKeyPrefix = prefixedKey(CRED_KEY_PREFIX)
-        val credentialKeys = (0 until (storage.length as Int))
-            .mapNotNull { storage.key(it) as? String }
-            .filter { it.startsWith(credentialKeyPrefix) }
-        for (key in credentialKeys) {
-            storage.removeItem(key)
+        writing("credentials:clear") {
+            val credentialKeys = (0 until (storage.length as Int))
+                .mapNotNull { storage.key(it) as? String }
+                .filter { it.startsWith(credentialKeyPrefix) }
+            for (key in credentialKeys) {
+                storage.removeItem(key)
+            }
+            storage.removeItem(prefixedKey(CRED_INDEX_KEY))
         }
-        storage.removeItem(prefixedKey(CRED_INDEX_KEY))
         clearSessionUnlocked(storage)
     }
 
@@ -153,7 +155,7 @@ class LocalStorageAdapter(
 
     override suspend fun getSession(): StoredSession? = mutex.withLock {
         val storage = requireLocalStorage()
-        val json = storage.getItem(prefixedKey(SESSION_KEY)) ?: return@withLock null
+        val json = reading("session") { storage.getItem(prefixedKey(SESSION_KEY)) } ?: return@withLock null
         return@withLock try {
             deserializeSession(json)
         } catch (e: dynamic) {
@@ -175,8 +177,21 @@ class LocalStorageAdapter(
      * deadlocks when composed with other locked operations (e.g., [clear], [clearSession]).
      */
     private fun clearSessionUnlocked(storage: dynamic) {
-        storage.removeItem(prefixedKey(SESSION_KEY))
+        writing("session:clear") { storage.removeItem(prefixedKey(SESSION_KEY)) }
     }
+
+    // MARK: - Storage Call Guards
+
+    /** Runs a raw localStorage read and throws its JavaScript error as [StorageException.ReadFailed]. */
+    private inline fun <T> reading(key: String, call: () -> T): T =
+        try { call() } catch (e: dynamic) { throw StorageException.readFailed(key, jsCause(e)) }
+
+    /** Runs a raw localStorage write and throws its JavaScript error as [StorageException.WriteFailed]. */
+    private inline fun <T> writing(key: String, call: () -> T): T =
+        try { call() } catch (e: dynamic) { throw StorageException.writeFailed(key, jsCause(e)) }
+
+    /** Returns a thrown JavaScript value as a [Throwable]; a value that is no `Error` is wrapped. */
+    private fun jsCause(e: dynamic): Throwable = e as? Throwable ?: Exception("$e")
 
     // MARK: - Key Helpers
 
@@ -190,7 +205,8 @@ class LocalStorageAdapter(
     // MARK: - Credential Reads
 
     private fun readCredential(storage: dynamic, credentialId: String): StoredCredential? {
-        val json = storage.getItem(credentialKey(credentialId)) as? String ?: return null
+        val json = reading("credential:$credentialId") { storage.getItem(credentialKey(credentialId)) } as? String
+            ?: return null
         return try {
             deserializeCredential(json)
         } catch (e: dynamic) {
@@ -206,9 +222,11 @@ class LocalStorageAdapter(
 
     // MARK: - Index Management
 
-    private fun readIndex(storage: dynamic): List<String> {
-        val indexKey = prefixedKey(CRED_INDEX_KEY)
-        val raw = storage.getItem(indexKey) as? String ?: return emptyList()
+    private fun readIndex(storage: dynamic): List<String> =
+        parseIndex(reading("credential index") { storage.getItem(prefixedKey(CRED_INDEX_KEY)) })
+
+    private fun parseIndex(stored: dynamic): List<String> {
+        val raw = stored as? String ?: return emptyList()
         return try {
             JSON.parse<Array<String>>(raw).toList()
         } catch (e: dynamic) {
@@ -225,7 +243,8 @@ class LocalStorageAdapter(
     }
 
     private fun addToIndex(storage: dynamic, credentialId: String) {
-        val index = readIndex(storage).toMutableList()
+        // Unguarded read: save converts the raw error of localStorage itself and checks it for a quota failure
+        val index = parseIndex(storage.getItem(prefixedKey(CRED_INDEX_KEY))).toMutableList()
         if (credentialId !in index) {
             index.add(credentialId)
         }
@@ -235,7 +254,7 @@ class LocalStorageAdapter(
     private fun removeFromIndex(storage: dynamic, credentialId: String) {
         val index = readIndex(storage).toMutableList()
         index.remove(credentialId)
-        writeIndex(storage, index)
+        writing("credential index") { writeIndex(storage, index) }
     }
 
     // MARK: - Environment Check

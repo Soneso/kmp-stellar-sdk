@@ -28,14 +28,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -45,7 +41,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,6 +48,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -61,17 +58,22 @@ import cafe.adriel.voyager.core.screen.Screen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import com.soneso.stellar.sdk.StrKey
+import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
+import com.soneso.smartdemo.flows.SignedSubmission
+import com.soneso.smartdemo.flows.SignerSelection
 import com.soneso.smartdemo.flows.approveAllowance
-import com.soneso.smartdemo.flows.buildSelectedSigners
 import com.soneso.smartdemo.flows.fetchAllowance
-import com.soneso.smartdemo.flows.isSinglePasskeyTransfer
-import com.soneso.smartdemo.flows.loadAvailableSigners
-import com.soneso.smartdemo.flows.multiSignerApproveAllowanceWithEd25519
+import com.soneso.smartdemo.flows.multiSignerApproveAllowance
+import com.soneso.smartdemo.flows.withSelectedSigners
 import com.soneso.smartdemo.platform.getClipboard
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
+import com.soneso.smartdemo.ui.components.AnnouncedChoices
+import com.soneso.smartdemo.ui.components.AnnouncedOption
+import com.soneso.smartdemo.ui.components.PasskeyRequiredCard
+import com.soneso.smartdemo.ui.components.SignerLoadErrorCard
 import com.soneso.smartdemo.ui.components.SignerPickerDialog
-import com.soneso.smartdemo.util.SignerInfo
+import com.soneso.smartdemo.util.describeAuthorizationFailure
 import com.soneso.smartdemo.util.isUserCancellation
 import com.ionspin.kotlin.bignum.decimal.BigDecimal
 import kotlinx.coroutines.CancellationException
@@ -96,10 +98,11 @@ class ApproveScreen : Screen {
         var spender by remember { mutableStateOf("") }
         var amount by remember { mutableStateOf("") }
         var selectedExpirationIndex by remember { mutableStateOf(0) }
-        var expirationDropdownExpanded by remember { mutableStateOf(false) }
 
-        // Loading / result state
-        var isLoading by remember { mutableStateOf(false) }
+        // Submission / result state. The submission is busy from the tap until it ends, so the
+        // form is disabled before the signers load.
+        val submission = remember { SignedSubmission(scope, action = "Approving") }
+        val isLoading = submission.busy
         var errorMessage by remember { mutableStateOf<String?>(null) }
         var txHash by remember { mutableStateOf<String?>(null) }
         var currentAllowance by remember { mutableStateOf<String?>(null) }
@@ -108,13 +111,6 @@ class ApproveScreen : Screen {
         // Snapshots captured at submission time for the success card
         var submittedSpender by remember { mutableStateOf("") }
         var submittedAmount by remember { mutableStateOf("") }
-
-        // Multi-signer state: available signers loaded from context rules
-        var availableSigners by remember { mutableStateOf<List<SignerInfo>>(emptyList()) }
-        var signersLoaded by remember { mutableStateOf(false) }
-
-        // Signer picker dialog visibility
-        var showSignerPicker by remember { mutableStateOf(false) }
 
         // Uses the DEMO token contract exclusively
         val tokenContract = DemoState.demoTokenContractId ?: ""
@@ -136,17 +132,8 @@ class ApproveScreen : Screen {
                 errorMessage = "Passkey authentication cancelled"
                 ActivityLogState.info("Passkey authentication cancelled")
             } else {
-                errorMessage = "Approve failed: $message"
+                errorMessage = "Approve failed: ${describeAuthorizationFailure(message, DemoState.takeFailedPasskeyCredentialId())}"
                 ActivityLogState.error(message)
-            }
-        }
-
-        // Load available signers from context rules when the wallet is connected.
-        // This determines whether to show the single-signer or multi-signer path.
-        LaunchedEffect(DemoState.isConnected, DemoState.kit) {
-            if (DemoState.isConnected && DemoState.kit != null) {
-                availableSigners = loadAvailableSigners()
-                signersLoaded = true
             }
         }
 
@@ -292,7 +279,7 @@ class ApproveScreen : Screen {
                     },
                     label = { Text("Spender Address") },
                     placeholder = { Text("G... or C...") },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Spender Address" },
                     enabled = !isLoading && txHash == null,
                     singleLine = true,
                     isError = trimmedSpender.isNotBlank() && spenderError != null,
@@ -314,7 +301,7 @@ class ApproveScreen : Screen {
                     },
                     label = { Text("Amount") },
                     placeholder = { Text("e.g. 10.0") },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Amount" },
                     enabled = !isLoading && txHash == null,
                     singleLine = true,
                     isError = amount.isNotBlank() && amountError != null,
@@ -327,41 +314,15 @@ class ApproveScreen : Screen {
                     }
                 )
 
-                // Expiration Selection
-                ExposedDropdownMenuBox(
-                    expanded = expirationDropdownExpanded && !isLoading && txHash == null,
-                    onExpandedChange = {
-                        if (!isLoading && txHash == null) expirationDropdownExpanded = it
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    OutlinedTextField(
-                        value = EXPIRATION_LABELS[selectedExpirationIndex],
-                        onValueChange = {},
-                        readOnly = true,
-                        label = { Text("Expiration") },
-                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expirationDropdownExpanded) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .menuAnchor(MenuAnchorType.PrimaryNotEditable),
-                        enabled = !isLoading && txHash == null,
-                        colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
-                    )
-                    ExposedDropdownMenu(
-                        expanded = expirationDropdownExpanded && !isLoading && txHash == null,
-                        onDismissRequest = { expirationDropdownExpanded = false }
-                    ) {
-                        EXPIRATION_LABELS.forEachIndexed { index, label ->
-                            DropdownMenuItem(
-                                text = { Text(label) },
-                                onClick = {
-                                    selectedExpirationIndex = index
-                                    expirationDropdownExpanded = false
-                                }
-                            )
-                        }
-                    }
-                }
+                // Expiration Selection. The options stay in the layout: a popup menu took the
+                // form out of the web build's accessibility tree.
+                AnnouncedChoices(
+                    label = "Expiration",
+                    options = EXPIRATION_LABELS.mapIndexed { index, label -> AnnouncedOption(index, label) },
+                    selected = selectedExpirationIndex,
+                    enabled = !isLoading && txHash == null,
+                    onSelect = { selectedExpirationIndex = it }
+                )
 
                 // Error Message
                 if (errorMessage != null) {
@@ -382,58 +343,70 @@ class ApproveScreen : Screen {
                     }
                 }
 
+                val canSubmitApproval = !isLoading && isFormValid && DemoState.kit != null
+                val submitApproval: () -> Unit = {
+                    errorMessage = null
+                    val capturedToken = tokenContract
+                    val capturedSpender = trimmedSpender
+                    val capturedAmount = amount
+                    val capturedOffset = EXPIRATION_OFFSETS[selectedExpirationIndex]
+                    submission.start(ContextRuleType.CallContract(capturedToken)) { selection ->
+                        try {
+                            val signerCount = (selection as? SignerSelection.Picked)?.picked?.signers?.size ?: 1
+                            ActivityLogState.info(
+                                "Approving $capturedAmount DEMO for ${capturedSpender.take(8)}..." +
+                                    if (signerCount > 1) " ($signerCount signers)" else ""
+                            )
+                            val result = withSelectedSigners(
+                                selection,
+                                single = {
+                                    approveAllowance(
+                                        tokenContract = capturedToken,
+                                        spenderAddress = capturedSpender,
+                                        amount = capturedAmount,
+                                        expirationLedgerOffset = capturedOffset
+                                    )
+                                },
+                                multi = { selected ->
+                                    multiSignerApproveAllowance(
+                                        tokenContract = capturedToken,
+                                        spenderAddress = capturedSpender,
+                                        amount = capturedAmount,
+                                        expirationLedgerOffset = capturedOffset,
+                                        selectedSigners = selected
+                                    )
+                                }
+                            )
+                            if (result.success) {
+                                submittedSpender = capturedSpender
+                                submittedAmount = capturedAmount
+                                txHash = result.hash
+                                scope.launch {
+                                    currentAllowance = fetchAllowance(capturedToken, capturedSpender)
+                                    allowanceFetched = true
+                                }
+                            } else {
+                                throw Exception(result.error ?: "Approve failed")
+                            }
+                        } catch (e: Throwable) {
+                            if (e is CancellationException) throw e
+                            handleApproveError(e.message ?: "Unknown error")
+                        }
+                    }
+                }
+
+                submission.loadError?.let { message ->
+                    // Loads the signers again with the form as it is now, validated like the submit button.
+                    SignerLoadErrorCard(message = message, onRetry = submitApproval, enabled = canSubmitApproval)
+                }
+                submission.passkeyRequired?.let { PasskeyRequiredCard(message = it) }
+
                 // Approve Button — shown when txHash is null (no completed approval yet)
                 if (txHash == null) {
                     Button(
-                        onClick = {
-                            // If only 1 signer (or signers not yet loaded), do a simple approve.
-                            // If multiple signers are available, show the signer picker first.
-                            if (!signersLoaded || availableSigners.size <= 1) {
-                                // Single-signer path: trigger passkey auth and submit directly
-                                scope.launch {
-                                    isLoading = true
-                                    errorMessage = null
-
-                                    try {
-                                        ActivityLogState.info(
-                                            "Approving $amount DEMO for ${trimmedSpender.take(8)}..."
-                                        )
-
-                                        val capturedSpender = trimmedSpender
-                                        val capturedAmount = amount
-
-                                        val result = approveAllowance(
-                                            tokenContract = tokenContract,
-                                            spenderAddress = capturedSpender,
-                                            amount = capturedAmount,
-                                            expirationLedgerOffset = EXPIRATION_OFFSETS[selectedExpirationIndex]
-                                        )
-
-                                        if (result.success) {
-                                            submittedSpender = capturedSpender
-                                            submittedAmount = capturedAmount
-                                            txHash = result.hash
-                                            scope.launch {
-                                                currentAllowance = fetchAllowance(tokenContract, capturedSpender)
-                                                allowanceFetched = true
-                                            }
-                                        } else {
-                                            throw Exception(result.error ?: "Approve failed")
-                                        }
-                                    } catch (e: Throwable) {
-                                        if (e is CancellationException) throw e
-                                        handleApproveError(e.message ?: "Unknown error")
-                                    } finally {
-                                        isLoading = false
-                                    }
-                                }
-                            } else {
-                                // Multi-signer path: show signer picker to collect signers
-                                showSignerPicker = true
-                            }
-                        },
+                        onClick = submitApproval,
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = !isLoading && isFormValid && DemoState.kit != null
+                        enabled = canSubmitApproval
                     ) {
                         if (isLoading) {
                             CircularProgressIndicator(
@@ -579,91 +552,14 @@ class ApproveScreen : Screen {
             }
         }
 
-        // Signer picker dialog — shown when multiple signers are available.
-        // The dialog handles secret key entry for delegated signers (Stellar keypairs).
-        // On confirm, keypairs are registered in the external signer manager via
-        // registerDelegatedKeypairs(), then multiSignerApproveAllowance() is called.
-        if (showSignerPicker) {
+        // Signer dialog of a running submission, shown when signers other than the connected
+        // passkey can authorize the approval.
+        submission.pickerRequest?.let { request ->
             SignerPickerDialog(
-                isOpen = true,
-                onDismiss = { showSignerPicker = false },
-                availableSigners = availableSigners.map { it.signer },
-                activeCredentialId = DemoState.credentialId,
+                request = request,
                 title = "Select Signers",
                 description = "Choose which signers co-authorize this approval. " +
-                    "For Stellar account signers, enter the secret key to enable signing.",
-                onConfirm = { selectedSigners, delegatedKeyPairs, ed25519Secrets ->
-                    showSignerPicker = false
-
-                    scope.launch {
-                        isLoading = true
-                        errorMessage = null
-
-                        val capturedSpender = trimmedSpender
-                        val capturedAmount = amount
-
-                        try {
-                            if (isSinglePasskeyTransfer(selectedSigners)) {
-                                ActivityLogState.info(
-                                    "Approving $capturedAmount DEMO for ${capturedSpender.take(8)}..."
-                                )
-
-                                val result = approveAllowance(
-                                    tokenContract = tokenContract,
-                                    spenderAddress = capturedSpender,
-                                    amount = capturedAmount,
-                                    expirationLedgerOffset = EXPIRATION_OFFSETS[selectedExpirationIndex]
-                                )
-
-                                if (result.success) {
-                                    submittedSpender = capturedSpender
-                                    submittedAmount = capturedAmount
-                                    txHash = result.hash
-                                    scope.launch {
-                                        currentAllowance = fetchAllowance(tokenContract, capturedSpender)
-                                        allowanceFetched = true
-                                    }
-                                } else {
-                                    throw Exception(result.error ?: "Approve failed")
-                                }
-                            } else {
-                                val selected = buildSelectedSigners(selectedSigners)
-
-                                ActivityLogState.info(
-                                    "Multi-signer approve: $capturedAmount DEMO for ${capturedSpender.take(8)}... " +
-                                        "(${selected.size} signer(s))"
-                                )
-
-                                val result = multiSignerApproveAllowanceWithEd25519(
-                                    tokenContract = tokenContract,
-                                    spenderAddress = capturedSpender,
-                                    amount = capturedAmount,
-                                    expirationLedgerOffset = EXPIRATION_OFFSETS[selectedExpirationIndex],
-                                    selectedSigners = selected,
-                                    delegatedKeyPairs = delegatedKeyPairs,
-                                    ed25519Secrets = ed25519Secrets
-                                )
-
-                                if (result.success) {
-                                    submittedSpender = capturedSpender
-                                    submittedAmount = capturedAmount
-                                    txHash = result.hash
-                                    scope.launch {
-                                        currentAllowance = fetchAllowance(tokenContract, capturedSpender)
-                                        allowanceFetched = true
-                                    }
-                                } else {
-                                    throw Exception(result.error ?: "Approve failed")
-                                }
-                            }
-                        } catch (e: Throwable) {
-                            if (e is CancellationException) throw e
-                            handleApproveError(e.message ?: "Unknown error")
-                        } finally {
-                            isLoading = false
-                        }
-                    }
-                }
+                    "For Stellar account signers, enter the secret key to enable signing."
             )
         }
     }

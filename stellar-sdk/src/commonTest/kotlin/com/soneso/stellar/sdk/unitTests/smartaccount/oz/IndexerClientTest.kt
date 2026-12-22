@@ -10,6 +10,7 @@ package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
 import com.soneso.stellar.sdk.unitTests.smartaccount.createMockClient
 import com.soneso.stellar.sdk.unitTests.smartaccount.createThrowingMockClient
+import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.smartaccount.core.*
 import com.soneso.stellar.sdk.smartaccount.oz.*
@@ -341,6 +342,14 @@ class IndexerClientTest {
                 "Request URL must end with hex-encoded credential ID"
             )
 
+            // The standard alphabet names the same bytes as the URL alphabet
+            val standardClient = createCapturingMockClient(responseJson.replace("aabbccdd", "fbffff")) { url -> capturedUrl = url }
+            val standardIndexer = OZIndexerClient(indexerUrl = "https://indexer.example.com", injectedClient = standardClient)
+            standardIndexer.lookupByCredentialId("+///")
+            assertTrue(capturedUrl!!.endsWith("/api/lookup/fbffff"), capturedUrl)
+            standardIndexer.close()
+            standardClient.close()
+
             indexer.close()
         } finally {
             mockClient.close()
@@ -349,16 +358,22 @@ class IndexerClientTest {
 
     @Test
     fun testLookupByCredentialId_invalidBase64url_throwsValidationException() = runTest {
-        val mockClient = createMockClient("{}")
+        val seed = KeyPair.random().getSecretSeed()!!.concatToString()
+        var requests = 0
+        val mockClient = createCapturingMockClient("{}") { requests++ }
         try {
             val indexer = OZIndexerClient(
                 indexerUrl = "https://indexer.example.com",
                 injectedClient = mockClient
             )
 
-            assertFailsWith<ValidationException.InvalidInput> {
-                indexer.lookupByCredentialId("!!!invalid-base64url!!!")
+            for (credentialId in listOf("!!!invalid-base64url!!!", "", "====", "AA=", " $seed ")) {
+                val error = assertFailsWith<ValidationException.InvalidInput>(credentialId) {
+                    indexer.lookupByCredentialId(credentialId)
+                }
+                assertFalse(error.message.contains(seed), error.message)
             }
+            assertEquals(0, requests)
 
             indexer.close()
         } finally {

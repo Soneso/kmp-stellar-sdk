@@ -429,6 +429,7 @@ interface StorageAdapter {
      *
      * @param credentialId The credential ID to delete
      * @throws StorageException.WriteFailed if deletion fails
+     * @throws StorageException.ReadFailed if the adapter keeps a credential index and the storage access to it fails
      */
     suspend fun delete(credentialId: String)
 
@@ -462,11 +463,16 @@ interface StorageAdapter {
     /**
      * Retrieves the current session, an expired one included.
      *
-     * A session restore clears an expired session, ends a connection made with it, and emits
+     * A session restore clears an expired session whose credential has this device's approval or
+     * addition marker for the session's contract, ends a connection made with it, and emits
      * [SmartAccountEvent.SessionExpired], then [SmartAccountEvent.WalletDisconnected] when it
      * ended a connection. An adapter therefore returns the stored session, an expired one
      * included, and never clears it on read. Returning null for an expired session hides the
      * expiry: a connection made with that session stays and the kit emits no event.
+     *
+     * A returned session is no proof of a connection. A session whose credential has neither
+     * this device's approval nor an addition marker stays stored, expired or not, until a
+     * successful connect replaces it or it is cleared.
      *
      * @return The session, or null if no session is stored
      * @throws StorageException.ReadFailed if reading fails
@@ -775,10 +781,12 @@ interface OZDeployerSigner {
     val address: String
 
     /**
-     * Receives the base64 `HashIDPreimage` XDR of the deployer's entry and options with the network
-     * passphrase and [address]. Returns the base64 raw 64-byte Ed25519 signature over the SHA-256
-     * hash of the preimage bytes; the SDK checks it against [address], and a `signerAddress` must be
-     * null or [address].
+     * Receives the deployer's authorization entry of one wallet creation as base64
+     * `SorobanAuthorizationEntry` XDR, with nonce and signature expiration ledger set and without
+     * a signature, and returns the same entry signed, as base64 XDR. The SDK uses the returned
+     * entry whole, an expiration ledger set by the signer included. The network checks its
+     * signatures against the signers and the medium threshold of [address]; with several keys,
+     * the signatures must stand in ascending order of the raw public keys.
      */
-    suspend fun signAuthEntry(preimageXdr: String, options: SignAuthEntryOptions): SignAuthEntryResult
+    suspend fun signAuthEntry(entryXdr: String): String
 }

@@ -16,7 +16,7 @@ import shared
 // Screens:
 // - MainScreen: Dashboard with wallet status, activity log, navigation
 // - WalletCreationScreen: Create smart account with passkey
-// - WalletConnectionScreen: Connect via session restore, indexer, or address
+// - WalletConnectionScreen: Connect with a passkey or open a wallet by its address
 // - TransferScreen: Send XLM or DEMO tokens (single or multi-signer)
 // - ApproveScreen: Approve a token spending allowance for another address
 // - ContextRulesScreen: View and manage on-chain authorization rules

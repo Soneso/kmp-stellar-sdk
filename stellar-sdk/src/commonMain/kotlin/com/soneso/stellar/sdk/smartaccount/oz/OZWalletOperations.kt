@@ -6,7 +6,6 @@
 //
 
 package com.soneso.stellar.sdk.smartaccount.oz
-import com.soneso.stellar.sdk.SecretSeedRedaction
 import com.soneso.stellar.sdk.smartaccount.core.*
 
 import com.soneso.stellar.sdk.AbstractTransaction
@@ -52,7 +51,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
-import kotlin.io.encoding.Base64
 
 // MARK: - Result Types
 
@@ -106,6 +104,11 @@ data class FundWalletResult(
  * @property fundResult The funding outcome after confirmed deployment, null when funding is not attempted
  * @property transactionHash The transaction hash if auto-submitted, null otherwise
  * @property nickname The user display name provided during wallet creation
+ * @property sessionSaveError The [StorageException.WriteFailed] the session save threw after the
+ *   confirmed creation; null when the save returned or autoSubmit is false. A cancelled call throws
+ *   instead, and any other error of the save propagates. When it is non-null, the confirmed wallet
+ *   is connected and usable in this process, but the session was not confirmed as saved, so the
+ *   next app start may not restore this wallet by itself. Equality compares code and message.
  */
 data class CreateWalletResult(
     val credentialId: String,
@@ -115,7 +118,8 @@ data class CreateWalletResult(
     val transactionHash: String? = null,
     val nickname: String? = null,
     val relayerPayload: RelayerDeploymentPayload? = null,
-    val fundResult: FundWalletResult? = null
+    val fundResult: FundWalletResult? = null,
+    val sessionSaveError: StorageException? = null
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -131,6 +135,7 @@ data class CreateWalletResult(
         if (nickname != other.nickname) return false
         if (relayerPayload != other.relayerPayload) return false
         if (fundResult != other.fundResult) return false
+        if (!sameError(sessionSaveError, other.sessionSaveError)) return false
 
         return true
     }
@@ -144,9 +149,17 @@ data class CreateWalletResult(
         result = 31 * result + (nickname?.hashCode() ?: 0)
         result = 31 * result + (relayerPayload?.hashCode() ?: 0)
         result = 31 * result + (fundResult?.hashCode() ?: 0)
+        result = 31 * result + errorHashCode(sessionSaveError)
         return result
     }
 }
+
+/** Compares two errors by code and message, as [FundWalletResult] compares its error. */
+private fun sameError(a: SmartAccountException?, b: SmartAccountException?): Boolean =
+    a?.code == b?.code && a?.message == b?.message
+
+private fun errorHashCode(error: SmartAccountException?): Int =
+    31 * (error?.code?.hashCode() ?: 0) + (error?.message?.hashCode() ?: 0)
 
 /**
  * Result of deploying a pending credential.
@@ -159,14 +172,34 @@ data class CreateWalletResult(
  * @property relayerPayload The payload for the shared default deployer or a deployerSigner, else null
  * @property fundResult The funding outcome after confirmed deployment, null when funding is not attempted
  * @property transactionHash The transaction hash if auto-submitted, null when autoSubmit is false
+ * @property sessionSaveError The [StorageException.WriteFailed] the session save threw after the
+ *   confirmed creation; null when the save returned or autoSubmit is false. A cancelled call throws
+ *   instead, and any other error of the save propagates. When it is non-null, the confirmed wallet
+ *   is connected and usable in this process, but the session was not confirmed as saved, so the
+ *   next app start may not restore this wallet by itself. Equality compares code and message.
  */
 data class DeployPendingResult(
     val contractId: String,
     val signedTransactionXdr: String? = null,
     val transactionHash: String? = null,
     val relayerPayload: RelayerDeploymentPayload? = null,
-    val fundResult: FundWalletResult? = null
-)
+    val fundResult: FundWalletResult? = null,
+    val sessionSaveError: StorageException? = null
+) {
+    override fun equals(other: Any?): Boolean = other is DeployPendingResult &&
+        contractId == other.contractId && signedTransactionXdr == other.signedTransactionXdr &&
+        transactionHash == other.transactionHash && relayerPayload == other.relayerPayload &&
+        fundResult == other.fundResult && sameError(sessionSaveError, other.sessionSaveError)
+
+    override fun hashCode(): Int {
+        var result = contractId.hashCode()
+        result = 31 * result + (signedTransactionXdr?.hashCode() ?: 0)
+        result = 31 * result + (transactionHash?.hashCode() ?: 0)
+        result = 31 * result + (relayerPayload?.hashCode() ?: 0)
+        result = 31 * result + (fundResult?.hashCode() ?: 0)
+        return 31 * result + errorHashCode(sessionSaveError)
+    }
+}
 
 /**
  * Result of a wallet connection operation.
@@ -331,6 +364,12 @@ class OZWalletOperations internal constructor(
      *    emit [SmartAccountEvent.WalletConnected], save the session, fund the wallet if autoFund
      * 8. Return result
      *
+     * When the session save in step 7 throws [StorageException.WriteFailed], the call goes on and
+     * returns the error in [CreateWalletResult.sessionSaveError], unless the call is cancelled; any
+     * other error of the save propagates. The wallet is connected and usable in this process, but
+     * the session was not confirmed as saved, so the next app start may not restore this wallet by
+     * itself.
+     *
      * The credential record stays in storage: an approved record lets later connects on this
      * device skip the creation history. A deployment that did not reach the network, or failed on
      * chain, marks the record FAILED while no contract exists at its address; a deployment with an
@@ -355,7 +394,8 @@ class OZWalletOperations internal constructor(
      * become visible. When testnet propagation is slow, the worst-case added latency is the sum
      * of both budgets, up to roughly 90s. Funding errors, including visibility failures,
      * are returned in [CreateWalletResult.fundResult] after confirmed deployment.
-     * The connection and session remain available.
+     * The connection remains available; a non-null [CreateWalletResult.sessionSaveError] means the
+     * session was not confirmed as saved.
      *
      * IMPORTANT: Requires a WebAuthnProvider to be configured in the kit config.
      * Throws WEBAUTHN_NOT_SUPPORTED if no provider is configured.
@@ -380,14 +420,14 @@ class OZWalletOperations internal constructor(
      *   [OZConstants.MAX_EXTERNAL_KEY_SIZE] bytes
      * @throws TransactionException if deployment fails
      * @throws CredentialException if credential storage fails
-     * @throws StorageException if storage write fails
+     * @throws StorageException if storing the credential or its approval fails
      * @throws WalletException.CodeNotAccepted if the deployed account runs code that is not in
      *   [OZSmartAccountConfig.acceptedWasmHashes]; checked when funding waits for the deployed
      *   instance.
      * @throws TransactionException.SubmissionFailed if the confirmed transaction does not hold
      *   exactly the wallet creation this call built, autoSubmit uses a sign-only deployer without a
      *   relayer, or a keyless deployer has no deployerSigner.
-     * @throws TransactionException.SigningFailed if the deployerSigner fails or its signature fails a check.
+     * @throws TransactionException.SigningFailed if the deployerSigner throws or does not return a valid entry.
      *
      * Example:
      * ```kotlin
@@ -530,10 +570,11 @@ class OZWalletOperations internal constructor(
         // STEP 9: Optionally submit
         var transactionHash: String? = null
         var fundResult: FundWalletResult? = null
+        var sessionSaveError: StorageException? = null
 
         if (autoSubmit) {
             transactionHash = submitDeployTransaction(deployTransaction, credentialIdBase64url, contractId, forceMethod)
-            connectAndSaveSession(credentialIdBase64url, contractId)
+            sessionSaveError = connectAndSaveSession(credentialIdBase64url, contractId)
 
             if (autoFund) {
                 fundResult = fundConfirmedWallet(contractId, nativeTokenContract!!, forceMethod)
@@ -551,7 +592,8 @@ class OZWalletOperations internal constructor(
             relayerPayload = deployTransaction.toRelayerPayload(),
             fundResult = fundResult,
             transactionHash = transactionHash,
-            nickname = userName
+            nickname = userName,
+            sessionSaveError = sessionSaveError
         )
     }
 
@@ -611,7 +653,8 @@ class OZWalletOperations internal constructor(
      * connectWallet(ConnectWalletOptions(credentialId = "abc123..."))
      * ```
      *
-     * @property credentialId Connect directly using this credential ID (Base64URL-encoded).
+     * @property credentialId Connect directly using this credential ID (Base64URL or standard
+     *                        Base64, padded or unpadded).
      *                        When provided alone, the contract is the one the stored record
      *                        names, or the contract at the passkey's derived addresses. Prompts
      *                        for the passkey unless the record is approved or marks an added
@@ -658,8 +701,10 @@ class OZWalletOperations internal constructor(
      * 1. If credentialId/contractId provided: validate both, then connect with that passkey.
      * 2. If fresh = true: skip session, trigger WebAuthn authentication.
      * 3. Otherwise, read the stored session. A valid session reconnects without a prompt when the
-     *    passkey's record is approved or marks an added passkey. An expired session, a session
-     *    without such a record (before any network read) and a reconnect refused with
+     *    passkey's record is approved or marks an added passkey. A session without such a record
+     *    stays stored, expired or not, and the restore makes no network read: a connection with
+     *    its credential and contract ends, then [SmartAccountEvent.WalletDisconnected] is
+     *    emitted. An expired session with such a record and a reconnect refused with
      *    [WalletException.ProvenanceUnverified], [WalletException.OwnershipUnverified],
      *    [WalletException.CodeNotAccepted] or [WalletException.NotFound] end the session: it is
      *    cleared, a connection with its credential and contract ends, then
@@ -805,28 +850,38 @@ class OZWalletOperations internal constructor(
 
         val provider = requireWebAuthnProvider("connectWallet")
         val challenge = secureRandomBytes(ASSERTION_CHALLENGE_SIZE)
-        val result = authenticateWith(provider, challenge, allowCredentials = null)
+        val result = promptPasskey(provider, challenge, allowCredentials = null)
         return connectPasskey(
             Util.base64urlEncode(result.credentialId), namedContract = null, fresh = false, ObtainedAssertion(challenge, result)
         )
     }
 
     /**
-     * Reconnects the stored session without a prompt, or returns null after ending a session that
-     * cannot reconnect so (see [endStaleSession]).
+     * Reconnects the stored session without a prompt, or returns null. A session whose credential
+     * has neither an approved record nor an addition marker for its contract stays stored; a
+     * connection with its credential and contract that has not changed since the restore began
+     * ends with [SmartAccountEvent.WalletDisconnected]. An expired session with either, and one
+     * whose wallet the connect refuses or does not find, is ended (see [endStaleSession]). Other
+     * errors propagate and keep the session.
      */
     private suspend fun restoreSession(): ConnectWalletResult.Connected? {
         val generation = kit.connectionGeneration
         val session = kit.getStorage().getSession() ?: return null
-        if (session.isExpired) {
-            endStaleSession(session, generation, expired = true)
-            return null
-        }
         val credentialId = SmartAccountUtils.canonicalCredentialId(session.credentialId)
         val record = credentialManager.getCredential(credentialId)?.takeIf { it.contractId == session.contractId }
         if (record == null || !(record.isApproved || record.isAdditionMarker)) {
-            // Without an approval the connect needs a passkey assertion, which a restore never prompts for.
-            endStaleSession(session, generation, expired = false)
+            // Without an approval the connect needs a passkey assertion, which a restore never prompts for. The
+            // session stays: it may be the only stored copy of the wallet's address.
+            currentCoroutineContext().ensureActive()
+            withContext(NonCancellable) {
+                if (kit.endConnectionIf(generation, session.credentialId, session.contractId)) {
+                    kit.events.emit(SmartAccountEvent.WalletDisconnected(contractId = session.contractId))
+                }
+            }
+            return null
+        }
+        if (session.isExpired) {
+            endStaleSession(session, generation, expired = true)
             return null
         }
         val result = try {
@@ -1042,7 +1097,7 @@ class OZWalletOperations internal constructor(
     ): ObtainedAssertion {
         val provider = requireWebAuthnProvider(method)
         val challenge = secureRandomBytes(ASSERTION_CHALLENGE_SIZE)
-        val result = authenticateWith(provider, challenge, listOf(AllowCredential(credentialIdBytes, transports)))
+        val result = promptPasskey(provider, challenge, listOf(AllowCredential(credentialIdBytes, transports)))
         if (!result.credentialId.contentEquals(credentialIdBytes)) throw ValidationException.invalidInput(
             "credentialId", "The passkey ceremony returned another credential than the requested $credentialId"
         )
@@ -1053,22 +1108,6 @@ class OZWalletOperations internal constructor(
         ?: throw WebAuthnException.notSupported(
             "No WebAuthnProvider configured. Set webauthnProvider in config before calling $method()."
         )
-
-    private suspend fun authenticateWith(
-        provider: WebAuthnProvider,
-        challenge: ByteArray,
-        allowCredentials: List<AllowCredential>?
-    ): WebAuthnAuthenticationResult {
-        // A cancelled lookup must not open a passkey prompt.
-        currentCoroutineContext().ensureActive()
-        return try {
-            provider.authenticate(challenge = challenge, allowCredentials = allowCredentials)
-        } catch (e: WebAuthnException) {
-            throw e
-        } catch (e: Exception) {
-            throw WebAuthnException.authenticationFailed("WebAuthn authentication failed: ${e.message}", e)
-        }
-    }
 
     /** Ends the connection to [contractId] and throws [error]; inside a session restore ([restoring]) only throws. */
     private suspend fun dropAndThrow(contractId: String, error: WalletException, restoring: Boolean = false): Nothing {
@@ -1109,10 +1148,13 @@ class OZWalletOperations internal constructor(
      *
      * @param challenge Optional challenge bytes to sign. If null, generates random 32 bytes.
      *                  Use this for specific transaction authorization flows.
-     * @param credentialIds Optional list of allowed credential IDs (Base64URL-encoded).
-     *                      If provided, only these credentials can be used for authentication.
+     * @param credentialIds Optional list of allowed credential IDs, Base64URL or standard Base64,
+     *                      padded or unpadded. If provided, only these credentials can be used
+     *                      for authentication.
      * @return AuthenticatePasskeyResult with credential ID, signature, and public key
      * @throws WebAuthnException if authentication fails or no provider configured
+     * @throws ValidationException.InvalidInput before the prompt if a credential ID is empty or not
+     *   valid Base64URL or standard Base64 (wrong padding, nonzero pad bits)
      * @throws ValidationException if signature normalization fails
      * @throws StorageException.ReadFailed if a stored credential cannot be read
      *
@@ -1144,48 +1186,24 @@ class OZWalletOperations internal constructor(
         val challengeData = challenge ?: secureRandomBytes(ASSERTION_CHALLENGE_SIZE)
 
         // STEP 3: Call WebAuthn authentication
-        // Decode base64url credential IDs and enrich with stored transport hints so the
+        // Decode the canonical credential IDs and enrich them with stored transport hints so the
         // OS/browser can route to the correct authenticator without an extra round-trip.
         // A credential without a record (a cross-device credential not yet in local storage)
         // gets null transports, so the browser uses its defaults.
         val allowCredentials = credentialIds?.map { credIdStr ->
+            val canonicalId = SmartAccountUtils.canonicalCredentialId(credIdStr)
             AllowCredential(
-                id = Util.base64urlDecode(credIdStr),
-                transports = credentialManager.getCredential(credIdStr)?.transports
+                id = Util.base64urlDecode(canonicalId),
+                transports = credentialManager.getCredential(canonicalId)?.transports
             )
         }
-        val authenticationResult = authenticateWith(webauthnProvider, challengeData, allowCredentials)
+        val authenticationResult = promptPasskey(webauthnProvider, challengeData, allowCredentials)
 
         // STEP 4: Base64URL-encode credential ID
         val credentialIdBase64url = Util.base64urlEncode(authenticationResult.credentialId)
 
-        // STEP 5: Normalize signature (DER to compact, low-S)
-        val normalizedSignature = try {
-            SmartAccountUtils.normalizeSignature(authenticationResult.signature)
-        } catch (e: ValidationException) {
-            throw e
-        } catch (e: Exception) {
-            throw ValidationException.invalidInput(
-                "signature",
-                "Failed to normalize WebAuthn signature: ${e.message}"
-            )
-        }
-
-        // STEP 6: Build WebAuthnSignature
-        val webAuthnSignature = try {
-            WebAuthnSignature(
-                authenticatorData = authenticationResult.authenticatorData,
-                clientData = authenticationResult.clientDataJSON,
-                signature = normalizedSignature
-            )
-        } catch (e: ValidationException) {
-            throw e
-        } catch (e: Exception) {
-            throw ValidationException.invalidInput(
-                "signature",
-                "Failed to build WebAuthn signature: ${e.message}"
-            )
-        }
+        // STEPS 5 and 6: Normalize the signature (DER to compact, low-S) and build the WebAuthnSignature
+        val webAuthnSignature = authenticationResult.toWebAuthnSignature()
 
         // STEP 7: Look up the stored credential for the public key; empty when none is stored
         val publicKey = credentialManager.getCredential(credentialId = credentialIdBase64url)?.publicKey ?: ByteArray(0)
@@ -1435,9 +1453,16 @@ class OZWalletOperations internal constructor(
      * 6. Return [DeployPendingResult] with deployment artifacts, hash, and optional funding outcome
      *
      * Funding failures are returned in [DeployPendingResult.fundResult]; the record stays
-     * approved and the connection and session remain available. Cancellation propagates.
+     * approved and the connection remains available; a non-null [DeployPendingResult.sessionSaveError]
+     * means the session was not confirmed as saved. Cancellation propagates.
      *
-     * @param credentialId The credential ID (Base64URL-encoded, no padding) to deploy
+     * When the session save in step 5 throws [StorageException.WriteFailed], the call goes on and
+     * returns the error in [DeployPendingResult.sessionSaveError], unless the call is cancelled; any
+     * other error of the save propagates. The wallet is connected and usable in this process, but
+     * the session was not confirmed as saved, so the next app start may not restore this wallet by
+     * itself.
+     *
+     * @param credentialId The credential ID (Base64URL or standard Base64, padded or unpadded) to deploy
      * @param autoSubmit Whether to automatically submit the deploy transaction (default: true)
      * @param autoFund Whether to automatically fund the wallet after deployment (default: false)
      * @param nativeTokenContract Contract address for the native token (required if autoFund is true)
@@ -1460,7 +1485,7 @@ class OZWalletOperations internal constructor(
      * @throws TransactionException.SubmissionFailed if the confirmed transaction does not hold
      *   exactly the wallet creation this call built, autoSubmit uses a sign-only deployer without a
      *   relayer, or a keyless deployer has no deployerSigner.
-     * @throws TransactionException.SigningFailed if the deployerSigner fails or its signature fails a check.
+     * @throws TransactionException.SigningFailed if the deployerSigner throws or does not return a valid entry.
      *
      * Example (retry a failed deployment with auto-submit):
      * ```kotlin
@@ -1562,7 +1587,7 @@ class OZWalletOperations internal constructor(
         }
 
         val hash = submitDeployTransaction(deployTransaction, canonicalId, contractId, forceMethod)
-        connectAndSaveSession(canonicalId, contractId)
+        val sessionSaveError = connectAndSaveSession(canonicalId, contractId)
 
         val fundResult = if (autoFund) {
             fundConfirmedWallet(contractId, nativeTokenContract!!, forceMethod)
@@ -1573,7 +1598,8 @@ class OZWalletOperations internal constructor(
             signedTransactionXdr = signedTxXdr,
             relayerPayload = deployTransaction.toRelayerPayload(),
             fundResult = fundResult,
-            transactionHash = hash
+            transactionHash = hash,
+            sessionSaveError = sessionSaveError
         )
     }
 
@@ -1623,14 +1649,30 @@ class OZWalletOperations internal constructor(
         }
     }
 
-    private suspend fun connectAndSaveSession(credentialId: String, contractId: String, saveSession: Boolean = true) {
+    /**
+     * Connects and saves the session. Returns the [StorageException.WriteFailed] the save threw, since
+     * the connected wallet stays usable without its session; null when the save returned or
+     * [saveSession] is false. A cancellation and any other error of the save propagate.
+     */
+    private suspend fun connectAndSaveSession(
+        credentialId: String,
+        contractId: String,
+        saveSession: Boolean = true
+    ): StorageException? {
         // A cancelled call keeps the previous connection and session.
         currentCoroutineContext().ensureActive()
         connect(credentialId, contractId)
-        if (!saveSession) return
+        if (!saveSession) return null
         // Event listeners may cancel the caller without throwing to the emitter.
         currentCoroutineContext().ensureActive()
-        saveSession(credentialId = credentialId, contractId = contractId)
+        return try {
+            saveSession(credentialId = credentialId, contractId = contractId)
+            null
+        } catch (e: StorageException.WriteFailed) {
+            // Storage adapters wrap a cancellation of their write into a write failure.
+            if (e.cause is CancellationException) throw e
+            e
+        }
     }
 
     /** Sets the connected state and emits [SmartAccountEvent.WalletConnected]. */
@@ -1788,7 +1830,6 @@ class OZWalletOperations internal constructor(
 
         // Build constructor arguments:
         // - signers: Vec([External signer])
-        // - policies: Map([])
         val signersScVal = try {
             Scv.toVec(listOf(webauthnSigner.toScVal()))
         } catch (e: Exception) {
@@ -2133,8 +2174,8 @@ class OZWalletOperations internal constructor(
         throw TransactionException.submissionFailed(
             "Refusing to source a smart-account deployment from ${signOnly.description} " +
                 "${deployer.getAccountId()}. It is sign-only: it may sign the deploy authorization entry, " +
-                "but must never provide the transaction sequence or fees. Configure a `relayerUrl`, " +
-                "or set a dedicated `deployerKeypair` you control."
+                "but must never provide the transaction sequence or fees. Configure a `relayerUrl` and submit " +
+                "through the relayer."
         )
     }
 
@@ -2143,66 +2184,38 @@ class OZWalletOperations internal constructor(
         val deployer = kit.getDeployer()
         if (deployer.canSign() || kit.config.deployerSigner != null) return
         throw TransactionException.submissionFailed(
-            "The deployer ${deployer.getAccountId()} holds no secret key, so it cannot sign the wallet " +
-                "creation. Set `deployerSigner` to sign its authorization entry, or set a `deployerKeypair` " +
-                "with its secret key."
+            "The deployer ${deployer.getAccountId()} holds no secret key, so it cannot sign its deployment " +
+                "authorization entry. Set a `deployerSigner` for this account instead of the `deployerKeypair`."
         )
     }
 
-    /** Signs the deployer's [entry] through the deployerSigner when set, otherwise with [deployer]. */
+    /** The network, not the SDK, checks the signatures of the entry a deployerSigner returns. */
     private suspend fun signDeployerEntry(
         entry: SorobanAuthorizationEntryXdr,
         deployer: KeyPair,
         expiration: Long
     ): SorobanAuthorizationEntryXdr {
-        val network = Network(kit.config.networkPassphrase)
         val deployerSigner = kit.config.deployerSigner
-            ?: return Auth.authorizeEntry(entry, deployer, expiration, network)
-        val signer = Auth.Signer { preimage ->
-            val preimageBytes = XdrWriter().also { preimage.encode(it) }.toByteArray()
-            val result = try {
-                deployerSigner.signAuthEntry(
-                    Base64.encode(preimageBytes),
-                    SignAuthEntryOptions(kit.config.networkPassphrase, deployer.getAccountId())
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                throw TransactionException.signingFailed(
-                    "deployerSigner failed to sign the deployment: ${e.message}", e
-                )
-            }
-            Auth.Signature(deployer.getAccountId(), verifiedDeployerSignature(preimageBytes, result, deployer))
+            ?: return Auth.authorizeEntry(entry, deployer, expiration, Network(kit.config.networkPassphrase))
+        val signedXdr = try {
+            deployerSigner.signAuthEntry(entry.toXdrBase64())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw TransactionException.signingFailed(
+                "deployerSigner failed to sign the deployment authorization entry of ${deployerSigner.address}: ${e.message}",
+                e
+            )
         }
-        return Auth.authorizeEntry(entry, signer, expiration, network)
-    }
-
-    /**
-     * Checks the signature of [result] against [deployer] (64 bytes, no other signer, verifies), because
-     * a build-only payload gets no further simulation; throws [TransactionException.SigningFailed].
-     */
-    private suspend fun verifiedDeployerSignature(
-        preimageBytes: ByteArray,
-        result: SignAuthEntryResult,
-        deployer: KeyPair
-    ): ByteArray {
-        val signature = try {
-            Base64.decode(result.signedAuthEntry)
-        } catch (e: IllegalArgumentException) {
-            throw TransactionException.signingFailed("deployerSigner returned a signature that is not valid base64", e)
+        return try {
+            SorobanAuthorizationEntryXdr.fromXdrBase64(signedXdr)
+        } catch (e: Exception) {
+            throw TransactionException.signingFailed(
+                "deployerSigner returned a value that is not a base64 SorobanAuthorizationEntry XDR for the deployer " +
+                    deployerSigner.address,
+                e
+            )
         }
-        if (signature.size != 64) throw TransactionException.signingFailed(
-            "deployerSigner returned a ${signature.size}-byte signature; an Ed25519 signature has 64 bytes"
-        )
-        val signerAddress = result.signerAddress
-        if (signerAddress != null && signerAddress != deployer.getAccountId()) throw TransactionException.signingFailed(
-            "deployerSigner signed for ${SecretSeedRedaction.keyPositionText(signerAddress)}, not for the deployer " +
-                deployer.getAccountId()
-        )
-        if (!deployer.verify(Util.hash(preimageBytes), signature)) throw TransactionException.signingFailed(
-            "The deployerSigner signature does not verify against the deployer ${deployer.getAccountId()}"
-        )
-        return signature
     }
 
     /**

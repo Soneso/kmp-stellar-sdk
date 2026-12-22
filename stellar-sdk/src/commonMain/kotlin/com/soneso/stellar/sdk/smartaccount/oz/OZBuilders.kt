@@ -28,8 +28,9 @@ object OZBuilders {
     /**
      * Creates a Default context rule type.
      *
-     * Default rules match any operation. When a specific rule and a Default rule qualify
-     * equally, automatic resolution prefers the specific rule.
+     * Default rules match any operation. Within tier 1 or tier 2 of automatic resolution, a
+     * Default rule is dropped when the same tier also has a specific rule. An earlier tier takes
+     * precedence, and tier 3 has no such preference.
      *
      * @return A [ContextRuleType.Default] for default authorization
      *

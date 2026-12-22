@@ -324,6 +324,15 @@ class PolicyInstallParamsTest {
         assertEquals(ULong.MAX_VALUE, parts.lo.value, "I128 max lo must be ULong.MAX_VALUE")
     }
 
+    @Test
+    fun testSpendingLimit_aboveI128Max_throwsInvalidInput() {
+        val aboveI128Max = BigInteger.parseString("170141183460469231731687303715884105728") // 2^127
+        val exception = assertFailsWith<ValidationException.InvalidInput> {
+            PolicyInstallParams.SpendingLimit(spendingLimit = aboveI128Max, periodLedgers = 1u).toScVal()
+        }
+        assertTrue(exception.message.contains("spendingLimit") && exception.message.contains("$aboveI128Max"), exception.message)
+    }
+
     // ========================================================================
     // SpendingLimit — validation error message content
     // ========================================================================

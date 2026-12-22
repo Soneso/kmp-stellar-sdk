@@ -1017,6 +1017,15 @@ class SmartAccountUtilsTest {
             SmartAccountUtils.extractPublicKeyFromAttestationObject(ByteArray(100) { 0x00 })
         }
         assertTrue(ex.message!!.contains("not a CBOR map with an authData byte string"))
+
+        // A two-entry map whose first key `61 FF` is not UTF-8, then a valid authData entry
+        val authData = buildAuthenticatorData(ByteArray(16) { 0x07 }, generatorX, generatorY)
+        val invalidKeyFirst = byteArrayOf(0xA2.toByte(), 0x61, 0xFF.toByte(), 0x40, 0x68) + "authData".encodeToByteArray() +
+            byteArrayOf(0x59, (authData.size shr 8).toByte(), authData.size.toByte()) + authData
+        val invalidKeyError = assertFailsWith<ValidationException.InvalidInput> {
+            SmartAccountUtils.extractPublicKeyFromRegistration(attestationObject = invalidKeyFirst)
+        }
+        assertTrue(invalidKeyError.message!!.contains("not a CBOR map with an authData byte string"))
     }
 
     @Test
@@ -1067,6 +1076,7 @@ class SmartAccountUtilsTest {
         assertEquals("AQ", SmartAccountUtils.canonicalCredentialId("AQ=="))
         assertEquals("AQI", SmartAccountUtils.canonicalCredentialId("AQI="))
         assertEquals("-_8", SmartAccountUtils.canonicalCredentialId("-_8="))
+        assertEquals("-_8", SmartAccountUtils.canonicalCredentialId("+/8="))
     }
 
     @Test
@@ -1075,8 +1085,8 @@ class SmartAccountUtilsTest {
             SmartAccountUtils.canonicalCredentialId("")
         }
         assertTrue(empty.message!!.contains("Credential ID cannot be empty"))
-        // "AR" carries non-zero bits after its single byte; "+/" uses the standard alphabet
-        for (id in listOf("AR", "A", "+/8=", "not base64url!!")) {
+        // "AR" carries non-zero bits after its single byte; the padding of "AA=" does not fill its group
+        for (id in listOf("AR", "A", "AA=", "not base64url!!")) {
             val ex = assertFailsWith<ValidationException.InvalidInput>(id) {
                 SmartAccountUtils.canonicalCredentialId(id)
             }

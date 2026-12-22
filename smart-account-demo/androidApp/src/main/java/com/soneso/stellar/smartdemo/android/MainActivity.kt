@@ -8,6 +8,7 @@ import androidx.activity.compose.setContent
 import androidx.lifecycle.lifecycleScope
 import com.soneso.smartdemo.App
 import com.soneso.smartdemo.config.DemoConfig
+import com.soneso.smartdemo.platform.SharedPreferencesAppStorage
 import com.soneso.smartdemo.platform.initAndroidClipboard
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
@@ -49,6 +50,7 @@ class MainActivity : ComponentActivity() {
                 )
 
                 // Store platform providers in DemoState so shared code can use them.
+                DemoState.setAppStorage(SharedPreferencesAppStorage(applicationContext, "smart_account_demo_app"))
                 DemoState.setWebAuthnProvider(webauthnProvider)
                 DemoState.setStorage(storage)
 

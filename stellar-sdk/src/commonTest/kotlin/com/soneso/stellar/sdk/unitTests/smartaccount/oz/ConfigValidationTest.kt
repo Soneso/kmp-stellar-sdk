@@ -885,7 +885,7 @@ class ConfigValidationTest {
 
     /** Equal to every signer of its class, so only an identity comparison tells two apart. */
     private class ValueEqualDeployerSigner(override val address: String) : OZDeployerSigner {
-        override suspend fun signAuthEntry(preimageXdr: String, options: SignAuthEntryOptions): SignAuthEntryResult =
+        override suspend fun signAuthEntry(entryXdr: String): String =
             throw UnsupportedOperationException("not signed in configuration tests")
         override fun equals(other: Any?): Boolean = other is ValueEqualDeployerSigner
         override fun hashCode(): Int = 0

@@ -13,7 +13,9 @@ import com.soneso.smartdemo.config.RECOGNIZED_POLICIES
 import com.soneso.smartdemo.flows.ApproveResult
 import com.soneso.smartdemo.flows.ContextRuleResult
 import com.soneso.smartdemo.flows.FlowPolicyEntry
+import com.soneso.smartdemo.flows.PasskeyConfirmationResult
 import com.soneso.smartdemo.flows.SignerEntry
+import com.soneso.smartdemo.flows.SignerRequirement
 import com.soneso.smartdemo.flows.TransferResult
 import com.soneso.smartdemo.flows.WalletCreationResult
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectWalletResult
@@ -21,21 +23,16 @@ import com.soneso.smartdemo.flows.addContextRule
 import com.soneso.smartdemo.flows.buildDelegatedSigner
 import com.soneso.smartdemo.flows.buildEd25519Signer
 import com.soneso.smartdemo.flows.buildSelectedSigners
-import com.soneso.smartdemo.flows.connectWithAddress
 import com.soneso.smartdemo.flows.deletePendingCredential
 import com.soneso.smartdemo.flows.disconnect
 import com.soneso.smartdemo.flows.extractPasskeySigners
 import com.soneso.smartdemo.flows.finalizeConnect
-import com.soneso.smartdemo.flows.initializeKit
 import com.soneso.smartdemo.flows.loadAccountSigners
 import com.soneso.smartdemo.flows.loadAvailablePasskeySigners
-import com.soneso.smartdemo.flows.loadAvailableSigners
 import com.soneso.smartdemo.flows.loadContextRules
 import com.soneso.smartdemo.flows.loadParsedContextRule
-import com.soneso.smartdemo.flows.manualConnect
 import com.soneso.smartdemo.flows.multiSignerApproveAllowanceWithEd25519
 import com.soneso.smartdemo.flows.multiSignerTransferWithEd25519
-import com.soneso.smartdemo.flows.quickConnect
 import com.soneso.smartdemo.flows.refreshBalances
 import com.soneso.smartdemo.flows.registerPasskeySigner
 import com.soneso.smartdemo.flows.removeContextRule
@@ -43,6 +40,7 @@ import com.soneso.smartdemo.flows.resolveAbsoluteLedger
 import com.soneso.smartdemo.flows.DeployAndProvisionResult
 import com.soneso.smartdemo.flows.deployPendingAndProvision
 import com.soneso.smartdemo.flows.transfer
+import com.soneso.smartdemo.platform.UserDefaultsAppStorage
 import com.soneso.smartdemo.flows.ContextRuleEditDiff
 import com.soneso.smartdemo.flows.EditSignerEntry
 import com.soneso.smartdemo.flows.EditPolicyEntry
@@ -75,6 +73,8 @@ import com.soneso.stellar.sdk.smartaccount.oz.ParsedContextRule
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
 import com.soneso.stellar.sdk.smartaccount.oz.StoredCredential
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import platform.AppKit.NSApplication
 import platform.AppKit.NSWindow
 import platform.AuthenticationServices.ASAuthorizationController
@@ -171,8 +171,7 @@ private fun ConnectWalletResult.toBridgeResult(): WalletConnectionBridgeResult =
  *   with a `success` flag and an optional error message.
  * - Submission paths throw to abort: an exception means nothing further was attempted and the
  *   Swift caller surfaces the message in its error UI.
- * - The connect family ([quickConnect], [manualConnect], [connectWithAddress]) and
- *   [fetchAllowance] return null on failure with the cause recorded in the activity log.
+ * - [fetchAllowance] returns null on failure with the cause recorded in the activity log.
  *
  * DTO boundary: new bridge methods return `*Bridge` DTOs (see `BridgeTypes.kt`); existing
  * methods that return raw SDK/flow types ([loadPendingCredentials], [loadContextRules],
@@ -229,10 +228,13 @@ class MacOSBridge {
                 suiteName = "com.soneso.stellar.smartdemo.macos"
             )
 
+            DemoState.setAppStorage(UserDefaultsAppStorage(suiteName = "com.soneso.stellar.smartdemo.macos.app"))
             DemoState.setWebAuthnProvider(webauthnProvider)
             DemoState.setStorage(storage)
 
-            initializeKit(webauthnProvider, storage)
+            // The kit takes the providers from DemoState, where the WebAuthn provider is wrapped
+            // so a failed operation can name the passkey that did not sign.
+            com.soneso.smartdemo.flows.initializeKit()
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             ActivityLogState.error("Failed to initialize: ${e.message}")
@@ -271,46 +273,47 @@ class MacOSBridge {
     // =========================================================================
 
     /**
-     * Attempts to restore the last session or trigger a passkey authentication prompt.
+     * Restores the saved session without a passkey prompt, once the kit is ready. When nothing is
+     * restored, the wallet of the stored session is kept for [connectToSavedWallet]. A failure is
+     * written to the activity log and leaves the app disconnected; only a cancellation throws.
+     */
+    @Throws(Exception::class)
+    suspend fun restoreSession() = com.soneso.smartdemo.flows.restoreSession()
+
+    /**
+     * Prompts for a passkey and opens the wallet it created or the wallet this device approved
+     * it for.
      *
      * @return Bridge result. When non-null, exactly one of `connected` and
-     *   `ambiguous` is set. `ambiguous` indicates the indexer reported the
-     *   passkey on more than one contract; Swift should show a picker and
+     *   `ambiguous` is set. `ambiguous` indicates several derived addresses of the
+     *   passkey hold a contract; Swift should show a picker and
      *   then call [finalizeConnect] with the credential ID from the result
-     *   and the chosen contract. Null means no wallet was found or restored.
+     *   and the chosen contract. Null means no wallet was found.
      * @throws Exception if the WebAuthn ceremony or network call fails.
      */
     @Throws(Exception::class)
-    suspend fun quickConnect(): WalletConnectionBridgeResult? =
-        com.soneso.smartdemo.flows.quickConnect()?.toBridgeResult()
+    suspend fun connectWithPasskey(): WalletConnectionBridgeResult? =
+        com.soneso.smartdemo.flows.connectWithPasskey()?.toBridgeResult()
 
     /**
-     * Two-step connect: authenticates a passkey first, then resolves the contract via the indexer.
+     * Connects to the saved wallet with its passkey and address; the user confirms the passkey once.
      *
-     * @return Bridge result. See [quickConnect] for the connected/ambiguous shape.
-     * @throws Exception if the WebAuthn ceremony or indexer lookup fails.
+     * @throws Exception if the SDK refuses the wallet or the WebAuthn ceremony or network call fails.
      */
     @Throws(Exception::class)
-    suspend fun manualConnect(): WalletConnectionBridgeResult? =
-        com.soneso.smartdemo.flows.manualConnect()?.toBridgeResult()
+    suspend fun connectToSavedWallet() = com.soneso.smartdemo.flows.connectToSavedWallet()
 
     /**
-     * Connects to a known contract address using any registered passkey.
-     *
-     * Supplying an explicit contractId bypasses the SDK's discovery cascade,
-     * so the result is always the connected arm (or null on failure). This
-     * is the manual address-entry path: Swift calls it when the user types a
-     * contract address directly. (Ambiguous results are finalized via
-     * [finalizeConnect] instead, which reuses the authenticated credential.)
+     * Opens the wallet at [contractAddress] without a passkey. Only the contract and its accepted
+     * code are checked; every signed action then needs its signers selected.
      *
      * @param contractAddress C-address of the smart account contract.
-     * @return Bridge result with the connected arm populated, or null if the
-     *   connect failed.
-     * @throws Exception if the WebAuthn ceremony or network call fails.
+     * @return The connected contract address.
+     * @throws Exception if no contract with accepted code is at the address or the network call fails.
      */
     @Throws(Exception::class)
-    suspend fun connectWithAddress(contractAddress: String): WalletConnectionBridgeResult? =
-        com.soneso.smartdemo.flows.connectWithAddress(contractAddress)?.toBridgeResult()
+    suspend fun openWalletByAddress(contractAddress: String): String =
+        com.soneso.smartdemo.flows.openWalletByAddress(contractAddress)
 
     /**
      * Finalizes a connect after the user picks a contract from the
@@ -411,12 +414,20 @@ class MacOSBridge {
         tokenContract: String,
         recipient: String,
         amount: String
-    ): TransferResult = com.soneso.smartdemo.flows.transfer(
-        tokenContract = tokenContract,
-        recipient = recipient,
-        amount = amount,
-        decimals = knownTokenDecimals(tokenContract)
-    )
+    ): TransferResult {
+        forgetEarlierPasskeyFailure()
+        return com.soneso.smartdemo.flows.transfer(
+            tokenContract = tokenContract,
+            recipient = recipient,
+            amount = amount,
+            decimals = knownTokenDecimals(tokenContract)
+        )
+    }
+
+    /** Forgets a passkey failure an earlier operation recorded; it does not belong to a new submission. */
+    private fun forgetEarlierPasskeyFailure() {
+        DemoState.takeFailedPasskeyCredentialId()
+    }
 
     /**
      * Returns the known decimal scale for the demo's two tokens (XLM SAC and the DEMO
@@ -463,6 +474,7 @@ class MacOSBridge {
         delegatedSecretKeys: Map<String, String>,
         ed25519SecretKeys: Map<String, String> = emptyMap()
     ): TransferResult {
+        forgetEarlierPasskeyFailure()
         val selectedSigners = resolveMultiSignerSelection(signerDescriptors)
         return multiSignerTransferWithEd25519(
             tokenContract = tokenContract,
@@ -495,12 +507,15 @@ class MacOSBridge {
         spenderAddress: String,
         amount: String,
         expirationLedgerOffset: Int
-    ): ApproveResult = com.soneso.smartdemo.flows.approveAllowance(
-        tokenContract = tokenContract,
-        spenderAddress = spenderAddress,
-        amount = amount,
-        expirationLedgerOffset = expirationLedgerOffset.toUInt()
-    )
+    ): ApproveResult {
+        forgetEarlierPasskeyFailure()
+        return com.soneso.smartdemo.flows.approveAllowance(
+            tokenContract = tokenContract,
+            spenderAddress = spenderAddress,
+            amount = amount,
+            expirationLedgerOffset = expirationLedgerOffset.toUInt()
+        )
+    }
 
     /**
      * Approves a token allowance with multi-signer authorization.
@@ -530,6 +545,7 @@ class MacOSBridge {
         delegatedSecretKeys: Map<String, String>,
         ed25519SecretKeys: Map<String, String> = emptyMap()
     ): ApproveResult {
+        forgetEarlierPasskeyFailure()
         val selectedSigners = resolveMultiSignerSelection(signerDescriptors)
         return multiSignerApproveAllowanceWithEd25519(
             tokenContract = tokenContract,
@@ -581,9 +597,23 @@ class MacOSBridge {
                         ruleName = rule.name,
                         typeDescription = formatContextType(rule.contextType)
                     )
-                }
+                },
+                needsConfirmation = entry.needsConfirmation
             )
         }
+
+    /**
+     * Confirms the passkey [credentialId], a signer of the connected wallet, on this device so it
+     * connects to the wallet. Prompts the passkey once and sends no transaction; the outcome is
+     * also in the activity log. [cancellation] ends the call with a cancellation.
+     */
+    @Throws(Exception::class)
+    suspend fun confirmPasskeyOnThisDevice(
+        credentialId: String,
+        cancellation: BridgeCancellation
+    ): PasskeyConfirmationResult = cancellation.run {
+        com.soneso.smartdemo.flows.confirmPasskeyOnThisDevice(credentialId)
+    }
 
     // =========================================================================
     // MARK: - Context Rules
@@ -600,32 +630,36 @@ class MacOSBridge {
         com.soneso.smartdemo.flows.loadContextRules()
 
     /**
-     * Removes a context rule from the smart account.
+     * Removes a context rule from the smart account, then deletes this device's records of its
+     * passkey signers that no longer control the wallet.
      *
      * Requires passkey authentication or multi-signer authorization when signerDescriptors
      * is non-empty. The UI should prevent removing the last rule.
      *
-     * @param ruleId Rule ID as an Int (UInt internally). Use [loadContextRules] to get valid IDs.
+     * @param rule The rule to remove, as [loadContextRules] returned it.
      * @param signerDescriptors Selected signers for multi-signer auth. Empty = single-signer mode.
      * @param delegatedSecretKeys Map of G-address to secret key for delegated signers. Empty if none.
      * @param ed25519SecretKeys Map of `"<verifierAddress>:<publicKeyHex>"` to hex-encoded 32-byte seed
      *   for in-process Ed25519 co-signers. Empty if none.
+     * @param cancellation Ends the call with a cancellation.
      * @return [ContextRuleResult] with success flag and transaction hash.
      */
     @Throws(Exception::class)
     suspend fun removeContextRule(
-        ruleId: Int,
+        rule: ParsedContextRule,
         signerDescriptors: List<SignerDescriptor> = emptyList(),
         delegatedSecretKeys: Map<String, String> = emptyMap(),
-        ed25519SecretKeys: Map<String, String> = emptyMap()
-    ): ContextRuleResult {
+        ed25519SecretKeys: Map<String, String> = emptyMap(),
+        cancellation: BridgeCancellation
+    ): ContextRuleResult = cancellation.run {
+        forgetEarlierPasskeyFailure()
         val selectedSigners = resolveSelectedSigners(signerDescriptors, loadOnChainPasskeySigners())
 
-        return com.soneso.smartdemo.flows.withInProcessMultiSigner(
+        com.soneso.smartdemo.flows.withInProcessMultiSigner(
             toDelegatedKeyPairs(delegatedSecretKeys),
             toEd25519Secrets(ed25519SecretKeys)
         ) {
-            com.soneso.smartdemo.flows.removeContextRule(ruleId.toUInt(), selectedSigners)
+            com.soneso.smartdemo.flows.removeContextRule(rule, selectedSigners)
         }
     }
 
@@ -657,7 +691,10 @@ class MacOSBridge {
      * @param delegatedSecretKeysForAuth Map of G-address to secret key for delegated signers. Empty if none.
      * @param ed25519SecretKeys Map of `"<verifierAddress>:<publicKeyHex>"` to hex-encoded 32-byte seed
      *   for in-process Ed25519 co-signers. Empty if none.
-     * @return [ContextRuleResult] with success flag and transaction hash.
+     * @param registeredPasskeyIds Credential IDs of the passkeys in [signerDescriptors] the form
+     *   registered; the result offers to let each one that needs it connect on this device.
+     * @param cancellation Ends the call with a cancellation.
+     * @return [ContextRuleResult] with success flag, transaction hash and confirmation offers.
      */
     @Throws(Exception::class)
     suspend fun addContextRule(
@@ -670,8 +707,11 @@ class MacOSBridge {
         policyDescriptors: List<PolicyDescriptor>,
         signerDescriptorsForAuth: List<SignerDescriptor> = emptyList(),
         delegatedSecretKeysForAuth: Map<String, String> = emptyMap(),
-        ed25519SecretKeys: Map<String, String> = emptyMap()
-    ): ContextRuleResult {
+        ed25519SecretKeys: Map<String, String> = emptyMap(),
+        registeredPasskeyIds: List<String> = emptyList(),
+        cancellation: BridgeCancellation
+    ): ContextRuleResult = cancellation.run {
+        forgetEarlierPasskeyFailure()
         // Build ContextRuleType.
         val contextType = buildContextRuleType(contextTypeName, contextTypeParam, contextTypeTag)
 
@@ -695,7 +735,7 @@ class MacOSBridge {
         // Resolve selected signers for multi-signer mode.
         val selectedSigners = resolveSelectedSigners(signerDescriptorsForAuth, allPasskeySigners)
 
-        return com.soneso.smartdemo.flows.withInProcessMultiSigner(
+        com.soneso.smartdemo.flows.withInProcessMultiSigner(
             toDelegatedKeyPairs(delegatedSecretKeysForAuth),
             toEd25519Secrets(ed25519SecretKeys)
         ) {
@@ -705,7 +745,10 @@ class MacOSBridge {
                 validUntil = validUntil,
                 signers = signers,
                 policies = policies,
-                selectedSigners = selectedSigners
+                selectedSigners = selectedSigners,
+                registeredPasskeys = signers.filter {
+                    com.soneso.smartdemo.flows.passkeyCredentialId(it) in registeredPasskeyIds
+                }
             )
         }
     }
@@ -769,18 +812,43 @@ class MacOSBridge {
     // =========================================================================
 
     /**
-     * Loads the available signers for the connected wallet and converts them to bridge types.
-     *
-     * Used by the transfer screen signer picker to populate the list of signers Swift can display.
-     *
-     * @return List of [SignerInfoBridge] with type, display name, identifier, signing capability,
-     *   and optional hex key data.
+     * Loads the signers and the requirement of the rule that authorizes a call on
+     * [contractAddress], from one read of the rules. Screens call it when the user submits, so
+     * the sheet offers the signers as they are now. Throws when the rules or the latest ledger
+     * cannot be read; the screen then submits nothing.
      */
     @Throws(Exception::class)
-    suspend fun loadAvailableSigners(): List<SignerInfoBridge> {
-        val signerInfos = com.soneso.smartdemo.flows.loadAvailableSigners()
-        return signerInfos.map { info -> convertSignerInfoToBridge(info.signer, info.canSign) }
+    suspend fun loadSignerChoice(contractAddress: String): SignerChoiceBridge {
+        val connected = DemoState.credentialId
+        val choice = com.soneso.smartdemo.flows.loadSignerChoice(ContextRuleType.CallContract(contractAddress))
+        val bridged = choice.signers.associate { signer ->
+            val canSign = connected != null && SmartAccountBuilders.signerMatchesCredentialId(signer, connected)
+            signer.uniqueKey to convertSignerInfoToBridge(signer, canSign)
+        }
+        val preselected = com.soneso.smartdemo.flows.initialSignerSelection(
+            signers = choice.signers,
+            requirement = choice.requirement,
+            storedCredentialIds = choice.storedCredentialIds,
+            connectedCredentialId = connected,
+            connectedWalletAddress = null
+        )
+        return SignerChoiceBridge(
+            signers = choice.signers.mapNotNull { bridged[it.uniqueKey] },
+            requirementRuleName = choice.requirement?.ruleName,
+            requiredIdentifiers = choice.requirement?.signers.orEmpty().mapNotNull { bridged[it.uniqueKey]?.identifier },
+            preselectedIdentifiers = preselected.mapNotNull { bridged[it]?.identifier },
+            connectedPasskeyOnly = com.soneso.smartdemo.flows.isConnectedPasskeyOnly(choice.signers, connected),
+            needsPasskeyConnection = com.soneso.smartdemo.flows.needsPasskeyConnection(choice.signers, connected),
+            requirement = choice.requirement
+        )
     }
+
+    /**
+     * Explains a failed signer-authorized operation: the account's UnvalidatedContext refusal in
+     * plain words, and otherwise [message], naming the passkey whose prompt failed.
+     */
+    fun describeAuthorizationFailure(message: String): String =
+        com.soneso.smartdemo.util.describeAuthorizationFailure(message, DemoState.takeFailedPasskeyCredentialId())
 
     /**
      * Loads available passkey signers from on-chain context rules, optionally excluding the
@@ -822,6 +890,9 @@ class MacOSBridge {
 
     /** Returns the active passkey credential ID (Base64URL), or null if disconnected. */
     fun getCredentialId(): String? = DemoState.credentialId
+
+    /** Returns the contract address of the saved wallet, or null if none is saved. */
+    fun getSavedContractId(): String? = DemoState.savedWallet?.contractId
 
     /** Returns the connected wallet's XLM balance display string, or null if unknown. */
     fun getBalance(): String? = DemoState.balance
@@ -981,9 +1052,11 @@ class MacOSBridge {
      *
      * @param editDiff The computed diff from Swift form state.
      * @param signerDescriptors Selected signers for multi-signer auth. Empty = single-signer mode.
+     * @param selectedFor The requirement [signerDescriptors] were chosen for, from [loadSignerChoice].
      * @param delegatedSecretKeys Map of G-address to secret key for delegated signers in the picker.
      * @param ed25519SecretKeys Map of `"<verifierAddress>:<publicKeyHex>"` to hex-encoded 32-byte seed
      *   for in-process Ed25519 co-signers. Empty if none.
+     * @param cancellation Ends the call with a cancellation.
      * @param onProgress Callback for per-operation progress messages.
      * @return [ContextRuleEditResultBridge] with completion details or error.
      * @throws IllegalStateException if a new-signer descriptor or removed signer ID cannot be
@@ -993,10 +1066,13 @@ class MacOSBridge {
     suspend fun submitContextRuleEdits(
         editDiff: ContextRuleEditDiffBridge,
         signerDescriptors: List<SignerDescriptor>,
+        selectedFor: SignerRequirement?,
         delegatedSecretKeys: Map<String, String>,
         ed25519SecretKeys: Map<String, String> = emptyMap(),
+        cancellation: BridgeCancellation,
         onProgress: (String) -> Unit
-    ): ContextRuleEditResultBridge {
+    ): ContextRuleEditResultBridge = cancellation.run {
+        forgetEarlierPasskeyFailure()
         // Load rules once; derive passkey signers from the same snapshot to avoid a second RPC call.
         // A fetch failure propagates: new and removed signers are resolved against this snapshot,
         // so continuing without it would silently drop requested operations.
@@ -1011,7 +1087,7 @@ class MacOSBridge {
                 signer = signer,
                 onChainId = null,
                 isOriginal = false,
-                isPending = desc.isPending
+                registeredHere = desc.type.lowercase() == "passkey" && desc.value in editDiff.registeredPasskeyIds
             )
         }
 
@@ -1087,6 +1163,18 @@ class MacOSBridge {
         // Resolve selected signers for multi-signer mode.
         val selectedSigners = resolveSelectedSigners(signerDescriptors, allPasskeySigners)
 
+        // An applied step can change the signers the next step needs. The sheet cannot be shown
+        // again in the middle of a bridge call, so a changed requirement stops the edit with a
+        // message to edit the rule again, which loads the signers as they are then.
+        val walletContext = ContextRuleType.CallContract(
+            DemoState.contractId ?: throw IllegalStateException("Smart account contract ID not set")
+        )
+        val refresh = com.soneso.smartdemo.flows.EditSignerRefresh(
+            selectedFor = selectedFor,
+            load = { com.soneso.smartdemo.flows.loadSignerChoice(walletContext) },
+            reselect = { null }
+        )
+
         // Call the flow orchestrator. Keep the in-process signing material registered for the
         // entire edit sequence — submitContextRuleEdits runs each change as a separate transaction
         // and the wrapper clears once when the whole sequence completes.
@@ -1097,11 +1185,11 @@ class MacOSBridge {
             com.soneso.smartdemo.flows.submitContextRuleEdits(
                 diff = diff,
                 selectedSigners = selectedSigners,
+                refresh = refresh,
                 onProgress = onProgress
             )
         }
-
-        return ContextRuleEditResultBridge(
+        ContextRuleEditResultBridge(
             success = result.success,
             completedOperations = result.completedOperations,
             totalOperations = result.totalOperations,
@@ -1109,7 +1197,8 @@ class MacOSBridge {
             authGuardMessage = result.authGuardMessage,
             error = result.error,
             failedStep = result.failedStep,
-            transactionHashes = result.transactionHashes
+            transactionHashes = result.transactionHashes,
+            confirmationOffers = result.confirmationOffers
         )
     }
 
@@ -1413,14 +1502,14 @@ class MacOSBridge {
 
         val signerDescs = rule.signers.map { signer ->
             when (signer) {
-                is DelegatedSigner -> SignerDescriptor(type = "delegated", value = signer.address, isPending = false)
+                is DelegatedSigner -> SignerDescriptor(type = "delegated", value = signer.address)
                 is ExternalSigner -> {
                     val credId = SmartAccountBuilders.getCredentialIdStringFromSigner(signer)
                     if (credId != null) {
-                        SignerDescriptor(type = "passkey", value = credId, isPending = false)
+                        SignerDescriptor(type = "passkey", value = credId)
                     } else {
                         // Ed25519 signer: expose hex-encoded public key (full keyData).
-                        SignerDescriptor(type = "ed25519", value = signer.keyData.toHexString(), isPending = false)
+                        SignerDescriptor(type = "ed25519", value = signer.keyData.toHexString())
                     }
                 }
             }
@@ -1682,6 +1771,21 @@ class MacOSBridge {
  * a window the user can see. A detached NSWindow is constructed only when the
  * application has no visible window at all.
  */
+/**
+ * Lets a Swift task cancel the bridge call it passes this to: Swift calls [cancel] from its task
+ * cancellation handler, and the Kotlin coroutine of the call ends with a cancellation.
+ */
+class BridgeCancellation {
+    private val job = Job()
+
+    /** Cancels the call, also before it starts. Safe to call from any thread. */
+    fun cancel() {
+        job.cancel()
+    }
+
+    internal suspend fun <T> run(block: suspend () -> T): T = withContext(job) { block() }
+}
+
 private class MacOSPresentationContextProvider :
     NSObject(),
     ASAuthorizationControllerPresentationContextProvidingProtocol {

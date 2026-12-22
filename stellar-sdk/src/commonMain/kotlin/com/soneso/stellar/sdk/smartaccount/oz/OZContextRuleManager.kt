@@ -51,7 +51,8 @@ import kotlinx.coroutines.ensureActive
  *
  * `toString` returns a short key that error messages use to name a context: `Default`,
  * `CallContract:<contract address>`, `CreateContract:<WASM hash in lowercase hex>` and
- * `CreateContractExternalRef:<owner>:<tag>`.
+ * `CreateContractExternalRef:<owner>:<tag>`. A deployment whose reference tag is not valid
+ * UTF-8 is named `CreateContractExternalRef:<owner>:invalid UTF-8 tag <tag bytes in lowercase hex>`.
  */
 sealed class ContextRuleType {
     /**
@@ -97,6 +98,9 @@ sealed class ContextRuleType {
      * The hash is resolved when the contract is deployed, so the rule trusts the owner contract
      * to keep the reference pointing at acceptable code. An account build without this rule
      * kind, such as stellar-accounts 0.7, rejects it during simulation.
+     *
+     * A deployment matches when its reference tag is the UTF-8 encoding of [tag]. A reference
+     * tag that is not valid UTF-8 matches no rule of this kind, only a [ContextRuleType.Default] rule.
      *
      * @property owner Contract address (C-address) that stores the executable reference
      * @property tag The tag the reference is stored under
@@ -191,8 +195,8 @@ data class ParsedContextRule(
 )
 
 /**
- * Whether this rule has expired at [latestLedger]. As in smart-account-kit, a rule valid until
- * ledger N still authorizes in ledger N.
+ * Whether this rule has expired at [latestLedger]. A rule valid until ledger N still authorizes
+ * in ledger N.
  */
 internal fun ParsedContextRule.isExpiredAt(latestLedger: Long): Boolean =
     validUntil.let { it != null && it.toLong() < latestLedger }
@@ -311,7 +315,7 @@ class OZContextRuleManager internal constructor(
      *     validUntil = 12345678u,
      *     signers = listOf(webAuthnSigner, delegatedSigner),
      *     policies = mapOf(
-     *         thresholdPolicyAddress to Scv.toU32(2u),
+     *         thresholdPolicyAddress to PolicyInstallParams.SimpleThreshold(2u).toScVal(),
      *         spendingLimitPolicyAddress to limitScVal
      *     )
      * )
@@ -647,7 +651,7 @@ class OZContextRuleManager internal constructor(
      * Expected keys (alphabetical): context_type, id, name, policies, policy_ids,
      * signer_ids, signers, valid_until. Every key must be one of these symbols, present once; every
      * field is required except signer_ids and policy_ids, which builds before stellar-contracts
-     * 1e513890 lack and which then read as empty, as smart-account-kit decodes them.
+     * 1e513890 lack and which then read as empty.
      *
      * @param scVal The raw ScVal containing the context rule data
      * @return The parsed context rule
@@ -867,13 +871,20 @@ class OZContextRuleManager internal constructor(
      * 3. If 1 candidate: use it, whatever its signers
      * 4. Tier 1, exact signer match: same signers and same count in both directions
      * 5. Tier 2, rule subset: all rule signers appear in selected signers, no policies
-     * 6. Within a tier, when its matches hold a rule whose context type is not
+     * 6. In tiers 1 and 2, when the matches hold a rule whose context type is not
      *    [ContextRuleType.Default], the Default rules are dropped from that tier's matches.
      *    A rule for the exact context is preferred over a Default rule that matches
      *    equally, so the policies of the specific rule are checked.
-     * 7. The first tier with exactly 1 remaining match decides. The preference holds per
-     *    tier: when the specific rules of tier 1 tie, tier 2 can still choose a Default rule.
-     * 8. Otherwise: throw an error. With several candidates it lists them and asks the
+     * 7. Tier 1 decides when exactly 1 match remains, tier 2 when tier 1 does not decide and
+     *    exactly 1 match remains. The preference holds per tier: when the specific rules of
+     *    tier 1 tie, tier 2 can still choose a Default rule. Two or more remaining tier 2
+     *    matches throw the error of step 9.
+     * 8. Tier 3, when tier 2 has no match and [selectedSigners] is not empty: the candidates
+     *    that have at least one policy and whose signers include every selected signer.
+     *    Exactly 1 such rule decides, whatever its context type; several, a specific and a
+     *    Default rule included, throw the error of step 9. The chosen rule's policies decide
+     *    on chain whether the selected signers suffice.
+     * 9. Otherwise: throw an error. With several candidates it lists them and asks the
      *    caller to pass the rule IDs. Without a candidate it names the rules step 1 dropped
      *    for the context.
      *
@@ -895,9 +906,9 @@ class OZContextRuleManager internal constructor(
             latestLedger == null || !rule.isExpiredAt(latestLedger.toLong())
         }
 
-        return contexts.map { contextType ->
+        return contexts.map { context ->
             val candidates = activeRules.filter { rule ->
-                contextRuleTypeMatches(rule.contextType, contextType)
+                contextRuleTypeMatches(rule.contextType, context)
             }
 
             if (candidates.size == 1) {
@@ -908,11 +919,7 @@ class OZContextRuleManager internal constructor(
             val exactSignerMatches = preferSpecificRules(candidates.filter { rule ->
                 if (rule.signers.size != selectedSigners.size) return@filter false
 
-                selectedSigners.all { selected ->
-                    rule.signers.any { ruleSigner ->
-                        SmartAccountBuilders.signersEqual(ruleSigner, selected)
-                    }
-                } && rule.signers.all { ruleSigner ->
+                everySelectedInRule(rule, selectedSigners) && rule.signers.all { ruleSigner ->
                     selectedSigners.any { selected ->
                         SmartAccountBuilders.signersEqual(ruleSigner, selected)
                     }
@@ -936,9 +943,20 @@ class OZContextRuleManager internal constructor(
                 return@map signerSubsetMatches[0].id
             }
 
+            // Tier 3: the rule has policies and its signers include every selected signer. A tie in
+            // tier 2 skips it, and so does an empty selection, which every rule would include.
+            if (signerSubsetMatches.isEmpty() && selectedSigners.isNotEmpty()) {
+                val selectedSubsetMatches = candidates.filter { rule ->
+                    rule.policies.isNotEmpty() && everySelectedInRule(rule, selectedSigners)
+                }
+                if (selectedSubsetMatches.size == 1) {
+                    return@map selectedSubsetMatches[0].id
+                }
+            }
+
             if (candidates.isEmpty()) {
                 val expiredIds = expiredRules
-                    .filter { rule -> contextRuleTypeMatches(rule.contextType, contextType) }
+                    .filter { rule -> contextRuleTypeMatches(rule.contextType, context) }
                     .joinToString(", ") { it.id.toString() }
                 // The public listing still returns expired rules, so the error says why they did not count.
                 val expiredNote = if (expiredIds.isEmpty()) {
@@ -948,14 +966,14 @@ class OZContextRuleManager internal constructor(
                 }
                 throw ValidationException.invalidInput(
                     "contextRuleIds",
-                    "No context rule matches $contextType. Add a rule for this context type or a Default rule.$expiredNote"
+                    "No context rule matches $context. Add a rule for this context type or a Default rule.$expiredNote"
                 )
             }
 
             val ids = candidates.joinToString(", ") { it.id.toString() }
             throw ValidationException.invalidInput(
                 "contextRuleIds",
-                "Unable to resolve a unique context rule for $contextType. " +
+                "Unable to resolve a unique context rule for $context. " +
                     "Pass the rule IDs through resolveContextRuleIds. " +
                     "Matched ${candidates.size} rules: $ids."
             )
@@ -965,19 +983,19 @@ class OZContextRuleManager internal constructor(
     // MARK: - Build Invocation Context Types
 
     /**
-     * Extracts context types from an auth entry's invocation tree.
+     * Extracts the contexts an auth entry's invocation tree requires.
      *
-     * Walks the invocation tree recursively and extracts the context type for each invocation:
+     * Walks the invocation tree recursively and extracts the context of each invocation:
      * - ContractFn invocations produce [ContextRuleType.CallContract] with the contract address
      * - Create contract invocations produce [ContextRuleType.CreateContract] with the WASM hash,
      *   or [ContextRuleType.CreateContractExternalRef] with the owner and tag of an executable
-     *   reference
+     *   reference; a tag that is not valid UTF-8 gives a context without a type
      *
      * @param entry The auth entry whose invocation tree to traverse
-     * @return Ordered list of context types, one per invocation node (depth-first)
+     * @return Ordered list of contexts, one per invocation node (depth-first)
      */
-    private fun buildInvocationContextTypes(entry: SorobanAuthorizationEntryXdr): List<ContextRuleType> {
-        val result = mutableListOf<ContextRuleType>()
+    private fun buildInvocationContextTypes(entry: SorobanAuthorizationEntryXdr): List<InvocationContext> {
+        val result = mutableListOf<InvocationContext>()
         collectInvocationContextTypes(entry.rootInvocation.function, result)
         collectSubInvocationContextTypes(entry.rootInvocation.subInvocations, result)
         return result
@@ -985,7 +1003,7 @@ class OZContextRuleManager internal constructor(
 
     private fun collectInvocationContextTypes(
         function: SorobanAuthorizedFunctionXdr,
-        result: MutableList<ContextRuleType>
+        result: MutableList<InvocationContext>
     ) {
         when (function) {
             is SorobanAuthorizedFunctionXdr.ContractFn -> {
@@ -997,7 +1015,7 @@ class OZContextRuleManager internal constructor(
                         "Failed to parse contract address from ContractFn invocation: ${e.message}"
                     )
                 }
-                result.add(ContextRuleType.CallContract(contractAddress))
+                result.add(InvocationContext(ContextRuleType.CallContract(contractAddress)))
             }
             is SorobanAuthorizedFunctionXdr.CreateContractHostFn ->
                 result.add(createContractContextType(function.value.executable))
@@ -1008,7 +1026,7 @@ class OZContextRuleManager internal constructor(
 
     private fun collectSubInvocationContextTypes(
         subInvocations: List<SorobanAuthorizedInvocationXdr>,
-        result: MutableList<ContextRuleType>
+        result: MutableList<InvocationContext>
     ) {
         for (subInvocation in subInvocations) {
             collectInvocationContextTypes(subInvocation.function, result)
@@ -1017,13 +1035,15 @@ class OZContextRuleManager internal constructor(
     }
 
     /**
-     * Maps the executable of a create-contract invocation to the context type the contract
-     * matches: [ContextRuleType.CreateContract] for a WASM hash,
-     * [ContextRuleType.CreateContractExternalRef] for an executable reference.
+     * Maps the executable of a create-contract invocation to the context the contract matches:
+     * [ContextRuleType.CreateContract] for a WASM hash, [ContextRuleType.CreateContractExternalRef]
+     * for an executable reference. The reference's tag is the text its bytes spell in strict
+     * UTF-8, a leading byte order mark kept. A tag that is not valid UTF-8 gives a context
+     * without a type, named with the owner and the tag bytes in hex.
      */
-    private fun createContractContextType(executable: ContractExecutableXdr): ContextRuleType {
+    private fun createContractContextType(executable: ContractExecutableXdr): InvocationContext {
         return when (executable) {
-            is ContractExecutableXdr.WasmHash -> ContextRuleType.CreateContract(executable.value.value)
+            is ContractExecutableXdr.WasmHash -> InvocationContext(ContextRuleType.CreateContract(executable.value.value))
             is ContractExecutableXdr.ExternalRef -> {
                 val owner = try {
                     Address.fromSCAddress(executable.value.executableOwner).toString()
@@ -1033,7 +1053,11 @@ class OZContextRuleManager internal constructor(
                         "Failed to parse the executable reference owner of a CreateContract invocation: ${e.message}"
                     )
                 }
-                ContextRuleType.CreateContractExternalRef(owner, executable.value.tag.decodeToString())
+                val tagBytes = executable.value.tag
+                val tag = Util.utf8OrNull(tagBytes) ?: return InvocationContext(
+                    null, "CreateContractExternalRef:$owner:invalid UTF-8 tag ${Util.bytesToHex(tagBytes)}"
+                )
+                InvocationContext(ContextRuleType.CreateContractExternalRef(owner, tag))
             }
             is ContractExecutableXdr.Void -> throw ValidationException.invalidInput(
                 "executable",
@@ -1045,31 +1069,52 @@ class OZContextRuleManager internal constructor(
     // MARK: - Context Rule Type Matching
 
     /**
-     * Checks if a rule's context type matches a required context type.
+     * Checks if a rule's context type matches the context an invocation requires.
      *
-     * [ContextRuleType.Default] matches any required context type, acting as a fallback.
-     * Other types require an exact equality match.
+     * [ContextRuleType.Default] matches any required context, acting as a fallback, also one
+     * without a type. Other types require an exact equality match.
      *
      * @param ruleType The context type defined in the rule
-     * @param requiredType The context type required by the invocation
-     * @return true if the rule's context type matches the required type
+     * @param required The context required by the invocation
+     * @return true if the rule's context type matches the required context
      */
-    private fun contextRuleTypeMatches(ruleType: ContextRuleType, requiredType: ContextRuleType): Boolean {
+    private fun contextRuleTypeMatches(ruleType: ContextRuleType, required: InvocationContext): Boolean {
         if (ruleType is ContextRuleType.Default) return true
-        return ruleType == requiredType
+        return ruleType == required.type
     }
 
     /**
-     * Drops the Default rules from [matches], the matches of one tier, when they hold a rule
-     * for the exact context.
+     * The context one invocation needs a rule for.
      *
-     * Within a tier a rule for the exact context is preferred over a Default rule that matches
-     * equally, so the policies of the specific rule are checked. A later tier can still choose
-     * a Default rule.
+     * @property type The context type the rules of this type match; null for a deployment from an
+     *   executable reference whose tag bytes are not valid UTF-8. The contract compares tag
+     *   bytes and a rule's tag is a string, so only a Default rule matches such a context.
+     * @property label The printed form of the context in error messages
+     */
+    private class InvocationContext(val type: ContextRuleType?, private val label: String = type.toString()) {
+        override fun toString(): String = label
+    }
+
+    /**
+     * Drops the Default rules from [matches], the matches of tier 1 or tier 2, when they
+     * hold a rule for the exact context.
+     *
+     * Within such a tier a rule for the exact context is preferred over a Default rule that
+     * matches equally, so the policies of the specific rule are checked. A later tier can
+     * still choose a Default rule. Tier 3 has no such preference.
      */
     private fun preferSpecificRules(matches: List<ParsedContextRule>): List<ParsedContextRule> {
         val specific = matches.filter { it.contextType !is ContextRuleType.Default }
         return specific.ifEmpty { matches }
+    }
+
+    /** Whether every signer in [selectedSigners] is one of the signers of [rule]; tiers 1 and 3 check it. */
+    private fun everySelectedInRule(rule: ParsedContextRule, selectedSigners: List<SmartAccountSigner>): Boolean {
+        return selectedSigners.all { selected ->
+            rule.signers.any { ruleSigner ->
+                SmartAccountBuilders.signersEqual(ruleSigner, selected)
+            }
+        }
     }
 
     // MARK: - Update Context Rule Name

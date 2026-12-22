@@ -7,6 +7,9 @@
 
 package com.soneso.smartdemo
 
+import com.soneso.smartdemo.flows.PasskeyConfirmationOffer
+import com.soneso.smartdemo.flows.SignerRequirement
+
 /**
  * Swift-friendly activity log entry.
  *
@@ -55,14 +58,10 @@ data class PolicyInfoBridge(
  *   - "delegated": the G-address of the Stellar account.
  *   - "ed25519": lowercase hex-encoded 32-byte public key.
  *   - "passkey": Base64URL-encoded credential ID (used to look up the full signer from context rules).
- * @property isPending True only for passkeys registered via the WebAuthn ceremony in the current
- *   editing session, i.e. a local pending credential exists and is cleaned up once the signer is
- *   added on-chain. False for reused passkeys and all other signer types.
  */
 data class SignerDescriptor(
     val type: String,
-    val value: String,
-    val isPending: Boolean
+    val value: String
 )
 
 /**
@@ -150,6 +149,32 @@ data class SignerInfoBridge(
 )
 
 /**
+ * The signers of the connected account and the requirement of the rule that authorizes an
+ * operation, loaded fresh for one submission.
+ *
+ * @property signers Every signer of the account's rules, each once.
+ * @property requirementRuleName Name of the policy-free authorizing rule whose signers must all
+ *   sign, or null when no such requirement is known.
+ * @property requiredIdentifiers [SignerInfoBridge.identifier] of every required signer.
+ * @property preselectedIdentifiers Signers the sheet selects when it opens: the connected passkey
+ *   and the required passkeys this device stores.
+ * @property connectedPasskeyOnly True when the connected passkey is the only signer, so the
+ *   operation signs without the sheet.
+ * @property needsPasskeyConnection True when no passkey is connected and there is no signer to
+ *   pick, so the operation ends without a submission.
+ * @property requirement The requirement the sheet shows, passed back with the chosen signers.
+ */
+data class SignerChoiceBridge(
+    val signers: List<SignerInfoBridge>,
+    val requirementRuleName: String?,
+    val requiredIdentifiers: List<String>,
+    val preselectedIdentifiers: List<String>,
+    val connectedPasskeyOnly: Boolean,
+    val needsPasskeyConnection: Boolean,
+    val requirement: SignerRequirement?
+)
+
+/**
  * A context rule membership row for the account-signers screen.
  *
  * @property ruleId On-chain context rule ID as Long (converted from UInt to avoid
@@ -173,10 +198,13 @@ data class RuleMembershipBridge(
  *
  * @property signerInfo Classified signer display info.
  * @property ruleMemberships All context rules this signer appears in.
+ * @property needsConfirmation True for a passkey that connects to the wallet on this device only
+ *   after [MacOSBridge.confirmPasskeyOnThisDevice].
  */
 data class SignerEntryBridge(
     val signerInfo: SignerInfoBridge,
-    val ruleMemberships: List<RuleMembershipBridge>
+    val ruleMemberships: List<RuleMembershipBridge>,
+    val needsConfirmation: Boolean
 )
 
 /**
@@ -198,6 +226,8 @@ data class SignerEntryBridge(
  *   [modifiedPolicyDescriptors]).
  * @property expiryChanged True if the expiration was modified.
  * @property newExpiry The new absolute expiry ledger number, or null to remove expiry.
+ * @property registeredPasskeyIds Credential IDs of the new passkey signers the form registered,
+ *   as opposed to ones picked from existing signers.
  */
 data class ContextRuleEditDiffBridge(
     val ruleId: Int,
@@ -210,7 +240,8 @@ data class ContextRuleEditDiffBridge(
     val modifiedPolicyDescriptors: List<PolicyDescriptor>,
     val modifiedPolicyIds: List<Int>,
     val expiryChanged: Boolean,
-    val newExpiry: Int?
+    val newExpiry: Int?,
+    val registeredPasskeyIds: List<String>
 )
 
 /**
@@ -229,6 +260,7 @@ data class ContextRuleEditDiffBridge(
  * @property transactionHashes Hashes of the transactions submitted by the completed
  *   operations, in execution order (also populated for the operations that succeeded
  *   before a failure).
+ * @property confirmationOffers Passkeys the result card offers to let connect on this device.
  */
 data class ContextRuleEditResultBridge(
     val success: Boolean,
@@ -238,7 +270,8 @@ data class ContextRuleEditResultBridge(
     val authGuardMessage: String?,
     val error: String?,
     val failedStep: String?,
-    val transactionHashes: List<String>
+    val transactionHashes: List<String>,
+    val confirmationOffers: List<PasskeyConfirmationOffer>
 )
 
 /**

@@ -95,12 +95,9 @@ struct SignerItem: Identifiable {
     var onChainId: Int32? = nil
     /// True if this signer was loaded from the existing on-chain rule.
     var isOriginal: Bool = false
-    /// True only for passkeys registered via the WebAuthn ceremony in this session,
-    /// i.e. a local pending credential exists. Reused passkeys stay false.
-    var isPending: Bool = false
 
     var descriptor: SignerDescriptor {
-        SignerDescriptor(type: type, value: identifier, isPending: isPending)
+        SignerDescriptor(type: type, value: identifier)
     }
 }
 
@@ -158,6 +155,8 @@ final class ContextRuleBuilderViewModel: ObservableObject {
     @Published var isLoadingPasskeys: Bool = false
     @Published var newPasskeyName: String = ""
     @Published var isRegistering: Bool = false
+    /// Credential IDs of the passkeys this form registered, as opposed to ones picked from existing signers.
+    private var registeredPasskeyIds: Set<String> = []
 
     // MARK: - Policy management
 
@@ -177,6 +176,16 @@ final class ContextRuleBuilderViewModel: ObservableObject {
     @Published var submissionSuccess: Bool = false
     @Published var submissionError: String? = nil
     @Published var hasSubmitted: Bool = false
+    /// Passkeys the create result card offers to let connect on this device.
+    @Published var createOffers: [PasskeyConfirmationOffer] = []
+    /// Credential ID of the offered passkey whose confirmation runs, or nil.
+    @Published var confirmingOfferId: String? = nil
+    /// Outcome of the last failed or cancelled confirmation, per offered credential ID.
+    @Published var offerOutcomes: [String: String] = [:]
+    /// Work the screen started; `cancelWork()` cancels it when the screen disappears.
+    private var tasks: [Task<Void, Never>] = []
+    /// Changes when `cancelWork()` runs, so callbacks queued by cancelled work write nothing.
+    private var generation = 0
 
     // MARK: - Edit mode submission state
 
@@ -239,12 +248,30 @@ final class ContextRuleBuilderViewModel: ObservableObject {
     @Published var originalName: String = ""
     /// All signers from all on-chain rules for the "Reuse Signer" picker.
     @Published var allOnChainSigners: [SignerInfoBridge] = []
-    /// Available signers for the multi-signer picker.
-    @Published var availableSignersForPicker: [SignerInfoBridge] = []
-    @Published var signersForPickerLoaded: Bool = false
-    /// True when the picker signer fetch failed; distinguishes load-failed from
-    /// loaded-empty so the UI can warn that multi-signer routing is unavailable.
-    @Published var signersForPickerLoadFailed: Bool = false
+    /// The signers and the requirement of the authorizing rule, loaded when the user
+    /// submitted; the multi-signer sheet shows them.
+    @Published var signerChoice: SignerChoiceBridge? = nil
+    /// Why the signers could not be loaded at the last submit; nothing was submitted.
+    @Published var signerLoadError: String? = nil
+
+    /// The signers the multi-signer sheet offers.
+    var availableSignersForPicker: [SignerInfoBridge] {
+        KotlinInterop.toArray(signerChoice?.signers, as: SignerInfoBridge.self)
+    }
+
+    // MARK: - Screen-owned work
+
+    /// Runs `work` as a task the screen owns.
+    func start(_ work: @escaping () async -> Void) {
+        tasks.append(Task { await work() })
+    }
+
+    /// Cancels the work the screen started, including the Kotlin calls it waits for.
+    func cancelWork() {
+        generation += 1
+        tasks.forEach { $0.cancel() }
+        tasks.removeAll()
+    }
 
     // MARK: - Init
 
@@ -354,17 +381,9 @@ final class ContextRuleBuilderViewModel: ObservableObject {
                 allOnChainSigners = KotlinInterop.toArray(onChainSigners, as: SignerInfoBridge.self)
             } catch {
                 guard KotlinInterop.operationError(error) != .cancelled else { throw error }
-                // Non-fatal: reuse picker will be empty.
+                // The rule loaded; only the reuse picker lacks its signers.
+                errorMessage = "Failed to load the signers to reuse: \(error.localizedDescription)"
             }
-
-            // Load available signers for multi-signer picker. On failure, single-signer
-            // editing stays usable; the load-failed flag drives the warning.
-            guard let pickerLoad = await SignerSelectionSupport.loadAvailableSigners(bridge: bridge) else { return }
-            if !pickerLoad.loadFailed {
-                availableSignersForPicker = pickerLoad.signers
-            }
-            signersForPickerLoaded = true
-            signersForPickerLoadFailed = pickerLoad.loadFailed
 
         } catch {
             guard KotlinInterop.operationError(error) != .cancelled else { return }
@@ -377,17 +396,21 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         guard let ruleId = editRuleId else { return }
         do {
             let parsed = try await bridge.loadContextRuleForEdit(ruleId: ruleId)
+            guard !Task.isCancelled else { return }
 
             try await populateSignersAndPolicies(from: parsed, ruleId: ruleId, bridge: bridge)
+            guard !Task.isCancelled else { return }
 
             // Refresh the cross-rule signer reuse list so it reflects the post-edit
             // on-chain state (a partially applied edit may have added signers).
             do {
                 let onChainSigners = try await bridge.loadAllOnChainSigners()
+                guard !Task.isCancelled else { return }
                 allOnChainSigners = KotlinInterop.toArray(onChainSigners, as: SignerInfoBridge.self)
             } catch {
-                guard KotlinInterop.operationError(error) != .cancelled else { throw error }
-                // Non-fatal: reuse list keeps its previous contents.
+                guard KotlinInterop.operationError(error) != .cancelled, !Task.isCancelled else { return }
+                // The rule reloaded; the reuse list keeps its previous contents.
+                errorMessage = "Failed to load the signers to reuse: \(error.localizedDescription)"
             }
 
             if let validUntil = parsed.validUntil {
@@ -401,7 +424,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
             expiryModified = false
 
         } catch {
-            guard KotlinInterop.operationError(error) != .cancelled else { return }
+            guard KotlinInterop.operationError(error) != .cancelled, !Task.isCancelled else { return }
             errorMessage = "Failed to reload rule: \(error.localizedDescription)"
         }
     }
@@ -466,6 +489,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
                 originalParams: params
             ))
         }
+        guard !Task.isCancelled else { return }
         policies = policyEntries
         originalPolicies = policyEntries
     }
@@ -490,7 +514,8 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         }.compactMap { $0.onChainId }
 
         // New signers: in current but not original.
-        let newSignerDescs = signers.filter { !$0.isOriginal }.map { $0.descriptor }
+        let newSigners = signers.filter { !$0.isOriginal }
+        let newSignerDescs = newSigners.map { $0.descriptor }
 
         // Removed policies: in original but not in current.
         let removedPolicyIds = originalPolicies.filter { orig in
@@ -528,7 +553,8 @@ final class ContextRuleBuilderViewModel: ObservableObject {
             modifiedPolicyDescriptors: modifiedPolicyDescs,
             modifiedPolicyIds: modifiedPolicyIds,
             expiryChanged: expiryModified,
-            newExpiry: nil // Resolved at submission time.
+            newExpiry: nil, // Resolved at submission time.
+            registeredPasskeyIds: newSigners.map { $0.identifier }.filter { registeredPasskeyIds.contains($0) }
         )
     }
 
@@ -625,9 +651,9 @@ final class ContextRuleBuilderViewModel: ObservableObject {
                     displayName: info.displayName.isEmpty
                         ? KotlinInterop.truncateAddress(credId, prefixLength: 8, suffixLength: 8)
                         : info.displayName,
-                    identifier: credId,
-                    isPending: true
+                    identifier: credId
                 ))
+                registeredPasskeyIds.insert(credId)
                 let newBridge = SignerInfoBridge(
                     type: "passkey",
                     displayName: info.displayName,
@@ -687,8 +713,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
     /// Adds a signer chosen from the cross-rule reuse list (edit mode).
     ///
     /// Applies the same validation as the other add paths (duplicate detection, signer
-    /// cap). The entry is a reused on-chain signer, so it is added with `isPending`
-    /// false — no local pending credential exists for it.
+    /// cap).
     ///
     /// - Returns: `true` when the signer was added, `false` when validation rejected it.
     @discardableResult
@@ -701,8 +726,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         signers.append(SignerItem(
             type: signer.type,
             displayName: onChainSignerDisplay(signer),
-            identifier: signer.identifier,
-            isPending: false
+            identifier: signer.identifier
         ))
         signerWeights.removeAll()
         requestScrollToStagedSigners()
@@ -1093,8 +1117,10 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         guard validateForm() else { return }
         fieldErrors = [:]
         errorMessage = nil
+        signerLoadError = nil
         isSubmitting = true
-        defer { isSubmitting = false }
+        // A cancelled task belongs to a dismissed screen and writes nothing.
+        defer { if !Task.isCancelled { isSubmitting = false } }
         hasSubmitted = false
 
         do {
@@ -1107,7 +1133,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
             setSubmissionFailure(submissionErr.errorDescription)
         } catch {
             guard KotlinInterop.operationError(error) != .cancelled else { return }
-            setSubmissionFailure(error.localizedDescription)
+            setSubmissionFailure(bridge.describeAuthorizationFailure(message: error.localizedDescription))
         }
     }
 
@@ -1122,8 +1148,24 @@ final class ContextRuleBuilderViewModel: ObservableObject {
 
     // MARK: - Edit Submission (multi-signer aware)
 
-    /// Called from the submit button or after signer picker confirms.
+    /// Called after the signer picker confirms; a second confirm while the edit runs does nothing.
     func submitEditWithSigners(
+        bridge: MacOSBridge,
+        selectedSigners: [SignerInfoBridge],
+        delegatedSecretKeys: [String: String],
+        ed25519SecretKeys: [String: String]
+    ) async {
+        guard !isSubmitting else { return }
+        await runEdit(
+            bridge: bridge,
+            selectedSigners: selectedSigners,
+            delegatedSecretKeys: delegatedSecretKeys,
+            ed25519SecretKeys: ed25519SecretKeys
+        )
+    }
+
+    /// Submits the edit with `selectedSigners`, chosen for the requirement in `signerChoice`.
+    private func runEdit(
         bridge: MacOSBridge,
         selectedSigners: [SignerInfoBridge],
         delegatedSecretKeys: [String: String],
@@ -1133,12 +1175,15 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         guard !diff.isEmpty else { return }
 
         isSubmitting = true
-        defer { isSubmitting = false }
+        // A cancelled task belongs to a dismissed screen and writes nothing.
+        defer { if !Task.isCancelled { isSubmitting = false } }
         errorMessage = nil
         editResult = nil
+        offerOutcomes = [:]
         // Clear any previous attempt's progress so an error thrown before the first
         // operation reports zero completed operations.
         submissionProgress = nil
+        let generation = self.generation
 
         do {
             // Resolve expiry if changed.
@@ -1164,6 +1209,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
                         return
                     }
                     let absoluteLedgerKt = try await bridge.resolveAbsoluteLedger(offset: offset)
+                    guard !Task.isCancelled else { return }
                     resolvedDiff = diff.withResolvedExpiry(absoluteLedgerKt.int32Value)
                 } else {
                     resolvedDiff = diff.withResolvedExpiry(nil)
@@ -1191,48 +1237,43 @@ final class ContextRuleBuilderViewModel: ObservableObject {
                 modifiedPolicyDescriptors: resolvedDiff.modifiedPolicyDescriptors,
                 modifiedPolicyIds: resolvedDiff.modifiedPolicyIds.map { KotlinInt(value: $0) },
                 expiryChanged: resolvedDiff.expiryChanged,
-                newExpiry: resolvedDiff.newExpiry.map { KotlinInt(value: $0) }
+                newExpiry: resolvedDiff.newExpiry.map { KotlinInt(value: $0) },
+                registeredPasskeyIds: resolvedDiff.registeredPasskeyIds
             )
 
             // Build signer descriptors for multi-signer auth.
-            // isPending only describes newly registered passkeys in the edit diff;
-            // auth signers are existing on-chain signers, so it is always false here.
             let signerDescs = selectedSigners.map { info in
-                SignerDescriptor(type: info.type, value: info.identifier, isPending: false)
+                SignerDescriptor(type: info.type, value: info.identifier)
             }
 
             var stepCount = 0
-            let result = try await bridge.submitContextRuleEdits(
-                editDiff: bridgeDiff,
-                signerDescriptors: signerDescs,
-                delegatedSecretKeys: delegatedSecretKeys,
-                ed25519SecretKeys: ed25519SecretKeys,
-                onProgress: { [weak self] msg in
-                    Task { @MainActor in
-                        stepCount += 1
-                        self?.submissionProgress = SubmissionProgress(
-                            isActive: true,
-                            currentStep: msg,
-                            completedSteps: stepCount - 1,
-                            totalSteps: totalOps,
-                            infoMessages: self?.submissionProgress?.infoMessages ?? []
-                        )
+            let result = try await cancellableBridgeCall { cancellation in
+                try await bridge.submitContextRuleEdits(
+                    editDiff: bridgeDiff,
+                    signerDescriptors: signerDescs,
+                    selectedFor: signerChoice?.requirement,
+                    delegatedSecretKeys: delegatedSecretKeys,
+                    ed25519SecretKeys: ed25519SecretKeys,
+                    cancellation: cancellation,
+                    onProgress: { [weak self] msg in
+                        Task { @MainActor in
+                            guard self?.generation == generation else { return }
+                            stepCount += 1
+                            self?.submissionProgress = SubmissionProgress(
+                                isActive: true,
+                                currentStep: msg,
+                                completedSteps: stepCount - 1,
+                                totalSteps: totalOps,
+                                infoMessages: self?.submissionProgress?.infoMessages ?? []
+                            )
+                        }
                     }
-                }
-            )
+                )
+            }
 
+            guard !Task.isCancelled else { return }
             submissionProgress?.isActive = false
-
-            editResult = EditResult(
-                success: result.success,
-                completedOperations: Int(result.completedOperations),
-                totalOperations: Int(result.totalOperations),
-                partialDueToAuthGuard: result.partialDueToAuthGuard,
-                authGuardMessage: result.authGuardMessage,
-                error: result.error,
-                failedStep: result.failedStep,
-                transactionHashes: (result.transactionHashes as? [String]) ?? []
-            )
+            editResult = EditResult(result, describeError: { bridge.describeAuthorizationFailure(message: $0) })
 
             if result.success && !result.partialDueToAuthGuard {
                 // Full success -- view will dismiss.
@@ -1245,9 +1286,10 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         } catch {
             // Thrown errors abort the sequence without a flow result. The rule is reloaded
             // only for flow-returned failures above, where the on-chain state may have
-            // partially advanced.
+            // partially advanced. A cancelled edit belongs to a dismissed screen: the activity
+            // log holds what it applied.
+            guard KotlinInterop.operationError(error) != .cancelled, !Task.isCancelled else { return }
             submissionProgress?.isActive = false
-            guard KotlinInterop.operationError(error) != .cancelled else { return }
             let msg = error.localizedDescription
             if bridge.isUserCancellation(message: msg) {
                 editResult = EditResult(
@@ -1263,7 +1305,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
                 scrollTarget = Self.scrollAnchorEditResult
                 ActivityLogState.shared.info(message: "Edit cancelled by user")
             } else {
-                errorMessage = msg
+                errorMessage = bridge.describeAuthorizationFailure(message: msg)
                 scrollTarget = Self.scrollAnchorError
                 ActivityLogState.shared.error(message: "Edit failed: \(msg)")
             }
@@ -1272,27 +1314,54 @@ final class ContextRuleBuilderViewModel: ObservableObject {
 
     // MARK: - Private Submission Helpers
 
+    /// Loads the signers and the requirement of the rule that authorizes a call on the wallet.
+    /// Returns nil, with `signerLoadError` set on a failure or `errorMessage` set when the save
+    /// needs a connected passkey, when nothing may be submitted; a cancelled task gets nil and
+    /// nothing set.
+    private func loadSignerChoice(bridge: MacOSBridge) async -> SignerChoiceBridge? {
+        guard let contractId = bridge.getContractId() else { return nil }
+        let load = await SignerSelectionSupport.loadSignerChoice(
+            bridge: bridge,
+            contractAddress: contractId,
+            action: "Saving the rule"
+        )
+        guard !Task.isCancelled else { return nil }
+        switch load {
+        case .loaded(let choice):
+            return choice
+        case .failed(let message):
+            signerLoadError = message
+            return nil
+        case .needsPasskeyConnection(let message):
+            errorMessage = message
+            scrollTarget = Self.scrollAnchorError
+            return nil
+        case nil:
+            return nil
+        }
+    }
+
     private func submitEdit(bridge: MacOSBridge) async throws {
         guard let diff = computeEditDiff() else { return }
         if diff.isEmpty {
-            throw SubmissionError.operationFailed("No changes to apply")
+            // Edit mode reports on the error card; the submission result card belongs to create mode.
+            errorMessage = "No changes to apply"
+            scrollTarget = Self.scrollAnchorError
+            return
         }
 
-        // A context-rule edit is an admin operation authorized by the wallet's signer set
-        // (the SDK selects the authorizing rule), not by the signers of the rule being edited. Gate
-        // multi-signer routing on the same all-rules signer list the picker offers, matching
-        // the create path.
-        let isSinglePasskey = !(signersForPickerLoaded && availableSignersForPicker.count > 1)
-
-        if !isSinglePasskey {
-            // Multi-signer: show signer picker. Submission happens via submitEditWithSigners().
+        // A context-rule edit is an admin operation on the wallet, authorized by the rule the SDK
+        // selects for a call on the wallet, not by the signers of the rule being edited.
+        guard let choice = await loadSignerChoice(bridge: bridge) else { return }
+        signerChoice = choice
+        if !choice.connectedPasskeyOnly {
+            // Multi-signer: show the signer sheet. Submission happens via submitEditWithSigners().
             showSignerPicker = true
-            isSubmitting = false
             return
         }
 
         // Single-signer path: submit directly with empty signers list.
-        await submitEditWithSigners(
+        await runEdit(
             bridge: bridge,
             selectedSigners: [],
             delegatedSecretKeys: [:],
@@ -1301,13 +1370,11 @@ final class ContextRuleBuilderViewModel: ObservableObject {
     }
 
     private func submitCreate(bridge: MacOSBridge) async throws {
-        // Check if multi-signer authorization is needed.
-        let isSinglePasskey = !(signersForPickerLoaded && availableSignersForPicker.count > 1)
-
-        if !isSinglePasskey {
-            // Multi-signer: show signer picker. Submission happens via submitCreateWithSigners().
+        guard let choice = await loadSignerChoice(bridge: bridge) else { return }
+        if !choice.connectedPasskeyOnly {
+            // Multi-signer: show the signer sheet. Submission happens via submitCreateWithSigners().
+            signerChoice = choice
             showCreateSignerPicker = true
-            isSubmitting = false
             return
         }
 
@@ -1322,14 +1389,15 @@ final class ContextRuleBuilderViewModel: ObservableObject {
         delegatedSecretKeys: [String: String],
         ed25519SecretKeys: [String: String]
     ) async {
+        guard !isSubmitting else { return }
         isSubmitting = true
-        defer { isSubmitting = false }
+        // A cancelled task belongs to a dismissed screen and writes nothing.
+        defer { if !Task.isCancelled { isSubmitting = false } }
         errorMessage = nil
 
         do {
-            // Auth signers are existing on-chain signers, so isPending is always false here.
             let signerDescs = selectedSigners.map { info in
-                SignerDescriptor(type: info.type, value: info.identifier, isPending: false)
+                SignerDescriptor(type: info.type, value: info.identifier)
             }
             try await performCreateSubmission(
                 bridge: bridge,
@@ -1345,7 +1413,7 @@ final class ContextRuleBuilderViewModel: ObservableObject {
             if bridge.isUserCancellation(message: msg) {
                 setSubmissionFailure("Passkey authentication cancelled")
             } else {
-                setSubmissionFailure(msg)
+                setSubmissionFailure(bridge.describeAuthorizationFailure(message: msg))
             }
         }
     }
@@ -1395,26 +1463,62 @@ final class ContextRuleBuilderViewModel: ObservableObject {
             )
         }
 
-        let result = try await bridge.addContextRule(
-            contextTypeName: contextTypeName,
-            contextTypeParam: contextTypeParam,
-            contextTypeTag: contextTypeTag,
-            name: ruleName.trimmingCharacters(in: .whitespaces),
-            validUntilOffset: offsetInt32,
-            signerDescriptors: signerDescriptors,
-            policyDescriptors: policyDescriptors,
-            signerDescriptorsForAuth: signerDescs,
-            delegatedSecretKeysForAuth: secretKeys,
-            ed25519SecretKeys: ed25519Secrets
-        )
+        let result = try await cancellableBridgeCall { cancellation in
+            try await bridge.addContextRule(
+                contextTypeName: contextTypeName,
+                contextTypeParam: contextTypeParam,
+                contextTypeTag: contextTypeTag,
+                name: ruleName.trimmingCharacters(in: .whitespaces),
+                validUntilOffset: offsetInt32,
+                signerDescriptors: signerDescriptors,
+                policyDescriptors: policyDescriptors,
+                signerDescriptorsForAuth: signerDescs,
+                delegatedSecretKeysForAuth: secretKeys,
+                ed25519SecretKeys: ed25519Secrets,
+                registeredPasskeyIds: signers.map { $0.identifier }.filter { registeredPasskeyIds.contains($0) },
+                cancellation: cancellation
+            )
+        }
 
+        guard !Task.isCancelled else { return }
+        let failure = result.error.map { bridge.describeAuthorizationFailure(message: $0) }
         submissionSuccess = result.success
         submissionTxHash = result.hash
-        submissionError = result.error
+        submissionError = failure
+        createOffers = KotlinInterop.toArray(result.confirmationOffers, as: PasskeyConfirmationOffer.self)
+        offerOutcomes = [:]
         hasSubmitted = true
 
         if !result.success {
-            throw SubmissionError.operationFailed(result.error ?? "Unknown error")
+            throw SubmissionError.operationFailed(failure ?? "Unknown error")
+        }
+    }
+
+    // MARK: - Passkey Confirmation
+
+    /// Lets an offered passkey connect on this device. A confirmed passkey leaves the result
+    /// card; any other outcome stays on its row.
+    func confirmOffer(_ offer: PasskeyConfirmationOffer, bridge: MacOSBridge) async {
+        guard confirmingOfferId == nil else { return }
+        let credentialId = offer.credentialId
+        confirmingOfferId = credentialId
+        do {
+            let result = try await cancellableBridgeCall {
+                try await bridge.confirmPasskeyOnThisDevice(credentialId: credentialId, cancellation: $0)
+            }
+            guard !Task.isCancelled else { return }
+            confirmingOfferId = nil
+            if result.confirmed {
+                offerOutcomes.removeValue(forKey: credentialId)
+                editResult?.confirmationOffers.removeAll { $0.credentialId == credentialId }
+                createOffers.removeAll { $0.credentialId == credentialId }
+            } else {
+                offerOutcomes[credentialId] = result.message
+            }
+        } catch {
+            guard KotlinInterop.operationError(error) != .cancelled else { return }
+            confirmingOfferId = nil
+            offerOutcomes[credentialId] = error.localizedDescription
         }
     }
 
@@ -1510,6 +1614,25 @@ struct EditResult {
     let error: String?
     let failedStep: String?
     let transactionHashes: [String]
+    /// Passkeys the card offers to let connect on this device.
+    var confirmationOffers: [PasskeyConfirmationOffer] = []
+}
+
+extension EditResult {
+    /// The result of an edit the bridge returned, with `describeError` applied to its error.
+    init(_ result: ContextRuleEditResultBridge, describeError: (String) -> String) {
+        self.init(
+            success: result.success,
+            completedOperations: Int(result.completedOperations),
+            totalOperations: Int(result.totalOperations),
+            partialDueToAuthGuard: result.partialDueToAuthGuard,
+            authGuardMessage: result.authGuardMessage,
+            error: result.error.map(describeError),
+            failedStep: result.failedStep,
+            transactionHashes: result.transactionHashes,
+            confirmationOffers: result.confirmationOffers
+        )
+    }
 }
 
 // MARK: - Edit Diff Type
@@ -1527,6 +1650,8 @@ struct EditDiff {
     let modifiedPolicyIds: [Int32]
     let expiryChanged: Bool
     let newExpiry: Int32?
+    /// Credential IDs of the new passkey signers the form registered.
+    let registeredPasskeyIds: [String]
 
     var isEmpty: Bool {
         !nameChanged && newSignerDescriptors.isEmpty &&
@@ -1562,7 +1687,8 @@ struct EditDiff {
             modifiedPolicyDescriptors: modifiedPolicyDescriptors,
             modifiedPolicyIds: modifiedPolicyIds,
             expiryChanged: expiryChanged,
-            newExpiry: absoluteLedger
+            newExpiry: absoluteLedger,
+            registeredPasskeyIds: registeredPasskeyIds
         )
     }
 }

@@ -14,11 +14,11 @@ package com.soneso.smartdemo.flows
  * 6. Update modified policies (remove + re-add)
  * 7. Add new policies
  * 8. Update expiration (if changed)
- * 9. Cleanup pending passkey credentials
  *
- * All operations pass [selectedSigners] through to the SDK manager methods. When
- * [selectedSigners] is empty, the SDK uses single-signer auth with the connected
- * passkey. When non-empty, the SDK routes through the multi-signer pipeline.
+ * All operations pass the selected signers through to the SDK manager methods. When
+ * they are empty, the SDK uses single-signer auth with the connected passkey. When
+ * non-empty, the SDK routes through the multi-signer pipeline. An applied step can change
+ * the rule that authorizes the next one; [EditSignerRefresh] then asks for a fresh selection.
  *
  * On any step failure, execution stops immediately and the result describes which step
  * failed and how many operations completed. The UI should reload the rule from chain
@@ -33,29 +33,105 @@ import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
 import com.soneso.stellar.sdk.smartaccount.core.ExternalSigner
-import com.soneso.stellar.sdk.smartaccount.core.SmartAccountBuilders
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountConstants
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
 import com.soneso.stellar.sdk.xdr.SCValXdr
 import kotlinx.coroutines.CancellationException
 
 /**
+ * Keeps the signers of a multi-step edit current. An applied step can change the rule that
+ * authorizes the next one, for example a removed last policy or a signer added to it, so
+ * before each later step [load] reads the requirement again. When it differs from the one the
+ * signers were chosen for, [reselect] supplies a fresh selection, or null to stop the edit there.
+ * Without a connected passkey and with no signer left to pick, the edit stops before the next step.
+ *
+ * @property selectedFor The requirement the initial signers were chosen for.
+ * @property load Loads the signers and the requirement of the rule that authorizes the edit.
+ * @property reselect Asks for signers for the changed requirement.
+ * @property connectedCredentialId The credential id of the connected passkey.
+ */
+class EditSignerRefresh(
+    val selectedFor: SignerRequirement?,
+    val load: suspend () -> SignerChoice,
+    val reselect: suspend (SignerChoice) -> List<SelectedSigner>?,
+    val connectedCredentialId: () -> String? = { DemoState.credentialId }
+)
+
+/**
  * Executes the full edit-mode submission flow for a context rule.
  *
  * Each step that modifies on-chain state is a separate Stellar transaction. The
- * [selectedSigners] list is passed through to every SDK manager call, allowing the
- * SDK to transparently handle single-signer or multi-signer authorization.
+ * selected signers are passed through to every SDK manager call, allowing the
+ * SDK to transparently handle single-signer or multi-signer authorization; [refresh]
+ * replaces them when an applied step changed the signers the next step needs.
  *
  * @param diff The computed diff from UI form state describing all changes to apply.
  * @param selectedSigners Signers chosen by the user for multi-signer auth.
  *   Empty list = single-signer mode (connected passkey signs directly).
+ * @param refresh Reloads the requirement before each later step, or null to keep [selectedSigners].
  * @param onProgress Callback for per-operation progress messages (UI updates).
  * @return [ContextRuleEditResult] with completion details, partial success info, or error.
  */
 suspend fun submitContextRuleEdits(
     diff: ContextRuleEditDiff,
     selectedSigners: List<SelectedSigner>,
+    refresh: EditSignerRefresh? = null,
     onProgress: (String) -> Unit
+): ContextRuleEditResult = submitContextRuleEdits(diff, selectedSigners, onProgress, refresh, addSigner = ::addSignerByType)
+
+/**
+ * Runs [submitContextRuleEdits] with [addSigner] submitting each new signer and [removeSigner]
+ * each removal. A failure thrown by a step ends the edit like a failed step. Every return deletes
+ * this device's records of the removed passkeys that no longer control the wallet and carries
+ * the passkeys the result card offers to let connect on this device. Cancellation propagates
+ * after the activity log received what [progress] kept until then.
+ */
+internal suspend fun submitContextRuleEdits(
+    diff: ContextRuleEditDiff,
+    selectedSigners: List<SelectedSigner>,
+    onProgress: (String) -> Unit,
+    refresh: EditSignerRefresh? = null,
+    removeSigner: suspend (ruleId: UInt, signerId: UInt, selectedSigners: List<SelectedSigner>) -> ContextRuleResult =
+        ::removeSignerFromRule,
+    passkeys: PasskeyConfirmationSource = kitPasskeyConfirmationSource(),
+    progress: ContextRuleEditProgress = ContextRuleEditProgress(),
+    addSigner: suspend (ruleId: UInt, entry: EditSignerEntry, selectedSigners: List<SelectedSigner>) -> ContextRuleResult
+): ContextRuleEditResult = try {
+    val result = try {
+        applyContextRuleEdits(diff, selectedSigners, onProgress, refresh, addSigner, removeSigner, progress)
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        failureResult(
+            progress.completedOperations, diff.totalOperations, progress.currentStep ?: "Starting the edit",
+            e.message ?: e.toString(), progress.transactionHashes
+        )
+    }
+    deleteRemovedPasskeyRecords(progress.removed, passkeys) { progress.uncheckedDeletions += it }
+    progress.offers += offersForDeletedRecords(progress.uncheckedDeletions.toList(), diff.ruleId, passkeys)
+    progress.uncheckedDeletions.clear()
+    collectConfirmationOffers(progress.registeredAdded, NEW_PASSKEY_OFFER_NOTE, passkeys, progress.offers)
+    result.copy(
+        transactionHashes = progress.transactionHashes.toList(),
+        confirmationOffers = progress.offers.distinctBy { it.credentialId }
+    )
+} catch (e: CancellationException) {
+    ActivityLogState.info(progress.cancelledSummary(diff.ruleId, diff.totalOperations))
+    throw e
+}
+
+/**
+ * Applies the steps of [diff] in order and returns at the first failure, recording the completed
+ * operations, the signers whose removal succeeded and the registered passkeys whose addition
+ * succeeded in [progress].
+ */
+private suspend fun applyContextRuleEdits(
+    diff: ContextRuleEditDiff,
+    selectedSigners: List<SelectedSigner>,
+    onProgress: (String) -> Unit,
+    refresh: EditSignerRefresh?,
+    addSigner: suspend (ruleId: UInt, entry: EditSignerEntry, selectedSigners: List<SelectedSigner>) -> ContextRuleResult,
+    removeSigner: suspend (ruleId: UInt, signerId: UInt, selectedSigners: List<SelectedSigner>) -> ContextRuleResult,
+    progress: ContextRuleEditProgress
 ): ContextRuleEditResult {
     if (diff.isEmpty) {
         return ContextRuleEditResult(
@@ -81,25 +157,61 @@ suspend fun submitContextRuleEdits(
         )
 
     val ruleId = diff.ruleId
-    var completedOps = 0
-    val txHashes = mutableListOf<String>()
+    val txHashes = progress.transactionHashes
+    var selected = selectedSigners
+    var requirement = refresh?.selectedFor
+
+    // Before a step that follows an applied one, the signers are checked against the
+    // requirement as it is now. Returns the result that stops the edit, or null to go on.
+    suspend fun refreshBefore(stepName: String): ContextRuleEditResult? {
+        progress.currentStep = stepName
+        if (refresh == null || progress.completedOperations == 0) return null
+        val choice = try {
+            refresh.load()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            return failureResult(
+                progress.completedOperations, diff.totalOperations, stepName,
+                "The signers could not be loaded: ${e.message ?: e}. Edit the rule again to apply the remaining changes.",
+                txHashes
+            )
+        }
+        // Checked before the requirements: a rule with policies has none before and after an
+        // applied step, which would keep a selection that names removed signers.
+        if (needsPasskeyConnection(choice.signers, refresh.connectedCredentialId())) {
+            return failureResult(
+                progress.completedOperations, diff.totalOperations, stepName,
+                passkeyConnectionRequiredMessage("Editing a context rule"), txHashes
+            )
+        }
+        if (sameRequiredSigners(choice.requirement, requirement)) return null
+        val fresh = refresh.reselect(choice) ?: return failureResult(
+            progress.completedOperations, diff.totalOperations, stepName,
+            "The earlier changes changed the signers this edit needs. Edit the rule again to apply the remaining changes.",
+            txHashes
+        )
+        selected = fresh
+        requirement = choice.requirement
+        return null
+    }
 
     // Step 1: Update name (if changed)
     if (diff.nameChanged) {
         val stepName = "Updating rule name"
+        refreshBefore(stepName)?.let { return it }
         onProgress("$stepName...")
         try {
             val newName = diff.newName ?: ""
-            val result = updateContextRuleName(ruleId, newName, selectedSigners)
+            val result = updateContextRuleName(ruleId, newName, selected)
             if (!result.success) {
-                return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
+                return failureResult(progress.completedOperations, diff.totalOperations, stepName, result.error, txHashes)
             }
-            completedOps++
+            progress.completedOperations++
             result.hash?.let { txHashes.add(it) }
             ActivityLogState.info("Rule name updated successfully")
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
+            return failureResult(progress.completedOperations, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
 
@@ -108,37 +220,41 @@ suspend fun submitContextRuleEdits(
     // signer in the same edit does not hit the contract's duplicate-signer check (3007).
     for ((index, signerEntry) in diff.removedSigners.withIndex()) {
         val stepName = "Removing signer ${index + 1} of ${diff.removedSigners.size}"
+        refreshBefore(stepName)?.let { return it }
         onProgress("$stepName...")
         try {
             val signerId = signerEntry.onChainId
                 ?: throw IllegalStateException("Cannot remove signer without on-chain ID")
 
-            val result = removeSignerFromRule(ruleId, signerId, selectedSigners)
+            val result = removeSigner(ruleId, signerId, selected)
             if (!result.success) {
-                return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
+                return failureResult(progress.completedOperations, diff.totalOperations, stepName, result.error, txHashes)
             }
-            completedOps++
+            progress.completedOperations++
             result.hash?.let { txHashes.add(it) }
+            progress.removed += signerEntry.signer
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
+            return failureResult(progress.completedOperations, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
 
     // Step 3: Add new signers (each is a separate transaction)
     for ((index, signerEntry) in diff.newSigners.withIndex()) {
         val stepName = "Adding signer ${index + 1} of ${diff.newSigners.size}"
+        refreshBefore(stepName)?.let { return it }
         onProgress("$stepName...")
         try {
-            val result = addSignerByType(ruleId, signerEntry, selectedSigners)
+            val result = addSigner(ruleId, signerEntry, selected)
             if (!result.success) {
-                return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
+                return failureResult(progress.completedOperations, diff.totalOperations, stepName, result.error, txHashes)
             }
-            completedOps++
+            progress.completedOperations++
             result.hash?.let { txHashes.add(it) }
+            if (signerEntry.registeredHere) progress.registeredAdded += signerEntry.signer
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
+            return failureResult(progress.completedOperations, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
 
@@ -158,7 +274,7 @@ suspend fun submitContextRuleEdits(
         ActivityLogState.info(authGuardMsg)
         return ContextRuleEditResult(
             success = true,
-            completedOperations = completedOps,
+            completedOperations = progress.completedOperations,
             totalOperations = diff.totalOperations,
             partialDueToAuthGuard = true,
             authGuardMessage = authGuardMsg,
@@ -171,20 +287,21 @@ suspend fun submitContextRuleEdits(
     // Step 5: Remove policies marked for deletion
     for ((index, policyEntry) in diff.removedPolicies.withIndex()) {
         val stepName = "Removing policy ${index + 1} of ${diff.removedPolicies.size}"
+        refreshBefore(stepName)?.let { return it }
         onProgress("$stepName...")
         try {
             val policyId = policyEntry.onChainId
                 ?: throw IllegalStateException("Cannot remove policy without on-chain ID")
 
-            val result = removePolicyFromRule(ruleId, policyId, selectedSigners)
+            val result = removePolicyFromRule(ruleId, policyId, selected)
             if (!result.success) {
-                return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
+                return failureResult(progress.completedOperations, diff.totalOperations, stepName, result.error, txHashes)
             }
-            completedOps++
+            progress.completedOperations++
             result.hash?.let { txHashes.add(it) }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
+            return failureResult(progress.completedOperations, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
 
@@ -194,6 +311,7 @@ suspend fun submitContextRuleEdits(
     // All other policy types use the remove + re-add path (2 transactions).
     for ((index, policyEntry) in diff.modifiedPolicies.withIndex()) {
         val stepName = "Updating policy ${index + 1} of ${diff.modifiedPolicies.size}"
+        refreshBefore(stepName)?.let { return it }
         try {
             val isSimpleThreshold = policyEntry.info?.type == "threshold"
 
@@ -223,7 +341,7 @@ suspend fun submitContextRuleEdits(
                     Address(smartAccountAddress).toSCVal()
                 )
 
-                val result = if (selectedSigners.isEmpty()) {
+                val result = if (selected.isEmpty()) {
                     withReadableRuleErrors {
                         kit.transactionOperations.executeAndSubmit(
                             target = policyEntry.address,
@@ -237,15 +355,15 @@ suspend fun submitContextRuleEdits(
                             target = policyEntry.address,
                             targetFn = "set_threshold",
                             targetArgs = targetArgs,
-                            selectedSigners = selectedSigners
+                            selectedSigners = selected
                         )
                     }
                 }
 
                 if (!result.success) {
-                    return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
+                    return failureResult(progress.completedOperations, diff.totalOperations, stepName, result.error, txHashes)
                 }
-                completedOps++
+                progress.completedOperations++
                 result.hash?.let { txHashes.add(it) }
             } else {
                 // All other policy types: remove + re-add (2 transactions)
@@ -256,87 +374,72 @@ suspend fun submitContextRuleEdits(
                 val installParams = policyEntry.scVal
                     ?: throw IllegalStateException("Cannot re-add policy without install parameters")
 
-                val removeResult = removePolicyFromRule(ruleId, policyId, selectedSigners)
+                val removeResult = removePolicyFromRule(ruleId, policyId, selected)
                 if (!removeResult.success) {
-                    return failureResult(completedOps, diff.totalOperations, "$stepName (remove)", removeResult.error, txHashes)
+                    return failureResult(progress.completedOperations, diff.totalOperations, "$stepName (remove)", removeResult.error, txHashes)
                 }
-                completedOps++
+                progress.completedOperations++
                 removeResult.hash?.let { txHashes.add(it) }
 
+                refreshBefore("$stepName (re-add)")?.let { return it }
                 onProgress("$stepName (adding new)...")
-                val addResult = addPolicyToRule(ruleId, policyEntry.address, installParams, selectedSigners)
+                val addResult = addPolicyToRule(ruleId, policyEntry.address, installParams, selected)
                 if (!addResult.success) {
-                    return failureResult(completedOps, diff.totalOperations, "$stepName (re-add)", addResult.error, txHashes)
+                    return failureResult(progress.completedOperations, diff.totalOperations, "$stepName (re-add)", addResult.error, txHashes)
                 }
-                completedOps++
+                progress.completedOperations++
                 addResult.hash?.let { txHashes.add(it) }
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
+            return failureResult(progress.completedOperations, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
 
     // Step 7: Add new policies (each is a separate transaction)
     for ((index, policyEntry) in diff.newPolicies.withIndex()) {
         val stepName = "Adding policy ${index + 1} of ${diff.newPolicies.size}"
+        refreshBefore(stepName)?.let { return it }
         onProgress("$stepName...")
         try {
             val installParams = policyEntry.scVal
                 ?: throw IllegalStateException("Cannot add policy without install parameters")
 
-            val result = addPolicyToRule(ruleId, policyEntry.address, installParams, selectedSigners)
+            val result = addPolicyToRule(ruleId, policyEntry.address, installParams, selected)
             if (!result.success) {
-                return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
+                return failureResult(progress.completedOperations, diff.totalOperations, stepName, result.error, txHashes)
             }
-            completedOps++
+            progress.completedOperations++
             result.hash?.let { txHashes.add(it) }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
+            return failureResult(progress.completedOperations, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
 
     // Step 8: Update expiration (if changed)
     if (diff.expiryChanged) {
         val stepName = "Updating expiration"
+        refreshBefore(stepName)?.let { return it }
         onProgress("$stepName...")
         try {
-            val result = updateContextRuleValidUntil(ruleId, diff.newExpiry, selectedSigners)
+            val result = updateContextRuleValidUntil(ruleId, diff.newExpiry, selected)
             if (!result.success) {
-                return failureResult(completedOps, diff.totalOperations, stepName, result.error, txHashes)
+                return failureResult(progress.completedOperations, diff.totalOperations, stepName, result.error, txHashes)
             }
-            completedOps++
+            progress.completedOperations++
             result.hash?.let { txHashes.add(it) }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            return failureResult(completedOps, diff.totalOperations, stepName, e.message, txHashes)
+            return failureResult(progress.completedOperations, diff.totalOperations, stepName, e.message, txHashes)
         }
     }
 
-    // Step 9: Cleanup pending passkey credentials
-    // For each newly added passkey signer that was successfully added on-chain and has
-    // isPending == true, delete the pending credential to promote it to confirmed status.
-    for (signerEntry in diff.newSigners) {
-        if (!signerEntry.isPending) continue
-        val signer = signerEntry.signer
-        if (signer !is ExternalSigner) continue
-        val credentialId = SmartAccountBuilders.getCredentialIdStringFromSigner(signer) ?: continue
-        try {
-            kit.credentialManager.deleteCredential(credentialId)
-            ActivityLogState.info("Cleaned up pending credential: $credentialId")
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            // Credential cleanup is non-fatal; log and continue
-            ActivityLogState.info("Could not clean up pending credential $credentialId: ${e.message}")
-        }
-    }
-
-    ActivityLogState.success("All $completedOps edit operations completed successfully")
+    ActivityLogState.success("All ${progress.completedOperations} edit operations completed successfully")
 
     return ContextRuleEditResult(
         success = true,
-        completedOperations = completedOps,
+        completedOperations = progress.completedOperations,
         totalOperations = diff.totalOperations,
         partialDueToAuthGuard = false,
         authGuardMessage = null,

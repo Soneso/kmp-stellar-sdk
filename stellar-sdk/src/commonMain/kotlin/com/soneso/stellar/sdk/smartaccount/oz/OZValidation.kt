@@ -24,6 +24,7 @@ import com.soneso.stellar.sdk.xdr.HostFunctionXdr
 import com.soneso.stellar.sdk.xdr.InvokeContractArgsXdr
 import com.soneso.stellar.sdk.xdr.SCAddressTypeXdr
 import com.soneso.stellar.sdk.xdr.SCAddressXdr
+import com.soneso.stellar.sdk.xdr.SCSYMBOL_LIMIT
 import com.soneso.stellar.sdk.xdr.SCSymbolXdr
 import com.soneso.stellar.sdk.xdr.SCValXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizationEntryXdr
@@ -127,6 +128,26 @@ internal fun requireValidContextRuleName(name: String) {
 }
 
 /**
+ * Validates a contract function name: not blank and within the [SCSYMBOL_LIMIT]-byte (UTF-8)
+ * limit of the symbol it is encoded as.
+ *
+ * @param targetFn The function name to validate.
+ * @throws ValidationException.InvalidInput if the name is blank or exceeds the byte limit.
+ */
+internal fun requireValidFunctionName(targetFn: String) {
+    if (targetFn.isBlank()) {
+        throw ValidationException.invalidInput("targetFn", "Function name cannot be empty")
+    }
+    val byteLength = targetFn.encodeToByteArray().size
+    if (byteLength > SCSYMBOL_LIMIT) {
+        throw ValidationException.invalidInput(
+            "targetFn",
+            "Function name cannot exceed $SCSYMBOL_LIMIT bytes, got: $byteLength"
+        )
+    }
+}
+
+/**
  * Validates signers that are about to be added to the smart account [walletContractId].
  *
  * A Delegated signer must be a Stellar account (G-address) other than the shared default
@@ -183,8 +204,7 @@ private suspend fun requireValidSignerFields(signers: List<SignerScValFields>, w
 }
 
 /**
- * Refuses a signer [address] of the muxed contract type (W...), which the smart-account-kit
- * cannot convert to a strkey and refuses; every other address type passes.
+ * Refuses a signer [address] of the muxed contract type (W...); every other address type passes.
  */
 private fun requireConvertibleSignerAddress(address: String, field: String) {
     if (Address(address).addressType == Address.AddressType.MUXED_CONTRACT) {
@@ -424,10 +444,8 @@ private val SIGNER_ADDING_FUNCTIONS: Map<SCSymbolXdr, Pair<Int, Boolean>> = mapO
  * `OZSignerManager.addDelegated` or `OZContextRuleManager.addContextRule` refuses. The rules
  * apply to the fields of each signer value, without the checks of [DelegatedSigner] and
  * [ExternalSigner]: an External signer with empty key data or with a verifier that is no
- * contract passes, as the contract accepts it (the smart-account-kit accepts an account or a
- * contract as verifier and refuses the other address types), while a muxed contract
- * address (W...) fails as the kit refuses it. A call without the signer argument is left to the
- * contract, which rejects it.
+ * contract passes, as the contract accepts it, while a muxed contract address (W...) fails.
+ * A call without the signer argument is left to the contract, which rejects it.
  *
  * @param entry The smart account authorization entry about to be signed.
  * @param walletContractId The smart account (C-address) whose entries are signed.

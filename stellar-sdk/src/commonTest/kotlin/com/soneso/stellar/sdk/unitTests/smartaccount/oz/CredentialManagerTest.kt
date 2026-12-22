@@ -705,8 +705,8 @@ class CredentialManagerTest {
     @Test
     fun testClearAll_emptyStorageDoesNotThrow() = runTest {
         val kit = createKit()
-        kit.credentialManager.clearAll()
-        // Should not throw
+        val result: Unit = kit.credentialManager.clearAll()
+        assertEquals(Unit, result)
     }
 
     @Test
@@ -1041,19 +1041,122 @@ class CredentialManagerTest {
         kit.close()
     }
 
-    @Test
-    fun testSync_unapprovedBirthSignerRecord_verifiedBirth_isTrueWithoutApproval() = runTest {
-        val (world, creation) = syncWorld()
-        for (status in listOf(CredentialDeploymentStatus.PENDING, CredentialDeploymentStatus.FAILED, CredentialDeploymentStatus.OCCUPIED)) {
-            val record = syncRecord(creation.contractId, status, error = "earlier".takeIf { status != CredentialDeploymentStatus.PENDING })
+    /**
+     * The unapproved records of the sync passkey at [contractId]: pending, failed, occupied, and a
+     * deployed record without `birthWasmHash`.
+     */
+    private fun unapprovedBirthRecords(contractId: String) = listOf(
+        syncRecord(contractId),
+        syncRecord(contractId, CredentialDeploymentStatus.FAILED, error = "not sent"),
+        syncRecord(contractId, CredentialDeploymentStatus.OCCUPIED, error = "Address occupied"),
+        syncRecord(contractId, CredentialDeploymentStatus.DEPLOYED)
+    )
 
-            val (synced, after) = syncOnce(world, record)
+    /** This record once its birth verified and its rule read did not throw: failed and occupied return to pending. */
+    private fun StoredCredential.afterVerifiedBirth() = when (deploymentStatus) {
+        CredentialDeploymentStatus.FAILED, CredentialDeploymentStatus.OCCUPIED ->
+            copy(deploymentStatus = CredentialDeploymentStatus.PENDING, deploymentError = null)
+        else -> this
+    }
+
+    @Test
+    fun testSync_unapprovedBirthSignerRecord_verifiedBirthAndLiveRuleZero_isTrueWithoutApproval() = runTest {
+        val (world, creation) = syncWorld()
+        val kit = syncKit(world)
+        for (record in unapprovedBirthRecords(creation.contractId)) {
+            val status = record.deploymentStatus
+            world.calls.clear()
+
+            val (synced, after) = syncOnce(world, record, kit)
 
             assertTrue(synced, "$status")
-            // Failed and occupied records return to pending; no approval is written.
-            assertEquals(record.copy(deploymentStatus = CredentialDeploymentStatus.PENDING, deploymentError = null), after, "$status")
+            // No approval is written.
+            assertEquals(record.afterVerifiedBirth(), after, "$status")
+            assertEquals("rpc:simulate:get_context_rule", world.calls.last(), "$status: ${world.calls}")
+            assertTrue("rpc:simulate:verify" !in world.calls, "sync runs no assertion")
+
+            kit.getStorage().save(record)
+            val result = kit.credentialManager.syncAll()
+            val outcomes = mapOf(syncCredentialId to CredentialSyncOutcome.DEPLOYED)
+            assertEquals(SyncResult(deployed = 1, pending = 0, failed = 0, outcomes = outcomes), result, "$status")
+            assertEquals(record.afterVerifiedBirth(), kit.getStorage().get(syncCredentialId), "$status")
         }
-        assertTrue("rpc:simulate:verify" !in world.calls, "sync runs no assertion")
+    }
+
+    @Test
+    fun testSync_unapprovedBirthSignerRecord_ruleZeroWithoutTheSigner_isFalseAndAllowsDelete() = runTest {
+        val (world, creation) = syncWorld()
+        val kit = syncKit(world)
+        val cases = listOf<Pair<String, Any>>(
+            "signer absent" to contextRuleScVal(listOf(passkeySignerScVal(otherPublicKey, syncPasskeyId))),
+            "rule expired" to contextRuleScVal(listOf(syncSigner), validUntil = (world.latestLedger - 1).toUInt()),
+            "rule missing" to "HostError: Error(Contract, #3000)",
+            "rule undecodable" to Scv.toUint32(0u),
+            "signer twice" to contextRuleScVal(listOf(syncSigner, syncSigner))
+        )
+        for ((case, rule) in cases) {
+            world.rules[creation.contractId to 0u] = rule
+            for (record in unapprovedBirthRecords(creation.contractId)) {
+                val name = "$case, ${record.deploymentStatus}"
+
+                val (synced, after) = syncOnce(world, record, kit)
+
+                assertFalse(synced, name)
+                // Failed and occupied records return to pending also when the result is false.
+                assertEquals(record.afterVerifiedBirth(), after, name)
+
+                kit.getStorage().save(record)
+                val result = kit.credentialManager.syncAll()
+                val deployed = record.deploymentStatus == CredentialDeploymentStatus.DEPLOYED
+                val outcome = if (deployed) CredentialSyncOutcome.SIGNER_ABSENT else CredentialSyncOutcome.PENDING
+                assertEquals(
+                    SyncResult(
+                        deployed = 0, pending = if (deployed) 0 else 1, failed = 0, signerAbsent = if (deployed) 1 else 0,
+                        outcomes = mapOf(syncCredentialId to outcome)
+                    ),
+                    result, name
+                )
+                assertEquals(record.afterVerifiedBirth(), kit.getStorage().get(syncCredentialId), name)
+
+                kit.getStorage().save(record)
+                kit.credentialManager.deleteCredential(syncCredentialId)
+                assertNull(kit.getStorage().get(syncCredentialId), name)
+            }
+        }
+    }
+
+    @Test
+    fun testSync_unapprovedBirthSignerRecord_failedRuleRead_isThrownAndRefusesDelete() = runTest {
+        val (world, creation) = syncWorld()
+        world.rules[creation.contractId to 0u] = "HostError: Error(WasmVm, InvalidAction)"
+        // A record of neither kind, stored after the sync passkey's record, shows that syncAll continues.
+        val neitherId = Util.base64urlEncode(ByteArray(16) { 0x60 })
+        val neither = syncRecord(VERIFIER_B).copy(credentialId = neitherId)
+        for (record in unapprovedBirthRecords(creation.contractId)) {
+            val status = record.deploymentStatus
+            val storage = FaultyStorageAdapter()
+            storage.putDirectly(record)
+            storage.putDirectly(neither)
+            val kit = syncKit(world, storage)
+
+            assertFailsWith<TransactionException.SimulationFailed>("$status") { kit.credentialManager.sync(syncCredentialId) }
+            assertEquals(record, storage.get(syncCredentialId), "$status")
+
+            val result = kit.credentialManager.syncAll()
+            val outcomes = mapOf(syncCredentialId to CredentialSyncOutcome.ERROR, neitherId to CredentialSyncOutcome.NOT_APPLICABLE)
+            assertEquals(
+                SyncResult(deployed = 0, pending = 0, failed = 0, notApplicable = 1, outcomes = outcomes, errors = result.errors),
+                result, "$status"
+            )
+            assertEquals(setOf(syncCredentialId), result.errors.keys, "$status")
+            assertIs<TransactionException.SimulationFailed>(result.errors.getValue(syncCredentialId), "$status")
+            assertEquals(record, storage.get(syncCredentialId), "$status")
+
+            val ex = assertFailsWith<CredentialException.Invalid>("$status") { kit.credentialManager.deleteCredential(syncCredentialId) }
+            assertIs<TransactionException.SimulationFailed>(ex.cause, "$status")
+            assertEquals(record, storage.get(syncCredentialId), "$status")
+            assertEquals(0, storage.writes, "$status: nothing is written")
+        }
     }
 
     @Test
@@ -1073,6 +1176,7 @@ class CredentialManagerTest {
             assertFalse(synced, case)
             assertEquals(CredentialDeploymentStatus.OCCUPIED, after?.deploymentStatus, case)
             assertTrue(after?.deploymentError?.contains(creation.contractId) == true, "$case: ${after?.deploymentError}")
+            assertTrue("rpc:simulate:get_context_rule" !in world.calls, "$case: a contradiction skips the rule read")
         }
     }
 
@@ -1550,7 +1654,11 @@ private class FaultyStorageAdapter : StorageAdapter {
     /** Invoked before every [get], letting a test mutate the store mid-operation. */
     var onGet: ((String) -> Unit)? = null
 
+    /** The number of [save], [delete] and [update] calls. */
+    var writes = 0
+
     override suspend fun save(credential: StoredCredential) {
+        writes++
         saveFailure?.let { throw it }
         credentials[credential.credentialId] = credential
     }
@@ -1572,11 +1680,13 @@ private class FaultyStorageAdapter : StorageAdapter {
     }
 
     override suspend fun delete(credentialId: String) {
+        writes++
         deleteFailure?.let { throw it }
         credentials.remove(credentialId)
     }
 
     override suspend fun update(credentialId: String, updates: StoredCredentialUpdate) {
+        writes++
         updateFailures[credentialId]?.let { throw it }
         val credential = credentials[credentialId] ?: throw CredentialException.notFound(credentialId)
         credentials[credentialId] = credential.applyUpdate(updates)

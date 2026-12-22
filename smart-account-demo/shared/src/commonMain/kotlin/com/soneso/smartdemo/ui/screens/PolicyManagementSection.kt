@@ -25,14 +25,9 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -44,6 +39,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -53,6 +50,8 @@ import com.soneso.smartdemo.config.KNOWN_POLICIES
 import com.soneso.smartdemo.config.PolicyInfo
 import com.soneso.smartdemo.flows.EditPolicyEntry
 import com.soneso.smartdemo.state.ActivityLogState
+import com.soneso.smartdemo.ui.components.AnnouncedChoices
+import com.soneso.smartdemo.ui.components.AnnouncedOption
 import com.soneso.smartdemo.ui.components.SignerIdentityChip
 import com.soneso.smartdemo.util.buildSimpleThresholdScVal
 import com.soneso.smartdemo.util.buildSpendingLimitScVal
@@ -292,7 +291,7 @@ fun PolicyManagementSection(
                             },
                             label = { Text("Threshold (required signers)") },
                             placeholder = { Text("e.g., 2") },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().semantics { contentDescription = newPolicyFieldName("Threshold (required signers)", selectedPolicyType) },
                             singleLine = true,
                             enabled = !isSubmitting,
                             isError = fieldErrors.containsKey("threshold"),
@@ -368,7 +367,7 @@ fun PolicyManagementSection(
                             },
                             label = { Text("Amount") },
                             placeholder = { Text("e.g., 100.0") },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().semantics { contentDescription = newPolicyFieldName("Amount", selectedPolicyType) },
                             singleLine = true,
                             enabled = !isSubmitting,
                             isError = fieldErrors.containsKey("spendingAmount"),
@@ -386,7 +385,7 @@ fun PolicyManagementSection(
                             },
                             label = { Text("Period (days)") },
                             placeholder = { Text("e.g., 1") },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().semantics { contentDescription = newPolicyFieldName("Period (days)", selectedPolicyType) },
                             singleLine = true,
                             enabled = !isSubmitting,
                             isError = fieldErrors.containsKey("spendingPeriod"),
@@ -475,7 +474,7 @@ fun PolicyManagementSection(
                             },
                             label = { Text("Weight Threshold") },
                             placeholder = { Text("e.g., 100") },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().semantics { contentDescription = newPolicyFieldName("Weight Threshold", selectedPolicyType) },
                             singleLine = true,
                             enabled = !isSubmitting,
                             isError = fieldErrors.containsKey("weightedThreshold"),
@@ -517,7 +516,7 @@ fun PolicyManagementSection(
                                             onFieldErrorsChanged(fieldErrors - "signerWeights")
                                         },
                                         label = { Text("Weight") },
-                                        modifier = Modifier.width(100.dp),
+                                        modifier = Modifier.width(100.dp).semantics { contentDescription = newPolicyFieldName("Weight for ${formatSignerForDisplay(signer).display}", selectedPolicyType) },
                                         singleLine = true,
                                         enabled = !isSubmitting
                                     )
@@ -630,6 +629,17 @@ fun PolicyManagementSection(
  * tracks modifications. When the user changes a parameter, the entry's [modified]
  * flag is set to true and the [scVal] is rebuilt.
  */
+/** Accessible name of a parameter field in the Add Policy form for [policy]. */
+internal fun newPolicyFieldName(field: String, policy: PolicyInfo): String = "$field, new ${policy.name} policy"
+
+/**
+ * Accessible name of a parameter field in the edit form of the attached policy [entry]. The
+ * on-chain policy ID keeps the name distinct from the Add Policy form and from other attached
+ * policies of the same kind.
+ */
+internal fun editPolicyFieldName(field: String, entry: EditPolicyEntry): String =
+    "$field, ${entry.info?.name?.let { "$it " }.orEmpty()}policy #${entry.onChainId}"
+
 @Composable
 internal fun EditPolicyParamsForm(
     entry: EditPolicyEntry,
@@ -695,7 +705,7 @@ internal fun EditPolicyParamsForm(
                             }
                         },
                         label = { Text("Threshold (required signers)") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = editPolicyFieldName("Threshold (required signers)", entry) },
                         singleLine = true,
                         enabled = !isSubmitting,
                         supportingText = {
@@ -728,7 +738,7 @@ internal fun EditPolicyParamsForm(
                             }
                         },
                         label = { Text("Amount") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = editPolicyFieldName("Amount", entry) },
                         singleLine = true,
                         enabled = !isSubmitting,
                         supportingText = {
@@ -746,7 +756,7 @@ internal fun EditPolicyParamsForm(
                             )
                         },
                         label = { Text("Period (days)") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = editPolicyFieldName("Period (days)", entry) },
                         singleLine = true,
                         enabled = !isSubmitting,
                         supportingText = {
@@ -773,7 +783,7 @@ internal fun EditPolicyParamsForm(
                             )
                         },
                         label = { Text("Weight Threshold") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = editPolicyFieldName("Weight Threshold", entry) },
                         singleLine = true,
                         enabled = !isSubmitting,
                         supportingText = {
@@ -826,7 +836,7 @@ internal fun EditPolicyParamsForm(
                                         )
                                     },
                                     label = { Text("Weight") },
-                                    modifier = Modifier.width(100.dp),
+                                    modifier = Modifier.width(100.dp).semantics { contentDescription = editPolicyFieldName("Weight for ${formatSignerForDisplay(signer).display}", entry) },
                                     singleLine = true,
                                     enabled = !isSubmitting
                                 )
@@ -929,9 +939,9 @@ private fun updateWeightedThresholdEntry(
 // ============================================================================
 
 /**
- * Dropdown selector for policy type.
+ * Policy type options. The options stay in the layout: a popup menu took the form out of the web
+ * build's accessibility tree.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun PolicyTypeSelector(
     selectedPolicy: PolicyInfo?,
@@ -939,61 +949,21 @@ internal fun PolicyTypeSelector(
     availablePolicies: List<PolicyInfo>,
     enabled: Boolean = true
 ) {
-    var expanded by remember { mutableStateOf(false) }
-
-    ExposedDropdownMenuBox(
-        expanded = expanded,
-        onExpandedChange = { if (enabled) expanded = it }
-    ) {
-        OutlinedTextField(
-            value = selectedPolicy?.name ?: "Select policy type...",
-            onValueChange = {},
-            readOnly = true,
-            enabled = enabled,
-            label = { Text("Policy Type") },
-            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-            modifier = Modifier
-                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                .fillMaxWidth()
+    if (availablePolicies.isEmpty()) {
+        Text(
+            text = "All policy types already added",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        ExposedDropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false }
-        ) {
-            if (availablePolicies.isEmpty()) {
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            "All policy types already added",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    },
-                    onClick = { expanded = false },
-                    enabled = false
-                )
-            } else {
-                availablePolicies.forEach { policy ->
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text(policy.name, style = MaterialTheme.typography.bodyMedium)
-                                Text(
-                                    policy.description,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        },
-                        onClick = {
-                            onPolicySelected(policy)
-                            expanded = false
-                        }
-                    )
-                }
-            }
-        }
+        return
     }
+    AnnouncedChoices(
+        label = "Policy Type",
+        options = availablePolicies.map { AnnouncedOption(it, it.name, it.description) },
+        selected = selectedPolicy,
+        enabled = enabled,
+        onSelect = onPolicySelected
+    )
 }
 
 /**

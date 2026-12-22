@@ -18,9 +18,6 @@ package com.soneso.smartdemo.flows
 
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
-import com.soneso.smartdemo.util.SignerInfo
-import com.soneso.smartdemo.util.extractSignersFromRules
-import com.soneso.smartdemo.util.fetchAllContextRules
 import com.soneso.smartdemo.util.refreshAllBalances
 import com.soneso.smartdemo.util.withReadableRuleErrors
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
@@ -177,28 +174,6 @@ suspend fun multiSignerTransfer(
 }
 
 /**
- * Loads the available signers for the connected smart account by fetching context rules.
- *
- * On failure, returns an empty list so the caller can fall back to single-signer mode.
- *
- * @return List of [SignerInfo] with signing capability flags, or empty list on error.
- */
-suspend fun loadAvailableSigners(): List<SignerInfo> {
-    val kit = DemoState.kit ?: return emptyList()
-    return try {
-        val rules = fetchAllContextRules(kit)
-        extractSignersFromRules(
-            rules = rules,
-            connectedCredentialId = DemoState.credentialId,
-            externalSigners = kit.externalSigners
-        )
-    } catch (e: Exception) {
-        if (e is CancellationException) throw e
-        emptyList()
-    }
-}
-
-/**
  * Registers delegated signer keypairs as in-memory keypairs on [kit.externalSigners] so that
  * [multiSignerTransfer] can sign authorization entries for [SelectedSigner.Wallet] signers.
  *
@@ -263,6 +238,34 @@ suspend fun <T> withInProcessMultiSigner(
         block()
     } finally {
         clearInProcessEd25519Keys(ed25519Secrets.keys)
+        clearDelegatedKeypairs()
+    }
+}
+
+/**
+ * Runs [block] with a function that registers the in-process signing material of a dialog
+ * selection on the kit-owned manager, for an operation that may ask for signers more than once.
+ * A later registration replaces the delegated keypairs of an earlier one; everything registered
+ * is cleared when [block] ends, on success, failure or cancellation.
+ */
+suspend fun <T> withInProcessSelections(block: suspend (register: suspend (PickedSigners) -> Unit) -> T): T {
+    val ed25519Keys = mutableSetOf<Ed25519SignerIdentity>()
+    try {
+        return block { picked ->
+            ed25519Keys += picked.ed25519Secrets.keys
+            val kit = DemoState.kit
+            if (kit != null) {
+                for ((identity, seed) in picked.ed25519Secrets) {
+                    kit.externalSigners.addEd25519FromRawKey(
+                        secretKeyBytes = seed,
+                        verifierAddress = identity.verifierAddress
+                    )
+                }
+            }
+            registerDelegatedKeypairs(picked.delegatedKeyPairs)
+        }
+    } finally {
+        clearInProcessEd25519Keys(ed25519Keys)
         clearDelegatedKeypairs()
     }
 }

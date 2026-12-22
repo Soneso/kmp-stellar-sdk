@@ -60,8 +60,9 @@ import kotlinx.coroutines.ensureActive
  *
  * Note: For most use cases, prefer the convenience methods on [OZPolicyManager]
  * (`addSimpleThreshold`, `addWeightedThreshold`, `addSpendingLimit`) which handle
- * parameter encoding internally. Use these sealed class variants directly only when
- * calling [OZPolicyManager.addPolicy] with custom parameters.
+ * parameter encoding internally. Use these sealed class variants directly, through [toScVal],
+ * when calling [OZPolicyManager.addPolicy] or passing the policies of
+ * [OZContextRuleManager.addContextRule].
  */
 sealed class PolicyInstallParams {
 
@@ -188,7 +189,8 @@ sealed class PolicyInstallParams {
          * Keys are in alphabetical order (required for contract compatibility).
          *
          * @return SCVal map with installation parameters
-         * @throws ValidationException if spending limit or period is invalid
+         * @throws ValidationException if spending limit or period is invalid, or the limit exceeds
+         *   the i128 range
          */
         override fun toScVal(): SCValXdr {
             // Validate inputs
@@ -206,8 +208,15 @@ sealed class PolicyInstallParams {
                 )
             }
 
-            // Convert limit to I128 ScVal
-            val limitI128 = Scv.toInt128(spendingLimit)
+            val limitI128 = try {
+                Scv.toInt128(spendingLimit)
+            } catch (e: IllegalArgumentException) {
+                throw ValidationException.invalidInput(
+                    "spendingLimit",
+                    "Spending limit must fit in an i128, got: $spendingLimit",
+                    e
+                )
+            }
 
             // Map with alphabetically sorted keys: ["period_ledgers", "spending_limit"]
             val map = linkedMapOf(
@@ -457,7 +466,8 @@ class OZPolicyManager internal constructor(
      * - Spending limit must be greater than zero
      * - Period ledgers must be greater than zero
      *
-     * @param contextRuleId The context rule ID to add the policy to (0 for Default rule)
+     * @param contextRuleId The ID of a CallContract context rule; the spending limit policy
+     *   refuses every other rule type, the Default rule included (contract error 3227)
      * @param policyAddress The policy contract address (C-address)
      * @param spendingLimit Maximum amount per period as a positive decimal string
      *   (e.g., "100" or "10.5") with up to [decimals] fractional digits. Converted to
@@ -477,14 +487,16 @@ class OZPolicyManager internal constructor(
      * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
+     * @throws ValidationException.InvalidInput if [spendingLimit] is not a valid amount or its base
+     *   units exceed the i128 range
      * @throws ValidationException if validation fails
      * @throws TransactionException if transaction submission fails
      *
      * Example:
      * ```kotlin
-     * // Create a spending limit (1000 XLM per day)
+     * // Create a spending limit (1000 XLM per day) on a CallContract rule for the XLM contract
      * val result = policyManager.addSpendingLimit(
-     *     contextRuleId = 0u,
+     *     contextRuleId = xlmTransferRuleId,
      *     policyAddress = "CBCD1234...",
      *     spendingLimit = "1000",
      *     periodLedgers = Util.LEDGERS_PER_DAY.toUInt()
@@ -799,6 +811,8 @@ class OZPolicyManager internal constructor(
      * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
+     * @throws ValidationException.InvalidInput if a [PolicyInstallParams.SpendingLimit] limit exceeds
+     *   the i128 range
      * @throws ValidationException if validation fails or the parameters are invalid
      * @throws TransactionException if transaction submission fails
      *

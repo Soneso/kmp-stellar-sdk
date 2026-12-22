@@ -65,6 +65,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 // ---------------------------------------------------------------------------
@@ -84,13 +85,12 @@ private class ZeroBytesAdapter(private val targetPublicKey: ByteArray) : OZExter
 }
 
 // ---------------------------------------------------------------------------
-// Adapter that returns a wrong-length signature — causes KeyPair.verify to throw
+// Adapter that returns a wrong-length signature
 // ---------------------------------------------------------------------------
 
 /**
  * Adapter that claims it can sign for a specific public key but returns a signature of
- * wrong length (63 bytes). This causes [KeyPair.verify] to throw an exception rather
- * than return false, exercising the catch-block path in appendEd25519Signature.
+ * wrong length (63 bytes), which the external signer manager refuses.
  */
 private class WrongLengthSignatureAdapter(private val targetPublicKey: ByteArray) : OZExternalEd25519SignerAdapter {
     override fun canSignFor(verifierAddress: String, publicKey: ByteArray): Boolean =
@@ -742,17 +742,34 @@ class OZMultiSignerManagerEd25519Test {
         )
     }
 
+    @Test
+    fun test_validateSelectedSigners_ed25519AdapterCanSignForThrows_throwsSigningFailedWithCause() = runTest {
+        val failure = IllegalStateException("device unreachable")
+        val adapter = object : OZExternalEd25519SignerAdapter {
+            override fun canSignFor(verifierAddress: String, publicKey: ByteArray): Boolean = throw failure
+            override suspend fun signAuthDigest(authDigest: ByteArray, publicKey: ByteArray): ByteArray =
+                error("signAuthDigest must not be reached")
+        }
+        val kit = OZSmartAccountKit.create(buildConfig(externalEd25519Adapter = adapter))
+        kit.setConnectedState("test-credential-id", VERIFIER_B)
+
+        val ex = assertFailsWith<TransactionException.SigningFailed> {
+            kit.multiSignerManager.submitWithMultipleSigners(
+                hostFunction = stubHostFunction(VERIFIER_B),
+                selectedSigners = listOf(SelectedSigner.Ed25519(verifierAddress = VERIFIER_A, publicKey = ByteArray(32)))
+            )
+        }
+        assertSame(failure, ex.cause)
+    }
+
     // ========================================================================
-    // appendEd25519Signature — verify() throws due to wrong-length signature →
-    // caught and re-thrown as TransactionException.SigningFailed
+    // Wrong-length adapter signature → TransactionException.SigningFailed
     // ========================================================================
 
     @Test
-    fun test_submitWithMultipleSigners_ed25519_verifyThrowsException_wrappedInSigningFailed() = runTest {
-        // WrongLengthSignatureAdapter returns a 63-byte signature. Ed25519 verify
-        // must receive exactly 64 bytes; a wrong-length input causes the underlying
-        // crypto library to throw an exception rather than return false. The production
-        // catch block in appendEd25519Signature must wrap this as TransactionException.SigningFailed.
+    fun test_submitWithMultipleSigners_ed25519_wrongLengthSignature_throwsSigningFailed() = runTest {
+        // WrongLengthSignatureAdapter returns a 63-byte signature; the submission fails before
+        // the signature reaches the authorization entry.
         val deployer = KeyPair.random()
 
         val rawSeed = ByteArray(32) { (it + 43).toByte() }
@@ -879,6 +896,28 @@ class OZMultiSignerManagerEd25519Test {
                 )
             )
         }
+    }
+
+    @Test
+    fun test_multiSignerContractCall_targetFnOver32Bytes_throwsInvalidInput() = runTest {
+        // A registered signer and a sentinel simulation: only the function name check can refuse.
+        suspend fun call(targetFn: String) {
+            val kit = OZSmartAccountKit.createWithServer(buildConfig(deployer = KeyPair.random()), buildSimulationErrorMockServer())
+            val publicKey = kit.externalSigners.addEd25519FromRawKey(ByteArray(32) { it.toByte() }, VERIFIER_A)
+            kit.setConnectedState("test-credential-id", VERIFIER_B)
+            kit.multiSignerManager.multiSignerContractCall(
+                target = VERIFIER_A,
+                targetFn = targetFn,
+                selectedSigners = listOf(SelectedSigner.Ed25519(verifierAddress = VERIFIER_A, publicKey = publicKey))
+            )
+        }
+
+        for (tooLong in listOf("f".repeat(33), "€".repeat(11))) {
+            val ex = assertFailsWith<ValidationException.InvalidInput> { call(tooLong) }
+            assertTrue(ex.message.contains("Function name cannot exceed 32 bytes, got: 33"), ex.message)
+        }
+        val ex = assertFailsWith<TransactionException.SimulationFailed> { call("f".repeat(32)) }
+        assertTrue(ex.message.contains(SIMULATION_REACHED_SENTINEL), ex.message)
     }
 
     @Test

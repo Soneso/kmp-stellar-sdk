@@ -16,6 +16,7 @@ import com.soneso.smartdemo.config.DemoConfig
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.token.DemoTokenService
+import com.soneso.smartdemo.util.BalanceReader
 import com.soneso.smartdemo.util.ExternalSignerManagerAdapter
 import com.soneso.smartdemo.util.refreshAllBalances
 import com.soneso.smartdemo.wallet.DemoEd25519Adapter
@@ -24,6 +25,11 @@ import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountConfig
 import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
 import com.soneso.stellar.sdk.smartaccount.oz.StorageAdapter
 import com.soneso.stellar.sdk.smartaccount.oz.WebAuthnProvider
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -31,25 +37,30 @@ import kotlinx.coroutines.sync.withLock
  * Initializes the OZSmartAccountKit and stores it in DemoState.
  *
  * SDK workflow:
- * 1. Build an [OZSmartAccountConfig] with RPC URL, network passphrase, WASM hash,
- *    WebAuthn verifier address, relayer URL, indexer URL, and platform-specific providers.
- * 2. Call [OZSmartAccountKit.create] to instantiate the kit.
- * 3. Store the kit in [DemoState] for use by all other flows.
- * 4. Derive the deterministic DEMO token contract address and store it in [DemoState]
+ * 1. Derive the deterministic DEMO token contract address and store it in [DemoState]
  *    so [TransferScreen] can reference it immediately without a full deploy.
+ * 2. Build an [OZSmartAccountConfig] with RPC URL, network passphrase, WASM hash,
+ *    WebAuthn verifier address, relayer URL, indexer URL, and platform-specific providers.
+ * 3. Call [OZSmartAccountKit.create] to instantiate the kit.
+ * 4. Store the kit in [DemoState] for use by all other flows. It is stored last, so an
+ *    initialization cancelled before then leaves no kit and runs again in full.
  *
  * The relayer enables fee-sponsored transactions so wallets do not need XLM for fees.
  * The indexer enables credential-to-contract lookup during wallet connection.
  *
- * @param webauthnProvider Platform WebAuthn implementation (Android, iOS/macOS, or Web).
- *   Null on platforms that have not yet provided their provider.
- * @param storage Platform storage adapter for persisting session state.
- *   Falls back to an in-memory adapter if null.
+ * The kit uses the providers the platform entry point stored in [DemoState]: the WebAuthn
+ * provider as [DemoState.setWebAuthnProvider] wrapped it, so a failed operation can name the
+ * passkey that did not sign, and the storage adapter, or an in-memory adapter when none is set.
  */
-suspend fun initializeKit(
-    webauthnProvider: WebAuthnProvider?,
-    storage: StorageAdapter?
-) {
+suspend fun initializeKit() {
+    // Derive the DEMO token contract address using the same deterministic salt and admin keypair
+    // that DemoTokenService uses for deployment. This is a pure computation — no network call.
+    // Storing it here means TransferScreen can show the DEMO option immediately on first launch.
+    val tokenAddress = DemoTokenService.deriveTokenContractAddress(DemoConfig.NETWORK_PASSPHRASE)
+    DemoState.updateDemoToken(tokenAddress)
+
+    val webauthnProvider = DemoState.webauthnProvider
+    val storage = DemoState.storage
     // Wallet (Freighter) custody adapter for SelectedSigner.Wallet signers that sign through a
     // connected external wallet. Supplied as the kit's wallet adapter via config.externalWallet;
     // the kit-owned manager (kit.externalSigners) routes wallet signing through it.
@@ -81,12 +92,6 @@ suspend fun initializeKit(
     if (DemoConfig.DEFAULT_INDEXER_URL.isNotBlank()) {
         ActivityLogState.info("Indexer lookup enabled")
     }
-
-    // Derive the DEMO token contract address using the same deterministic salt and admin keypair
-    // that DemoTokenService uses for deployment. This is a pure computation — no network call.
-    // Storing it here means TransferScreen can show the DEMO option immediately on first launch.
-    val tokenAddress = DemoTokenService.deriveTokenContractAddress(DemoConfig.NETWORK_PASSPHRASE)
-    DemoState.updateDemoToken(tokenAddress)
 }
 
 /**
@@ -97,22 +102,88 @@ suspend fun initializeKit(
  * 2. Call [refreshAllBalances] which fetches XLM via the Stellar Asset Contract (SAC)
  *    and DEMO via [ContractClient.invoke], then updates [DemoState].
  *
- * Logs the refreshed balance values on success.
+ * Logs the refreshed balance values on success. Balances that arrive after the app disconnected
+ * or connected another wallet are dropped without a log line.
  *
  * @throws IllegalStateException if no wallet is connected (no contract ID available).
  */
-suspend fun refreshBalances() {
+suspend fun refreshBalances() = refreshBalances(BalanceReader())
+
+internal suspend fun refreshBalances(balances: BalanceReader) {
     val contractId = DemoState.contractId
         ?: throw IllegalStateException("No contract ID available")
 
-    // refreshAllBalances fetches XLM via SAC and DEMO via ContractClient concurrently,
+    // refreshAllBalances fetches XLM via SAC and DEMO via ContractClient,
     // then updates DemoState.balance and DemoState.demoTokenBalance.
-    refreshAllBalances(contractId)
+    if (!refreshAllBalances(contractId, balances)) return
 
     ActivityLogState.success(
         "Balances refreshed: ${DemoState.balance ?: "0.0"} XLM, ${DemoState.demoTokenBalance ?: "0.0"} DEMO"
     )
 }
+
+/**
+ * Starts the demo once the platform providers are set: initializes the kit unless it exists, then
+ * restores the saved session without a prompt. [DemoState.isStarting] is set before anything can
+ * suspend and cleared once the restore ended, so the creation and connection entries wait for it.
+ * The start counts as completed at that point and never runs again; the restored wallet's balances
+ * load afterwards. A cancelled start, or one whose initialization failed, runs again on the next
+ * call. A failed initialization is logged and nothing is restored. Screens start it through
+ * [awaitDemoStart].
+ */
+internal suspend fun startDemo() = startDemo(
+    initialize = ::initializeKit,
+    restore = { restoreSavedSession() },
+    loadBalances = { loadRestoredBalances(it) }
+)
+
+internal suspend fun startDemo(
+    initialize: suspend () -> Unit,
+    restore: suspend () -> String?,
+    loadBalances: suspend (String) -> Unit
+) {
+    if (DemoState.startupCompleted) return
+    DemoState.isStarting = true
+    val restored: String?
+    try {
+        if (DemoState.kit == null) {
+            try {
+                initialize()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                ActivityLogState.error("Failed to initialize SDK: ${e.message}")
+                return
+            }
+        }
+        restored = restore()
+        DemoState.startupCompleted = true
+    } finally {
+        DemoState.isStarting = false
+    }
+    restored?.let { loadBalances(it) }
+}
+
+/**
+ * Owns the demo's start in [scope], which outlives the screens. [awaitStart] launches [start]
+ * unless it runs, and waits for it; a cancelled caller stops waiting while the start goes on, so
+ * a screen that disappears never cuts off the restore or the restored balances.
+ */
+internal class DemoStartup(private val scope: CoroutineScope, private val start: suspend () -> Unit) {
+    private var running: Job? = null
+
+    suspend fun awaitStart() {
+        val job = running?.takeIf { it.isActive } ?: scope.launch { start() }.also { running = it }
+        job.join()
+    }
+}
+
+private val appStartup by lazy { DemoStartup(MainScope(), ::startDemo) }
+
+/**
+ * Runs [startDemo] in an app-wide scope and waits for it. Screens call it to start the demo; the
+ * start runs once, and again only after its initialization failed.
+ */
+suspend fun awaitDemoStart() = appStartup.awaitStart()
 
 /**
  * Disconnects the active wallet session.

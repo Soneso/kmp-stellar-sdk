@@ -25,7 +25,7 @@ object DemoConfig {
      *  Used for deployment with PREIMAGE_V1 signing. [ACCEPTED_WASM_HASHES] also accepts
      *  the v0.7.0 build 86b49fe0, mapped to LEGACY_CONCAT by [AUTH_DIGEST_SCHEMES].
      *  This hash can change when the contract is upgraded or testnet is reset.
-     *  See docs/smart-accounts/README.md#testnet-contract-addresses for upload instructions. */
+     *  See docs/smart-accounts/trust-and-deployment.md#use-your-own-build for upload instructions. */
     const val ACCOUNT_WASM_HASH = "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1"
 
     private const val LEGACY_ACCOUNT_WASM_HASH = "86b49fe03f7df0ad1c2a28bd8361b923ab57096e09f397f92f0c00ae3bd06d28"

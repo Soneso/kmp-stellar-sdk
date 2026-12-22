@@ -2,7 +2,13 @@ package com.soneso.smartdemo.util
 
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
+import com.soneso.stellar.sdk.smartaccount.core.WalletException
+import com.soneso.stellar.sdk.smartaccount.core.WalletProvenanceReason
 import com.soneso.stellar.sdk.smartaccount.core.WebAuthnException
+import com.soneso.stellar.sdk.smartaccount.oz.AllowCredential
+import com.soneso.stellar.sdk.smartaccount.oz.WebAuthnAuthenticationResult
+import com.soneso.stellar.sdk.smartaccount.oz.WebAuthnProvider
+import com.soneso.stellar.sdk.smartaccount.oz.WebAuthnRegistrationResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
@@ -133,6 +139,37 @@ class ErrorUtilsTest {
     }
 
     @Test
+    fun transientProvenanceRefusalTellsUserToRetryAndKeepsReason() {
+        val sdkError = WalletException.provenanceUnverified(
+            "CABC", WalletProvenanceReason.INDEXER_TARGET_INCOMPLETE, "the indexer lists the wallet as incomplete."
+        )
+        val error = assertFailsWith<ConnectRetryLaterException> {
+            withConnectRetryHint { throw sdkError }
+        }
+        assertEquals(
+            "Cannot verify the creation of smart account CABC: the indexer lists the wallet as incomplete. " +
+                "This can change, so try again later.",
+            error.message
+        )
+        assertSame(sdkError, error.cause)
+    }
+
+    @Test
+    fun provenanceRefusalOutsideIndexerLagPassesThroughUnchanged() {
+        val failures = listOf(
+            // Not permanent, but waiting does not help: the configuration must accept the build.
+            WalletException.provenanceUnverified("CABC", WalletProvenanceReason.BIRTH_BUILD_NOT_ACCEPTED, "build"),
+            WalletException.provenanceUnverified("CABC", WalletProvenanceReason.CREATION_HASH_UNKNOWN, "no hash"),
+            WalletException.ProvenanceUnverified("no reason", contractId = "CABC", reason = null)
+        )
+        for (failure in failures) {
+            assertSame(failure, assertFailsWith<Throwable> {
+                withConnectRetryHint { throw failure }
+            })
+        }
+    }
+
+    @Test
     fun ruleSelectionErrorPreservesSdkMessageAndCause() {
         val sdkError = ValidationException.invalidInput(
             "contextRuleIds",
@@ -163,5 +200,75 @@ class ErrorUtilsTest {
                 withReadableRuleErrors { throw failure }
             })
         }
+    }
+
+    @Test
+    fun theAccountsUnvalidatedContextRefusalIsExplained() {
+        val message = "HostError: Error(Contract, #3002) in __check_auth"
+        assertEquals(UNVALIDATED_CONTEXT_MESSAGE, describeAuthorizationFailure(message, byteArrayOf(1, 2, 3)))
+        assertEquals(UNVALIDATED_CONTEXT_MESSAGE, describeAuthorizationFailure(message, null))
+    }
+
+    @Test
+    fun aPasskeyThatFailedToSignIsNamed() {
+        val credentialId = ByteArray(20) { it.toByte() }
+        assertEquals(
+            "Passkey AAECAwQFBgcICQoL... did not sign: The operation either timed out or was not allowed.",
+            describeAuthorizationFailure("The operation either timed out or was not allowed.", credentialId)
+        )
+    }
+
+    @Test
+    fun aCancelledPasskeyPromptNamesNoPasskey() {
+        assertEquals(PASSKEY_CANCELLED_MESSAGE, describeAuthorizationFailure("The operation was cancelled", byteArrayOf(1, 2, 3)))
+    }
+
+    @Test
+    fun otherFailuresKeepTheirMessage() {
+        assertEquals("Error(Contract, #3003)", describeAuthorizationFailure("Error(Contract, #3003)", null))
+    }
+
+    @Test
+    fun theRecorderRemembersOnlyAFailedSinglePasskeyAuthenticationAndOnlyOnce() = runTest {
+        val id = byteArrayOf(9, 9)
+        var fail = true
+        var message = "not allowed"
+        var cancelled = false
+        val inner = object : WebAuthnProvider {
+            override suspend fun register(challenge: ByteArray, userId: ByteArray, userName: String) =
+                WebAuthnRegistrationResult(byteArrayOf(1), byteArrayOf(2), byteArrayOf(3))
+            override suspend fun authenticate(challenge: ByteArray, allowCredentials: List<AllowCredential>?): WebAuthnAuthenticationResult {
+                if (cancelled) throw WebAuthnException.Cancelled("Authorization error 1001")
+                if (fail) throw WebAuthnException.authenticationFailed(message)
+                return WebAuthnAuthenticationResult(id, byteArrayOf(), byteArrayOf(), byteArrayOf())
+            }
+        }
+        val recorder = RecordingWebAuthnProvider(inner)
+
+        assertFailsWith<WebAuthnException> { recorder.authenticate(byteArrayOf(), listOf(AllowCredential(id))) }
+        assertTrue(id.contentEquals(recorder.takeFailedCredentialId()))
+        assertNull(recorder.takeFailedCredentialId())
+
+        // Several allowed passkeys name none.
+        assertFailsWith<WebAuthnException> {
+            recorder.authenticate(byteArrayOf(), listOf(AllowCredential(id), AllowCredential(byteArrayOf(7))))
+        }
+        assertNull(recorder.takeFailedCredentialId())
+
+        // The user's own cancel is no failure to name.
+        message = "The operation was cancelled"
+        assertFailsWith<WebAuthnException> { recorder.authenticate(byteArrayOf(), listOf(AllowCredential(id))) }
+        assertNull(recorder.takeFailedCredentialId())
+        message = "not allowed"
+        cancelled = true
+        assertFailsWith<WebAuthnException> { recorder.authenticate(byteArrayOf(), listOf(AllowCredential(id))) }
+        assertNull(recorder.takeFailedCredentialId())
+        cancelled = false
+
+        // A success after a failure clears it.
+        assertFailsWith<WebAuthnException> { recorder.authenticate(byteArrayOf(), listOf(AllowCredential(id))) }
+        fail = false
+        recorder.authenticate(byteArrayOf(), listOf(AllowCredential(id)))
+        assertNull(recorder.takeFailedCredentialId())
     }
 }

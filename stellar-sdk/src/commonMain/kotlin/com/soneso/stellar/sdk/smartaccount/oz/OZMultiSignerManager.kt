@@ -334,6 +334,7 @@ class OZMultiSignerManager internal constructor(
      * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
+     * @throws ValidationException.InvalidInput if [targetFn] is blank or longer than 32 UTF-8 bytes.
      * @throws SmartAccountException if validation fails, signing fails, or submission fails.
      */
     suspend fun multiSignerContractCall(
@@ -377,6 +378,7 @@ class OZMultiSignerManager internal constructor(
      * @throws ValidationException.InvalidInput if an authorization entry of the smart account nests
      *   or repeats a call that changes the wallet, its root differs from this call, or an `upgrade`
      *   call has a refused hash or operator.
+     * @throws ValidationException.InvalidInput if [targetFn] is blank or longer than 32 UTF-8 bytes.
      * @throws SmartAccountException if validation fails, signing fails, or submission fails.
      */
     suspend fun multiSignerAdminContractCall(
@@ -461,6 +463,7 @@ class OZMultiSignerManager internal constructor(
      * @throws TransactionException.SubmissionFailed before any prompt if the shared default or a keyless
      *   deployer would source the envelope (RPC submission, or a source-account entry on the
      *   relayer route); after signing if a custom deployer that signs the envelope has no account
+     * @throws ValidationException.InvalidInput if [targetFn] is blank or longer than 32 UTF-8 bytes.
      * @throws SmartAccountException if validation fails, signing fails, or submission fails.
      *
      * Example — multi-signer governance vote:
@@ -759,9 +762,7 @@ class OZMultiSignerManager internal constructor(
     ) {
         requireContractAddress(target, "target")
 
-        if (targetFn.isBlank()) {
-            throw ValidationException.invalidInput("targetFn", "Function name cannot be empty")
-        }
+        requireValidFunctionName(targetFn)
 
         if (selectedSigners.isEmpty()) {
             throw ValidationException.invalidInput(
@@ -788,12 +789,7 @@ class OZMultiSignerManager internal constructor(
         }
 
         for (walletSigner in selectedSigners.filterIsInstance<SelectedSigner.Wallet>()) {
-            val canSign = try {
-                kit.externalSigners.canSignFor(walletSigner.address)
-            } catch (e: Exception) {
-                false
-            }
-            if (!canSign) {
+            if (!kit.externalSigners.canSignFor(walletSigner.address)) {
                 throw ValidationException.invalidInput(
                     "selectedSigners",
                     "No signer available for address: ${SecretSeedRedaction.keyPositionText(walletSigner.address)}. " +
@@ -874,26 +870,13 @@ class OZMultiSignerManager internal constructor(
             listOf(AllowCredential(id = idBytes, transports = signer.transports))
         }
 
-        // Cancellation from a prior signer or context-rule resolver must not open a passkey prompt.
-        currentCoroutineContext().ensureActive()
-        val authResult = try {
-            webauthnProvider.authenticate(authDigest, allowCredentials)
-        } catch (e: WebAuthnException) {
-            throw e
-        } catch (e: Exception) {
-            throw WebAuthnException.authenticationFailed(
-                "WebAuthn authentication failed for passkey signer " +
-                    "${signerIndex + 1}/$totalSigners: ${e.message}",
-                e
-            )
-        }
-
-        val compactSig = SmartAccountUtils.normalizeSignature(authResult.signature)
-        val webAuthnSig = WebAuthnSignature(
-            authenticatorData = authResult.authenticatorData,
-            clientData = authResult.clientDataJSON,
-            signature = compactSig
+        val authResult = promptPasskey(
+            webauthnProvider,
+            authDigest,
+            allowCredentials,
+            failurePrefix = "WebAuthn authentication failed for passkey signer ${signerIndex + 1}/$totalSigners"
         )
+        val webAuthnSig = authResult.toWebAuthnSignature()
 
         // keyData is guaranteed non-null — validated during mapToSmartAccountSigners.
         val passkeySigner = ExternalSigner(
@@ -927,6 +910,7 @@ class OZMultiSignerManager internal constructor(
             authDigest = authDigest
         )
 
+        // BouncyCastle on the JVM throws for a public key that is not a point on the curve.
         val isValid = try {
             KeyPair.fromPublicKey(signer.publicKey).verify(authDigest, rawSignature)
         } catch (e: Exception) {

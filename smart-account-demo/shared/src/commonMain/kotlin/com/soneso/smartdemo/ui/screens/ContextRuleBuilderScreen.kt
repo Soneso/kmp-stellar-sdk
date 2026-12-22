@@ -40,17 +40,12 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -67,6 +62,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -84,20 +81,29 @@ import com.soneso.smartdemo.flows.ContextRuleResult
 import com.soneso.smartdemo.flows.EditPolicyEntry
 import com.soneso.smartdemo.flows.EditSignerEntry
 import com.soneso.smartdemo.flows.FlowPolicyEntry
+import com.soneso.smartdemo.flows.EditSignerRefresh
+import com.soneso.smartdemo.flows.SignedSubmission
 import com.soneso.smartdemo.flows.addContextRule
-import com.soneso.smartdemo.flows.buildSelectedSigners
-import com.soneso.smartdemo.flows.isSinglePasskeyTransfer
 import com.soneso.smartdemo.flows.loadAllOnChainSigners
-import com.soneso.smartdemo.flows.loadAvailableSigners
 import com.soneso.smartdemo.flows.loadParsedContextRule
+import com.soneso.smartdemo.flows.loadSignerChoice
 import com.soneso.smartdemo.flows.readPolicyParamsWithServer
-import com.soneso.smartdemo.flows.withInProcessMultiSigner
 import com.soneso.smartdemo.flows.resolveAbsoluteLedger
+import com.soneso.smartdemo.flows.sdkSignersFor
 import com.soneso.smartdemo.flows.submitContextRuleEdits
+import com.soneso.smartdemo.flows.withInProcessSelections
+import com.soneso.smartdemo.flows.withSelectedSigners
 import com.soneso.smartdemo.platform.getClipboard
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
+import com.soneso.smartdemo.ui.components.AnnouncedCheckboxRow
+import com.soneso.smartdemo.ui.components.AnnouncedChoices
+import com.soneso.smartdemo.ui.components.AnnouncedOption
+import com.soneso.smartdemo.ui.components.PasskeyConfirmationOffers
+import com.soneso.smartdemo.ui.components.PasskeyRequiredCard
+import com.soneso.smartdemo.ui.components.SignerLoadErrorCard
 import com.soneso.smartdemo.ui.components.SignerPickerDialog
+import com.soneso.smartdemo.util.describeAuthorizationFailure
 import com.soneso.smartdemo.util.hexToByteArray
 import com.soneso.smartdemo.util.isUserCancellation
 import com.soneso.smartdemo.util.toHexString
@@ -110,8 +116,8 @@ import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
 import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
 import com.soneso.stellar.sdk.smartaccount.oz.OZBuilders
 import com.soneso.stellar.sdk.smartaccount.oz.OZConstants
-import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -159,6 +165,8 @@ class ContextRuleBuilderScreen(
         var availablePasskeys by remember { mutableStateOf<List<ExternalSigner>>(emptyList()) }
         var passkeysLoaded by remember { mutableStateOf(false) }
         var newPasskeyName by remember { mutableStateOf("") }
+        // Unique keys of the passkeys this form registered, as opposed to ones picked from existing signers.
+        var registeredPasskeyKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
 
         // --- Policy management state (create mode) ---
         var policies by remember { mutableStateOf<List<PolicyEntry>>(emptyList()) }
@@ -177,8 +185,10 @@ class ContextRuleBuilderScreen(
         var originalName by remember { mutableStateOf("") }
         var allOnChainSigners by remember { mutableStateOf<List<SmartAccountSigner>>(emptyList()) }
 
-        // --- Submission state ---
-        var isSubmitting by remember { mutableStateOf(false) }
+        // --- Submission state. A submission is busy from the tap until it ends, so the form is
+        // disabled before the signers load. ---
+        val submission = remember { SignedSubmission(scope, action = "Saving the rule") }
+        val isSubmitting = submission.busy
         var submissionResult by remember { mutableStateOf<ContextRuleResult?>(null) }
 
         // --- Edit-mode submission state ---
@@ -186,12 +196,6 @@ class ContextRuleBuilderScreen(
         var editProgressMessage by remember { mutableStateOf("") }
         var editProgressCompletedSteps by remember { mutableStateOf(0) }
         var editProgressTotalSteps by remember { mutableStateOf(0) }
-        var showEditSignerPicker by remember { mutableStateOf(false) }
-
-        // --- Create mode multi-signer state ---
-        var createAvailableSigners by remember { mutableStateOf<List<SmartAccountSigner>>(emptyList()) }
-        var createSignersLoaded by remember { mutableStateOf(false) }
-        var showCreateSignerPicker by remember { mutableStateOf(false) }
 
         // --- UI state ---
         var isLoadingRule by remember { mutableStateOf(false) }
@@ -248,8 +252,7 @@ class ContextRuleBuilderScreen(
                 EditSignerEntry(
                     signer = signer,
                     onChainId = parsed.signerIds.getOrNull(i),
-                    isOriginal = true,
-                    isPending = false
+                    isOriginal = true
                 )
             }
             signerEntries = loadedSignerEntries
@@ -284,7 +287,10 @@ class ContextRuleBuilderScreen(
             }
 
             // Load all signers from all on-chain rules for the "Reuse Signer" picker.
-            allOnChainSigners = loadAllOnChainSigners()
+            loadReuseSigners(onError = {
+                errorMessage = it
+                ActivityLogState.error(it)
+            })?.let { allOnChainSigners = it }
 
             ActivityLogState.info(
                 "Loaded rule #$ruleId for editing: " +
@@ -306,22 +312,6 @@ class ContextRuleBuilderScreen(
                     ActivityLogState.error("Failed to load rule: ${e.message}")
                 } finally {
                     isLoadingRule = false
-                }
-            }
-        }
-
-        // Load available signers for multi-signer authorization (both create and edit modes).
-        // This includes all signers from all on-chain rules (active passkey, other passkeys,
-        // delegated signers) — needed for the signer picker dialog.
-        LaunchedEffect(DemoState.isConnected, DemoState.kit) {
-            if (DemoState.isConnected && DemoState.kit != null) {
-                try {
-                    val signerInfos = loadAvailableSigners()
-                    createAvailableSigners = signerInfos.map { it.signer }
-                    createSignersLoaded = true
-                } catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    createSignersLoaded = true
                 }
             }
         }
@@ -389,7 +379,7 @@ class ContextRuleBuilderScreen(
             }
             val newSigners = signerEntries.filter { entry ->
                 !entry.isOriginal
-            }
+            }.map { it.copy(registeredHere = it.signer.uniqueKey in registeredPasskeyKeys) }
             val removedPolicies = originalPolicyEntries.filter { orig ->
                 policyEntries.none { it.isOriginal && it.address == orig.address }
             }
@@ -577,6 +567,11 @@ class ContextRuleBuilderScreen(
                                 )
                             }
                             if (result.success) {
+                                PasskeyConfirmationOffers(result.confirmationOffers) { confirmed ->
+                                    submissionResult = submissionResult?.let {
+                                        it.copy(confirmationOffers = it.confirmationOffers - confirmed)
+                                    }
+                                }
                                 Button(
                                     onClick = { navigator.pop() },
                                     modifier = Modifier.fillMaxWidth()
@@ -689,6 +684,11 @@ class ContextRuleBuilderScreen(
                                     color = MaterialTheme.colorScheme.onErrorContainer
                                 )
                             }
+                            PasskeyConfirmationOffers(result.confirmationOffers) { confirmed ->
+                                editResult = editResult?.let {
+                                    it.copy(confirmationOffers = it.confirmationOffers - confirmed)
+                                }
+                            }
                             if (isFullSuccess) {
                                 Button(
                                     onClick = { navigator.pop() },
@@ -742,7 +742,7 @@ class ContextRuleBuilderScreen(
                         },
                         label = { Text("Rule Name") },
                         placeholder = { Text("e.g., DefaultRule, TokenTransfers") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Rule Name" },
                         singleLine = true,
                         enabled = !isSubmitting,
                         isError = fieldErrors.containsKey("ruleName"),
@@ -803,34 +803,24 @@ class ContextRuleBuilderScreen(
                             modifier = Modifier.padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Checkbox(
-                                    checked = hasExpiry,
-                                    onCheckedChange = {
-                                        hasExpiry = it
-                                        expiryModified = true
-                                        if (!it) {
-                                            expiryLedger = ""
-                                            fieldErrors = fieldErrors - "expiryLedger"
-                                        }
-                                    },
-                                    enabled = !isSubmitting
-                                )
-                                Text(
-                                    text = "Set Expiry",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    modifier = Modifier.padding(start = 8.dp)
-                                )
-                            }
+                            AnnouncedCheckboxRow(
+                                label = "Set Expiry",
+                                checked = hasExpiry,
+                                enabled = !isSubmitting,
+                                onCheckedChange = {
+                                    hasExpiry = it
+                                    expiryModified = true
+                                    if (!it) {
+                                        expiryLedger = ""
+                                        fieldErrors = fieldErrors - "expiryLedger"
+                                    }
+                                }
+                            )
                             AnimatedVisibility(
                                 visible = hasExpiry,
                                 enter = expandVertically(),
                                 exit = shrinkVertically()
                             ) {
-                                var expiryDropdownExpanded by remember { mutableStateOf(false) }
                                 val expiryOptions = listOf(
                                     "5 min" to (Util.LEDGERS_PER_HOUR / 12),
                                     "30 min" to (Util.LEDGERS_PER_HOUR / 2),
@@ -838,46 +828,29 @@ class ContextRuleBuilderScreen(
                                     "1 day" to Util.LEDGERS_PER_DAY,
                                     "10 days" to (Util.LEDGERS_PER_DAY * 10)
                                 )
-                                val selectedLabel = expiryOptions.find {
-                                    it.second.toString() == expiryLedger
-                                }?.first ?: if (expiryLedger.isNotEmpty()) "Custom" else "Select duration..."
+                                val selectedLedgers = expiryOptions.find { it.second.toString() == expiryLedger }?.second
 
                                 Column(
                                     verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    ExposedDropdownMenuBox(
-                                        expanded = expiryDropdownExpanded,
-                                        onExpandedChange = { if (!isSubmitting) expiryDropdownExpanded = it }
-                                    ) {
-                                        OutlinedTextField(
-                                            value = selectedLabel,
-                                            onValueChange = {},
-                                            readOnly = true,
-                                            label = { Text("Time from now") },
-                                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expiryDropdownExpanded) },
-                                            modifier = Modifier
-                                                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                                                .fillMaxWidth(),
-                                            enabled = !isSubmitting,
-                                            isError = fieldErrors.containsKey("expiryLedger"),
-                                            colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
-                                        )
-                                        ExposedDropdownMenu(
-                                            expanded = expiryDropdownExpanded,
-                                            onDismissRequest = { expiryDropdownExpanded = false }
-                                        ) {
-                                            expiryOptions.forEach { (label, ledgers) ->
-                                                DropdownMenuItem(
-                                                    text = { Text(label) },
-                                                    onClick = {
-                                                        expiryLedger = ledgers.toString()
-                                                        expiryDropdownExpanded = false
-                                                        expiryModified = true
-                                                        fieldErrors = fieldErrors - "expiryLedger"
-                                                    }
-                                                )
-                                            }
+                                    // The durations stay in the layout: a popup menu took the form
+                                    // out of the web build's accessibility tree.
+                                    AnnouncedChoices(
+                                        label = "Time from now",
+                                        options = expiryOptions.map { (label, ledgers) -> AnnouncedOption(ledgers, label) },
+                                        selected = selectedLedgers,
+                                        enabled = !isSubmitting,
+                                        onSelect = { ledgers ->
+                                            expiryLedger = ledgers.toString()
+                                            expiryModified = true
+                                            fieldErrors = fieldErrors - "expiryLedger"
                                         }
+                                    )
+                                    if (selectedLedgers == null && expiryLedger.isNotEmpty()) {
+                                        Text(
+                                            text = "Custom duration: $expiryLedger ledgers",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
                                     }
                                     if (fieldErrors.containsKey("expiryLedger")) {
                                         Text(
@@ -946,6 +919,7 @@ class ContextRuleBuilderScreen(
                         },
                         existingSigners = allOnChainSigners,
                         connectedCredentialId = DemoState.credentialId,
+                        onPasskeyRegistered = { registeredPasskeyKeys = registeredPasskeyKeys + it.uniqueKey },
                         captionModifier = Modifier.bringIntoViewRequester(stagedSignersRequester)
                     )
 
@@ -1082,180 +1056,202 @@ class ContextRuleBuilderScreen(
                         }
                     }
 
-                    // Submit button
-                    Button(
-                        onClick = {
-                            if (isEditing) {
-                                // Edit mode validation
-                                val errors = validateFormForEdit(
-                                    ruleName = ruleName,
-                                    signerEntries = signerEntries,
-                                    policyEntries = policyEntries,
-                                    hasExpiry = hasExpiry,
-                                    expiryLedger = expiryLedger,
-                                    expiryModified = expiryModified
-                                )
-                                if (errors.isNotEmpty()) {
-                                    fieldErrors = errors
-                                    errorMessage = "Please fix the validation errors above."
-                                    errorScrollRequests++
-                                    return@Button
-                                }
+                    val canSubmitRule = DemoState.isConnected && !isSubmitting &&
+                        ruleName.isNotBlank() &&
+                        (isEditing || signers.isNotEmpty()) &&
+                        submissionResult?.success != true &&
+                        !(isEditing && editDiff?.isEmpty == true)
+                    val submitRule: () -> Unit = submitRule@{
+                        if (isEditing) {
+                            // Edit mode validation
+                            val errors = validateFormForEdit(
+                                ruleName = ruleName,
+                                signerEntries = signerEntries,
+                                policyEntries = policyEntries,
+                                hasExpiry = hasExpiry,
+                                expiryLedger = expiryLedger,
+                                expiryModified = expiryModified
+                            )
+                            if (errors.isNotEmpty()) {
+                                fieldErrors = errors
+                                errorMessage = "Please fix the validation errors above."
+                                errorScrollRequests++
+                                return@submitRule
+                            }
 
-                                if (editDiff == null || editDiff.isEmpty) {
-                                    errorMessage = "No changes to apply."
-                                    errorScrollRequests++
-                                    return@Button
-                                }
+                            if (editDiff == null || editDiff.isEmpty) {
+                                errorMessage = "No changes to apply."
+                                errorScrollRequests++
+                                return@submitRule
+                            }
 
-                                fieldErrors = emptyMap()
-                                errorMessage = null
-                                editResult = null
+                            fieldErrors = emptyMap()
+                            errorMessage = null
+                            editResult = null
 
-                                // A context-rule edit is an admin operation authorized by the
-                                // wallet's signer set (the SDK selects the authorizing rule), not by the
-                                // signers of the rule being edited. Gate on the same all-rules
-                                // signer list create mode uses; the edit picker offers that list.
-                                val needsMultiSigner = createSignersLoaded &&
-                                    createAvailableSigners.size > 1 &&
-                                    !isSinglePasskeyTransfer(createAvailableSigners)
-
-                                if (needsMultiSigner) {
-                                    // Show signer picker for multi-signer rules
-                                    showEditSignerPicker = true
-                                } else {
-                                    // Single-signer mode: submit directly
-                                    isSubmitting = true
-                                    editProgressCompletedSteps = 0
-                                    editProgressTotalSteps = editDiff.totalOperations
-
-                                    scope.launch {
-                                        try {
-                                            // Resolve expiry if needed
-                                            val resolvedDiff = resolveEditDiffExpiry(editDiff)
-                                            var stepCount = 0
-                                            val result = submitContextRuleEdits(
-                                                diff = resolvedDiff,
-                                                selectedSigners = emptyList()
-                                            ) { msg ->
-                                                editProgressMessage = msg
-                                                stepCount++
-                                                editProgressCompletedSteps = stepCount - 1
-                                            }
-                                            handleEditResult(
-                                                result = result,
-                                                onEditResult = { editResult = it },
-                                                onReload = {
-                                                    scope.launch {
-                                                        isReloadingRule = true
-                                                        try {
-                                                            populateEditState(editRuleId!!)
-                                                        } catch (e: Exception) {
-                                                            if (e is CancellationException) throw e
-                                                            errorMessage = "Failed to reload rule: ${e.message}"
-                                                        } finally {
-                                                            isReloadingRule = false
-                                                        }
-                                                    }
-                                                },
-                                                onError = { errorMessage = it }
+                            // A context-rule edit is an admin operation on the wallet, authorized
+                            // by the rule the SDK selects for a call on the wallet, not by the
+                            // signers of the rule being edited.
+                            val contractId = DemoState.contractId ?: return@submitRule
+                            val walletContext = ContextRuleType.CallContract(contractId)
+                            val diffToApply = editDiff
+                            editProgressCompletedSteps = 0
+                            editProgressTotalSteps = diffToApply.totalOperations
+                            submission.start(walletContext) { selection ->
+                                try {
+                                    val resolvedDiff = resolveEditDiffExpiry(diffToApply)
+                                    var stepCount = 0
+                                    val result = withInProcessSelections { register ->
+                                        submitContextRuleEdits(
+                                            diff = resolvedDiff,
+                                            selectedSigners = sdkSignersFor(selection, register),
+                                            refresh = EditSignerRefresh(
+                                                selectedFor = selection.requirement,
+                                                load = { loadSignerChoice(walletContext) },
+                                                reselect = { choice ->
+                                                    submission.selectFrom(choice)?.let { sdkSignersFor(it, register) }
+                                                }
                                             )
-                                        } catch (e: Throwable) {
-                                            if (e is CancellationException) throw e
-                                            val msg = e.message ?: "Unknown error"
-                                            if (isUserCancellation(msg)) {
-                                                editResult = ContextRuleEditResult(
-                                                    success = false,
-                                                    completedOperations = editProgressCompletedSteps,
-                                                    totalOperations = editDiff.totalOperations,
-                                                    partialDueToAuthGuard = false,
-                                                    authGuardMessage = null,
-                                                    error = "Passkey authentication cancelled",
-                                                    failedStep = null
-                                                )
-                                                ActivityLogState.info("Edit cancelled by user")
-                                            } else {
-                                                errorMessage = msg
-                                                ActivityLogState.error("Edit failed: $msg")
-                                            }
-                                        } finally {
-                                            isSubmitting = false
+                                        ) { msg ->
+                                            editProgressMessage = msg
+                                            stepCount++
+                                            editProgressCompletedSteps = stepCount - 1
                                         }
                                     }
-                                }
-                            } else {
-                                // Create mode validation
-                                val errors = validateForm(
-                                    ruleName = ruleName,
-                                    contextTypeOption = contextTypeOption,
-                                    contractAddress = contractAddress,
-                                    wasmHashHex = wasmHashHex,
-                                    refOwner = refOwner,
-                                    hasExpiry = hasExpiry,
-                                    expiryLedger = expiryLedger,
-                                    signers = signers
-                                )
-                                if (errors.isNotEmpty()) {
-                                    fieldErrors = errors
-                                    errorMessage = "Please fix the validation errors above."
-                                    errorScrollRequests++
-                                    return@Button
-                                }
-
-                                fieldErrors = emptyMap()
-                                errorMessage = null
-                                isSubmitting = true
-                                submissionResult = null
-
-                                scope.launch {
-                                    try {
-                                        // Create mode: check if multi-signer needed
-                                        val needsMultiSigner = createSignersLoaded &&
-                                            createAvailableSigners.size > 1 &&
-                                            !isSinglePasskeyTransfer(createAvailableSigners)
-
-                                        if (needsMultiSigner) {
-                                            showCreateSignerPicker = true
-                                            return@launch
-                                        }
-
-                                        val selectedContextType = buildContextType(
-                                            contextTypeOption, contractAddress, wasmHashHex, refOwner, refTag
-                                        )
-                                        val validUntilVal = resolveExpiryLedger(hasExpiry, expiryLedger)
-                                        val flowPolicies = policies.map { policy ->
-                                            FlowPolicyEntry(address = policy.address, scVal = policy.scVal)
-                                        }
-
-                                        val result = addContextRule(
-                                            contextType = selectedContextType,
-                                            name = ruleName.trim(),
-                                            validUntil = validUntilVal,
-                                            signers = signers,
-                                            policies = flowPolicies
-                                        )
-
-                                        submissionResult = result
-                                    } catch (e: Throwable) {
-                                        if (e is CancellationException) throw e
-                                        submissionResult = ContextRuleResult(
+                                    handleEditResult(
+                                        result = result.copy(error = result.error?.let {
+                                            describeAuthorizationFailure(it, DemoState.takeFailedPasskeyCredentialId())
+                                        }),
+                                        onEditResult = { editResult = it },
+                                        onReload = {
+                                            scope.launch {
+                                                isReloadingRule = true
+                                                try {
+                                                    populateEditState(editRuleId!!)
+                                                } catch (e: Exception) {
+                                                    if (e is CancellationException) throw e
+                                                    errorMessage = "Failed to reload rule: ${e.message}"
+                                                } finally {
+                                                    // A dismissed screen gets no write.
+                                                    if (isActive) isReloadingRule = false
+                                                }
+                                            }
+                                        },
+                                        onError = { errorMessage = it }
+                                    )
+                                } catch (e: Throwable) {
+                                    if (e is CancellationException) throw e
+                                    val msg = e.message ?: "Unknown error"
+                                    if (isUserCancellation(msg)) {
+                                        editResult = ContextRuleEditResult(
                                             success = false,
-                                            hash = null,
-                                            error = e.message ?: "Unknown error"
+                                            completedOperations = editProgressCompletedSteps,
+                                            totalOperations = diffToApply.totalOperations,
+                                            partialDueToAuthGuard = false,
+                                            authGuardMessage = null,
+                                            error = "Passkey authentication cancelled",
+                                            failedStep = null
                                         )
-                                        ActivityLogState.error("Transaction failed: ${e.message}")
-                                    } finally {
-                                        isSubmitting = false
+                                        ActivityLogState.info("Edit cancelled by user")
+                                    } else {
+                                        errorMessage = describeAuthorizationFailure(msg, DemoState.takeFailedPasskeyCredentialId())
+                                        ActivityLogState.error("Edit failed: $msg")
                                     }
                                 }
                             }
-                        },
+                        } else {
+                            // Create mode validation
+                            val errors = validateForm(
+                                ruleName = ruleName,
+                                contextTypeOption = contextTypeOption,
+                                contractAddress = contractAddress,
+                                wasmHashHex = wasmHashHex,
+                                refOwner = refOwner,
+                                hasExpiry = hasExpiry,
+                                expiryLedger = expiryLedger,
+                                signers = signers
+                            )
+                            if (errors.isNotEmpty()) {
+                                fieldErrors = errors
+                                errorMessage = "Please fix the validation errors above."
+                                errorScrollRequests++
+                                return@submitRule
+                            }
+
+                            fieldErrors = emptyMap()
+                            errorMessage = null
+                            submissionResult = null
+                            val contractId = DemoState.contractId ?: return@submitRule
+
+                            submission.start(ContextRuleType.CallContract(contractId)) { selection ->
+                                try {
+                                    val selectedContextType = buildContextType(
+                                        contextTypeOption, contractAddress, wasmHashHex, refOwner, refTag
+                                    )
+                                    val validUntilVal = resolveExpiryLedger(hasExpiry, expiryLedger)
+                                    val flowPolicies = policies.map { policy ->
+                                        FlowPolicyEntry(address = policy.address, scVal = policy.scVal)
+                                    }
+                                    val registeredPasskeys = signers.filter { it.uniqueKey in registeredPasskeyKeys }
+                                    val result = withSelectedSigners(
+                                        selection,
+                                        single = {
+                                            addContextRule(
+                                                contextType = selectedContextType,
+                                                name = ruleName.trim(),
+                                                validUntil = validUntilVal,
+                                                signers = signers,
+                                                policies = flowPolicies,
+                                                registeredPasskeys = registeredPasskeys
+                                            )
+                                        },
+                                        multi = { selected ->
+                                            ActivityLogState.info(
+                                                "Creating context rule with multi-signer authorization (${selected.size} signer(s))"
+                                            )
+                                            addContextRule(
+                                                contextType = selectedContextType,
+                                                name = ruleName.trim(),
+                                                validUntil = validUntilVal,
+                                                signers = signers,
+                                                policies = flowPolicies,
+                                                selectedSigners = selected,
+                                                registeredPasskeys = registeredPasskeys
+                                            )
+                                        }
+                                    )
+                                    submissionResult = result.copy(error = result.error?.let {
+                                        describeAuthorizationFailure(it, DemoState.takeFailedPasskeyCredentialId())
+                                    })
+                                } catch (e: Throwable) {
+                                    if (e is CancellationException) throw e
+                                    val msg = e.message ?: "Unknown error"
+                                    submissionResult = ContextRuleResult(
+                                        success = false,
+                                        hash = null,
+                                        error = if (isUserCancellation(msg)) {
+                                            "Passkey authentication cancelled"
+                                        } else {
+                                            describeAuthorizationFailure(msg, DemoState.takeFailedPasskeyCredentialId())
+                                        }
+                                    )
+                                    ActivityLogState.error("Transaction failed: $msg")
+                                }
+                            }
+                        }
+                    }
+
+                    submission.loadError?.let { message ->
+                        // Loads the signers again with the form as it is now, validated like the submit button.
+                        SignerLoadErrorCard(message = message, onRetry = submitRule, enabled = canSubmitRule)
+                    }
+                    submission.passkeyRequired?.let { PasskeyRequiredCard(message = it) }
+
+                    // Submit button
+                    Button(
+                        onClick = submitRule,
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = DemoState.isConnected && !isSubmitting &&
-                            ruleName.isNotBlank() &&
-                            (isEditing || signers.isNotEmpty()) &&
-                            submissionResult?.success != true &&
-                            !(isEditing && editDiff?.isEmpty == true)
+                        enabled = canSubmitRule
                     ) {
                         if (isSubmitting) {
                             CircularProgressIndicator(
@@ -1285,164 +1281,16 @@ class ContextRuleBuilderScreen(
             }
         }
 
-        // Signer picker dialog for multi-signer create mode
-        if (showCreateSignerPicker) {
+        // Signer dialog of a running submission, shown when signers other than the connected
+        // passkey can authorize it. A multi-step edit shows it again when an applied step
+        // changed the signers the next step needs.
+        submission.pickerRequest?.let { request ->
             SignerPickerDialog(
-                isOpen = true,
-                onDismiss = {
-                    showCreateSignerPicker = false
-                    isSubmitting = false
-                },
-                availableSigners = createAvailableSigners,
-                activeCredentialId = DemoState.credentialId,
+                request = request,
                 title = "Select Signers",
-                description = "Choose which signers co-authorize creating this context rule. " +
-                    "For Stellar account signers, enter the secret key to enable signing.",
-                onConfirm = { selectedSigners, delegatedKeyPairs, ed25519Secrets ->
-                    showCreateSignerPicker = false
-
-                    scope.launch {
-                        isSubmitting = true
-                        submissionResult = null
-
-                        try {
-                            val selectedContextType = buildContextType(
-                                contextTypeOption, contractAddress, wasmHashHex, refOwner, refTag
-                            )
-                            val validUntilVal = resolveExpiryLedger(hasExpiry, expiryLedger)
-                            val flowPolicies = policies.map { policy ->
-                                FlowPolicyEntry(address = policy.address, scVal = policy.scVal)
-                            }
-
-                            val selected = if (isSinglePasskeyTransfer(selectedSigners)) {
-                                emptyList()
-                            } else {
-                                buildSelectedSigners(selectedSigners)
-                            }
-
-                            ActivityLogState.info(
-                                "Creating context rule with multi-signer authorization " +
-                                    "(${if (selected.isEmpty()) "single-signer" else "${selected.size} signer(s)"})"
-                            )
-
-                            val result = withInProcessMultiSigner(delegatedKeyPairs, ed25519Secrets) {
-                                addContextRule(
-                                    contextType = selectedContextType,
-                                    name = ruleName.trim(),
-                                    validUntil = validUntilVal,
-                                    signers = signers,
-                                    policies = flowPolicies,
-                                    selectedSigners = selected
-                                )
-                            }
-                            submissionResult = result
-                        } catch (e: Throwable) {
-                            if (e is CancellationException) throw e
-                            val msg = e.message ?: "Unknown error"
-                            if (isUserCancellation(msg)) {
-                                submissionResult = ContextRuleResult(
-                                    success = false, hash = null,
-                                    error = "Passkey authentication cancelled"
-                                )
-                            } else {
-                                submissionResult = ContextRuleResult(
-                                    success = false, hash = null, error = msg
-                                )
-                                ActivityLogState.error("Transaction failed: $msg")
-                            }
-                        } finally {
-                            isSubmitting = false
-                        }
-                    }
-                }
-            )
-        }
-
-        // Signer picker dialog for multi-signer edit mode
-        if (showEditSignerPicker && editDiff != null) {
-            // Use all available signers from all on-chain rules (same source as create mode).
-            // This includes the active passkey, other passkeys, and delegated signers.
-            SignerPickerDialog(
-                isOpen = true,
-                onDismiss = {
-                    showEditSignerPicker = false
-                },
-                availableSigners = createAvailableSigners,
-                activeCredentialId = DemoState.credentialId,
-                title = "Select Signers",
-                description = "Choose which signers co-authorize editing this context rule. " +
-                    "For Stellar account signers, enter the secret key to enable signing.",
-                onConfirm = { selectedSigners, delegatedKeyPairs, ed25519Secrets ->
-                    showEditSignerPicker = false
-                    isSubmitting = true
-                    editProgressCompletedSteps = 0
-                    editProgressTotalSteps = editDiff.totalOperations
-
-                    scope.launch {
-                        try {
-                            val selected: List<SelectedSigner> =
-                                if (isSinglePasskeyTransfer(selectedSigners)) {
-                                    emptyList()
-                                } else {
-                                    buildSelectedSigners(selectedSigners)
-                                }
-
-                            val resolvedDiff = resolveEditDiffExpiry(editDiff)
-                            var stepCount = 0
-                            // Keep the in-process signing material registered for the entire edit
-                            // sequence — submitContextRuleEdits runs each change as a separate
-                            // transaction and clears once when the whole sequence completes.
-                            val result = withInProcessMultiSigner(delegatedKeyPairs, ed25519Secrets) {
-                                submitContextRuleEdits(
-                                    diff = resolvedDiff,
-                                    selectedSigners = selected
-                                ) { msg ->
-                                    editProgressMessage = msg
-                                    stepCount++
-                                    editProgressCompletedSteps = stepCount - 1
-                                }
-                            }
-                            handleEditResult(
-                                result = result,
-                                onEditResult = { editResult = it },
-                                onReload = {
-                                    scope.launch {
-                                        isReloadingRule = true
-                                        try {
-                                            populateEditState(editRuleId!!)
-                                        } catch (e: Exception) {
-                                            if (e is CancellationException) throw e
-                                            errorMessage = "Failed to reload rule: ${e.message}"
-                                        } finally {
-                                            isReloadingRule = false
-                                        }
-                                    }
-                                },
-                                onError = { errorMessage = it }
-                            )
-                        } catch (e: Throwable) {
-                            if (e is CancellationException) throw e
-                            val msg = e.message ?: "Unknown error"
-                            if (isUserCancellation(msg)) {
-                                editResult = ContextRuleEditResult(
-                                    success = false,
-                                    completedOperations = editProgressCompletedSteps,
-                                    totalOperations = editDiff.totalOperations,
-                                    partialDueToAuthGuard = false,
-                                    authGuardMessage = null,
-                                    error = "Passkey authentication cancelled",
-                                    failedStep = null
-                                )
-                                ActivityLogState.info("Edit cancelled by user")
-                            } else {
-                                errorMessage = msg
-                                ActivityLogState.error("Edit failed: $msg")
-                            }
-                        } finally {
-                            isSubmitting = false
-                        }
-                    }
-                }
+                description = "Choose which signers co-authorize " +
+                    (if (isEditing) "editing" else "creating") + " this context rule. " +
+                    "For Stellar account signers, enter the secret key to enable signing."
             )
         }
     }
@@ -1452,9 +1300,9 @@ class ContextRuleBuilderScreen(
     // ========================================================================
 
     /**
-     * Dropdown selector for context rule type.
+     * Context rule type options and their fields. The options stay in the layout: a popup menu
+     * took the form out of the web build's accessibility tree.
      */
-    @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     private fun ContextTypeSelector(
         selectedOption: ContextTypeOption,
@@ -1472,9 +1320,6 @@ class ContextRuleBuilderScreen(
         refOwnerError: String?,
         enabled: Boolean = true
     ) {
-        var contextTypeExpanded by remember { mutableStateOf(false) }
-        var contractDropdownExpanded by remember { mutableStateOf(false) }
-
         val contractOptions = buildList {
             add(ContractOption("XLM Native Contract", DemoConfig.NATIVE_TOKEN_CONTRACT))
             val demoTokenId = DemoState.demoTokenContractId
@@ -1483,97 +1328,39 @@ class ContextRuleBuilderScreen(
             }
         }
 
-        val selectedContractLabel = contractOptions.find { it.address == contractAddress }?.label
-            ?: if (contractAddress.isNotEmpty()) contractAddress else contractOptions.firstOrNull()?.label ?: ""
-
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            ExposedDropdownMenuBox(
-                expanded = contextTypeExpanded,
-                onExpandedChange = { if (enabled) contextTypeExpanded = it }
-            ) {
-                OutlinedTextField(
-                    value = selectedOption.displayName,
-                    onValueChange = {},
-                    readOnly = true,
-                    enabled = enabled,
-                    label = { Text("Context Type") },
-                    trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = contextTypeExpanded) },
-                    modifier = Modifier
-                        .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                        .fillMaxWidth()
-                )
-                ExposedDropdownMenu(
-                    expanded = contextTypeExpanded,
-                    onDismissRequest = { contextTypeExpanded = false }
-                ) {
-                    ContextTypeOption.entries.forEach { option ->
-                        DropdownMenuItem(
-                            text = {
-                                Column {
-                                    Text(option.displayName, style = MaterialTheme.typography.bodyMedium)
-                                    Text(
-                                        option.description,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            },
-                            onClick = {
-                                onOptionSelected(option)
-                                contextTypeExpanded = false
-                            }
-                        )
-                    }
-                }
-            }
+            AnnouncedChoices(
+                label = "Context Type",
+                options = ContextTypeOption.entries.map { AnnouncedOption(it, it.displayName, it.description) },
+                selected = selectedOption,
+                enabled = enabled,
+                onSelect = onOptionSelected
+            )
 
             AnimatedVisibility(
                 visible = selectedOption == ContextTypeOption.CALL_CONTRACT,
                 enter = expandVertically(),
                 exit = shrinkVertically()
             ) {
-                ExposedDropdownMenuBox(
-                    expanded = contractDropdownExpanded,
-                    onExpandedChange = { if (enabled) contractDropdownExpanded = it }
-                ) {
-                    OutlinedTextField(
-                        value = selectedContractLabel,
-                        onValueChange = {},
-                        readOnly = true,
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    AnnouncedChoices(
+                        label = "Contract",
+                        options = contractOptions.map {
+                            AnnouncedOption(it.address, it.label, "${it.address.take(12)}...")
+                        },
+                        selected = contractOptions.find { it.address == contractAddress }?.address,
                         enabled = enabled,
-                        label = { Text("Contract") },
-                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = contractDropdownExpanded) },
-                        modifier = Modifier
-                            .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                            .fillMaxWidth(),
-                        isError = contractAddressError != null,
-                        supportingText = if (contractAddressError != null) {
-                            { Text(contractAddressError) }
-                        } else null
+                        onSelect = onContractAddressChanged
                     )
-                    ExposedDropdownMenu(
-                        expanded = contractDropdownExpanded,
-                        onDismissRequest = { contractDropdownExpanded = false }
-                    ) {
-                        contractOptions.forEach { option ->
-                            DropdownMenuItem(
-                                text = {
-                                    Column {
-                                        Text(option.label, style = MaterialTheme.typography.bodyMedium)
-                                        Text(
-                                            option.address.take(12) + "...",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            fontFamily = FontFamily.Monospace,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                },
-                                onClick = {
-                                    onContractAddressChanged(option.address)
-                                    contractDropdownExpanded = false
-                                }
-                            )
-                        }
+                    if (contractOptions.none { it.address == contractAddress } && contractAddress.isNotEmpty()) {
+                        Text(text = "Custom contract: $contractAddress", style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (contractAddressError != null) {
+                        Text(
+                            text = contractAddressError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
                     }
                 }
             }
@@ -1588,7 +1375,7 @@ class ContextRuleBuilderScreen(
                     onValueChange = onWasmHashChanged,
                     label = { Text("WASM Hash (hex)") },
                     placeholder = { Text("64 hex characters") },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "WASM Hash (hex)" },
                     singleLine = true,
                     enabled = enabled,
                     isError = wasmHashError != null,
@@ -1609,7 +1396,7 @@ class ContextRuleBuilderScreen(
                         onValueChange = onRefOwnerChanged,
                         label = { Text("Executable Owner (C...)") },
                         placeholder = { Text("Owner contract address") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Executable Owner (C...)" },
                         singleLine = true,
                         enabled = enabled,
                         isError = refOwnerError != null,
@@ -1622,7 +1409,7 @@ class ContextRuleBuilderScreen(
                         onValueChange = onRefTagChanged,
                         label = { Text("Executable Tag") },
                         placeholder = { Text("Tag the owner stores the code under") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Executable Tag" },
                         singleLine = true,
                         enabled = enabled
                     )
@@ -1838,6 +1625,22 @@ class ContextRuleBuilderScreen(
     }
 }
 
+/**
+ * Loads the signers of the "Reuse Signer" picker after the edited rule loaded. A failure passes
+ * a message that names the reuse list to [onError] and returns null, so the rule stays editable;
+ * cancellation propagates without a message.
+ */
+internal suspend fun loadReuseSigners(
+    onError: (String) -> Unit,
+    load: suspend () -> List<SmartAccountSigner> = ::loadAllOnChainSigners
+): List<SmartAccountSigner>? = try {
+    load()
+} catch (e: Exception) {
+    if (e is CancellationException) throw e
+    onError("Failed to load the signers to reuse: ${e.message}")
+    null
+}
+
 // ============================================================================
 // Data Classes
 // ============================================================================
@@ -1856,7 +1659,7 @@ private data class ContractOption(
 // ============================================================================
 
 /**
- * Context rule type options for the dropdown selector.
+ * Context rule type options of the context type selector.
  */
 private enum class ContextTypeOption(
     val displayName: String,

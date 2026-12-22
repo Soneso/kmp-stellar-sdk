@@ -8,6 +8,7 @@
 package com.soneso.stellar.sdk.unitTests.smartaccount.oz
 
 import com.soneso.stellar.sdk.unitTests.smartaccount.assertCallerCancellation
+import com.soneso.stellar.sdk.unitTests.smartaccount.TEST_ACCOUNT_WASM
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.smartaccount.core.*
@@ -44,6 +45,7 @@ class SessionManagerTest {
             override suspend fun clearSession() { steps.add("clear"); backing.clearSession() }
         }
         val (kit, _) = createKit(storage = storage)
+        backing.save(StoredCredential("AQID", p256GeneratorKey, testContractId, contextRuleId = 1u))
         backing.saveSession(StoredSession("AQID", testContractId, 0, 0))
         kit.events.on<SmartAccountEvent.SessionExpired> { event ->
             assertEquals(testContractId, event.contractId)
@@ -64,6 +66,7 @@ class SessionManagerTest {
             override suspend fun getSession(): StoredSession? = backing.getSession().also { cancel() }
         }
         val (kit, _) = createKit(storage = storage)
+        backing.save(StoredCredential("AQID", p256GeneratorKey, testContractId, CredentialDeploymentStatus.DEPLOYED, birthWasmHash = TEST_ACCOUNT_WASM))
         val session = StoredSession("AQID", testContractId, 0, 0)
         backing.saveSession(session)
         var events = 0

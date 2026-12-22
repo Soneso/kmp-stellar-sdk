@@ -295,8 +295,11 @@ object SmartAccountBuilders {
      * when working with Base64URL-encoded credential IDs.
      *
      * @param signer The signer to check
-     * @param credentialId The credential ID to match (Base64URL-encoded)
-     * @return true if the signer is a WebAuthn signer with a matching credential ID
+     * @param credentialId The credential ID to match: base64url or standard base64, padded or
+     *   unpadded. Padding must fill the last group of four characters.
+     * @return true if the signer is a WebAuthn signer whose credential ID has the bytes
+     *   [credentialId] encodes; false for every other signer and for a [credentialId] that is
+     *   empty or not base64url or base64
      *
      * Example:
      * ```kotlin
@@ -307,7 +310,12 @@ object SmartAccountBuilders {
      */
     fun signerMatchesCredentialId(signer: SmartAccountSigner, credentialId: String): Boolean {
         val signerCredId = getCredentialIdStringFromSigner(signer) ?: return false
-        return signerCredId == credentialId
+        val canonicalId = try {
+            SmartAccountUtils.canonicalCredentialId(credentialId)
+        } catch (_: ValidationException.InvalidInput) {
+            return false
+        }
+        return signerCredId == canonicalId
     }
 
     /**

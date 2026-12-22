@@ -32,6 +32,8 @@ import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.util.CoordinationClient
 import com.soneso.smartdemo.util.CoordinationException
 import com.soneso.smartdemo.util.CoordinationRequest
+import com.soneso.smartdemo.util.PASSKEY_CANCELLED_MESSAGE
+import com.soneso.smartdemo.util.describeAuthorizationFailure
 import com.soneso.smartdemo.util.formatBaseUnitsAsDecimal
 import com.soneso.smartdemo.util.isUserCancellation
 import com.soneso.smartdemo.util.truncateAddress
@@ -39,6 +41,8 @@ import com.soneso.smartdemo.util.withReadableRuleErrors
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.core.ContractErrorCodes
+import com.soneso.stellar.sdk.smartaccount.core.SmartAccountBuilders
+import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
 import com.soneso.stellar.sdk.xdr.SCValTypeXdr
 import com.soneso.stellar.sdk.xdr.SCValXdr
 import com.soneso.stellar.sdk.xdr.XdrReader
@@ -263,6 +267,11 @@ object DemoStateConfirmedHashStore : ConfirmedHashStore {
  *   Defaults to [resolveSpendingLimitDecimals], which resolves the native and demo tokens
  *   without a network call and fetches any other token's `decimals()` over RPC. Injected in
  *   tests to supply a deterministic scale.
+ * @param loadSigners Loads the signers and the requirement of the rule that authorizes a call
+ *   in a context. Defaults to [loadSignerChoice]; injected in tests.
+ * @param connectedCredentialId Returns the credential id of the connected passkey.
+ * @param takeFailedPasskey Returns, once, the credential id of the passkey whose prompt failed
+ *   in the last authentication; a failed approval names it.
  */
 class ApprovalInboxFlow(
     private val coordination: CoordinationClient,
@@ -270,6 +279,9 @@ class ApprovalInboxFlow(
     private val resolveConnectedAccount: () -> String?,
     private val confirmedHashStore: ConfirmedHashStore = DemoStateConfirmedHashStore,
     private val resolveDecimals: suspend (tokenContract: String) -> Int = { resolveSpendingLimitDecimals(it) },
+    private val loadSigners: suspend (ContextRuleType) -> SignerChoice = { loadSignerChoice(it) },
+    private val connectedCredentialId: () -> String? = { DemoState.credentialId },
+    private val takeFailedPasskey: () -> ByteArray? = { DemoState.takeFailedPasskeyCredentialId() },
 ) {
     /** True while an approve call is executing, guarding against concurrent in-flight submissions. */
     private var isApproving = false
@@ -436,6 +448,13 @@ class ApprovalInboxFlow(
             // a different smart account than the connected one.
             val connectedAccount = resolveConnectedAccount()
                 ?: return ApprovalResult(success = false, error = NO_WALLET_ERROR)
+
+            // The inbox signs with the connected passkey only, which a wallet opened by its
+            // address does not have.
+            if (connectedCredentialId() == null) {
+                return ApprovalResult(success = false, error = PASSKEY_REQUIRED_ERROR)
+            }
+
             if (connectedAccount != request.smartAccount) {
                 ActivityLogState.error(ACCOUNT_MISMATCH_ERROR)
                 return ApprovalResult(success = false, error = ACCOUNT_MISMATCH_ERROR)
@@ -445,6 +464,11 @@ class ApprovalInboxFlow(
                 decodeArgs(request.args)
             } catch (_: Throwable) {
                 val message = "Cannot decode the stored call arguments. Do not approve."
+                ActivityLogState.error(message)
+                return ApprovalResult(success = false, error = message)
+            }
+
+            connectedPasskeyOnlyError(request.target)?.let { message ->
                 ActivityLogState.error(message)
                 return ApprovalResult(success = false, error = message)
             }
@@ -471,6 +495,8 @@ class ApprovalInboxFlow(
                 "Approving agent call ${request.targetFn} on ${truncateAddress(request.target)}"
             )
 
+            // A passkey failure an earlier operation recorded does not belong to this call.
+            takeFailedPasskey()
             val result: ContractCallOutcome = try {
                 withReadableRuleErrors {
                     contractCall.contractCall(
@@ -487,13 +513,20 @@ class ApprovalInboxFlow(
                     return ApprovalResult(success = false, error = "Passkey authentication cancelled")
                 }
                 ActivityLogState.error("Approval failed: $msg")
-                return ApprovalResult(success = false, error = msg)
+                return ApprovalResult(success = false, error = describeAuthorizationFailure(msg, takeFailedPasskey()))
             }
 
             if (!result.success) {
-                val message = "Approval failed: ${result.error ?: "Unknown error"}"
-                ActivityLogState.error(message)
-                return ApprovalResult(success = false, error = message)
+                val error = result.error ?: "Unknown error"
+                if (isUserCancellation(error)) {
+                    ActivityLogState.info(PASSKEY_CANCELLED_MESSAGE)
+                    return ApprovalResult(success = false, error = PASSKEY_CANCELLED_MESSAGE)
+                }
+                ActivityLogState.error("Approval failed: $error")
+                return ApprovalResult(
+                    success = false,
+                    error = "Approval failed: ${describeAuthorizationFailure(error, takeFailedPasskey())}"
+                )
             }
 
             val hash = result.hash ?: ""
@@ -514,6 +547,32 @@ class ApprovalInboxFlow(
         } finally {
             isApproving = false
         }
+    }
+
+    /**
+     * Returns why the connected passkey alone cannot authorize a call to [target], or null when
+     * it can. The inbox submits with the connected passkey only; when the rule that authorizes
+     * the call has no policies, every one of its signers must sign, so a rule with further
+     * signers would refuse the call on-chain.
+     */
+    private suspend fun connectedPasskeyOnlyError(target: String): String? {
+        val choice = try {
+            loadSigners(ContextRuleType.CallContract(target))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            return "The signers could not be loaded, so nothing was submitted: ${e.message ?: e}. " +
+                "Tap Approve to try again."
+        }
+        val requirement = choice.requirement ?: return null
+        val connected = connectedCredentialId()
+        val others = requirement.signers.filterNot { signer ->
+            connected != null && SmartAccountBuilders.signerMatchesCredentialId(signer, connected)
+        }
+        if (others.isEmpty()) return null
+        return "Rule \"${requirement.ruleName}\" has no policies, so this call also needs a signature from " +
+            "${others.joinToString(", ") { signerLabel(it) }}. This demo approves inbox requests with " +
+            "the connected passkey only."
     }
 
     /**
@@ -742,6 +801,9 @@ class ApprovalInboxFlow(
         const val CONFIRMED_NO_HASH_REPORT = "confirmed-on-chain-without-hash"
 
         const val NO_WALLET_ERROR = "No wallet connected. Connect a wallet to approve."
+
+        /** Shown in place of Approve, and returned by [approveRequest], without a connected passkey. */
+        val PASSKEY_REQUIRED_ERROR = passkeyConnectionRequiredMessage("Approving")
         const val ACCOUNT_MISMATCH_ERROR =
             "This escalation targets a different smart account than the one you are connected to."
     }

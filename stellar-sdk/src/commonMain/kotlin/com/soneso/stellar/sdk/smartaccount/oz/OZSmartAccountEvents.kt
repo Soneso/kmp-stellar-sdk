@@ -51,12 +51,12 @@ sealed class SmartAccountEvent {
      *
      * Fired by disconnect(), which clears the session and keeps the stored credentials, and by
      * [OZCredentialManager.clearAll], which also removes the credentials. Also fired by a connect
-     * that refuses the connected wallet. A session restore that ends the stored session also ends
-     * a connection made with that session's credential and contract, then fires this event. When
-     * that connection changed after the restore began, the restore ends nothing and fires no
-     * event. A restore ends the stored session when the session is expired or lacks this device's
-     * approval or addition marker. It also ends it when the kit refuses the session's wallet or
-     * finds no wallet.
+     * that refuses the connected wallet. A session restore ends a connection made with the stored
+     * session's credential and contract, then fires this event, when it ends the stored session or
+     * keeps a session that lacks this device's approval or addition marker. When that connection
+     * changed after the restore began, the restore ends nothing and fires no event. A restore ends
+     * the stored session when it has expired and its credential has this device's approval or
+     * addition marker for its wallet, when the kit refuses that wallet or when it finds none.
      *
      * @property contractId The smart account contract address that was disconnected
      */
@@ -106,7 +106,9 @@ sealed class SmartAccountEvent {
     /**
      * Emitted when a session expires during connection attempt.
      *
-     * This event is fired when attempting to restore a session that has expired.
+     * This event is fired when a restore ends an expired session whose credential has this
+     * device's approval or addition marker. A restore that keeps an expired session emits no
+     * [SessionExpired] event.
      * The application should prompt the user to reconnect.
      *
      * @property contractId The smart account contract address
@@ -248,7 +250,8 @@ class SmartAccountEventEmitter {
      * Sets the error handler for listener errors.
      *
      * The error handler receives the event that was being dispatched and the
-     * exception thrown by the failing listener.
+     * exception thrown by the failing listener. An error the handler throws is dropped; the
+     * later listeners still run.
      *
      * @param handler Error handler function, or null to disable
      */
@@ -335,12 +338,15 @@ class SmartAccountEventEmitter {
     /**
      * Subscribes to an event, but only triggers once.
      *
-     * The listener will be automatically unsubscribed after the first event.
-     * Useful for waiting for a single occurrence of an event.
+     * The listener runs for one event at most, also when events of the type are emitted
+     * at the same time or from within another listener: the first event to reach it
+     * unsubscribes it, and every later event skips it. A listener that throws stays
+     * unsubscribed. Useful for waiting for a single occurrence of an event.
      *
      * @param T The event type to subscribe to
      * @param listener The callback function to invoke once
-     * @return A function that unsubscribes the listener if called before the event fires
+     * @return A function that unsubscribes the listener; called before an event reaches the
+     * listener, it keeps the listener from running
      *
      * Example:
      * ```kotlin
@@ -352,12 +358,14 @@ class SmartAccountEventEmitter {
     inline fun <reified T : SmartAccountEvent> once(
         crossinline listener: (T) -> Unit
     ): () -> Unit {
-        lateinit var unsubscribe: () -> Unit
-        unsubscribe = on<T> { event ->
-            unsubscribe()
-            listener(event)
+        val eventType = T::class.simpleName ?: "Unknown"
+        val wrapper = object : SmartAccountEventListener {
+            override fun onEvent(event: SmartAccountEvent) {
+                if (event is T && claimListenerInternal(eventType, this)) listener(event)
+            }
         }
-        return unsubscribe
+        addListenerInternal(eventType, wrapper)
+        return { claimListenerInternal(eventType, wrapper) }
     }
 
     /**
@@ -418,7 +426,7 @@ class SmartAccountEventEmitter {
      * list is snapshotted under the lock, then listeners are invoked outside the lock.
      *
      * Listener errors are caught and optionally passed to the error handler to prevent
-     * one failing listener from affecting others.
+     * one failing listener from affecting others. An error the handler throws is dropped.
      *
      * This is an internal method called by the kit's operation modules.
      *
@@ -439,7 +447,11 @@ class SmartAccountEventEmitter {
             } catch (err: Throwable) {
                 // Call error handler if provided, otherwise silently catch
                 // to prevent one failing listener from affecting others
-                errorHandler?.invoke(event, err)
+                try {
+                    errorHandler?.invoke(event, err)
+                } catch (_: Throwable) {
+                    // A failing handler must not stop the later listeners or reach the emitting call.
+                }
             }
         }
     }
@@ -469,4 +481,12 @@ class SmartAccountEventEmitter {
             listeners[eventType]?.remove(listener)
         }
     }
+
+    /**
+     * Internal helper that removes a listener for a specific event type and returns true only
+     * to the call that removed it, so [once] runs its listener at most one time.
+     */
+    @PublishedApi
+    internal fun claimListenerInternal(eventType: String, listener: SmartAccountEventListener): Boolean =
+        platformSynchronized(listeners) { listeners[eventType]?.remove(listener) == true }
 }

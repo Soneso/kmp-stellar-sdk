@@ -384,8 +384,7 @@ struct SignerManagementSection: View {
     /// Row in the edit-mode reuse list for a signer from another on-chain rule.
     ///
     /// Any signer type can be reused (passkey, delegated, Ed25519). Adding applies the
-    /// same validation as the other add paths; the entry is staged with `isPending`
-    /// false because no local pending credential exists for a reused signer.
+    /// same validation as the other add paths.
     private func onChainSignerRow(_ signer: SignerInfoBridge) -> some View {
         let alreadyAdded = viewModel.isSignerAlreadyAdded(signer)
         let display = viewModel.onChainSignerDisplay(signer)

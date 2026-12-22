@@ -30,11 +30,11 @@ import kotlinx.coroutines.ensureActive
  * pending  --[failure before sending, or on-chain failure at an empty address or without the added signer]--> failed
  * pending  --[sent creation or addition with unknown outcome]--> pending (hash set)
  * pending  --[sync finds a creation outside the birth profile at the address]--> occupied (deploymentError set)
- * occupied --[sync verifies the creation]--> pending
- * failed   --[sync verifies the creation]--> pending
+ * occupied --[sync verifies the creation and reads context rule 0]--> pending
+ * failed   --[sync verifies the creation and reads context rule 0]--> pending
  * failed   --[the signer of an added passkey found]--> deployed
  * any      --[confirmPasskeySigner]--> deployed
- * any      --[deleteCredential, when the passkey does not control its wallet]--> credential DELETED from storage
+ * any      --[deleteCredential, when sync returns false or birth is permanently uncheckable]--> credential DELETED from storage
  * ```
  *
  * An approved record (status deployed with `birthWasmHash`) lets later connects on this device
@@ -82,10 +82,12 @@ class OZCredentialManager internal constructor(
      *
      * Validation:
      * - Public key must be an uncompressed secp256r1 key on the curve (65 bytes, 0x04 prefix)
-     * - Credential ID must be non-empty base64url; it is stored in its unpadded form
+     * - Credential ID must be non-empty Base64URL or standard Base64, padded or unpadded; it is
+     *   stored in its unpadded Base64URL form
      * - Credential ID must be unique (no existing credential with same ID)
      *
-     * @param credentialId The Base64URL-encoded credential ID (must be unique and non-empty)
+     * @param credentialId The credential ID, Base64URL or standard Base64, padded or unpadded
+     *   (must be unique and non-empty)
      * @param publicKey The uncompressed secp256r1 public key (65 bytes, 0x04 prefix)
      * @param contractId The smart account contract address (C-address)
      * @param nickname Optional user-friendly display name for the credential
@@ -93,7 +95,8 @@ class OZCredentialManager internal constructor(
      * @param deviceType Authenticator device type ("singleDevice" or "multiDevice")
      * @param backedUp Whether the passkey is backed up or synced
      * @return The newly created credential
-     * @throws ValidationException.InvalidInput if validation fails
+     * @throws ValidationException.InvalidInput if credentialId is empty or not valid Base64URL or
+     *   standard Base64 (wrong padding, nonzero pad bits), or publicKey is not a valid key
      * @throws CredentialException.AlreadyExists if a credential with the same ID exists
      * @throws StorageException.WriteFailed if saving fails
      *
@@ -177,17 +180,19 @@ class OZCredentialManager internal constructor(
      * [CredentialDeploymentStatus.DEPLOYED] and a [StoredCredential.birthWasmHash] holds this
      * device's verification of its wallet, which a public writer does not overwrite.
      *
-     * Validates that credentialId is non-empty base64url, stored in its unpadded form, and that
+     * Validates that credentialId is non-empty Base64URL or standard Base64, padded or unpadded,
+     * stored in its unpadded Base64URL form, and that
      * publicKey is an uncompressed secp256r1 key on the curve. A null [contractId] is stored as an
      * empty string.
      *
-     * @param credentialId The Base64URL-encoded credential ID (must not be empty)
+     * @param credentialId The credential ID, Base64URL or standard Base64, padded or unpadded
+     *   (must not be empty)
      * @param publicKey The uncompressed secp256r1 public key (65 bytes, 0x04 prefix)
      * @param nickname Optional user-friendly name for the credential
      * @param contractId Optional smart account contract address (C-address). Null is stored as empty string.
      * @return The saved credential
-     * @throws ValidationException.InvalidInput if credentialId is not base64url or publicKey is
-     *   not a valid key
+     * @throws ValidationException.InvalidInput if credentialId is empty or not valid Base64URL or
+     *   standard Base64 (wrong padding, nonzero pad bits), or publicKey is not a valid key
      * @throws CredentialException.AlreadyExists if the stored record of the credential is approved
      * @throws StorageException.WriteFailed if saving fails
      *
@@ -247,10 +252,12 @@ class OZCredentialManager internal constructor(
      *   at an address derived from the passkey and an accepted deployer; without a contract the
      *   configured deployer's address): false when no wallet exists there. An approved record gives
      *   true when context rule 0 is unexpired and holds the passkey's signer exactly once, otherwise
-     *   false. An unapproved record gives true when the wallet's creation verifies with this passkey
-     *   as its single constructor signer, as a passkey connect verifies it; a record that was
-     *   [CredentialDeploymentStatus.OCCUPIED] or [CredentialDeploymentStatus.FAILED] then returns to
-     *   [CredentialDeploymentStatus.PENDING]. A creation that contradicts the birth profile or accepted
+     *   false. An unapproved record first needs the wallet's creation to verify with this passkey
+     *   as its single constructor signer, as a passkey connect verifies it; context rule 0 is then
+     *   checked as for an approved record and decides the result. When the creation verifies and the
+     *   rule read does not throw, a record that was [CredentialDeploymentStatus.OCCUPIED] or
+     *   [CredentialDeploymentStatus.FAILED] returns to [CredentialDeploymentStatus.PENDING], also
+     *   when the result is false. A creation that contradicts the birth profile or accepted
      *   builds, or that names another constructor signer, marks the record
      *   [CredentialDeploymentStatus.OCCUPIED] with the reason in `deploymentError` and gives false.
      * - A record of a passkey added to its wallet (with a context rule ID): false when the wallet
@@ -265,7 +272,8 @@ class OZCredentialManager internal constructor(
      *
      * @param credentialId The ID of the credential to sync
      * @return true if the passkey controls the wallet as described above, false otherwise
-     * @throws ValidationException.InvalidInput if credentialId is empty or not base64url
+     * @throws ValidationException.InvalidInput if credentialId is empty or not valid Base64URL or
+     *   standard Base64 (wrong padding, nonzero pad bits)
      * @throws CredentialException.NotFound if the credential does not exist in storage
      * @throws StorageException.ReadFailed if reading the credential fails
      * @throws WalletException.ProvenanceUnverified if the wallet's creation cannot be verified
@@ -340,11 +348,13 @@ class OZCredentialManager internal constructor(
             markStatus(record.credentialId, CredentialDeploymentStatus.OCCUPIED, "Address $target is occupied: $contradiction")
             return CredentialSyncOutcome.OCCUPIED
         }
-        val status = record.deploymentStatus
+        val live = holdsLiveSigner(target, BIRTH_RULE_ID, record, credentialIdBytes)
+        var status = record.deploymentStatus
         if (status == CredentialDeploymentStatus.OCCUPIED || status == CredentialDeploymentStatus.FAILED) {
             markStatus(record.credentialId, CredentialDeploymentStatus.PENDING)
+            status = CredentialDeploymentStatus.PENDING
         }
-        return CredentialSyncOutcome.DEPLOYED
+        return if (live) CredentialSyncOutcome.DEPLOYED else status.syncOutcome()
     }
 
     private suspend fun syncSecondary(record: StoredCredential, credentialIdBytes: ByteArray): CredentialSyncOutcome {
@@ -454,7 +464,8 @@ class OZCredentialManager internal constructor(
      * unverifiable, so checking again cannot change the result.
      *
      * @param credentialId The ID of the credential to delete
-     * @throws ValidationException.InvalidInput if credentialId is empty or not base64url
+     * @throws ValidationException.InvalidInput if credentialId is empty or not valid Base64URL or
+     *   standard Base64 (wrong padding, nonzero pad bits)
      * @throws CredentialException.NotFound if the credential does not exist
      * @throws CredentialException.Invalid if the passkey controls its wallet or the check fails;
      *   the check's error is the cause
@@ -510,7 +521,8 @@ class OZCredentialManager internal constructor(
      *
      * @param credentialId The credential ID to look up
      * @return The stored credential, or null if not found
-     * @throws ValidationException.InvalidInput if credentialId is empty or not base64url
+     * @throws ValidationException.InvalidInput if credentialId is empty or not valid Base64URL or
+     *   standard Base64 (wrong padding, nonzero pad bits)
      * @throws StorageException.ReadFailed if reading fails
      *
      * Example:
@@ -697,7 +709,8 @@ class OZCredentialManager internal constructor(
      *
      * @param credentialId The credential ID to update
      * @param nickname The new nickname (null to clear)
-     * @throws ValidationException.InvalidInput if credentialId is empty or not base64url
+     * @throws ValidationException.InvalidInput if credentialId is empty or not valid Base64URL or
+     *   standard Base64 (wrong padding, nonzero pad bits)
      * @throws CredentialException.NotFound if the credential does not exist
      * @throws StorageException.WriteFailed if the update fails
      *
@@ -862,7 +875,7 @@ class OZCredentialManager internal constructor(
      * manager.clearAll()
      * ```
      */
-    suspend fun clearAll() = preserveCallerCancellation {
+    suspend fun clearAll(): Unit = preserveCallerCancellation {
         var failure: Exception? = null
         for (clear in listOf<suspend () -> Unit>({ storage.clear() }, { storage.clearSession() })) {
             try {
@@ -889,8 +902,8 @@ class OZCredentialManager internal constructor(
  * @property pending Number of pending credentials whose sync returned false
  * @property failed Number of failed credentials whose sync returned false
  * @property occupied Number of occupied credentials
- * @property signerAbsent Number of approved credentials whose context rule no longer holds the
- *   passkey or has expired, or whose wallet is absent
+ * @property signerAbsent Number of credentials with status deployed whose context rule no longer
+ *   holds the passkey or has expired, or whose wallet is absent
  * @property notApplicable Number of credentials of neither kind that sync checks
  * @property outcomes The outcome per credential ID
  * @property errors The error per credential ID whose sync threw ([CredentialSyncOutcome.ERROR])
@@ -920,7 +933,7 @@ enum class CredentialSyncOutcome {
     /** The credential's address holds a wallet created outside the birth profile. */
     OCCUPIED,
 
-    /** The credential is approved, but its context rule no longer holds the passkey or its wallet is absent. */
+    /** The credential's status is deployed, but its context rule no longer holds the passkey or its wallet is absent. */
     SIGNER_ABSENT,
 
     /** The credential is of neither kind that sync checks: no context rule ID and a contract off its derived addresses. */

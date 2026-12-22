@@ -50,6 +50,7 @@ struct WalletCreationScreen: View {
     private var isButtonEnabled: Bool {
         !username.trimmingCharacters(in: .whitespaces).isEmpty
             && bridgeWrapper.isKitInitialized
+            && !appState.isStarting
             && !isLoading
             && createResult == nil
     }
@@ -221,6 +222,12 @@ struct WalletCreationScreen: View {
             }
 
             balanceSection(result: result)
+
+            if let mintError = result.demoMintError {
+                Text(mintError)
+                    .font(.caption)
+                    .foregroundStyle(Material3Colors.error)
+            }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -420,7 +427,8 @@ struct WalletCreationScreen: View {
                             nickname: result.nickname,
                             xlmBalance: provisionResult.xlmBalance,
                             demoTokenBalance: provisionResult.demoTokenBalance,
-                            laterStepError: nil
+                            laterStepError: nil,
+                            demoMintError: provisionResult.demoMintError
                         )
                         toastManager.show("Wallet deployed successfully")
                     } else if provisionResult.deploymentConfirmed {
@@ -431,7 +439,8 @@ struct WalletCreationScreen: View {
                             nickname: result.nickname,
                             xlmBalance: result.xlmBalance,
                             demoTokenBalance: result.demoTokenBalance,
-                            laterStepError: provisionResult.error
+                            laterStepError: provisionResult.error,
+                            demoMintError: nil
                         )
                     } else {
                         self.deployErrorMessage = "Deployment failed: \(provisionResult.error ?? "Unknown error")"

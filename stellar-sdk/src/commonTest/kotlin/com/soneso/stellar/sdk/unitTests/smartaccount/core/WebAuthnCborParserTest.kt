@@ -508,6 +508,9 @@ class WebAuthnCborParserTest {
         val result = WebAuthnCborParser.readCborTextString(encoded, 0)
         assertNotNull(result)
         assertEquals(text, result.first)
+
+        // `61 FF`: one content byte that is not UTF-8
+        assertNull(WebAuthnCborParser.readCborTextString(byteArrayOf(0x61, 0xFF.toByte()), 0))
     }
 
     @Test

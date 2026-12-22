@@ -9,6 +9,7 @@
 package com.soneso.smartdemo
 
 import com.soneso.smartdemo.config.DemoConfig
+import com.soneso.smartdemo.platform.UserDefaultsAppStorage
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.wallet.ReownConnectorBridge
@@ -42,6 +43,7 @@ fun initSmartAccountKit(reownHandler: ReownHandler? = null) {
             suiteName = "com.soneso.stellar.smartdemo"
         )
 
+        DemoState.setAppStorage(UserDefaultsAppStorage(suiteName = "com.soneso.stellar.smartdemo.app"))
         DemoState.setWebAuthnProvider(webauthnProvider)
         DemoState.setStorage(storage)
 

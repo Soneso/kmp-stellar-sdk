@@ -1,8 +1,8 @@
 package com.soneso.smartdemo.ui.screens
 
 /**
- * Wallet connection screen: Auto Connect, Connect via Indexer,
- * Connect with Address, and Pending Deployments.
+ * Wallet connection screen: Connect with Passkey, Open Wallet by Address,
+ * and Pending Deployments.
  * All connection logic is handled by WalletConnectionFlow.
  */
 
@@ -45,6 +45,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -52,26 +54,26 @@ import androidx.compose.ui.unit.dp
 import cafe.adriel.voyager.core.screen.Screen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
+import com.soneso.smartdemo.flows.connectWithPasskey
 import com.soneso.smartdemo.flows.deletePendingCredential
 import com.soneso.smartdemo.flows.finalizeConnect
 import com.soneso.smartdemo.flows.loadPendingCredentials
-import com.soneso.smartdemo.flows.connectWithAddress
-import com.soneso.smartdemo.flows.manualConnect
-import com.soneso.smartdemo.flows.quickConnect
+import com.soneso.smartdemo.flows.openWalletByAddress
 import com.soneso.smartdemo.flows.deployPendingAndProvision
+import com.soneso.smartdemo.flows.showsRetryDeploy
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.ui.components.ContractPickerDialog
-import com.soneso.smartdemo.util.WalletOperationError
-import com.soneso.smartdemo.util.classifyWalletOperationError
 import com.soneso.smartdemo.util.isValidContractAddress
+import com.soneso.smartdemo.util.reportConnectFailure
 import com.soneso.smartdemo.util.runWalletOperation
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectWalletResult
+import com.soneso.stellar.sdk.smartaccount.oz.CredentialDeploymentStatus
 import com.soneso.stellar.sdk.smartaccount.oz.StoredCredential
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-private enum class ConnectionSection { AUTO, INDEXER, ADDRESS }
+private enum class ConnectionSection { PASSKEY, ADDRESS }
 
 @Composable
 private fun RowScope.LoadingButtonContent(
@@ -115,20 +117,18 @@ class WalletConnectionScreen : Screen {
         var activeConnection by remember { mutableStateOf<ConnectionSection?>(null) }
 
         // Inline error messages for each section
-        var autoConnectError by remember { mutableStateOf<String?>(null) }
-        var indexerConnectError by remember { mutableStateOf<String?>(null) }
+        var passkeyConnectError by remember { mutableStateOf<String?>(null) }
         var addressConnectError by remember { mutableStateOf<String?>(null) }
 
-        // Ambiguous-result picker state. Set when a connect flow returns
-        // ConnectWalletResult.Ambiguous (the indexer reports the passkey as
-        // a signer on more than one contract). The dialog is rendered as long
-        // as this is non-null. The user's selection routes through
-        // connectWithAddress to finalize the connect with the chosen contract.
+        // Ambiguous-result picker state. Set when Connect with Passkey returns
+        // ConnectWalletResult.Ambiguous (several derived addresses of the passkey
+        // hold a contract). The dialog is rendered as long as this is non-null.
+        // The user's selection routes through finalizeConnect with the chosen contract.
         var ambiguousResult by remember { mutableStateOf<ConnectWalletResult.Ambiguous?>(null) }
 
         // All sections are always expanded (no collapse/expand toggle).
 
-        // Recovery connect input
+        // Open Wallet by Address input
         var contractAddressInput by remember { mutableStateOf("") }
 
         // Pending deployments
@@ -139,10 +139,13 @@ class WalletConnectionScreen : Screen {
         var pendingActionError by remember { mutableStateOf<String?>(null) }
 
         fun clearAllErrors() {
-            autoConnectError = null
-            indexerConnectError = null
+            passkeyConnectError = null
             addressConnectError = null
         }
+
+        // The connect buttons wait for the session restore at app start.
+        val canConnect = activeConnection == null && !pendingActionInProgress &&
+            DemoState.kit != null && !DemoState.isStarting
 
         suspend fun refreshPendingList() {
             pendingActionError = null
@@ -154,35 +157,28 @@ class WalletConnectionScreen : Screen {
         fun launchConnection(
             section: ConnectionSection,
             setError: (String) -> Unit,
-            nullResultMessage: String,
-            connect: suspend () -> ConnectWalletResult?
+            connect: suspend () -> Unit
         ) {
             if (activeConnection != null || pendingActionInProgress) return
             clearAllErrors()
             activeConnection = section
             scope.launch {
-                runWalletOperation(call = {
-                    when (val result = connect()) {
-                        null -> setError(nullResultMessage)
-                        is ConnectWalletResult.Connected -> navigator.pop()
-                        is ConnectWalletResult.Ambiguous -> {
-                            // Show the picker; do not pop yet. The picker's
-                            // onSelected callback will re-launch the connect
-                            // flow with the chosen contract address.
-                            ambiguousResult = result
-                        }
-                    }
-                }, onFailure = { e ->
-                    val message = e.message ?: "Unknown error"
-                    if (classifyWalletOperationError(e, message) == WalletOperationError.DISMISSED) {
-                        ActivityLogState.info("Passkey authentication cancelled")
-                    } else {
-                        setError(message)
-                        ActivityLogState.error("Connection failed: $message")
-                    }
-                }, cleanup = {
+                runWalletOperation(call = connect, onFailure = { reportConnectFailure(it, setError) }, cleanup = {
                     activeConnection = null
                 })
+            }
+        }
+
+        fun launchPasskeyConnection(
+            nullResultMessage: String,
+            connect: suspend () -> ConnectWalletResult?
+        ) = launchConnection(ConnectionSection.PASSKEY, setError = { passkeyConnectError = it }) {
+            when (val result = connect()) {
+                null -> passkeyConnectError = nullResultMessage
+                is ConnectWalletResult.Connected -> navigator.pop()
+                // Show the picker; do not pop yet. The picker's onSelected callback
+                // finalizes the connect with the chosen contract address.
+                is ConnectWalletResult.Ambiguous -> ambiguousResult = result
             }
         }
 
@@ -222,7 +218,7 @@ class WalletConnectionScreen : Screen {
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                // 1. Auto Connect
+                // 1. Connect with Passkey
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(
@@ -231,7 +227,7 @@ class WalletConnectionScreen : Screen {
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Text(
-                            text = "Auto Connect",
+                            text = "Connect with Passkey",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onPrimaryContainer
@@ -240,10 +236,8 @@ class WalletConnectionScreen : Screen {
                         Spacer(modifier = Modifier.height(8.dp))
 
                         Text(
-                            text = "Restores the last connected session if available. " +
-                                "If no session exists, triggers passkey authentication " +
-                                "and resolves the contract address. Every connect, including restore, " +
-                                "verifies deployment and accepted code.",
+                            text = "Choose a passkey. Opens the wallet it created, " +
+                                "or the wallet this device approved it for.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onPrimaryContainer
                         )
@@ -252,27 +246,25 @@ class WalletConnectionScreen : Screen {
 
                         Button(
                             onClick = {
-                                launchConnection(
-                                    section = ConnectionSection.AUTO,
-                                    setError = { autoConnectError = it },
+                                launchPasskeyConnection(
                                     nullResultMessage = "No wallet found for this passkey",
-                                    connect = { quickConnect() }
+                                    connect = { connectWithPasskey() }
                                 )
                             },
                             modifier = Modifier.fillMaxWidth(),
-                            enabled = activeConnection == null && !pendingActionInProgress && DemoState.kit != null
+                            enabled = canConnect
                         ) {
                             LoadingButtonContent(
-                                text = "Auto Connect",
-                                isLoading = activeConnection == ConnectionSection.AUTO
+                                text = "Connect with Passkey",
+                                isLoading = activeConnection == ConnectionSection.PASSKEY
                             )
                         }
 
-                        InlineError(autoConnectError)
+                        InlineError(passkeyConnectError)
                     }
                 }
 
-                // 2. Connect via Indexer
+                // 2. Open Wallet by Address
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(
@@ -281,7 +273,7 @@ class WalletConnectionScreen : Screen {
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Text(
-                            text = "Connect via Indexer",
+                            text = "Open Wallet by Address",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
@@ -289,56 +281,8 @@ class WalletConnectionScreen : Screen {
                         Spacer(modifier = Modifier.height(8.dp))
 
                         Text(
-                            text = "Authenticates with a passkey, then uses the indexer service " +
-                                "to look up the smart account contract associated with that credential.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-
-                        Spacer(modifier = Modifier.height(12.dp))
-
-                        Button(
-                            onClick = {
-                                launchConnection(
-                                    section = ConnectionSection.INDEXER,
-                                    setError = { indexerConnectError = it },
-                                    nullResultMessage = "No contract found for this credential",
-                                    connect = { manualConnect() }
-                                )
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = activeConnection == null && !pendingActionInProgress && DemoState.kit != null
-                        ) {
-                            LoadingButtonContent(
-                                text = "Connect via Indexer",
-                                isLoading = activeConnection == ConnectionSection.INDEXER
-                            )
-                        }
-
-                        InlineError(indexerConnectError)
-                    }
-                }
-
-                // 3. Connect with Address
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant
-                    )
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Text(
-                            text = "Connect with Address",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        Text(
-                            text = "Connect to a smart account using a known contract address. " +
-                                "Authenticates with a passkey that is registered as a signer on the contract. " +
-                                "Use this to reconnect with a recovery signer.",
+                            text = "Opens a wallet by its address without a passkey. Nothing about the wallet " +
+                                "is verified, and every action asks which signers sign.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -355,7 +299,7 @@ class WalletConnectionScreen : Screen {
                             },
                             label = { Text("Contract Address") },
                             placeholder = { Text("C...") },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Contract Address" },
                             enabled = activeConnection == null,
                             singleLine = true,
                             isError = contractAddressInput.isNotBlank() && !isAddressValid
@@ -365,20 +309,20 @@ class WalletConnectionScreen : Screen {
 
                         Button(
                             onClick = {
+                                val address = contractAddressInput.trim()
                                 launchConnection(
                                     section = ConnectionSection.ADDRESS,
-                                    setError = { addressConnectError = it },
-                                    nullResultMessage = "Could not connect to the provided contract address",
-                                    connect = { connectWithAddress(contractAddressInput.trim()) }
-                                )
+                                    setError = { addressConnectError = it }
+                                ) {
+                                    openWalletByAddress(address)
+                                    navigator.pop()
+                                }
                             },
                             modifier = Modifier.fillMaxWidth(),
-                            enabled = activeConnection == null && !pendingActionInProgress &&
-                                DemoState.kit != null &&
-                                isAddressValid
+                            enabled = canConnect && isAddressValid
                         ) {
                             LoadingButtonContent(
-                                text = "Connect",
+                                text = "Open Wallet",
                                 isLoading = activeConnection == ConnectionSection.ADDRESS
                             )
                         }
@@ -387,7 +331,7 @@ class WalletConnectionScreen : Screen {
                     }
                 }
 
-                // 4. Pending Deployments
+                // 3. Pending Deployments
                 if (pendingCredentials.isNotEmpty()) {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -450,13 +394,28 @@ class WalletConnectionScreen : Screen {
                                                 fontFamily = FontFamily.Monospace
                                             )
 
+                                            if (credential.deploymentStatus == CredentialDeploymentStatus.OCCUPIED) {
+                                                Spacer(modifier = Modifier.height(4.dp))
+                                                Text(
+                                                    text = "Address taken",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MaterialTheme.colorScheme.error
+                                                )
+                                                Text(
+                                                    text = "A wallet already at this passkey's address fails this app's " +
+                                                        "creation checks, so the passkey cannot be deployed there.",
+                                                    style = MaterialTheme.typography.bodySmall
+                                                )
+                                            }
+
                                             Spacer(modifier = Modifier.height(8.dp))
 
                                             Row(
                                                 modifier = Modifier.fillMaxWidth(),
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
-                                                if (isDeploying || credential.credentialId != DemoState.credentialId) {
+                                                if (showsRetryDeploy(credential, DemoState.credentialId, isDeploying)) {
                                                     Button(
                                                         onClick = {
                                                             if (activeConnection != null || pendingActionInProgress) return@Button
@@ -489,7 +448,7 @@ class WalletConnectionScreen : Screen {
                                                             }
                                                         },
                                                         modifier = Modifier.weight(1f),
-                                                        enabled = activeConnection == null && !pendingActionInProgress
+                                                        enabled = activeConnection == null && !pendingActionInProgress && !DemoState.isStarting
                                                     ) {
                                                         LoadingButtonContent(
                                                             text = if (isDeploying) pendingDeployProgress else "Retry Deploy",
@@ -535,14 +494,10 @@ class WalletConnectionScreen : Screen {
             }
         }
 
-        // Picker dialog rendered when a connect flow returned Ambiguous.
-        // The user selects a contract; we then call finalizeConnect with the
-        // credentialId from the original authentication, skipping a second
-        // WebAuthn prompt. (We do not reuse connectWithAddress here because
-        // it always re-authenticates -- which would (a) prompt the user
-        // twice and (b) let them pick a different passkey on the second
-        // prompt, which would be on a different signer set than the chosen
-        // contract expects.)
+        // Picker dialog rendered when Connect with Passkey returned Ambiguous.
+        // The user selects a contract; finalizeConnect then connects with the
+        // credentialId from the original authentication, so the same passkey
+        // connects without a second WebAuthn prompt.
         ContractPickerDialog(
             isOpen = ambiguousResult != null,
             candidates = ambiguousResult?.candidates ?: emptyList(),
@@ -551,9 +506,7 @@ class WalletConnectionScreen : Screen {
                 val authedCredentialId = ambiguousResult?.credentialId
                 ambiguousResult = null
                 if (authedCredentialId != null) {
-                    launchConnection(
-                        section = ConnectionSection.ADDRESS,
-                        setError = { addressConnectError = it },
+                    launchPasskeyConnection(
                         nullResultMessage = "Could not connect to the selected wallet",
                         connect = { finalizeConnect(authedCredentialId, chosen) }
                     )

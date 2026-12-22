@@ -51,7 +51,9 @@ import cafe.adriel.voyager.core.screen.Screen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import com.soneso.smartdemo.flows.SignerEntry
+import com.soneso.smartdemo.flows.confirmPasskeyOnThisDevice
 import com.soneso.smartdemo.flows.loadAccountSigners
+import com.soneso.smartdemo.flows.passkeyCredentialId
 import com.soneso.smartdemo.state.ActivityLogState
 import com.soneso.smartdemo.state.DemoState
 import com.soneso.smartdemo.ui.components.SignerIdentityChip
@@ -59,6 +61,7 @@ import com.soneso.smartdemo.util.formatContextType
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
 import com.soneso.stellar.sdk.smartaccount.oz.ParsedContextRule
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -79,6 +82,7 @@ class KnownSignersScreen : Screen {
 
         // SignerEntry is the flow's result type — used directly for display
         val signerEntries = remember { mutableStateListOf<SignerEntry>() }
+        var confirmingId by remember { mutableStateOf<String?>(null) }
 
         fun loadSigners() {
             scope.launch {
@@ -270,7 +274,24 @@ class KnownSignersScreen : Screen {
                                             color = MaterialTheme.colorScheme.outlineVariant
                                         )
                                     }
-                                    SignerEntryItem(entry.signer, entry.contextRules)
+                                    SignerEntryItem(
+                                        signer = entry.signer,
+                                        rules = entry.contextRules,
+                                        needsConfirmation = entry.needsConfirmation,
+                                        confirmingId = confirmingId,
+                                        onConfirm = { credentialId ->
+                                            scope.launch {
+                                                confirmingId = credentialId
+                                                try {
+                                                    confirmPasskeyOnThisDevice(credentialId)
+                                                } finally {
+                                                    // A dismissed screen gets no write.
+                                                    if (isActive) confirmingId = null
+                                                }
+                                                loadSigners()
+                                            }
+                                        }
+                                    )
                                 }
                             }
                         }
@@ -290,14 +311,35 @@ class KnownSignersScreen : Screen {
         }
     }
 
+    /**
+     * One signer with its rules. A passkey that [needsConfirmation] gets a button that calls
+     * [onConfirm]; the buttons wait while the passkey [confirmingId] is confirmed.
+     */
     @Composable
-    private fun SignerEntryItem(signer: SmartAccountSigner, rules: List<ParsedContextRule>) {
+    private fun SignerEntryItem(
+        signer: SmartAccountSigner,
+        rules: List<ParsedContextRule>,
+        needsConfirmation: Boolean,
+        confirmingId: String?,
+        onConfirm: (credentialId: String) -> Unit
+    ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             // Signer type badge and identifier
             SignerIdentityChip(
                 signer = signer,
                 modifier = Modifier.fillMaxWidth()
             )
+
+            val credentialId = passkeyCredentialId(signer)
+            if (needsConfirmation && credentialId != null) {
+                OutlinedButton(
+                    onClick = { onConfirm(credentialId) },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = confirmingId == null
+                ) {
+                    Text(if (confirmingId == credentialId) "Confirming..." else "Confirm on this device")
+                }
+            }
 
             // Context rule memberships
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {

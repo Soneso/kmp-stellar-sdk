@@ -7,7 +7,7 @@ package com.soneso.smartdemo.flows
  * - Loading rules: [loadContextRules], [loadParsedContextRule]
  * - Modifying rules: [addContextRule], [removeContextRule], [updateContextRuleName], [updateContextRuleValidUntil]
  * - Signer operations: [addDelegatedSignerToRule], [addEd25519SignerToRule], [addPasskeySignerToRule],
- *   [addNewPasskeySignerToRule], [removeSignerFromRule]
+ *   [removeSignerFromRule]
  * - Policy operations: [addPolicyToRule], [removePolicyFromRule]
  * - Policy reading: [readPolicyParams], [readPolicyParamsWithServer]
  * - Signer construction: [registerPasskeySigner], [buildDelegatedSigner], [buildEd25519Signer]
@@ -40,10 +40,11 @@ import com.soneso.stellar.sdk.smartaccount.core.DelegatedSigner
 import com.soneso.stellar.sdk.smartaccount.core.ExternalSigner
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountBuilders
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
-import com.soneso.stellar.sdk.smartaccount.oz.AddPasskeySignerResult
 import com.soneso.stellar.sdk.smartaccount.oz.ContextRuleType
+import com.soneso.stellar.sdk.smartaccount.oz.OZSmartAccountKit
 import com.soneso.stellar.sdk.smartaccount.oz.ParsedContextRule
 import com.soneso.stellar.sdk.smartaccount.oz.SelectedSigner
+import com.soneso.stellar.sdk.smartaccount.oz.TransactionResult
 import com.soneso.stellar.sdk.xdr.LedgerEntryDataXdr
 import com.soneso.stellar.sdk.xdr.SCValXdr
 import kotlinx.coroutines.CancellationException
@@ -54,11 +55,14 @@ import kotlinx.coroutines.CancellationException
  * @property success True if the on-chain transaction was submitted and confirmed.
  * @property hash The Stellar transaction hash, or null if the operation failed.
  * @property error Error message if [success] is false; null on success.
+ * @property confirmationOffers Passkeys the result card offers to let connect on this device: the
+ *   passkeys the form registered for a created rule.
  */
 data class ContextRuleResult(
     val success: Boolean,
     val hash: String?,
-    val error: String?
+    val error: String?,
+    val confirmationOffers: List<PasskeyConfirmationOffer> = emptyList()
 )
 
 /**
@@ -124,28 +128,37 @@ suspend fun loadParsedContextRule(ruleId: UInt): ParsedContextRule {
  *
  * Note: the UI prevents removing the last remaining rule to keep the account operable.
  *
- * @param ruleId The ID of the rule to remove.
+ * After the removal, deletes this device's record of each passkey signer of [rule] that no longer
+ * controls the wallet (see [deleteRemovedPasskeyRecords]).
+ *
+ * @param rule The rule to remove, as the screen loaded it.
  * @param selectedSigners Optional signers for multi-signer authorization. When empty
  *   (default), uses single-signer auth with the connected passkey.
+ * @param passkeys Reads and deletes the passkey records.
+ * @param submit Submits the removal with the kit.
  * @return [ContextRuleResult] with success status, hash, and optional error message.
  */
 suspend fun removeContextRule(
-    ruleId: UInt,
-    selectedSigners: List<SelectedSigner> = emptyList()
+    rule: ParsedContextRule,
+    selectedSigners: List<SelectedSigner> = emptyList(),
+    passkeys: PasskeyConfirmationSource = kitPasskeyConfirmationSource(),
+    submit: suspend (OZSmartAccountKit) -> TransactionResult = {
+        it.contextRuleManager.removeContextRule(rule.id, selectedSigners)
+    }
 ): ContextRuleResult {
     val kit = DemoState.kit
         ?: throw IllegalStateException("Kit not initialized")
+    val ruleId = rule.id
 
     ActivityLogState.info("Removing context rule #$ruleId...")
 
     return try {
         // removeContextRule requires smart account authorization (passkey signature).
-        val result = withReadableRuleErrors {
-            kit.contextRuleManager.removeContextRule(ruleId, selectedSigners)
-        }
+        val result = withReadableRuleErrors { submit(kit) }
 
         if (result.success) {
             ActivityLogState.success("Context rule #$ruleId removed. Hash: ${result.hash ?: "N/A"}")
+            deleteRemovedPasskeyRecords(rule.signers, passkeys)
         } else {
             val errMsg = result.error ?: "Unknown error"
             ActivityLogState.error("Failed to remove rule: $errMsg")
@@ -186,6 +199,10 @@ suspend fun removeContextRule(
  * @param policies Policy entries to enforce, each with an address and optional SCVal params.
  * @param selectedSigners Optional signers for multi-signer authorization. When empty
  *   (default), uses single-signer auth with the connected passkey.
+ * @param registeredPasskeys The passkeys in [signers] the form registered; a created rule's result
+ *   offers to let each one that needs it connect on this device.
+ * @param passkeys Reads the passkey records for those offers.
+ * @param submit Submits the rule with the kit and the policies in the SDK's format.
  * @return [ContextRuleResult] with success status, hash, and optional error message.
  */
 suspend fun addContextRule(
@@ -194,7 +211,19 @@ suspend fun addContextRule(
     validUntil: UInt?,
     signers: List<SmartAccountSigner>,
     policies: List<FlowPolicyEntry>,
-    selectedSigners: List<SelectedSigner> = emptyList()
+    selectedSigners: List<SelectedSigner> = emptyList(),
+    registeredPasskeys: List<SmartAccountSigner> = emptyList(),
+    passkeys: PasskeyConfirmationSource = kitPasskeyConfirmationSource(),
+    submit: suspend (OZSmartAccountKit, Map<String, SCValXdr>) -> TransactionResult = { kit, policiesMap ->
+        kit.contextRuleManager.addContextRule(
+            contextType = contextType,
+            name = name,
+            validUntil = validUntil,
+            signers = signers,
+            policies = policiesMap,
+            selectedSigners = selectedSigners
+        )
+    }
 ): ContextRuleResult {
     val kit = DemoState.kit
         ?: throw IllegalStateException("Kit not initialized")
@@ -217,16 +246,7 @@ suspend fun addContextRule(
 
     return try {
         // addContextRule encodes all parameters as Soroban SCVal, simulates, signs, and submits.
-        val result = withReadableRuleErrors {
-            kit.contextRuleManager.addContextRule(
-                contextType = contextType,
-                name = name,
-                validUntil = validUntil,
-                signers = signers,
-                policies = policiesMap,
-                selectedSigners = selectedSigners
-            )
-        }
+        val result = withReadableRuleErrors { submit(kit, policiesMap) }
 
         if (result.success) {
             ActivityLogState.info("Context rule created successfully. Hash: ${result.hash ?: "N/A"}")
@@ -237,7 +257,8 @@ suspend fun addContextRule(
         ContextRuleResult(
             success = result.success,
             hash = result.hash,
-            error = result.error
+            error = result.error,
+            confirmationOffers = if (result.success) offersForCreatedRule(registeredPasskeys, passkeys) else emptyList()
         )
     } catch (e: Exception) {
         if (e is CancellationException) throw e
@@ -245,6 +266,26 @@ suspend fun addContextRule(
         ActivityLogState.error("Transaction failed: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
     }
+}
+
+/**
+ * The offers for the registered passkeys of a created rule. A cancellation writes the passkeys it
+ * left unoffered to the activity log, since the rule exists on chain.
+ */
+private suspend fun offersForCreatedRule(
+    registeredPasskeys: List<SmartAccountSigner>,
+    passkeys: PasskeyConfirmationSource
+): List<PasskeyConfirmationOffer> {
+    val pending = registeredPasskeys.toMutableList()
+    val offers = mutableListOf<PasskeyConfirmationOffer>()
+    try {
+        collectConfirmationOffers(pending, NEW_PASSKEY_OFFER_NOTE, passkeys, offers)
+    } catch (e: CancellationException) {
+        accountSignersNote(offers.map { it.label } + pending.mapNotNull { passkeyCredentialId(it)?.let(::passkeyLabel) })
+            ?.let { ActivityLogState.info(it) }
+        throw e
+    }
+    return offers
 }
 
 /**
@@ -504,52 +545,6 @@ suspend fun addPasskeySignerToRule(
         ActivityLogState.error("Failed to add passkey signer: $msg")
         ContextRuleResult(success = false, hash = null, error = msg)
     }
-}
-
-/**
- * Registers a new passkey via WebAuthn ceremony and adds it as a signer to a context rule.
- *
- * Delegates to [OZSignerManager.addNewPasskeySigner] which:
- * 1. Triggers the platform WebAuthn registration ceremony.
- * 2. Saves the credential locally as pending.
- * 3. Adds the passkey signer on-chain via `add_signer`.
- *
- * Returns the full [AddPasskeySignerResult] including credential ID and public key,
- * which the caller needs for pending credential cleanup.
- *
- * @param ruleId The context rule ID to add the signer to.
- * @param userName Display name for the passkey registration prompt.
- * @param selectedSigners Optional list of [SelectedSigner] for multi-signer authorization.
- *   When empty (default), uses single-signer auth with the connected passkey.
- * @return [AddPasskeySignerResult] with credential info and transaction result.
- */
-suspend fun addNewPasskeySignerToRule(
-    ruleId: UInt,
-    userName: String,
-    selectedSigners: List<SelectedSigner> = emptyList()
-): AddPasskeySignerResult {
-    val kit = DemoState.kit
-        ?: throw IllegalStateException("Kit not initialized")
-
-    ActivityLogState.info("Registering new passkey and adding to rule #$ruleId...")
-
-    val result = kit.signerManager.addNewPasskeySigner(
-        contextRuleId = ruleId,
-        userName = userName,
-        selectedSigners = selectedSigners
-    )
-
-    if (result.transactionResult.success) {
-        ActivityLogState.success(
-            "New passkey signer added to rule #$ruleId. Hash: ${result.transactionResult.hash ?: "N/A"}"
-        )
-    } else {
-        ActivityLogState.error(
-            "Failed to add new passkey signer: ${result.transactionResult.error ?: "Unknown error"}"
-        )
-    }
-
-    return result
 }
 
 /**

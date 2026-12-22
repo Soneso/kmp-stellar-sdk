@@ -173,6 +173,19 @@ class EventSystemTest {
         assertTrue(!handlerCalled)
     }
 
+    @Test
+    fun testSetErrorHandler_throwingHandler_isDroppedAndLaterListenersRun() {
+        val emitter = SmartAccountEventEmitter()
+        var secondListenerCalled = false
+        emitter.addListener { _ -> throw RuntimeException("listener failure") }
+        emitter.addListener { _ -> secondListenerCalled = true }
+        emitter.setErrorHandler { _, _ -> throw IllegalStateException("handler failure") }
+
+        emitter.emit(SmartAccountEvent.WalletDisconnected(contractId = "C"))
+
+        assertTrue(secondListenerCalled, "A listener after the failing one must still run")
+    }
+
     // MARK: - listenerCount Tests
 
     @Test
@@ -495,6 +508,53 @@ class EventSystemTest {
 
         assertEquals(1, onceCount)
         assertEquals(2, permanentCount, "Permanent listener should still receive all events")
+    }
+
+    @Test
+    fun testOnce_overlappingEmitFromEarlierListener_firesOnce() {
+        val emitter = SmartAccountEventEmitter()
+        val event = SmartAccountEvent.WalletConnected(contractId = "C", credentialId = "cr")
+        var reEmitted = false
+        emitter.on<SmartAccountEvent.WalletConnected> {
+            if (!reEmitted) {
+                reEmitted = true
+                emitter.emit(event)
+            }
+        }
+        var onceCount = 0
+        emitter.once<SmartAccountEvent.WalletConnected> { onceCount++ }
+
+        emitter.emit(event)
+
+        assertTrue(reEmitted)
+        assertEquals(1, onceCount, "once listener should run for one of the two overlapping emits")
+    }
+
+    @Test
+    fun testOnce_overlappingEmitFromEarlierListener_throwingListenerFiresOnce() {
+        val emitter = SmartAccountEventEmitter()
+        val event = SmartAccountEvent.WalletConnected(contractId = "C", credentialId = "cr")
+        var reEmitted = false
+        emitter.on<SmartAccountEvent.WalletConnected> {
+            if (!reEmitted) {
+                reEmitted = true
+                emitter.emit(event)
+            }
+        }
+        val errors = mutableListOf<Throwable>()
+        emitter.setErrorHandler { _, error -> errors.add(error) }
+        val countBefore = emitter.listenerCount("WalletConnected")
+        var onceCount = 0
+        emitter.once<SmartAccountEvent.WalletConnected> {
+            onceCount++
+            throw IllegalStateException("once failure")
+        }
+
+        emitter.emit(event)
+
+        assertEquals(1, onceCount, "throwing once listener should run one time")
+        assertEquals(listOf("once failure"), errors.map { it.message })
+        assertEquals(countBefore, emitter.listenerCount("WalletConnected"))
     }
 
     // MARK: - Error Handler with once Tests

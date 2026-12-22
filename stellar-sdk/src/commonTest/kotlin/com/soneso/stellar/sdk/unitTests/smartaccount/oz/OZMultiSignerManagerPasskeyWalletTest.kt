@@ -1232,10 +1232,9 @@ class OZMultiSignerManagerPasskeyWalletTest {
     // ========================================================================
 
     @Test
-    fun test_validateSelectedSigners_walletAdapterCanSignForThrows_treatedAsUnavailable() = runTest {
-        // A browser extension that is locked or not responding throws from canSignFor.
-        // The pipeline must surface that as "no signer available" rather than propagating
-        // the adapter's own exception type to the caller.
+    fun test_validateSelectedSigners_walletAdapterCanSignForThrows_throwsSigningFailedWithCause() = runTest {
+        // A browser extension that is locked or not responding throws from canSignFor; the
+        // submission fails before the simulation with the adapter's exception as cause.
         val deployer = KeyPair.random()
         val walletAddress = KeyPair.random().getAccountId()
         val adapter = UnreachableWalletAdapter(walletAddress)
@@ -1246,16 +1245,14 @@ class OZMultiSignerManagerPasskeyWalletTest {
         )
         kit.setConnectedState("test-credential-id", VERIFIER_B)
 
-        val ex = assertFailsWith<ValidationException.InvalidInput> {
+        val ex = assertFailsWith<TransactionException.SigningFailed> {
             kit.multiSignerManager.submitWithMultipleSigners(
                 hostFunction = stubHostFunction(VERIFIER_B),
                 selectedSigners = listOf(SelectedSigner.Wallet(walletAddress))
             )
         }
-        assertTrue(
-            ex.message.contains(walletAddress),
-            "Failure must name the address with no reachable signer; got: ${ex.message}"
-        )
+        assertEquals("wallet extension is not responding", ex.cause?.message)
+        assertTrue(ex.message.contains(walletAddress), "Failure must name the wallet address; got: ${ex.message}")
     }
 
     // ========================================================================

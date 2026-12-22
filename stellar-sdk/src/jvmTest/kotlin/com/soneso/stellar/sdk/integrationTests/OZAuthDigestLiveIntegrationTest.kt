@@ -11,10 +11,13 @@ import com.ionspin.kotlin.bignum.integer.BigInteger
 import com.soneso.stellar.sdk.AbstractTransaction
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.AssetTypeNative
+import com.soneso.stellar.sdk.Auth
 import com.soneso.stellar.sdk.FeeBumpTransaction
 import com.soneso.stellar.sdk.InvokeHostFunctionOperation
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Network
+import com.soneso.stellar.sdk.SetOptionsOperation
+import com.soneso.stellar.sdk.SignerKey
 import com.soneso.stellar.sdk.Transaction
 import com.soneso.stellar.sdk.TransactionBuilder
 import com.soneso.stellar.sdk.Util
@@ -23,6 +26,7 @@ import com.soneso.stellar.sdk.contract.ContractClient
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.rpc.exception.AccountNotFoundException
 import com.soneso.stellar.sdk.rpc.responses.GetTransactionStatus
+import com.soneso.stellar.sdk.rpc.responses.SendTransactionStatus
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.secureRandomBytes
 import com.soneso.stellar.sdk.smartaccount.core.AuthDigestScheme
@@ -33,6 +37,7 @@ import com.soneso.stellar.sdk.smartaccount.core.SmartAccountAuth
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountAuthPayloadCodec
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountErrorCode
 import com.soneso.stellar.sdk.smartaccount.core.SmartAccountSigner
+import com.soneso.stellar.sdk.smartaccount.core.TransactionException
 import com.soneso.stellar.sdk.smartaccount.core.ValidationException
 import com.soneso.stellar.sdk.smartaccount.core.WalletException
 import com.soneso.stellar.sdk.smartaccount.oz.AllowCredential
@@ -59,6 +64,7 @@ import com.soneso.stellar.sdk.util.TestResourceUtil
 import com.soneso.stellar.sdk.xdr.SCBytesXdr
 import com.soneso.stellar.sdk.xdr.SCValXdr
 import com.soneso.stellar.sdk.xdr.SorobanAuthorizationEntryXdr
+import com.soneso.stellar.sdk.xdr.fromXdrBase64
 import com.soneso.stellar.sdk.xdr.toXdrBase64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.TestResult
@@ -84,6 +90,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import com.soneso.stellar.sdk.horizon.HorizonServer
 import com.soneso.stellar.sdk.horizon.exceptions.BadRequestException
+import com.soneso.stellar.sdk.horizon.responses.AccountResponse
 import com.soneso.stellar.sdk.smartaccount.core.WalletProvenanceReason
 import com.soneso.stellar.sdk.smartaccount.oz.ConnectWalletResult
 import com.soneso.stellar.sdk.smartaccount.oz.CreateWalletResult
@@ -140,6 +147,7 @@ class OZAuthDigestLiveIntegrationTest {
     private val webauthnVerifier = "CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY"
     private val ed25519Verifier = "CAW2Z46INPO5VIJEILMYSSEOLBVJIIII5GOE3TN5EUURSRM2FJCF7AJ6"
     private val relayerUrl = "https://smart-account-relayer-proxy-next.soneso.workers.dev"
+    private val horizonUrl = "https://horizon-testnet.stellar.org"
 
     /** SimpleThreshold policy contract deployed on testnet, for the 0.7.0 build. */
     private val thresholdPolicy = "CAZJ3UVRY3R3S5C5BH32GMYBRSN23N75ZEEXEOLXOUUAHDFIMVP4AXUC"
@@ -314,21 +322,25 @@ class OZAuthDigestLiveIntegrationTest {
     }
 
     @Test
-    fun testDeployerSigner_relayerDeployment() = live {
-        // The relayer proxy allowlists this fixed deployer; its secret stays in the test-only signer.
+    fun testDeployerSigner_multisigDeployer_refusesOneSignatureThenDeploysWithTwo() = live {
+        // The relayer proxy allowlists this fixed deployer. Its master key has weight 0, and the two
+        // fixed test signers of weight 1 reach its thresholds of 2 only together.
         val deployer = KeyPair.fromSecretSeed(Util.hash("soneso-smart-account-deployer-signer-test".encodeToByteArray()))
         assertEquals("GDQPJLYUUOATPPYMSLTSTVVW4N3XV73CDY3YH4EPFC34I5EISQYWT5PS", deployer.getAccountId())
-        SorobanServer(rpcUrl).use { server ->
-            try {
-                server.getAccount(deployer.getAccountId())
-            } catch (e: AccountNotFoundException) {
-                fundTestAccountAndAwaitVisibility(deployer.getAccountId(), rpcUrl = rpcUrl)
-            }
-        }
+        val (first, second) = listOf(1, 2)
+            .map { KeyPair.fromSecretSeed(Util.hash("soneso-smart-account-deployer-signer-test-signer-$it".encodeToByteArray())) }
+        requireMultisigDeployer(deployer, first, second)
+        // The network takes the signatures in ascending order of the raw public keys.
+        val testSigners = listOf(first, second).sortedWith { a, b -> Util.compareBytesUnsigned(a.getPublicKey(), b.getPublicKey()) }
+        var signingKeys = testSigners.take(1)
         val signer = object : OZDeployerSigner {
             override val address = deployer.getAccountId()
-            override suspend fun signAuthEntry(preimageXdr: String, options: SignAuthEntryOptions) =
-                SignAuthEntryResult(Base64.encode(deployer.sign(Util.hash(Base64.decode(preimageXdr)))))
+            override suspend fun signAuthEntry(entryXdr: String): String {
+                var entry = SorobanAuthorizationEntryXdr.fromXdrBase64(entryXdr)
+                val expiration = assertNotNull(entry.credentials.addressCredentials()).signatureExpirationLedger.value.toLong()
+                for (key in signingKeys) entry = Auth.authorizeEntry(entry, key, expiration, network)
+                return entry.toXdrBase64()
+            }
         }
         val kit = OZSmartAccountKit.create(
             OZSmartAccountConfig(
@@ -342,20 +354,29 @@ class OZAuthDigestLiveIntegrationTest {
             )
         )
         try {
-            val created = kit.walletOperations.createWallet(userName = "Deployer signer", autoSubmit = true)
-            assertNull(created.signedTransactionXdr)
+            // One signature of weight 1 stays below the medium threshold of 2.
+            val refused = assertFailsWith<TransactionException.SubmissionFailed> {
+                kit.walletOperations.createWallet(userName = "Deployer signer", autoSubmit = true)
+            }
+            assertEquals("Transaction submission failed: Deployment relayer error: Submission simulation failed", refused.message)
+            val record = kit.getStorage().getAll().single()
+            result("signer-one-signature-refused", v080, record.contractId.orEmpty(), error = refused.message)
+            assertEquals(CredentialDeploymentStatus.FAILED, record.deploymentStatus)
+
+            signingKeys = testSigners
+            val deployed = kit.walletOperations.deployPendingCredential(record.credentialId)
             SorobanServer(rpcUrl).use { server ->
-                var instance = server.getContractData(created.contractId, Scv.toLedgerKeyContractInstance(), SorobanServer.Durability.PERSISTENT)
+                var instance = server.getContractData(deployed.contractId, Scv.toLedgerKeyContractInstance(), SorobanServer.Durability.PERSISTENT)
                 for (attempt in 1..10) {
                     if (instance != null) break
                     realDelay(2000)
-                    instance = server.getContractData(created.contractId, Scv.toLedgerKeyContractInstance(), SorobanServer.Durability.PERSISTENT)
+                    instance = server.getContractData(deployed.contractId, Scv.toLedgerKeyContractInstance(), SorobanServer.Durability.PERSISTENT)
                 }
                 assertNotNull(instance, "The deployed contract must be readable from RPC")
             }
             assertTrue(kit.isConnected)
-            assertEquals(created.contractId, kit.contractId)
-            result("signer-relayer-deploy", v080, created.contractId, created.transactionHash)
+            assertEquals(deployed.contractId, kit.contractId)
+            result("signer-two-signatures-deploy", v080, deployed.contractId, deployed.transactionHash)
         } finally {
             kit.close()
         }
@@ -487,7 +508,7 @@ class OZAuthDigestLiveIntegrationTest {
         }
 
         // An RPC that holds no transaction sends the lookup to SDF testnet Horizon.
-        val horizon = HorizonServer("https://horizon-testnet.stellar.org")
+        val horizon = HorizonServer(horizonUrl)
         awaitHorizonTransaction(horizon, hash)
         val horizonKit = OZSmartAccountKit.createWithServer(config, rpcWithoutTransactions(), horizonServer = horizon)
         try {
@@ -1010,6 +1031,65 @@ class OZAuthDigestLiveIntegrationTest {
         val account = KeyPair.random()
         fundTestAccountAndAwaitVisibility(account.getAccountId(), rpcUrl = rpcUrl)
         return account
+    }
+
+    /**
+     * Brings [deployer] into one state, also after a testnet reset: master key weight 0, each of
+     * [first] and [second] with weight 1, and every threshold 2. An account in that state stays as
+     * it is; otherwise one transaction sets it, signed by exactly the keys that carry weight,
+     * because the network refuses a transaction with an unneeded signature.
+     */
+    private suspend fun requireMultisigDeployer(deployer: KeyPair, first: KeyPair, second: KeyPair) {
+        val accountId = deployer.getAccountId()
+        val target = mapOf(accountId to 0, first.getAccountId() to 1, second.getAccountId() to 1)
+        SorobanServer(rpcUrl).use { server ->
+            try {
+                server.getAccount(accountId)
+            } catch (e: AccountNotFoundException) {
+                fundTestAccountAndAwaitVisibility(accountId, rpcUrl = rpcUrl)
+            }
+            val account = awaitHorizonAccount(accountId)
+            val weights = account.signers.associate { it.key to it.weight }
+            if (target.all { (key, weight) -> (weights[key] ?: 0) == weight } &&
+                account.thresholds == AccountResponse.Thresholds(2, 2, 2)) return
+
+            // A SetOptions operation adds one signer, so the second one also sets the weights.
+            val transaction = TransactionBuilder(server.getAccount(accountId), network)
+                .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
+                .setTimeout(OZConstants.DEFAULT_TIMEOUT_SECONDS.toLong())
+                .addOperation(SetOptionsOperation(signer = SignerKey.ed25519PublicKey(first.getPublicKey()), signerWeight = 1))
+                .addOperation(SetOptionsOperation(
+                    masterKeyWeight = 0, lowThreshold = 2, mediumThreshold = 2, highThreshold = 2,
+                    signer = SignerKey.ed25519PublicKey(second.getPublicKey()), signerWeight = 1
+                ))
+                .build()
+            for (key in listOf(deployer, first, second)) {
+                if ((weights[key.getAccountId()] ?: 0) > 0) transaction.sign(key)
+            }
+            val sent = server.sendTransaction(transaction)
+            assertEquals(SendTransactionStatus.PENDING, sent.status, "the signer setup of $accountId must be accepted, got: $sent")
+            val confirmed = server.pollTransaction(assertNotNull(sent.hash), maxAttempts = 60)
+            assertEquals(GetTransactionStatus.SUCCESS, confirmed.status, "the signer setup ${sent.hash} must succeed")
+            println("RESULT case=signer-setup deployer=$accountId tx=${sent.hash}")
+        }
+    }
+
+    /** The account [accountId] as SDF testnet Horizon serves it, waiting at most 60 seconds. */
+    private suspend fun awaitHorizonAccount(accountId: String): AccountResponse {
+        val horizon = HorizonServer(horizonUrl)
+        try {
+            repeat(HORIZON_ATTEMPTS) {
+                try {
+                    return horizon.accounts().account(accountId)
+                } catch (e: BadRequestException) {
+                    if (e.code != 404) throw e
+                }
+                realDelay(HORIZON_INTERVAL_MS)
+            }
+        } finally {
+            horizon.close()
+        }
+        throw AssertionError("Horizon must serve account $accountId within 60 s")
     }
 
     private suspend fun nativeAssetContract(): String = AssetTypeNative.getContractId(network)
