@@ -1,7 +1,6 @@
 package com.soneso.stellar.sdk.integrationTests.contract
 
 import com.ionspin.kotlin.bignum.integer.BigInteger
-import com.soneso.stellar.sdk.AbstractTransaction
 import com.soneso.stellar.sdk.Address
 import com.soneso.stellar.sdk.Asset
 import com.soneso.stellar.sdk.AssetTypeCreditAlphaNum4
@@ -13,275 +12,184 @@ import com.soneso.stellar.sdk.MuxedAccount
 import com.soneso.stellar.sdk.MuxedContract
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.PaymentOperation
-import com.soneso.stellar.sdk.TransactionBuilder
-import com.soneso.stellar.sdk.TransactionPreconditions
 import com.soneso.stellar.sdk.contract.ContractClient
 import com.soneso.stellar.sdk.contract.SACClient
+import com.soneso.stellar.sdk.contract.exception.SimulationFailedException
 import com.soneso.stellar.sdk.horizon.HorizonServer
-import com.soneso.stellar.sdk.integrationTests.fundTestAccountAndAwaitVisibility
-import com.soneso.stellar.sdk.integrationTests.realDelay
+import com.soneso.stellar.sdk.integrationTests.TESTNET_RPC_URL
+import com.soneso.stellar.sdk.integrationTests.awaitLedger
+import com.soneso.stellar.sdk.integrationTests.awaitLedgerOf
+import com.soneso.stellar.sdk.integrationTests.closedWith
+import com.soneso.stellar.sdk.integrationTests.fundedKeyPairs
+import com.soneso.stellar.sdk.integrationTests.simulateAndSend
+import com.soneso.stellar.sdk.integrationTests.sorobanAndHorizonTest
+import com.soneso.stellar.sdk.integrationTests.submit
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.rpc.responses.GetTransactionResponse
-import com.soneso.stellar.sdk.rpc.responses.GetTransactionStatus
-import com.soneso.stellar.sdk.rpc.responses.SendTransactionStatus
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.unitTests.contract.SAC_FUNCTION_NAMES
 import com.soneso.stellar.sdk.xdr.ContractEventBodyXdr
-import com.soneso.stellar.sdk.xdr.ContractEventV0Xdr
-import com.soneso.stellar.sdk.xdr.SCValXdr
-import kotlinx.coroutines.test.runTest
+import com.soneso.stellar.sdk.xdr.toXdrBase64
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertIs
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
-import kotlin.test.assertNull
-import kotlin.test.assertTrue
-import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Duration.Companion.minutes
 
-/**
- * Verifies [SACClient], the Stellar Asset Contract detection of [ContractClient.forContract],
- * and [InvokeHostFunctionOperation.createStellarAssetContract] against testnet.
- *
- * Each test funds its own issuer and two holders, A and B, through Friendbot, gives A
- * and B a trustline to the issuer's `TEST` asset, deploys the asset's Stellar Asset Contract,
- * and pays A 1000 TEST. [testSacClient] then opens the contract through
- * [ContractClient.forContract], reads it with a read-only [SACClient], transfers from A to B,
- * to a muxed account (M...) of B, and from A with the issuer as the source, and reads the
- * Stellar Asset Contract of XLM. [testTransferToMuxedContract] transfers to a muxed contract
- * (W...) address.
- */
+private const val TESTNET_XLM_CONTRACT_ID = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+
 class SACClientIntegrationTest {
 
-    /**
-     * The accounts and the asset a test runs on: the issuer of [asset], the holders [a]
-     * and [b] with a trustline to it, and the id of its deployed Stellar Asset Contract.
-     */
-    private class SacContext(
+    @Test
+    fun testSacClient() = sorobanAndHorizonTest(7.minutes) { server, horizon ->
+        val issued = issueAsset(server, horizon)
+        val a = Address(issued.holderA.getAccountId())
+        val b = Address(issued.holderB.getAccountId())
+
+        // The contract has no wasm that holds a specification.
+        val detected = ContractClient.forContract(issued.contractId, TESTNET_RPC_URL, Network.TESTNET)
+            .closedWith(this, ContractClient::close)
+        assertEquals(SAC_FUNCTION_NAMES.toSet(), detected.getMethodNames())
+
+        val reader = SACClient.readOnlyForAsset(issued.asset, Network.TESTNET, TESTNET_RPC_URL)
+            .closedWith(this, SACClient::close)
+        assertEquals(issued.contractId, reader.contractId)
+        assertEquals(7u, reader.decimals())
+        assertEquals("TEST:${issued.issuer.getAccountId()}", reader.name())
+        assertEquals("TEST", reader.symbol())
+        suspend fun assertBalances(ofA: Long, ofB: Long) {
+            assertEquals(BigInteger.fromLong(ofA), reader.balance(a))
+            assertEquals(BigInteger.fromLong(ofB), reader.balance(b))
+        }
+        // The issuer paid 1000 TEST, and an amount has 7 decimals.
+        assertBalances(ofA = 10_000_000_000, ofB = 0)
+
+        val clientOfA = SACClient.forAsset(issued.asset, issued.holderA, Network.TESTNET, TESTNET_RPC_URL)
+            .closedWith(this, SACClient::close)
+        val transfer = clientOfA.transferAndSubmit(b, SACClient.toBaseUnits("100"))
+        awaitLedger(server, transfer.ledger!!)
+        assertBalances(ofA = 9_000_000_000, ofB = 1_000_000_000)
+
+        val muxedB = Address(MuxedAccount(issued.holderB.getAccountId(), 4242uL).address)
+        val muxedAmount = BigInteger.fromLong(250_000_000)
+        val muxedTransfer = clientOfA.transfer(a, muxedB, muxedAmount)
+        muxedTransfer.signAndSubmit()
+        // The transfer credits the account, and the event carries the ID.
+        assertMuxedTransferEvent(awaitLedgerOf(server, muxedTransfer), issued, a, b, muxedAmount, 4242uL)
+        assertBalances(ofA = 8_750_000_000, ofB = 1_250_000_000)
+
+        // The issuer is the source account, so A authorizes the transfer with an entry.
+        val clientOfIssuer =
+            SACClient.forContractId(issued.contractId, issued.issuer, Network.TESTNET, TESTNET_RPC_URL)
+                .closedWith(this, SACClient::close)
+        val authorizedTransfer = clientOfIssuer.transfer(a, b, SACClient.toBaseUnits("10.5"))
+        assertEquals(setOf(issued.holderA.getAccountId()), authorizedTransfer.needsNonInvokerSigningBy())
+        authorizedTransfer.signAuthEntries(issued.holderA)
+        authorizedTransfer.signAndSubmit()
+        awaitLedgerOf(server, authorizedTransfer)
+        assertBalances(ofA = 8_645_000_000, ofB = 1_355_000_000)
+
+        val aboveBalance = assertFailsWith<SimulationFailedException> {
+            clientOfA.transferAndSubmit(b, BigInteger.fromLong(8_645_000_001))
+        }
+        // The contract of every asset reports a balance that is too low with this code.
+        val balanceError = 10u
+        assertEquals(balanceError, assertNotNull(aboveBalance.reportedContractError).code)
+
+        val nativeReader = SACClient.readOnlyForAsset(AssetTypeNative, Network.TESTNET, TESTNET_RPC_URL)
+            .closedWith(this, SACClient::close)
+        assertEquals(TESTNET_XLM_CONTRACT_ID, nativeReader.contractId)
+        // Friendbot starts an account with 10,000 XLM, and B is the source of no transaction, so it paid
+        // no fee.
+        assertEquals(BigInteger.fromLong(100_000_000_000), nativeReader.balance(b))
+        assertEquals(7u, nativeReader.decimals())
+        assertEquals("native", nativeReader.name())
+        assertEquals("native", nativeReader.symbol())
+    }
+
+    @Test
+    fun testTransferToMuxedContract() = sorobanAndHorizonTest(6.minutes) { server, horizon ->
+        val issued = issueAsset(server, horizon)
+        val a = Address(issued.holderA.getAccountId())
+        val contract = Address(issued.contractId)
+        val client = SACClient.forAsset(issued.asset, issued.holderA, Network.TESTNET, TESTNET_RPC_URL)
+            .closedWith(this, SACClient::close)
+
+        val muxedContract = Address(MuxedContract(issued.contractId, 7uL).address)
+        val amount = BigInteger.fromLong(50_000_000)
+        val transfer = client.transfer(a, muxedContract, amount)
+        transfer.signAndSubmit()
+        val response = awaitLedgerOf(server, transfer)
+        assertMuxedTransferEvent(response, issued, a, contract, amount, 7uL)
+
+        // A held 1000 TEST, and the contract without the ID is credited.
+        assertEquals(BigInteger.fromLong(9_950_000_000), client.balance(a))
+        assertEquals(amount, client.balance(contract))
+        val entry = server.getSACBalance(issued.contractId, issued.asset, Network.TESTNET).balanceEntry!!
+        assertEquals("50000000", entry.amount)
+        assertEquals(response.ledger, entry.lastModifiedLedgerSeq)
+        // The issuer has set none of its account flags.
+        assertEquals(true, entry.authorized)
+        assertEquals(false, entry.clawback)
+    }
+
+    private class IssuedAsset(
         val asset: Asset,
+        val contractId: String,
         val issuer: KeyPair,
-        val a: KeyPair,
-        val b: KeyPair,
-        val contractId: String
+        val holderA: KeyPair,
+        val holderB: KeyPair
     )
 
-    @Test
-    fun testSacClient() = runTest(timeout = 600.seconds) {
-        val sorobanServer = SorobanServer(RPC_URL)
-        val horizonServer = HorizonServer(HORIZON_URL)
-        val opened = mutableListOf<SACClient>()
-        try {
-            val context = deployTestAsset(sorobanServer, horizonServer)
-            val sacId = context.contractId
-            val aId = context.a.getAccountId()
-            val bId = context.b.getAccountId()
-            val issuerId = context.issuer.getAccountId()
-
-            // Detection: forContract opens the contract with the embedded spec.
-            val detected = ContractClient.forContract(sacId, RPC_URL, Network.TESTNET)
-            try {
-                assertEquals(SAC_FUNCTION_NAMES.toSet(), detected.getMethodNames())
-            } finally {
-                detected.close()
-            }
-
-            // Read-only reads.
-            val reader = SACClient.readOnlyForAsset(context.asset, Network.TESTNET, RPC_URL).also { opened += it }
-            assertEquals(BigInteger.fromLong(10_000_000_000L), reader.balance(Address(aId)))
-            assertEquals(7u, reader.decimals())
-            assertEquals("TEST:$issuerId", reader.name())
-            assertEquals("TEST", reader.symbol())
-
-            // A to B, with A as the source.
-            val senderA = SACClient.forAsset(context.asset, context.a, Network.TESTNET, RPC_URL).also { opened += it }
-            val toB = senderA.transferAndSubmit(Address(bId), SACClient.toBaseUnits("100"))
-            assertEquals(GetTransactionStatus.SUCCESS, toB.status)
-            awaitReplicas()
-            val bAfterFirstTransfer = BigInteger.fromLong(1_000_000_000L)
-            assertEquals(bAfterFirstTransfer, reader.balance(Address(bId)))
-            assertEquals(BigInteger.fromLong(9_000_000_000L), reader.balance(Address(aId)))
-
-            // A to a muxed account (M...) of B.
-            val muxedAmount = BigInteger.fromLong(250_000_000L)
-            val toMuxedB = senderA.transfer(
-                Address(aId),
-                Address(MuxedAccount(bId, 4242uL).address),
-                muxedAmount
-            )
-            toMuxedB.signAndSubmit()
-            val muxedResponse = assertNotNull(toMuxedB.getTransactionResponse)
-            assertEquals(GetTransactionStatus.SUCCESS, muxedResponse.status)
-            val muxedEvent = transferEvent(muxedResponse)
-            assertEquals(bId, Address.fromSCVal(muxedEvent.topics[2]).toString())
-            val muxedData = Scv.fromMap(muxedEvent.data)
-            assertEquals(muxedAmount, Scv.fromInt128(assertNotNull(muxedData[Scv.toSymbol("amount")])))
-            assertEquals(4242uL, Scv.fromUint64(assertIs<SCValXdr.U64>(muxedData[Scv.toSymbol("to_muxed_id")])))
-            awaitReplicas()
-            val bAfterMuxedTransfer = bAfterFirstTransfer + muxedAmount
-            assertEquals(bAfterMuxedTransfer, reader.balance(Address(bId)))
-
-            // The issuer as the source; A authorizes its transfer.
-            val senderIssuer = SACClient.forAsset(context.asset, context.issuer, Network.TESTNET, RPC_URL)
-                .also { opened += it }
-            val authorizedAmount = SACClient.toBaseUnits("10.5")
-            assertEquals(BigInteger.fromLong(105_000_000L), authorizedAmount)
-            val authorized = senderIssuer.transfer(Address(aId), Address(bId), authorizedAmount)
-            assertEquals(setOf(aId), authorized.needsNonInvokerSigningBy())
-            authorized.signAuthEntries(context.a)
-            authorized.signAndSubmit()
-            assertEquals(GetTransactionStatus.SUCCESS, assertNotNull(authorized.getTransactionResponse).status)
-            awaitReplicas()
-            assertEquals(bAfterMuxedTransfer + BigInteger.fromLong(105_000_000L), reader.balance(Address(bId)))
-
-            // The Stellar Asset Contract of XLM.
-            val xlmReader = SACClient.readOnlyForAsset(AssetTypeNative, Network.TESTNET, RPC_URL).also { opened += it }
-            assertEquals(TESTNET_XLM_CONTRACT_ID, xlmReader.contractId)
-            assertTrue(xlmReader.balance(Address(aId)) > BigInteger.ZERO, "A should hold XLM")
-            assertEquals(7u, xlmReader.decimals())
-            assertEquals("native", xlmReader.name())
-            assertEquals("native", xlmReader.symbol())
-        } finally {
-            opened.forEach { it.close() }
-            sorobanServer.close()
-            horizonServer.close()
-        }
-    }
-
-    @Test
-    fun testTransferToMuxedContract() = runTest(timeout = 600.seconds) {
-        val sorobanServer = SorobanServer(RPC_URL)
-        val horizonServer = HorizonServer(HORIZON_URL)
-        val opened = mutableListOf<SACClient>()
-        try {
-            val context = deployTestAsset(sorobanServer, horizonServer)
-            val sacId = context.contractId
-            val sender = SACClient.forAsset(context.asset, context.a, Network.TESTNET, RPC_URL).also { opened += it }
-            val reader = SACClient.readOnlyForAsset(context.asset, Network.TESTNET, RPC_URL).also { opened += it }
-
-            val amount = BigInteger.fromLong(50_000_000L)
-            val toMuxedContract = sender.transfer(
-                Address(context.a.getAccountId()),
-                Address(MuxedContract(sacId, 7uL).address),
-                amount
-            )
-            toMuxedContract.signAndSubmit()
-            val response = assertNotNull(toMuxedContract.getTransactionResponse)
-            assertEquals(GetTransactionStatus.SUCCESS, response.status)
-            val data = Scv.fromMap(transferEvent(response).data)
-            assertEquals(7uL, Scv.fromUint64(assertIs<SCValXdr.U64>(data[Scv.toSymbol("to_muxed_id")])))
-            awaitReplicas()
-            assertEquals(amount, reader.balance(Address(sacId)))
-        } finally {
-            opened.forEach { it.close() }
-            sorobanServer.close()
-            horizonServer.close()
-        }
-    }
-
     /**
-     * Funds an issuer and two holders, A and B, gives A and B a trustline to the issuer's `TEST`
-     * asset, deploys the asset's Stellar Asset Contract, and pays A 1000 TEST.
+     * Issues a new asset TEST, opens the trustlines of two holders, pays 1000 TEST to the first one and
+     * deploys the contract of the asset at the ID that the asset and the network give.
      */
-    private suspend fun deployTestAsset(sorobanServer: SorobanServer, horizonServer: HorizonServer): SacContext {
-        val issuer = KeyPair.random()
-        val a = KeyPair.random()
-        val b = KeyPair.random()
-        for (keyPair in listOf(issuer, a, b)) {
-            fundTestAccountAndAwaitVisibility(keyPair.getAccountId(), rpc = sorobanServer, horizon = horizonServer)
+    private suspend fun issueAsset(server: SorobanServer, horizon: HorizonServer): IssuedAsset {
+        val (issuer, holderA, holderB) = fundedKeyPairs(3, server, horizon)
+        val asset = AssetTypeCreditAlphaNum4("TEST", issuer.getAccountId())
+        val trustlines = listOf(holderA, holderB).map { holder ->
+            ChangeTrustOperation(asset).apply { sourceAccount = holder.getAccountId() }
         }
-        val issuerId = issuer.getAccountId()
-        val asset = AssetTypeCreditAlphaNum4("TEST", issuerId)
-
-        // Building a transaction increments the sequence number of this account object, so it
-        // serves the three issuer transactions without a reload.
-        val issuerAccount = sorobanServer.getAccount(issuerId)
-
-        // Trustlines: one issuer transaction with a trustline operation for each holder.
-        val trustA = ChangeTrustOperation(asset = asset).apply { sourceAccount = a.getAccountId() }
-        val trustB = ChangeTrustOperation(asset = asset).apply { sourceAccount = b.getAccountId() }
-        val trustlines = TransactionBuilder(sourceAccount = issuerAccount, network = Network.TESTNET)
-            .addOperation(trustA)
-            .addOperation(trustB)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-        trustlines.sign(issuer)
-        trustlines.sign(a)
-        trustlines.sign(b)
-        val trustlineResponse = horizonServer.submitTransaction(trustlines.toEnvelopeXdrBase64())
-        assertTrue(trustlineResponse.successful, "The trustline transaction should succeed")
-        realDelay(5000)
-
-        // Deploy the Stellar Asset Contract of the asset.
-        val deploy = TransactionBuilder(sourceAccount = issuerAccount, network = Network.TESTNET)
-            .addOperation(InvokeHostFunctionOperation.createStellarAssetContract(asset))
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-        val simulateResponse = sorobanServer.simulateTransaction(deploy)
-        assertNull(simulateResponse.error, "The deploy simulation should succeed")
-        val preparedDeploy = sorobanServer.prepareTransaction(deploy, simulateResponse)
-        preparedDeploy.sign(issuer)
-        val sendResponse = sorobanServer.sendTransaction(preparedDeploy)
-        assertEquals(
-            SendTransactionStatus.PENDING,
-            sendResponse.status,
-            "The network should accept the deploy: ${sendResponse.errorResultXdr}"
+        val payment = PaymentOperation(holderA.getAccountId(), asset, "1000")
+        val funded = submit(
+            horizon,
+            trustlines + payment,
+            source = server.getAccount(issuer.getAccountId()),
+            signers = listOf(issuer, holderA, holderB)
         )
-        val deployResponse = sorobanServer.pollTransaction(
-            hash = assertNotNull(sendResponse.hash, "The deploy should have a hash"),
-            maxAttempts = 30,
-            sleepStrategy = { 3000L }
-        )
-        assertEquals(GetTransactionStatus.SUCCESS, deployResponse.status, "The deploy should succeed")
+        awaitLedger(server, funded.ledger)
+
+        val deployed = simulateAndSend(server, InvokeHostFunctionOperation.createStellarAssetContract(asset), issuer)
         val contractId = asset.getContractId(Network.TESTNET)
-        assertEquals(contractId, deployResponse.getCreatedContractId())
-        println("Deployed the Stellar Asset Contract $contractId of TEST:$issuerId")
-
-        // The issuer pays A 1000 TEST.
-        val payment = TransactionBuilder(sourceAccount = issuerAccount, network = Network.TESTNET)
-            .addOperation(PaymentOperation(destination = a.getAccountId(), asset = asset, amount = "1000"))
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-        payment.sign(issuer)
-        val paymentResponse = horizonServer.submitTransaction(payment.toEnvelopeXdrBase64())
-        assertTrue(paymentResponse.successful, "The payment to A should succeed")
-        realDelay(5000)
-
-        return SacContext(asset, issuer, a, b, contractId)
+        assertEquals(contractId, deployed.getCreatedContractId())
+        return IssuedAsset(asset, contractId, issuer, holderA, holderB)
     }
 
-    /**
-     * Returns the one event of the first operation of [response] whose first topic is the symbol
-     * `transfer`, after asserting that the response carries its contract events.
-     */
-    private fun transferEvent(response: GetTransactionResponse): ContractEventV0Xdr {
-        val events = assertNotNull(response.events, "The transaction response should carry its events")
-        assertNotNull(events.contractEventsXdr, "The events should carry the contract events")
-        val operationEvents = events.parseContractEventsXdr()!![0].map { event ->
-            when (val body = event.body) {
-                is ContractEventBodyXdr.V0 -> body.value
-            }
-        }
-        val transfers = operationEvents.filter { it.topics.firstOrNull() == Scv.toSymbol("transfer") }
-        assertEquals(1, transfers.size, "The first operation should emit one transfer event")
-        return transfers.single()
-    }
-
-    /**
-     * Waits three seconds in wall-clock time after a submission. The RPC answers from
-     * replicas that can trail the one that reported the result, and the following read needs
-     * the new balances and the following write the current sequence number.
-     */
-    private suspend fun awaitReplicas() {
-        realDelay(3000)
-    }
-
-    private companion object {
-        const val RPC_URL = "https://soroban-testnet.stellar.org"
-        const val HORIZON_URL = "https://horizon-testnet.stellar.org"
-
-        /** The contract id of the Stellar Asset Contract of XLM on testnet. */
-        const val TESTNET_XLM_CONTRACT_ID = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+    /** Checks the only event of a transfer of [amount] from [from] to the muxed address of [to] with [muxedId]. */
+    private fun assertMuxedTransferEvent(
+        response: GetTransactionResponse,
+        issued: IssuedAsset,
+        from: Address,
+        to: Address,
+        amount: BigInteger,
+        muxedId: ULong
+    ) {
+        val event = response.events!!.parseContractEventsXdr()!!.single().single()
+        val body = (event.body as ContractEventBodyXdr.V0).value
+        val topics = listOf(
+            Scv.toSymbol("transfer"),
+            from.toSCVal(),
+            to.toSCVal(),
+            Scv.toString("TEST:${issued.issuer.getAccountId()}")
+        )
+        assertEquals(topics.map { it.toXdrBase64() }, body.topics.map { it.toXdrBase64() })
+        assertEquals(
+            mapOf(
+                Scv.toSymbol("amount") to Scv.toInt128(amount),
+                Scv.toSymbol("to_muxed_id") to Scv.toUint64(muxedId)
+            ),
+            Scv.fromMap(body.data).toMap()
+        )
     }
 }
