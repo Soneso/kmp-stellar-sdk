@@ -192,6 +192,16 @@ class MuxedAccountTest {
     }
 
     @Test
+    fun testMuxedAddressIsReadAsAccountIdAndMuxedId() {
+        val address = "MAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSAAAAAAAAAAE2LP26"
+        val muxed = MuxedAccount(address)
+
+        assertEquals("GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY", muxed.accountId)
+        assertEquals(1234UL, muxed.id)
+        assertEquals(address, muxed.address)
+    }
+
+    @Test
     fun testDifferentAccountIds() {
         val accountId2 = "GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGSNFHEYVXM3XOJMDS674JZ"
 
