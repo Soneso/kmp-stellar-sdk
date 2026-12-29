@@ -27,13 +27,6 @@ import kotlin.time.TimeSource
 fun liveTest(timeout: Duration, body: suspend CoroutineScope.() -> Unit): TestResult =
     runTest(timeout = timeout) { withContext(Dispatchers.Default, body) }
 
-/**
- * Delays for [timeMillis] of real time, also directly inside [runTest], which skips a plain `delay`.
- */
-suspend fun realDelay(timeMillis: Long) {
-    withContext(Dispatchers.Default) { delay(timeMillis) }
-}
-
 /** Pause before a second request to Friendbot after a refusal. */
 private const val FRIENDBOT_RETRY_MILLIS = 5_000L
 
@@ -72,7 +65,6 @@ private const val REQUIRED_CONSECUTIVE_SUCCESSES = 3
  * @param accountId Account to fund and await
  * @param rpc Soroban RPC server that must serve the account, or null
  * @param horizon Horizon server that must serve the account, or null
- * @param useFuturenet Fund via the Futurenet Friendbot instead of testnet
  * @throws IllegalStateException If the account is not visible within 90 seconds;
  *         the message names the answers of Friendbot and each endpoint's last
  *         answer, and a failure among these is chained as the cause
@@ -80,17 +72,16 @@ private const val REQUIRED_CONSECUTIVE_SUCCESSES = 3
 suspend fun fundTestAccountAndAwaitVisibility(
     accountId: String,
     rpc: SorobanServer? = null,
-    horizon: HorizonServer? = null,
-    useFuturenet: Boolean = false
+    horizon: HorizonServer?
 ) {
     require(rpc != null || horizon != null) {
         "At least one of rpc or horizon must be provided to await visibility"
     }
 
-    var friendbotRefusal = askFriendbot(accountId, useFuturenet)
+    var friendbotRefusal = askFriendbot(accountId)
     if (friendbotRefusal != null) {
-        realDelay(FRIENDBOT_RETRY_MILLIS)
-        friendbotRefusal = askFriendbot(accountId, useFuturenet)?.let { "$friendbotRefusal, then $it" }
+        delay(FRIENDBOT_RETRY_MILLIS)
+        friendbotRefusal = askFriendbot(accountId)?.let { "$friendbotRefusal, then $it" }
     }
 
     var streak = 0
@@ -115,7 +106,7 @@ suspend fun fundTestAccountAndAwaitVisibility(
             }
             throw IllegalStateException(message, rpcFailure ?: horizonFailure)
         }
-        realDelay(if (roundOk) CONFIRMATION_INTERVAL_MILLIS else POLL_INTERVAL_MILLIS)
+        delay(if (roundOk) CONFIRMATION_INTERVAL_MILLIS else POLL_INTERVAL_MILLIS)
     }
 }
 
@@ -133,33 +124,14 @@ private suspend fun failureOf(lookup: suspend () -> Unit): Exception? =
  * Asks Friendbot to fund [accountId]. Returns null when it did, otherwise what
  * [FriendBot] tells about the refusal.
  */
-private suspend fun askFriendbot(accountId: String, useFuturenet: Boolean): String? {
+private suspend fun askFriendbot(accountId: String): String? {
     val funded = try {
-        if (useFuturenet) {
-            FriendBot.fundFuturenetAccount(accountId)
-        } else {
-            FriendBot.fundTestnetAccount(accountId)
-        }
+        FriendBot.fundTestnetAccount(accountId)
     } catch (e: Exception) {
         if (isFatal(e)) throw e
         return e.toString()
     }
     return if (funded) null else "an HTTP status other than 2xx"
-}
-
-/**
- * [fundTestAccountAndAwaitVisibility] variant for tests that hold no
- * [SorobanServer] instance: builds an RPC client for [rpcUrl], owns it for the
- * duration of the call, and closes it before returning.
- */
-suspend fun fundTestAccountAndAwaitVisibility(
-    accountId: String,
-    rpcUrl: String,
-    useFuturenet: Boolean = false
-) {
-    SorobanServer(rpcUrl).use { rpc ->
-        fundTestAccountAndAwaitVisibility(accountId, rpc = rpc, useFuturenet = useFuturenet)
-    }
 }
 
 /**

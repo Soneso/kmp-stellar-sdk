@@ -133,11 +133,7 @@ class ClaimableBalanceIntegrationTest {
             source = server.loadAccount(claimerId),
             signers = listOf(claimer)
         )
-        val claimerAccount = readIngested(
-            atLeast = claim.ledger,
-            ledgerOf = { balanceOf(it, iom)?.lastModifiedLedger?.toLong() ?: 0 }
-        ) { server.accounts().account(claimerId) }
-        assertEquals("2.0000000", balanceOf(claimerAccount, iom)?.balance)
+        assertEquals("2.0000000", readTrustline(server, claimerId, iom, claim.ledger).balance)
         assertNotFound { server.claimableBalances().claimableBalance(hexId) }
         val claimed = server.effects().forTransaction(claim.hash).execute().records
             .filterIsInstance<ClaimableBalanceClaimedEffectResponse>().single()

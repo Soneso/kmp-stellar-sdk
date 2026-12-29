@@ -8,7 +8,6 @@ import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.Transaction
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.rpc.responses.GetTransactionResponse
-import com.soneso.stellar.sdk.rpc.responses.GetTransactionStatus
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.smartaccount.core.AuthDigestScheme
 import com.soneso.stellar.sdk.smartaccount.core.ContractErrorCodes
@@ -153,16 +152,6 @@ suspend fun transferOneXlm(
 }
 
 // Results of the kit
-
-/** The successful transaction with [hash], once the RPC serves its ledger. */
-suspend fun confirmedTransaction(server: SorobanServer, hash: String): GetTransactionResponse {
-    val response = server.pollTransaction(hash, maxAttempts = 60)
-    if (response.status != GetTransactionStatus.SUCCESS) {
-        fail("The transaction $hash ended with ${response.status}, result ${response.parseResultXdr()?.toXdrJson()}")
-    }
-    awaitLedger(server, response.ledger!!)
-    return response
-}
 
 /**
  * The confirmed transaction of the call [step] that a kit sent for [wallet]. A failure that the kit reports

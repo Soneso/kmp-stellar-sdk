@@ -23,7 +23,6 @@ import com.soneso.stellar.sdk.horizon.requests.RequestBuilder
 import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
 import com.soneso.stellar.sdk.horizon.responses.TransactionResponse.Preconditions
 import com.soneso.stellar.sdk.horizon.responses.operations.CreateAccountOperationResponse
-import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.rpc.responses.GetTransactionStatus
 import com.soneso.stellar.sdk.rpc.responses.SendTransactionStatus
 import com.soneso.stellar.sdk.unitTests.MuxedSourceAccount
@@ -252,42 +251,40 @@ class TransactionsIntegrationTest {
     }
 
     @Test
-    fun testPreconditionsAtXdrLimits() = horizonTest(5.minutes) { server ->
-        SorobanServer("https://soroban-testnet.stellar.org").use { rpc ->
-            val keyPair = fundedKeyPairs(1, rpc, server).single()
-            val account = server.loadAccount(keyPair.getAccountId())
+    fun testPreconditionsAtXdrLimits() = sorobanAndHorizonTest(5.minutes) { rpc, server ->
+        val keyPair = fundedKeyPairs(1, rpc, server).single()
+        val account = server.loadAccount(keyPair.getAccountId())
 
-            for (preconditions in listOf(
-                TransactionPreconditions(timeBounds = TimeBounds.ofUnsigned(0uL, ULong.MAX_VALUE)),
-                TransactionPreconditions(ledgerBounds = LedgerBounds.ofUnsigned(0u, UInt.MAX_VALUE)),
-                TransactionPreconditions(minSequenceNumber = -1)
-            )) {
-                val transaction = transactionWith(preconditions, account, keyPair)
-                // Horizon refuses a negative minimum sequence number itself, the network accepts it.
-                if (preconditions.minSequenceNumber == null) {
-                    val answer = server.submitTransaction(transaction.toEnvelopeXdrBase64())
-                    assertEquals(transaction.hashHex(), answer.hash)
-                } else {
-                    val sent = rpc.sendTransaction(transaction)
-                    assertEquals(SendTransactionStatus.PENDING, sent.status, "${sent.errorResultXdr}")
-                    assertEquals(GetTransactionStatus.SUCCESS, rpc.pollTransaction(transaction.hashHex()).status)
-                }
-
-                val details = readIngested { server.transactions().transaction(transaction.hashHex()) }
-                assertTrue(details.successful)
-                val decoded =
-                    assertIs<Transaction>(AbstractTransaction.fromEnvelopeXdr(details.envelopeXdr, Network.TESTNET))
-                assertEquals(details.envelopeXdr, decoded.toEnvelopeXdrBase64())
-                assertEquals(details.hash, decoded.hashHex())
-                assertEquals(preconditions, decoded.preconditions)
-                // Horizon reports a maximum time above 2^63-1 as 2^63-1, so the time bounds are compared only in
-                // the envelope.
-                assertEquals(
-                    preconditions.ledgerBounds?.maxLedgerExact?.toLong(),
-                    details.preconditions?.ledgerBounds?.maxLedger
-                )
-                assertEquals(preconditions.minSequenceNumber, details.preconditions?.minAccountSequence)
+        for (preconditions in listOf(
+            TransactionPreconditions(timeBounds = TimeBounds.ofUnsigned(0uL, ULong.MAX_VALUE)),
+            TransactionPreconditions(ledgerBounds = LedgerBounds.ofUnsigned(0u, UInt.MAX_VALUE)),
+            TransactionPreconditions(minSequenceNumber = -1)
+        )) {
+            val transaction = transactionWith(preconditions, account, keyPair)
+            // Horizon refuses a negative minimum sequence number itself, the network accepts it.
+            if (preconditions.minSequenceNumber == null) {
+                val answer = server.submitTransaction(transaction.toEnvelopeXdrBase64())
+                assertEquals(transaction.hashHex(), answer.hash)
+            } else {
+                val sent = rpc.sendTransaction(transaction)
+                assertEquals(SendTransactionStatus.PENDING, sent.status, "${sent.errorResultXdr}")
+                assertEquals(GetTransactionStatus.SUCCESS, rpc.pollTransaction(transaction.hashHex()).status)
             }
+
+            val details = readIngested { server.transactions().transaction(transaction.hashHex()) }
+            assertTrue(details.successful)
+            val decoded =
+                assertIs<Transaction>(AbstractTransaction.fromEnvelopeXdr(details.envelopeXdr, Network.TESTNET))
+            assertEquals(details.envelopeXdr, decoded.toEnvelopeXdrBase64())
+            assertEquals(details.hash, decoded.hashHex())
+            assertEquals(preconditions, decoded.preconditions)
+            // Horizon reports a maximum time above 2^63-1 as 2^63-1, so the time bounds are compared only in
+            // the envelope.
+            assertEquals(
+                preconditions.ledgerBounds?.maxLedgerExact?.toLong(),
+                details.preconditions?.ledgerBounds?.maxLedger
+            )
+            assertEquals(preconditions.minSequenceNumber, details.preconditions?.minAccountSequence)
         }
     }
 }

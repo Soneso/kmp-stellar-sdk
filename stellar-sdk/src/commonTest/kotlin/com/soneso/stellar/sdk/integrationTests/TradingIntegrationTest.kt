@@ -23,7 +23,6 @@ import com.soneso.stellar.sdk.horizon.responses.OrderBookResponse
 import com.soneso.stellar.sdk.horizon.responses.Page
 import com.soneso.stellar.sdk.horizon.responses.PathResponse
 import com.soneso.stellar.sdk.horizon.responses.TradeAggregationResponse
-import com.soneso.stellar.sdk.horizon.responses.TradeResponse
 import com.soneso.stellar.sdk.horizon.responses.operations.PathPaymentBaseOperationResponse
 import com.soneso.stellar.sdk.horizon.responses.operations.PathPaymentBaseOperationResponse.PathAsset
 import com.soneso.stellar.sdk.horizon.responses.operations.PathPaymentStrictReceiveOperationResponse
@@ -44,43 +43,6 @@ import kotlin.time.Instant
 import kotlin.time.TimeSource
 import com.soneso.stellar.sdk.horizon.responses.Asset as AssetFields
 import com.soneso.stellar.sdk.horizon.responses.Price as PriceFraction
-
-/** What one side of a trade gave: [amount] of [asset], from an offer of [account] or from a liquidity pool. */
-internal data class TradeSide(
-    val account: String?,
-    val offerId: Long?,
-    val liquidityPoolId: String?,
-    val amount: String,
-    val asset: Asset
-)
-
-/**
- * The two sides of [trade], the seller first. The seller is the offer or the pool that the trade met. Without
- * an asset pair in the query Horizon decides which side is the base.
- */
-internal fun sellerAndBuyer(trade: TradeResponse): Pair<TradeSide, TradeSide> {
-    val base = TradeSide(
-        trade.baseAccount,
-        trade.baseOfferId,
-        trade.baseLiquidityPoolId,
-        trade.baseAmount,
-        AssetFields(trade.baseAssetType, trade.baseAssetCode, trade.baseAssetIssuer).toSdkAsset()
-    )
-    val counter = TradeSide(
-        trade.counterAccount,
-        trade.counterOfferId,
-        trade.counterLiquidityPoolId,
-        trade.counterAmount,
-        AssetFields(trade.counterAssetType, trade.counterAssetCode, trade.counterAssetIssuer).toSdkAsset()
-    )
-    return if (trade.baseIsSeller) base to counter else counter to base
-}
-
-/**
- * The offer ID that Horizon gives the buyer of a trade whose operation [operationId] left no offer in the
- * order book. The network assigns no ID in this case, so Horizon sets bit 62 of the operation ID.
- */
-internal fun syntheticOfferId(operationId: Long): Long = operationId or (1L shl 62)
 
 class TradingIntegrationTest {
 
@@ -525,11 +487,7 @@ class TradingIntegrationTest {
             Triple(senderId, iom, "82.0000000"),
             Triple(receiverId, eur, "40.0000000")
         )) {
-            val account = readIngested(
-                transaction.ledger,
-                { balanceOf(it, asset)!!.lastModifiedLedger!!.toLong() }
-            ) { server.accounts().account(accountId) }
-            assertEquals(balance, balanceOf(account, asset)?.balance)
+            assertEquals(balance, readTrustline(server, accountId, asset, transaction.ledger).balance)
         }
 
         val payments = server.operations()

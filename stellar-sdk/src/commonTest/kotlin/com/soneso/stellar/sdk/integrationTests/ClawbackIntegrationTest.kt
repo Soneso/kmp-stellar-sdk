@@ -15,7 +15,6 @@ import com.soneso.stellar.sdk.PaymentOperation
 import com.soneso.stellar.sdk.SetOptionsOperation
 import com.soneso.stellar.sdk.SetTrustLineFlagsOperation
 import com.soneso.stellar.sdk.horizon.HorizonServer
-import com.soneso.stellar.sdk.horizon.responses.AccountResponse
 import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
 import com.soneso.stellar.sdk.horizon.responses.effects.ClaimableBalanceClawedBackEffectResponse
 import com.soneso.stellar.sdk.horizon.responses.effects.TrustlineFlagsUpdatedEffectResponse
@@ -66,18 +65,10 @@ class ClawbackIntegrationTest {
         val issuerAccount = server.loadAccount(issuerId)
         val issuance = issueWithClawback(server, issuer, issuerAccount, holder, iom)
 
-        suspend fun trustlineAfter(transaction: TransactionResponse): AccountResponse.Balance {
-            val account = readIngested(
-                atLeast = transaction.ledger,
-                ledgerOf = { balanceOf(it, iom)?.lastModifiedLedger?.toLong() ?: 0 }
-            ) { server.accounts().account(holderId) }
-            return assertNotNull(balanceOf(account, iom))
-        }
-
         val muxedHolder = MuxedAccount(holderId, 9919191919UL)
         val clawback = ClawbackOperation(muxedHolder.address, iom, "2.5")
         val clawbackTransaction = submit(server, listOf(clawback), issuerAccount, listOf(issuer))
-        val trustline = trustlineAfter(clawbackTransaction)
+        val trustline = readTrustline(server, holderId, iom, clawbackTransaction.ledger)
         assertEquals("120.0000000", trustline.balance)
         assertEquals(true, trustline.isClawbackEnabled)
 
@@ -109,7 +100,7 @@ class ClawbackIntegrationTest {
             signers = listOf(issuer)
         )
         // Horizon leaves the flag out when it is false.
-        assertNull(trustlineAfter(clearing).isClawbackEnabled)
+        assertNull(readTrustline(server, holderId, iom, clearing.ledger).isClawbackEnabled)
         val flagsUpdated = server.effects().forTransaction(clearing.hash).execute().records
             .filterIsInstance<TrustlineFlagsUpdatedEffectResponse>().single()
         assertEquals(holderId, flagsUpdated.trustor)

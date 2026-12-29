@@ -15,7 +15,6 @@ import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
 import com.soneso.stellar.sdk.xdr.AccountFlagsXdr
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.minutes
@@ -44,11 +43,7 @@ class TrustIntegrationTest {
             isAuthorizedToMaintainLiabilities: Boolean,
             offers: List<String>
         ) {
-            val holder = readIngested(
-                atLeast = transaction.ledger,
-                ledgerOf = { balanceOf(it, asset)?.lastModifiedLedger?.toLong() ?: 0 }
-            ) { server.accounts().account(holderId) }
-            val trustline = assertNotNull(balanceOf(holder, asset))
+            val trustline = readTrustline(server, holderId, asset, transaction.ledger)
             assertEquals(balance, trustline.balance)
             assertEquals(isAuthorized, trustline.isAuthorized)
             assertEquals(isAuthorizedToMaintainLiabilities, trustline.isAuthorizedToMaintainLiabilities)

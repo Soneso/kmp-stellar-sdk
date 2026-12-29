@@ -15,7 +15,9 @@ import com.soneso.stellar.sdk.TransactionPreconditions
 import com.soneso.stellar.sdk.horizon.HorizonServer
 import com.soneso.stellar.sdk.horizon.exceptions.BadRequestException
 import com.soneso.stellar.sdk.horizon.responses.AccountResponse
+import com.soneso.stellar.sdk.horizon.responses.TradeResponse
 import com.soneso.stellar.sdk.horizon.responses.TransactionResponse
+import com.soneso.stellar.sdk.horizon.responses.toSdkAsset
 import com.soneso.stellar.sdk.xdr.LedgerEntryChangesXdr
 import com.soneso.stellar.sdk.xdr.TransactionEnvelopeXdr
 import com.soneso.stellar.sdk.xdr.TransactionResultXdr
@@ -36,6 +38,7 @@ import kotlin.test.fail
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
+import com.soneso.stellar.sdk.horizon.responses.Asset as AssetFields
 
 /** Runs [body] as a [liveTest] with a testnet Horizon client of its own and closes the client. */
 fun horizonTest(timeout: Duration, body: suspend (HorizonServer) -> Unit): TestResult = liveTest(timeout) {
@@ -186,6 +189,21 @@ suspend fun <T> readIngested(
 suspend fun readAccount(server: HorizonServer, accountId: String, atLeast: Long): AccountResponse =
     readIngested(atLeast, { it.lastModifiedLedger.toLong() }) { server.accounts().account(accountId) }
 
+/**
+ * Reads the trustline of [accountId] for [asset] as [readIngested] does, in the state of ledger [atLeast] or a
+ * later one. A payment of the asset changes the trustline and not the account entry, so [readAccount] does not
+ * wait for it.
+ */
+suspend fun readTrustline(
+    server: HorizonServer,
+    accountId: String,
+    asset: Asset,
+    atLeast: Long
+): AccountResponse.Balance =
+    readIngested(atLeast, { it?.lastModifiedLedger?.toLong() ?: 0 }) {
+        balanceOf(server.accounts().account(accountId), asset)
+    }!!
+
 /** The entry of [asset] in the balances of [account], null when there is none. */
 fun balanceOf(account: AccountResponse, asset: Asset): AccountResponse.Balance? =
     account.balances
@@ -200,3 +218,40 @@ fun nativeStroops(account: AccountResponse): Long =
 suspend fun assertNotFound(read: suspend () -> Unit) {
     assertEquals(404, assertFailsWith<BadRequestException> { read() }.code)
 }
+
+/** What one side of a trade gave: [amount] of [asset], from an offer of [account] or from a liquidity pool. */
+data class TradeSide(
+    val account: String?,
+    val offerId: Long?,
+    val liquidityPoolId: String?,
+    val amount: String,
+    val asset: Asset
+)
+
+/**
+ * The two sides of [trade], the seller first. The seller is the offer or the pool that the trade met. Without
+ * an asset pair in the query Horizon decides which side is the base.
+ */
+fun sellerAndBuyer(trade: TradeResponse): Pair<TradeSide, TradeSide> {
+    val base = TradeSide(
+        trade.baseAccount,
+        trade.baseOfferId,
+        trade.baseLiquidityPoolId,
+        trade.baseAmount,
+        AssetFields(trade.baseAssetType, trade.baseAssetCode, trade.baseAssetIssuer).toSdkAsset()
+    )
+    val counter = TradeSide(
+        trade.counterAccount,
+        trade.counterOfferId,
+        trade.counterLiquidityPoolId,
+        trade.counterAmount,
+        AssetFields(trade.counterAssetType, trade.counterAssetCode, trade.counterAssetIssuer).toSdkAsset()
+    )
+    return if (trade.baseIsSeller) base to counter else counter to base
+}
+
+/**
+ * The offer ID that Horizon gives the buyer of a trade whose operation [operationId] left no offer in the
+ * order book. The network assigns no ID in this case, so Horizon sets bit 62 of the operation ID.
+ */
+fun syntheticOfferId(operationId: Long): Long = operationId or (1L shl 62)

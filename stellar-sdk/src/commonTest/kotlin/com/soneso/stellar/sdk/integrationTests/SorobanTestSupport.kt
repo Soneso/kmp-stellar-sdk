@@ -116,7 +116,7 @@ suspend fun deployInstalled(
     server: SorobanServer,
     wasmId: String,
     source: KeyPair,
-    constructorArgs: List<SCValXdr> = emptyList()
+    constructorArgs: List<SCValXdr>
 ): ContractClient {
     val before = accountState(server, source)
     val client = ContractClient.deployFromWasmId(
@@ -211,6 +211,16 @@ suspend fun awaitTransactions(
     }
     awaitLedger(server, state.lastModifiedLedger)
     return state
+}
+
+/** The successful transaction with [hash], once the RPC serves its ledger. */
+suspend fun confirmedTransaction(server: SorobanServer, hash: String): GetTransactionResponse {
+    val response = server.pollTransaction(hash, maxAttempts = 60)
+    if (response.status != GetTransactionStatus.SUCCESS) {
+        fail("The transaction $hash ended with ${response.status}, result ${response.parseResultXdr()?.toXdrJson()}")
+    }
+    awaitLedger(server, response.ledger!!)
+    return response
 }
 
 /** Waits for the ledger of the transaction that [submitted] has sent, and returns the answer of the network. */
@@ -311,11 +321,7 @@ suspend fun signAndSend(server: SorobanServer, transaction: Transaction, source:
     }
     assertEquals(hash, sent.hash)
 
-    val response = server.pollTransaction(hash, maxAttempts = 60)
-    if (response.status != GetTransactionStatus.SUCCESS) {
-        fail("The transaction ended with status ${response.status}, result ${response.parseResultXdr()?.toXdrJson()}")
-    }
-    awaitLedger(server, response.ledger!!)
+    val response = confirmedTransaction(server, hash)
     assertEquals(hash, response.txHash)
     assertEquals(envelope, response.envelopeXdr)
     return response
