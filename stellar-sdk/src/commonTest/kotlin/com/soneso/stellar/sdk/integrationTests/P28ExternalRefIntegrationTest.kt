@@ -38,9 +38,6 @@ import kotlinx.coroutines.test.runTest
  * verifies the created contract id against [Address.deriveContractId], and
  * checks the instance's executable arm, the loading paths behind the
  * reference, and a live invocation.
- *
- * The body is gated on protocol 28 via [networkProtocolAtLeast]; below that the
- * test prints why it skipped and returns. Futurenet runs protocol 28 already.
  */
 class P28ExternalRefIntegrationTest {
 
@@ -56,11 +53,6 @@ class P28ExternalRefIntegrationTest {
 
     @Test
     fun testExternalRefLifecycle() = runTest(timeout = 600.seconds) {
-        if (!networkProtocolAtLeast(sorobanServer, 28)) {
-            println("Skipping P28 external-ref test: the network at $rpcUrl runs a protocol below 28")
-            return@runTest
-        }
-
         val keyPair = KeyPair.random()
         fundTestAccountAndAwaitVisibility(
             keyPair.getAccountId(),

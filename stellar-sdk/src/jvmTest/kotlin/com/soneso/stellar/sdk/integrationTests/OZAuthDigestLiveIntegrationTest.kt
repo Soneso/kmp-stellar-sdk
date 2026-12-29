@@ -424,7 +424,6 @@ class OZAuthDigestLiveIntegrationTest {
         // under its credential.
         val indexer = assertNotNull(OZIndexerClient.forNetwork(network.networkPassphrase))
         try {
-            assumeIndexerReachable(assertNotNull(OZIndexerClient.getDefaultUrl(network.networkPassphrase)))
             awaitIndexed("smoke-indexer-address", ed25519Wallet) {
                 indexer.lookupByAddress(ed25519Verifier).contracts.map { it.contractId }
             }
@@ -674,7 +673,6 @@ class OZAuthDigestLiveIntegrationTest {
         policies: Map<String, SCValXdr>? = null,
         storage: StorageAdapter = InMemoryStorageAdapter()
     ): CreateWalletResult {
-        assumeIndexerReachable(assertNotNull(OZIndexerClient.getDefaultUrl(network.networkPassphrase)))
         val kit = kit(build, deployer, webauthnProvider = provider, acceptedPolicySets = listOfNotNull(policies), storage = storage)
         val created = try {
             kit.walletOperations.createWallet(userName = "Connect", autoSubmit = true, policies = policies)

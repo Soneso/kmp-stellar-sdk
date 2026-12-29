@@ -19,7 +19,6 @@ import com.soneso.stellar.sdk.contract.ContractClient
 import com.soneso.stellar.sdk.contract.SACClient
 import com.soneso.stellar.sdk.horizon.HorizonServer
 import com.soneso.stellar.sdk.integrationTests.fundTestAccountAndAwaitVisibility
-import com.soneso.stellar.sdk.integrationTests.networkProtocolAtLeast
 import com.soneso.stellar.sdk.integrationTests.realDelay
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.rpc.responses.GetTransactionResponse
@@ -27,17 +26,12 @@ import com.soneso.stellar.sdk.rpc.responses.GetTransactionStatus
 import com.soneso.stellar.sdk.rpc.responses.SendTransactionStatus
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.unitTests.contract.SAC_FUNCTION_NAMES
-import com.soneso.stellar.sdk.unitTests.contract.jsonRpcClient
-import com.soneso.stellar.sdk.unitTests.rpc.responses.RpcReply
 import com.soneso.stellar.sdk.xdr.ContractEventBodyXdr
 import com.soneso.stellar.sdk.xdr.ContractEventV0Xdr
 import com.soneso.stellar.sdk.xdr.SCValXdr
 import kotlinx.coroutines.test.runTest
-import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -48,19 +42,18 @@ import kotlin.time.Duration.Companion.seconds
  * Verifies [SACClient], the Stellar Asset Contract detection of [ContractClient.forContract],
  * and [InvokeHostFunctionOperation.createStellarAssetContract] against testnet.
  *
- * Each network test funds its own issuer and two holders, A and B, through Friendbot, gives A
+ * Each test funds its own issuer and two holders, A and B, through Friendbot, gives A
  * and B a trustline to the issuer's `TEST` asset, deploys the asset's Stellar Asset Contract,
  * and pays A 1000 TEST. [testSacClient] then opens the contract through
  * [ContractClient.forContract], reads it with a read-only [SACClient], transfers from A to B,
  * to a muxed account (M...) of B, and from A with the issuer as the source, and reads the
  * Stellar Asset Contract of XLM. [testTransferToMuxedContract] transfers to a muxed contract
- * (W...) address and is gated on protocol 30 through [networkProtocolAtLeast]; below that it
- * prints why it skipped and returns. [testProtocolGate] checks that gate offline.
+ * (W...) address.
  */
 class SACClientIntegrationTest {
 
     /**
-     * The accounts and the asset a network test runs on: the issuer of [asset], the holders [a]
+     * The accounts and the asset a test runs on: the issuer of [asset], the holders [a]
      * and [b] with a trustline to it, and the id of its deployed Stellar Asset Contract.
      */
     private class SacContext(
@@ -159,14 +152,6 @@ class SACClientIntegrationTest {
         val horizonServer = HorizonServer(HORIZON_URL)
         val opened = mutableListOf<SACClient>()
         try {
-            if (!networkProtocolAtLeast(sorobanServer, 30)) {
-                println(
-                    "Skipping the muxed contract transfer test: muxed contract (W...) destinations need " +
-                        "protocol 30, and the network at $RPC_URL runs a protocol below 30"
-                )
-                return@runTest
-            }
-
             val context = deployTestAsset(sorobanServer, horizonServer)
             val sacId = context.contractId
             val sender = SACClient.forAsset(context.asset, context.a, Network.TESTNET, RPC_URL).also { opened += it }
@@ -189,23 +174,6 @@ class SACClientIntegrationTest {
             opened.forEach { it.close() }
             sorobanServer.close()
             horizonServer.close()
-        }
-    }
-
-    @Test
-    fun testProtocolGate() = runTest {
-        latestLedgerServer("""{ "id": "$LEDGER_HASH", "protocolVersion": 30, "sequence": 1000 }""").use { server ->
-            assertTrue(networkProtocolAtLeast(server, 30))
-        }
-        latestLedgerServer("""{ "id": "$LEDGER_HASH", "protocolVersion": 29, "sequence": 1000 }""").use { server ->
-            assertFalse(networkProtocolAtLeast(server, 30))
-        }
-        latestLedgerServer("""{ "id": "$LEDGER_HASH", "sequence": 1000 }""").use { server ->
-            val failure = assertFailsWith<IllegalArgumentException> { networkProtocolAtLeast(server, 30) }
-            assertTrue(
-                failure.message.orEmpty().startsWith("Failed to parse response for method getLatestLedger:"),
-                "Unexpected message: ${failure.message}"
-            )
         }
     }
 
@@ -309,26 +277,11 @@ class SACClientIntegrationTest {
         realDelay(3000)
     }
 
-    /**
-     * Returns a [SorobanServer] on a Ktor MockEngine that answers `getLatestLedger` with
-     * [resultJson] as its result and fails any other method.
-     */
-    private fun latestLedgerServer(resultJson: String): SorobanServer {
-        val client = jsonRpcClient { body ->
-            check(body["method"]!!.jsonPrimitive.content == "getLatestLedger") { "Unexpected JSON-RPC request: $body" }
-            RpcReply("""{ "jsonrpc": "2.0", "id": "1", "result": $resultJson }""")
-        }
-        return SorobanServer(RPC_URL, client)
-    }
-
     private companion object {
         const val RPC_URL = "https://soroban-testnet.stellar.org"
         const val HORIZON_URL = "https://horizon-testnet.stellar.org"
 
         /** The contract id of the Stellar Asset Contract of XLM on testnet. */
         const val TESTNET_XLM_CONTRACT_ID = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
-
-        /** A ledger hash for the mocked `getLatestLedger` answers. */
-        const val LEDGER_HASH = "0f4c1b3a5d7e9f80a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d0e2f4a6b8c0d2e4f6"
     }
 }

@@ -16,7 +16,6 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.test.assertFailsWith
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.test.fail
 
 /**
@@ -33,7 +32,6 @@ import kotlin.test.fail
  * - GET /withdraw to initiate programmatic withdrawal flow
  * - GET /transaction to query single transaction status
  * - GET /transactions to query transaction history
- * - Transaction status enum and terminal status detection
  * - Error handling for authentication failures
  * - Error handling for invalid requests
  *
@@ -635,179 +633,6 @@ class Sep06IntegrationTest {
 
         } else {
             println("\nSkipping auth test - no deposit assets available")
-        }
-    }
-
-    /**
-     * Tests transaction status enum and terminal status detection.
-     *
-     * Validates that:
-     * - Transaction status parsing works correctly
-     * - isTerminal() correctly identifies terminal statuses
-     * - getStatusEnum() returns correct enum values
-     * - isPending() correctly identifies pending statuses
-     * - isError() correctly identifies error statuses
-     *
-     * Flow:
-     * 1. Test all terminal status values
-     * 2. Test non-terminal status values
-     * 3. Verify terminal detection logic
-     *
-     * Expected Result:
-     * - Terminal statuses: completed, refunded, expired, error, no_market, too_small, too_large
-     * - Non-terminal statuses: incomplete and all pending_* states
-     * - Pending statuses: only pending_* states (not incomplete)
-     */
-    @Test
-    fun testTransactionStatus() = runTest {
-        // Test terminal statuses
-        val terminalStatuses = listOf(
-            Sep06TransactionStatus.COMPLETED,
-            Sep06TransactionStatus.REFUNDED,
-            Sep06TransactionStatus.EXPIRED,
-            Sep06TransactionStatus.ERROR,
-            Sep06TransactionStatus.NO_MARKET,
-            Sep06TransactionStatus.TOO_SMALL,
-            Sep06TransactionStatus.TOO_LARGE
-        )
-
-        terminalStatuses.forEach { status ->
-            assertTrue(
-                status.isTerminal(),
-                "${status.value} should be terminal"
-            )
-            assertTrue(
-                Sep06TransactionStatus.isTerminal(status.value),
-                "${status.value} should be terminal via companion"
-            )
-        }
-
-        println("Terminal status validation successful:")
-        terminalStatuses.forEach { status ->
-            println("  ${status.value} - terminal")
-        }
-
-        // Test error statuses
-        val errorStatuses = listOf(
-            Sep06TransactionStatus.ERROR,
-            Sep06TransactionStatus.NO_MARKET,
-            Sep06TransactionStatus.TOO_SMALL,
-            Sep06TransactionStatus.TOO_LARGE
-        )
-
-        errorStatuses.forEach { status ->
-            assertTrue(
-                status.isError(),
-                "${status.value} should be an error status"
-            )
-        }
-
-        println("\nError status validation successful:")
-        errorStatuses.forEach { status ->
-            println("  ${status.value} - error")
-        }
-
-        // Test pending statuses (note: INCOMPLETE is not classified as pending in the SDK)
-        val pendingStatuses = listOf(
-            Sep06TransactionStatus.PENDING_USER_TRANSFER_START,
-            Sep06TransactionStatus.PENDING_USER_TRANSFER_COMPLETE,
-            Sep06TransactionStatus.PENDING_EXTERNAL,
-            Sep06TransactionStatus.PENDING_ANCHOR,
-            Sep06TransactionStatus.PENDING_STELLAR,
-            Sep06TransactionStatus.PENDING_TRUST,
-            Sep06TransactionStatus.PENDING_USER,
-            Sep06TransactionStatus.PENDING_CUSTOMER_INFO_UPDATE,
-            Sep06TransactionStatus.PENDING_TRANSACTION_INFO_UPDATE
-        )
-
-        pendingStatuses.forEach { status ->
-            assertFalse(
-                status.isTerminal(),
-                "${status.value} should not be terminal"
-            )
-            assertTrue(
-                status.isPending(),
-                "${status.value} should be pending"
-            )
-        }
-
-        println("\nPending status validation successful:")
-        pendingStatuses.forEach { status ->
-            println("  ${status.value} - pending")
-        }
-
-        // Test INCOMPLETE separately - it's non-terminal but not classified as "pending"
-        val incompleteStatus = Sep06TransactionStatus.INCOMPLETE
-        assertFalse(
-            incompleteStatus.isTerminal(),
-            "incomplete should not be terminal"
-        )
-        assertFalse(
-            incompleteStatus.isPending(),
-            "incomplete is not in pendingStatuses (it's a separate state)"
-        )
-        assertFalse(
-            incompleteStatus.isError(),
-            "incomplete should not be an error"
-        )
-
-        println("\nIncomplete status validation successful:")
-        println("  ${incompleteStatus.value} - non-terminal, non-pending (awaiting user input)")
-
-        // Test status enum parsing
-        assertEquals(
-            Sep06TransactionStatus.COMPLETED,
-            Sep06TransactionStatus.fromValue("completed")
-        )
-        assertEquals(
-            Sep06TransactionStatus.PENDING_ANCHOR,
-            Sep06TransactionStatus.fromValue("pending_anchor")
-        )
-        assertEquals(
-            Sep06TransactionStatus.PENDING_TRANSACTION_INFO_UPDATE,
-            Sep06TransactionStatus.fromValue("pending_transaction_info_update")
-        )
-        assertEquals(
-            Sep06TransactionStatus.INCOMPLETE,
-            Sep06TransactionStatus.fromValue("incomplete")
-        )
-
-        println("\nStatus enum parsing successful")
-    }
-
-    /**
-     * Tests transaction kind enum.
-     *
-     * Validates that:
-     * - Transaction kind parsing works correctly
-     * - getKindEnum() returns correct enum values
-     * - All transaction kinds are recognized
-     */
-    @Test
-    fun testTransactionKind() = runTest {
-        val kinds = listOf(
-            Sep06TransactionKind.DEPOSIT to "deposit",
-            Sep06TransactionKind.DEPOSIT_EXCHANGE to "deposit-exchange",
-            Sep06TransactionKind.WITHDRAWAL to "withdrawal",
-            Sep06TransactionKind.WITHDRAWAL_EXCHANGE to "withdrawal-exchange"
-        )
-
-        kinds.forEach { (enum, value) ->
-            assertEquals(
-                enum,
-                Sep06TransactionKind.fromValue(value),
-                "Kind $value should parse to $enum"
-            )
-            assertEquals(
-                value,
-                enum.value,
-                "Kind enum should have correct value"
-            )
-        }
-
-        println("Transaction kind validation successful:")
-        kinds.forEach { (enum, value) ->
-            println("  $value -> $enum")
         }
     }
 

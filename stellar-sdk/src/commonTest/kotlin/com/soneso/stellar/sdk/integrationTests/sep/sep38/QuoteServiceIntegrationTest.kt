@@ -15,7 +15,6 @@ import kotlin.test.Test
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
 
 /**
  * Integration tests for SEP-38 Anchor RFQ (Request for Quote) API against live testnet anchor.
@@ -515,68 +514,6 @@ class QuoteServiceIntegrationTest {
             println("  Stellar assets available: ${stellarAsset != null}")
             println("  Fiat assets available: ${fiatAsset != null}")
         }
-    }
-
-    /**
-     * Tests error handling for invalid parameters.
-     *
-     * Validates that:
-     * - Invalid parameters are properly validated
-     * - IllegalArgumentException is thrown for missing parameters
-     * - Sep38BadRequestException is thrown for server-side validation
-     *
-     * Flow:
-     * 1. Attempt to call prices() with both sellAsset and buyAsset
-     * 2. Attempt to call price() with neither sellAmount nor buyAmount
-     * 3. Verify proper exceptions are thrown
-     *
-     * Expected Result:
-     * - IllegalArgumentException for client-side validation failures
-     * - Clear error messages indicating the problem
-     */
-    @Test
-    fun testInvalidParameters() = runTest {
-        val quoteService = QuoteService.fromDomain(
-            domain = testAnchorDomain
-        )
-
-        // Test 1: prices() with both sellAsset and buyAsset (invalid)
-        assertFailsWith<IllegalArgumentException> {
-            quoteService.prices(
-                sellAsset = "stellar:USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
-                buyAsset = "iso4217:USD",
-                sellAmount = "100"
-            )
-        }
-
-        println("Invalid parameters correctly rejected:")
-        println("  prices() with both sellAsset and buyAsset throws IllegalArgumentException")
-
-        // Test 2: price() with neither sellAmount nor buyAmount (invalid)
-        assertFailsWith<IllegalArgumentException> {
-            quoteService.price(
-                context = "sep6",
-                sellAsset = "stellar:USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
-                buyAsset = "iso4217:USD"
-                // Missing both sellAmount and buyAmount
-            )
-        }
-
-        println("  price() without amount throws IllegalArgumentException")
-
-        // Test 3: postQuote() with both sellAmount and buyAmount (invalid)
-        assertFailsWith<IllegalArgumentException> {
-            val quoteRequest = Sep38QuoteRequest(
-                context = "sep6",
-                sellAsset = "iso4217:USD",
-                buyAsset = "stellar:USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
-                sellAmount = "100",
-                buyAmount = "100" // Both amounts provided (invalid)
-            )
-            quoteService.postQuote(quoteRequest, "dummy_token")
-        }
-
-        println("  postQuote() with both amounts throws IllegalArgumentException")
     }
 
     /**

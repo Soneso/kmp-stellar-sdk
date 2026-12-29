@@ -474,6 +474,9 @@ class StellarTomlTest {
         assertNull(linked.isAssetAnchored)
         assertNull(linked.attestationOfReserve)
         assertNull(linked.collateralAddressMessages)
+        assertNull(linked.regulated)
+        assertNull(linked.approvalServer)
+        assertNull(linked.approvalCriteria)
 
         val templated = currencies[1]
         assertNull(templated.toml)

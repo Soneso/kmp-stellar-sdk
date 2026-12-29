@@ -61,16 +61,6 @@ predicateE = BeforeAbsoluteTime(1601671345)
 predicateF = Or(predicateD, predicateE)
 ```
 
-### ContractClientIntegrationTest.kt
-
-Tests for Soroban smart contract interactions:
-- Contract deployment
-- Contract invocation
-- Authorization handling
-- Transaction simulation and submission
-
-See `contract/INTEGRATION_TESTS_README.md` for details.
-
 ### PaymentsIntegrationTest.kt
 
 Tests for payment preconditions in Horizon responses:
@@ -87,10 +77,9 @@ Tests for the Stellar Asset Contract (SAC) client `SACClient` against live testn
 | Test | Description | Key Features Tested |
 |------|-------------|---------------------|
 | `testSacClient` | Deploys the SAC of a new `TEST` asset, reads and transfers it, and reads the XLM SAC | `InvokeHostFunctionOperation.createStellarAssetContract`, `ContractClient.forContract` on a SAC, read-only `balance`/`decimals`/`name`/`symbol`, `transferAndSubmit`, transfer to a muxed account (M...), non-invoker authorization |
-| `testTransferToMuxedContract` | Transfers to a muxed contract (W...) address | `to_muxed_id` in the `transfer` event, balance of a contract (C...) holder; needs protocol 30 |
-| `testProtocolGate` | Checks the protocol gate offline on mocked `getLatestLedger` answers | `networkProtocolAtLeast` with protocol 30, 29, and an answer without `protocolVersion` |
+| `testTransferToMuxedContract` | Transfers to a muxed contract (W...) address | `to_muxed_id` in the `transfer` event, balance of a contract (C...) holder |
 
-**Setup**: each network test funds an issuer and two holders, A and B, with
+**Setup**: each test funds an issuer and two holders, A and B, with
 `fundTestAccountAndAwaitVisibility`. One issuer transaction gives A and B a trustline to
 `TEST`, an issuer transaction deploys the SAC (its created contract id must equal
 `Asset.getContractId`), and a classic payment gives A 1000 TEST.
@@ -106,13 +95,7 @@ Tests for the Stellar Asset Contract (SAC) client `SACClient` against live testn
   `needsNonInvokerSigningBy()` and `signAuthEntries()`
 - The XLM SAC has the testnet contract id, 7 decimals, and the name and symbol `native`
 
-**Protocol 30 gate**: `testTransferToMuxedContract` calls `networkProtocolAtLeast(sorobanServer, 30)`
-before it funds an account. On a network below protocol 30 it prints that muxed contract
-destinations need protocol 30 and returns; a failed `getLatestLedger` request or an answer
-without `protocolVersion` fails the test. `testProtocolGate` checks protocol versions 29 and 30
-and a response without `protocolVersion`, without a network.
-
-**Timeout**: 600 seconds per network test, for three funded accounts
+**Timeout**: 600 seconds per test, for three funded accounts
 
 **Prerequisites**: Network connectivity to Stellar testnet Horizon and Soroban RPC servers
 
@@ -241,59 +224,6 @@ The auth tests demonstrate two critical Soroban authorization patterns:
 **Reference**: Ported from Flutter SDK's `soroban_test_auth.dart` (lines 232-494)
 
 **Test Duration**: ~25-30 seconds for full suite (includes network delays and polling)
-
-**Prerequisites**: Network connectivity to Stellar testnet Soroban RPC server
-
-### SorobanAtomicSwapIntegrationTest.kt
-
-Tests for Soroban atomic swap contract functionality demonstrating multi-party contract interactions:
-
-| Test | Description | Key Features Tested |
-|------|-------------|---------------------|
-| `testInstallContracts` | Upload token and swap contracts | Contract upload, WASM ID extraction, TTL extension |
-| `testCreateContracts` | Deploy contract instances | Contract deployment, instance creation |
-| `testRestoreFootprint` | Restore archived ledger entries | State restoration, footprint manipulation |
-| `testCreateTokens` | Initialize token contracts | Token initialization (name, symbol, decimals) |
-| `testMintTokens` | Mint tokens to test accounts | Token minting, balance queries |
-| `testAtomicSwap` | Execute multi-party atomic swap | Multi-party authorization, token exchange |
-
-**Atomic Swap Workflow**:
-
-The atomic swap tests demonstrate a complete multi-party smart contract workflow:
-
-1. **Setup Phase**:
-   - Three accounts created: Admin (submitter), Alice (TokenA holder), Bob (TokenB holder)
-   - Two token contracts deployed and initialized
-   - Tokens minted to respective parties
-
-2. **Swap Phase**:
-   - Alice wants to swap 1000 units of TokenA for at least 4500 units of TokenB
-   - Bob wants to swap 5000 units of TokenB for at least 950 units of TokenA
-   - Admin builds swap transaction with 8 parameters
-   - Transaction simulated to obtain authorization entries
-   - Authorization entries signed by Alice and Bob separately using `Auth.authorizeEntry()`
-   - Transaction rebuilt with signed auth entries
-   - Transaction signed by admin and submitted
-   - Swap executes atomically - both parties exchange tokens or transaction fails
-
-**Key Features Demonstrated**:
-- Multi-party authorization (Alice, Bob, Admin)
-- Two-phase signing: auth entries (parties) + transaction (submitter)
-- Token contract operations (initialize, mint, balance, transfer via swap)
-- Cross-contract calls (swap contract calling token contracts)
-- Contract lifecycle management (upload, deploy, invoke, restore, extend TTL)
-- Real-world DeFi use case (decentralized token exchange)
-
-**Test Dependencies**:
-- testCreateContracts depends on testInstallContracts
-- testCreateTokens depends on testCreateContracts
-- testMintTokens depends on testCreateTokens
-- testAtomicSwap depends on testMintTokens
-- testRestoreFootprint is independent
-
-**Reference**: Ported from Flutter SDK's `soroban_test_atomic_swap.dart` (lines 6-699)
-
-**Test Duration**: ~60-90 seconds for full suite (includes network delays, uploads, and multiple contract operations)
 
 **Prerequisites**: Network connectivity to Stellar testnet Soroban RPC server
 

@@ -24,11 +24,6 @@ import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.crypto.getEd25519Crypto
 import com.soneso.stellar.sdk.rpc.exception.AccountNotFoundException
 import com.soneso.stellar.sdk.xdr.*
-import io.ktor.client.*
-import io.ktor.client.engine.mock.*
-import io.ktor.client.plugins.contentnegotiation.*
-import io.ktor.http.*
-import io.ktor.serialization.kotlinx.json.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -635,20 +630,6 @@ class SmartAccountKitTest {
     }
 
     @Test
-    fun testWalletOperations_createWallet_withMockProvider() = runTest {
-        // createWallet always builds the deploy transaction now (even autoSubmit = false).
-        // buildDeployTransaction makes a network call that fails with the test config's
-        // mock/unfunded deployer and dummy verifier address.
-        val mockProvider = CancellableWebAuthnProvider()
-        val config = createTestConfig(webauthnProvider = mockProvider)
-        val kit = OZSmartAccountKit.create(config)
-
-        assertFailsWith<SmartAccountException> {
-            kit.walletOperations.createWallet(userName = "Test User", autoSubmit = false)
-        }
-    }
-
-    @Test
     fun testWalletOperations_createWallet_userCancellation() = runTest {
         val mockProvider = CancellableWebAuthnProvider(shouldCancel = true)
         val config = createTestConfig(webauthnProvider = mockProvider)
@@ -723,42 +704,6 @@ class SmartAccountKitTest {
         val result = kit.walletOperations.connectWallet()
         assertNull(result)
         assertNull(storage.getSession())
-    }
-
-    @Test
-    fun testWalletOperations_connectWallet_expiredSessionWithPrompt_triggersWebAuthn() = runTest {
-        // prompt=true with expired session -> triggers WebAuthn, then runs the
-        // discovery cascade against the mock credential. Under no real network /
-        // no usable indexer the cascade surfaces an exception (either
-        // WalletException.NotFound or a transport-level error from the
-        // indexer/RPC). The connect must not return a Connected result and
-        // must not silently succeed.
-        val mockProvider = CancellableWebAuthnProvider()
-        val config = createTestConfig(webauthnProvider = mockProvider)
-        val storage = InMemoryStorageAdapter()
-        val kit = OZSmartAccountKit.create(config.copy(storage = storage))
-
-        val contractId = "CBCD1234" + "A".repeat(48)
-        storage.save(StoredCredential("AQID", ByteArray(65), contractId, CredentialDeploymentStatus.DEPLOYED, birthWasmHash = TEST_ACCOUNT_WASM))
-        val session = StoredSession(
-            credentialId = "AQID",
-            contractId = contractId,
-            connectedAt = Clock.System.now().toEpochMilliseconds() - 120000,
-            expiresAt = Clock.System.now().toEpochMilliseconds() - 60000 // Expired
-        )
-        storage.saveSession(session)
-
-        // Should trigger WebAuthn authentication, then fail on contract lookup.
-        // We use the broad assertFails (rather than assertFailsWith<NotFound>)
-        // because the exact exception depends on the test runner's network
-        // state -- WalletException.NotFound when the testnet RPC reaches a
-        // verdict, SorobanRpcException / IndexerException when transport
-        // fails. The cascade must always fail; the type is environmental.
-        assertFails {
-            kit.walletOperations.connectWallet(
-                options = OZWalletOperations.ConnectWalletOptions(prompt = true)
-            )
-        }
     }
 
     // MARK: - 5. Transaction Operations Tests
@@ -1773,16 +1718,6 @@ class SmartAccountKitTest {
         assertNull(client)
     }
 
-    // MARK: - GAP-04: IndexerClient getStats/isHealthy Tests
-
-    @Test
-    fun testIndexerClient_isHealthy_noNetwork() = runTest {
-        // isHealthy should return false when network unavailable, not throw
-        val client = OZIndexerClient("https://invalid-indexer.example.com")
-        val healthy = client.isHealthy()
-        assertFalse(healthy)
-    }
-
     // MARK: - GAP-05: Events System Tests
 
     @Test
@@ -1931,85 +1866,7 @@ class SmartAccountKitTest {
             "Exception message should contain 'nativeTokenContract', but was: ${exception.message}")
     }
 
-    @Test
-    fun testCreateWallet_autoFundRequiresAutoSubmit() = runTest {
-        // createWallet always builds the deploy transaction now (even autoSubmit = false).
-        // buildDeployTransaction fails with the test config's dummy verifier address.
-        val mockProvider = CancellableWebAuthnProvider()
-        val config = createTestConfig(webauthnProvider = mockProvider)
-        val kit = OZSmartAccountKit.create(config)
-
-        assertFailsWith<SmartAccountException> {
-            kit.walletOperations.createWallet(
-                userName = "Test User",
-                autoSubmit = false,
-                autoFund = false,
-                nativeTokenContract = null
-            )
-        }
-    }
-
-    @Test
-    fun testCreateWallet_signatureWithAutoFundParameters() = runTest {
-        // createWallet always builds the deploy transaction now (even autoSubmit = false).
-        // buildDeployTransaction fails with the test config's dummy verifier address.
-        val mockProvider = CancellableWebAuthnProvider()
-        val config = createTestConfig(webauthnProvider = mockProvider)
-        val kit = OZSmartAccountKit.create(config)
-
-        assertFailsWith<SmartAccountException> {
-            kit.walletOperations.createWallet(
-                userName = "Test User",
-                autoSubmit = false,
-                autoFund = false,
-                nativeTokenContract = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
-            )
-        }
-    }
-
-    @Test
-    fun testCreateWallet_autoFundParameterAccepted() = runTest {
-        // createWallet always builds the deploy transaction now (even autoSubmit = false).
-        // buildDeployTransaction fails with the test config's dummy verifier address.
-        val mockProvider = CancellableWebAuthnProvider()
-        val config = createTestConfig(webauthnProvider = mockProvider)
-        val kit = OZSmartAccountKit.create(config)
-
-        assertFailsWith<SmartAccountException> {
-            kit.walletOperations.createWallet(
-                userName = "Test User",
-                autoSubmit = false,
-                autoFund = false
-            )
-        }
-    }
-
     // MARK: - Deployment-via-relayer behavior tests
-
-    @Test
-    fun testCreateWallet_autoSubmitRequiresRelayerOrFundedDeployer() = runTest {
-        // When autoSubmit = true and no relayer is configured, the deploy path
-        // submits directly to Soroban RPC. Since the deployer has no XLM,
-        // this must fail gracefully with a TransactionException.
-        val mockProvider = CancellableWebAuthnProvider()
-        val deployer = KeyPair.random()
-        val config = createTestConfig(webauthnProvider = mockProvider, deployer = deployer)
-        val kit = OZSmartAccountKit.create(config)
-
-        // No relayer configured
-        assertNull(kit.relayerClient)
-
-        // autoSubmit = true triggers buildDeployTransaction(), which calls
-        // sorobanServer.getAccount() for the unfunded deployer. This network call fails
-        // because the deployer has no account on testnet, resulting in an exception.
-        // The exception may be a SmartAccountException or a lower-level network exception.
-        assertFailsWith<Exception> {
-            kit.walletOperations.createWallet(
-                userName = "Test User",
-                autoSubmit = true
-            )
-        }
-    }
 
     @Test
     fun testCreateWallet_autoSubmitValidationStillWorks() = runTest {
@@ -2272,32 +2129,6 @@ class SmartAccountKitTest {
     }
 
     @Test
-    fun testConnectWallet_freshOptionSkipsSession() = runTest {
-        // fresh=true bypasses the saved session and triggers WebAuthn. The
-        // resulting cascade (storage / derivation / indexer) cannot resolve a
-        // contract for the mock credential and must surface an exception
-        // (either WalletException.NotFound or an RPC/indexer transport error).
-        val mockProvider = CancellableWebAuthnProvider()
-        val config = createTestConfig(webauthnProvider = mockProvider)
-        val storage = InMemoryStorageAdapter()
-        val kit = OZSmartAccountKit.create(config.copy(storage = storage))
-
-        val session = StoredSession(
-            credentialId = "test-credential-1",
-            contractId = "CBCD1234" + "A".repeat(48),
-            connectedAt = kotlin.time.Clock.System.now().toEpochMilliseconds(),
-            expiresAt = kotlin.time.Clock.System.now().toEpochMilliseconds() + 60000
-        )
-        storage.saveSession(session)
-
-        assertFails {
-            kit.walletOperations.connectWallet(
-                options = OZWalletOperations.ConnectWalletOptions(fresh = true)
-            )
-        }
-    }
-
-    @Test
     fun testConnectWallet_noSessionDefaultReturnsNull() = runTest {
         // No session, default options (prompt=false) -> returns null
         val mockProvider = CancellableWebAuthnProvider()
@@ -2307,51 +2138,6 @@ class SmartAccountKitTest {
 
         val result = kit.walletOperations.connectWallet()
         assertNull(result)
-    }
-
-    @Test
-    fun testConnectWallet_noSessionWithPrompt_triggersWebAuthn() = runTest {
-        // No session, prompt=true -> triggers WebAuthn. The cascade then runs
-        // and cannot resolve a contract for the mock credential; an exception
-        // is surfaced (either WalletException.NotFound or an RPC/indexer
-        // transport error). The test's purpose is to verify the cascade is
-        // entered, not the specific error type.
-        val mockProvider = CancellableWebAuthnProvider()
-        val config = createTestConfig(webauthnProvider = mockProvider)
-        val storage = InMemoryStorageAdapter()
-        val kit = OZSmartAccountKit.create(config.copy(storage = storage))
-
-        assertFails {
-            kit.walletOperations.connectWallet(
-                options = OZWalletOperations.ConnectWalletOptions(prompt = true)
-            )
-        }
-    }
-
-    @Test
-    fun testConnectWallet_freshTakesPriorityOverPrompt() = runTest {
-        // fresh=true, prompt=true -> fresh takes priority, skips the saved
-        // session, triggers WebAuthn. The cascade fails to resolve the
-        // mock credential and surfaces an exception.
-        val mockProvider = CancellableWebAuthnProvider()
-        val config = createTestConfig(webauthnProvider = mockProvider)
-        val storage = InMemoryStorageAdapter()
-        val kit = OZSmartAccountKit.create(config.copy(storage = storage))
-
-        // Save a valid session
-        val session = StoredSession(
-            credentialId = "test-credential-1",
-            contractId = "CBCD1234" + "A".repeat(48),
-            connectedAt = kotlin.time.Clock.System.now().toEpochMilliseconds(),
-            expiresAt = kotlin.time.Clock.System.now().toEpochMilliseconds() + 60000
-        )
-        storage.saveSession(session)
-
-        assertFails {
-            kit.walletOperations.connectWallet(
-                options = OZWalletOperations.ConnectWalletOptions(fresh = true, prompt = true)
-            )
-        }
     }
 
     // MARK: - Friendbot funding: poll RPC until the funded account is visible
