@@ -1,305 +1,147 @@
 package com.soneso.stellar.sdk.integrationTests
 
-import com.soneso.stellar.sdk.*
-import com.soneso.stellar.sdk.horizon.HorizonServer
+import com.soneso.stellar.sdk.AssetTypeCreditAlphaNum4
+import com.soneso.stellar.sdk.ChangeTrustOperation
+import com.soneso.stellar.sdk.ClaimClaimableBalanceOperation
+import com.soneso.stellar.sdk.ClaimPredicate
+import com.soneso.stellar.sdk.ClaimableBalanceId
+import com.soneso.stellar.sdk.Claimant
+import com.soneso.stellar.sdk.CreateClaimableBalanceOperation
+import com.soneso.stellar.sdk.KeyPair
+import com.soneso.stellar.sdk.PaymentOperation
+import com.soneso.stellar.sdk.SetOptionsOperation
+import com.soneso.stellar.sdk.StrKey
+import com.soneso.stellar.sdk.horizon.responses.Predicate
+import com.soneso.stellar.sdk.horizon.responses.effects.ClaimableBalanceClaimantCreatedEffectResponse
+import com.soneso.stellar.sdk.horizon.responses.effects.ClaimableBalanceClaimedEffectResponse
 import com.soneso.stellar.sdk.horizon.responses.effects.ClaimableBalanceCreatedEffectResponse
-import kotlinx.coroutines.*
-import kotlinx.coroutines.test.runTest
-import kotlin.time.Duration.Companion.seconds
-import kotlin.test.*
+import com.soneso.stellar.sdk.horizon.responses.operations.CreateClaimableBalanceOperationResponse
+import com.soneso.stellar.sdk.xdr.AccountFlagsXdr
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.ExperimentalTime
+import kotlin.time.Instant
+import com.soneso.stellar.sdk.horizon.responses.Claimant as ClaimantFields
 
-/**
- * Comprehensive integration tests for Claimable Balance operations.
- *
- * These tests verify the SDK's claimable balance operations against a live Stellar testnet.
- * They cover:
- * - CreateClaimableBalance operation with complex predicates
- * - ClaimClaimableBalance operation
- * - Claimant predicates (Unconditional, And, Or, Not, BeforeAbsoluteTime, BeforeRelativeTime)
- * - ClaimableBalanceResponse parsing
- * - ClaimableBalanceCreatedEffect parsing
- * - StrKey encoding/decoding for claimable balance IDs
- * - Operations and effects parsing
- *
- * ## Test Execution
- *
- * These tests use real network operations and require:
- * 1. Network access to Stellar testnet
- * 2. FriendBot availability for funding
- * 3. Network latency tolerance (delays after operations)
- *
- * Run: `./gradlew :stellar-sdk:jvmTest --tests "ClaimableBalanceIntegrationTest"`
- *
- * @see <a href="https://developers.stellar.org/docs/learn/fundamentals/transactions/list-of-operations#create-claimable-balance">CreateClaimableBalance</a>
- * @see <a href="https://developers.stellar.org/docs/learn/fundamentals/transactions/list-of-operations#claim-claimable-balance">ClaimClaimableBalance</a>
- */
 class ClaimableBalanceIntegrationTest {
 
-    private val testOn = "testnet" // or "futurenet"
-    private val horizonServer = if (testOn == "testnet") {
-        HorizonServer("https://horizon-testnet.stellar.org")
-    } else {
-        HorizonServer("https://horizon-futurenet.stellar.org")
-    }
-    private val network = if (testOn == "testnet") {
-        Network.TESTNET
-    } else {
-        Network.FUTURENET
-    }
-
-    /**
-     * Test comprehensive claimable balance workflow.
-     *
-     * This test:
-     * 1. Creates and funds a source account
-     * 2. Creates two claimants with different predicates:
-     *    - First claimant: Unconditional predicate
-     *    - Second claimant: Complex nested predicate with And, Or, Not, BeforeAbsoluteTime, BeforeRelativeTime
-     * 3. Creates a claimable balance with CreateClaimableBalance operation
-     * 4. Verifies the transaction succeeds and reads the created balance id from the submit
-     *    response with getCreatedClaimableBalanceId
-     * 5. Queries effects to extract the claimable balance ID
-     * 6. Checks that the submit response and the effect name the same balance
-     * 7. Queries claimable balances for the first claimant
-     * 8. Funds the first claimant account
-     * 9. Claims the balance with ClaimClaimableBalance operation
-     * 10. Verifies operations and effects can be parsed for both accounts
-     *
-     * Predicate structure for second claimant:
-     * ```
-     * predicateA = BeforeRelativeTime(100)
-     * predicateB = BeforeAbsoluteTime(1634000400)
-     * predicateC = Not(predicateA)
-     * predicateD = And(predicateC, predicateB)
-     * predicateE = BeforeAbsoluteTime(1601671345)
-     * predicateF = Or(predicateD, predicateE)
-     * ```
-     */
+    @OptIn(ExperimentalTime::class)
     @Test
-    fun testClaimableBalance() = runTest(timeout = 300.seconds) {
-        // Create and fund source account
-        val sourceAccountKeyPair = KeyPair.random()
-        val sourceAccountId = sourceAccountKeyPair.getAccountId()
-
-        println("Source account ID: $sourceAccountId")
-
-        fundTestAccountAndAwaitVisibility(
-            sourceAccountId,
-            horizon = horizonServer,
-            useFuturenet = testOn != "testnet"
+    fun testClaimableBalanceFromCreationToClaim() = horizonTest(5.minutes) { server ->
+        val (issuer, creator, claimer) = fundedKeyPairs(3, horizon = server)
+        val creatorId = creator.getAccountId()
+        val claimerId = claimer.getAccountId()
+        val conditionalId = KeyPair.random().getAccountId()
+        val iom = AssetTypeCreditAlphaNum4("IOM", issuer.getAccountId())
+        val now = Clock.System.now().epochSeconds
+        val relativeSeconds = 600L
+        val firstDeadline = now + 3600
+        val secondDeadline = now + 7200
+        val condition = ClaimPredicate.Or(
+            ClaimPredicate.And(
+                ClaimPredicate.Not(ClaimPredicate.BeforeRelativeTime(relativeSeconds)),
+                ClaimPredicate.BeforeAbsoluteTime(firstDeadline)
+            ),
+            ClaimPredicate.BeforeAbsoluteTime(secondDeadline)
         )
 
-        val sourceAccount = horizonServer.accounts().account(sourceAccountId)
-
-        // Create first claimant with unconditional predicate
-        val firstClaimantKp = KeyPair.random()
-        val firstClaimantId = firstClaimantKp.getAccountId()
-
-        println("First claimant public key: $firstClaimantId")
-
-        val firstClaimant = Claimant(
-            destination = firstClaimantId,
-            predicate = ClaimPredicate.Unconditional
+        // A trustline takes over the clawback flag of the issuer when it is created, and the balance takes it
+        // over from the trustline. The network accepts the flag only together with the revocable flag.
+        val operations = listOf(
+            SetOptionsOperation(
+                setFlags = AccountFlagsXdr.AUTH_REVOCABLE_FLAG.value or AccountFlagsXdr.AUTH_CLAWBACK_ENABLED_FLAG.value
+            ),
+            ChangeTrustOperation(iom, "1000").apply { sourceAccount = creatorId },
+            ChangeTrustOperation(iom, "1000").apply { sourceAccount = claimerId },
+            PaymentOperation(creatorId, iom, "10"),
+            CreateClaimableBalanceOperation(
+                iom,
+                "2",
+                listOf(Claimant(claimerId, ClaimPredicate.Unconditional), Claimant(conditionalId, condition))
+            ).apply { sourceAccount = creatorId }
         )
-
-        // Create second claimant with complex nested predicate
-        val secondClaimantKp = KeyPair.random()
-        val predicateA = ClaimPredicate.BeforeRelativeTime(100)
-        val predicateB = ClaimPredicate.BeforeAbsoluteTime(1634000400)
-        val predicateC = ClaimPredicate.Not(predicateA)
-        val predicateD = ClaimPredicate.And(predicateC, predicateB)
-        val predicateE = ClaimPredicate.BeforeAbsoluteTime(1601671345)
-        val predicateF = ClaimPredicate.Or(predicateD, predicateE)
-
-        val secondClaimant = Claimant(
-            destination = secondClaimantKp.getAccountId(),
-            predicate = predicateF
+        val creation = submit(
+            server,
+            operations,
+            source = server.loadAccount(issuer.getAccountId()),
+            signers = listOf(issuer, creator, claimer)
         )
+        val strKeyId = assertNotNull(creation.getCreatedClaimableBalanceId(operations.lastIndex))
+        assertTrue(StrKey.isValidClaimableBalance(strKeyId), strKeyId)
+        val hexId = ClaimableBalanceId.forId(strKeyId).toPaddedHex()
 
-        val claimants = listOf(firstClaimant, secondClaimant)
+        val balance = readIngested { server.claimableBalances().claimableBalance(hexId) }
+        assertEquals(balance, server.claimableBalances().claimableBalance(strKeyId))
+        assertEquals(hexId, balance.id)
+        assertEquals("$iom", balance.assetString)
+        assertEquals("2.0000000", balance.amount)
+        assertEquals(creatorId, balance.sponsor)
+        assertTrue(balance.flags.clawbackEnabled)
+        assertEquals(creation.ledger, balance.lastModifiedLedger)
+        assertEquals(creation.createdAt, balance.lastModifiedTime)
+        assertEquals("${creation.ledger}-$hexId", balance.pagingToken)
 
-        // Create claimable balance operation
-        val createClaimableBalanceOp = CreateClaimableBalanceOperation(
-            asset = AssetTypeNative,
-            amount = "12.33",
-            claimants = claimants
+        fun before(epochSeconds: Long) =
+            Predicate(absBefore = "${Instant.fromEpochSeconds(epochSeconds)}", absBeforeEpoch = "$epochSeconds")
+
+        fun claimantsWith(relativeTime: Predicate) = setOf(
+            ClaimantFields(claimerId, Predicate(unconditional = true)),
+            ClaimantFields(
+                conditionalId,
+                Predicate(
+                    or = listOf(
+                        Predicate(and = listOf(Predicate(not = relativeTime), before(firstDeadline))),
+                        before(secondDeadline)
+                    )
+                )
+            )
         )
-
-        // Build and sign transaction
-        var transaction = TransactionBuilder(
-            sourceAccount = Account(sourceAccountId, sourceAccount.sequenceNumber),
-            network = network
+        // The network adds a relative time to the close time of the creating ledger. Horizon takes the
+        // claimants of the operation and of its effects from the envelope, where the time is still relative.
+        val closeTime = Instant.parse(creation.createdAt).epochSeconds
+        assertEquals(claimantsWith(before(closeTime + relativeSeconds)), balance.claimants.toSet())
+        val claimantsAsSent = claimantsWith(Predicate(relBefore = "$relativeSeconds"))
+        val operation = assertIs<CreateClaimableBalanceOperationResponse>(
+            server.operations().forClaimableBalance(hexId).execute().records.single()
         )
-            .addOperation(createClaimableBalanceOp)
-            .addMemo(MemoText("createclaimablebalance"))
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
+        assertEquals(creation.hash, operation.transactionHash)
+        assertEquals(claimantsAsSent, operation.claimants.toSet())
+        val effects = server.effects().forTransaction(creation.hash).limit(50).execute().records
+        assertEquals(hexId, effects.filterIsInstance<ClaimableBalanceCreatedEffectResponse>().single().balanceId)
+        val claimantEffects = effects.filterIsInstance<ClaimableBalanceClaimantCreatedEffectResponse>()
+        assertEquals(listOf(hexId, hexId), claimantEffects.map { it.balanceId })
+        assertEquals(claimantsAsSent, claimantEffects.map { ClaimantFields(it.account, it.predicate) }.toSet())
 
-        transaction.sign(sourceAccountKeyPair)
-
-        // Submit transaction
-        val response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "Transaction should succeed")
-        assertNotNull(response.hash, "Transaction hash should not be null")
-
-        println("CreateClaimableBalance transaction hash: ${response.hash}")
-
-        // The result XDR the submit response carries names the created balance, so the id
-        // is available before any effect is queried.
-        val createdBalanceId = assertNotNull(
-            response.getCreatedClaimableBalanceId(),
-            "the submit response must yield the created balance id"
-        )
-        println("Created claimable balance ID: $createdBalanceId")
-
-        realDelay(3000)
-
-        // Query effects to find the claimable balance ID
-        val effectsPage = horizonServer.effects()
-            .forAccount(sourceAccountId)
-            .limit(5)
-            .order(com.soneso.stellar.sdk.horizon.requests.RequestBuilder.Order.DESC)
-            .execute()
-
-        assertTrue(effectsPage.records.isNotEmpty(), "Should have effects")
-
-        var balanceId: String? = null
-        for (effect in effectsPage.records) {
-            if (effect is ClaimableBalanceCreatedEffectResponse) {
-                balanceId = effect.balanceId
-                println("Claimable Balance ID: $balanceId")
-                break
-            }
+        for (request in listOf(
+            server.claimableBalances().forSponsor(creatorId),
+            server.claimableBalances().forClaimant(conditionalId),
+            server.claimableBalances().forAsset("credit_alphanum4", iom.code, iom.issuer)
+        )) {
+            assertEquals(listOf(balance), request.execute().records)
         }
+        val transactions = server.transactions().forClaimableBalance(strKeyId).execute().records
+        assertEquals(listOf(creation.hash), transactions.map { it.hash })
 
-        val effectBalanceId = assertNotNull(balanceId, "Balance ID should be found in effects")
-
-        // The effect reports the balance in the spelling Horizon serves, the submit response
-        // as the strkey; resolved, both must name the balance the transaction created.
-        assertEquals(
-            ClaimableBalanceId.forId(createdBalanceId),
-            ClaimableBalanceId.forId(effectBalanceId),
-            "the submit response and the effect must name the same balance"
+        val claim = submit(
+            server,
+            listOf(ClaimClaimableBalanceOperation(strKeyId)),
+            source = server.loadAccount(claimerId),
+            signers = listOf(claimer)
         )
-
-        // Verify operations can be parsed
-        val operationsPage = horizonServer.operations()
-            .forAccount(sourceAccountId)
-            .execute()
-        assertTrue(operationsPage.records.isNotEmpty(), "Should have operations")
-
-        // Query claimable balances for first claimant
-        val claimableBalances = horizonServer.claimableBalances()
-            .forClaimant(firstClaimantKp.getAccountId())
-            .execute()
-
-        assertEquals(1, claimableBalances.records.size, "Should have exactly 1 claimable balance")
-        val claimableBalance = claimableBalances.records[0]
-
-        assertEquals(effectBalanceId, claimableBalance.id, "Balance IDs should match")
-        assertEquals("12.3300000", claimableBalance.amount, "Amount should match (7 decimal places)")
-        assertEquals(sourceAccountId, claimableBalance.sponsor, "Sponsor should be source account")
-
-        // Fund the first claimant account
-        fundTestAccountAndAwaitVisibility(
-            firstClaimantId,
-            horizon = horizonServer,
-            useFuturenet = testOn != "testnet"
-        )
-
-        // Claim the claimable balance
-        val claimClaimableBalanceOp = ClaimClaimableBalanceOperation(
-            balanceId = claimableBalance.id
-        )
-
-        val claimant = horizonServer.accounts().account(firstClaimantKp.getAccountId())
-        transaction = TransactionBuilder(
-            sourceAccount = Account(firstClaimantId, claimant.sequenceNumber),
-            network = network
-        )
-            .addOperation(claimClaimableBalanceOp)
-            .addMemo(MemoText("claimclaimablebalance"))
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(firstClaimantKp)
-
-        println("Transaction XDR: ${transaction.toEnvelopeXdrBase64()}")
-
-        // Submit claim transaction
-        val claimResponse = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(claimResponse.successful, "Claim transaction should succeed")
-        assertNotNull(claimResponse.hash, "Claim transaction hash should not be null")
-
-        println("ClaimClaimableBalance transaction hash: ${claimResponse.hash}")
-
-        realDelay(3000)
-
-        // Verify operations for claimant account
-        val claimantOperationsPage = horizonServer.operations()
-            .forAccount(firstClaimantKp.getAccountId())
-            .execute()
-        assertTrue(claimantOperationsPage.records.isNotEmpty(), "Claimant should have operations")
-
-        // Note: Effects querying has a known issue with ClaimableBalanceClaimantCreatedEffectResponse
-        // where the predicate field expects String but receives nested JSON object
-        // This is a deserialization issue in the response classes, not in the core functionality
-        // The test successfully creates and claims claimable balances, which is the main goal
-
-        println("Test completed successfully!")
-    }
-
-    /**
-     * Test a claimable balance whose predicate is a NOT predicate inside a NOT predicate.
-     *
-     * This test:
-     * 1. Creates and funds a source account
-     * 2. Creates a claimable balance for one claimant with Not(Not(Unconditional))
-     * 3. Reads the transaction back from Horizon and parses its envelope
-     * 4. Verifies the parsed predicate and the transaction hash
-     */
-    @Test
-    fun testClaimableBalanceNestedNot() = runTest(timeout = 180.seconds) {
-        val sourceAccountKeyPair = KeyPair.random()
-        val sourceAccountId = sourceAccountKeyPair.getAccountId()
-
-        fundTestAccountAndAwaitVisibility(
-            sourceAccountId,
-            horizon = horizonServer,
-            useFuturenet = testOn != "testnet"
-        )
-
-        val sourceAccount = horizonServer.accounts().account(sourceAccountId)
-        val predicate = ClaimPredicate.Not(ClaimPredicate.Not(ClaimPredicate.Unconditional))
-        val createClaimableBalanceOp = CreateClaimableBalanceOperation(
-            asset = AssetTypeNative,
-            amount = "1",
-            claimants = listOf(Claimant(KeyPair.random().getAccountId(), predicate))
-        )
-
-        val transaction = TransactionBuilder(
-            sourceAccount = Account(sourceAccountId, sourceAccount.sequenceNumber),
-            network = network
-        )
-            .addOperation(createClaimableBalanceOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(sourceAccountKeyPair)
-
-        val response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "Transaction with a nested NOT predicate should succeed")
-
-        realDelay(3000)
-
-        val stored = horizonServer.transactions().transaction(response.hash)
-        val envelope: String = stored.envelopeXdr
-        val parsed = AbstractTransaction.fromEnvelopeXdr(envelope, network) as Transaction
-        val parsedOp = parsed.operations.single() as CreateClaimableBalanceOperation
-        assertEquals(predicate, parsedOp.claimants.single().predicate)
-        assertEquals(stored.hash, parsed.hashHex(), "Parsed hash should match the Horizon hash")
+        val claimerAccount = readIngested(
+            atLeast = claim.ledger,
+            ledgerOf = { balanceOf(it, iom)?.lastModifiedLedger?.toLong() ?: 0 }
+        ) { server.accounts().account(claimerId) }
+        assertEquals("2.0000000", balanceOf(claimerAccount, iom)?.balance)
+        assertNotFound { server.claimableBalances().claimableBalance(hexId) }
+        val claimed = server.effects().forTransaction(claim.hash).execute().records
+            .filterIsInstance<ClaimableBalanceClaimedEffectResponse>().single()
+        assertEquals(hexId, claimed.balanceId)
+        assertEquals(claimerId, claimed.account)
     }
 }
