@@ -1,9 +1,13 @@
 package com.soneso.stellar.sdk.unitTests.horizon.requests
 
+import com.soneso.stellar.sdk.AssetTypeCreditAlphaNum12
+import com.soneso.stellar.sdk.AssetTypeCreditAlphaNum4
+import com.soneso.stellar.sdk.AssetTypeNative
 import com.soneso.stellar.sdk.horizon.HorizonServer
 import com.soneso.stellar.sdk.horizon.requests.OrderBookRequestBuilder
 import com.soneso.stellar.sdk.horizon.requests.RequestBuilder
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
@@ -72,6 +76,27 @@ class OrderBookRequestBuilderTest {
         assertTrue(url.contains("selling_asset_type=credit_alphanum4"))
         assertTrue(url.contains("selling_asset_code=USD"))
         assertTrue(url.contains("selling_asset_issuer=GISSUER"))
+        server.close()
+    }
+
+    @Test
+    fun testAssetObjects() {
+        val server = HorizonServer("https://horizon-testnet.stellar.org")
+        val issuer = "GCDNJUBQSX7AJWLJACMJ7I4BC3Z47BQUTMHEICZLE6MU4KQBRYG5JY6B"
+
+        fun parameters(builder: OrderBookRequestBuilder, side: String): List<String?> {
+            val parameters = builder.buildUrl().parameters
+            return listOf("type", "code", "issuer").map { parameters["${side}_asset_$it"] }
+        }
+
+        for ((asset, expected) in listOf(
+            AssetTypeNative to listOf("native", null, null),
+            AssetTypeCreditAlphaNum4("USD", issuer) to listOf("credit_alphanum4", "USD", issuer),
+            AssetTypeCreditAlphaNum12("LONGASSET", issuer) to listOf("credit_alphanum12", "LONGASSET", issuer)
+        )) {
+            assertEquals(expected, parameters(server.orderBook().buyingAsset(asset), "buying"))
+            assertEquals(expected, parameters(server.orderBook().sellingAsset(asset), "selling"))
+        }
         server.close()
     }
 
