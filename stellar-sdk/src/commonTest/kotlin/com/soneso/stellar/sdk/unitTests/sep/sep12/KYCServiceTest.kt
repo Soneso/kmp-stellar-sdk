@@ -186,7 +186,8 @@ class KYCServiceTest {
             }
         """.trimIndent()
 
-        val mockClient = createMockClient(responseJson)
+        val recorded = RecordedRequest()
+        val mockClient = recordingMockClient(recorded, responseJson)
         val kycService = KYCService(serviceAddress, mockClient)
 
         val request = GetCustomerInfoRequest(
@@ -203,6 +204,13 @@ class KYCServiceTest {
 
         assertEquals(customerId, response.id)
         assertEquals(CustomerStatus.NEEDS_INFO, response.status)
+        assertEquals(customerId, recorded.queryParameters["id"])
+        assertEquals(accountId, recorded.queryParameters["account"])
+        assertEquals("123", recorded.queryParameters["memo"])
+        assertEquals("id", recorded.queryParameters["memo_type"])
+        assertEquals("sep31-sender", recorded.queryParameters["type"])
+        assertEquals("tx123", recorded.queryParameters["transaction_id"])
+        assertEquals("en", recorded.queryParameters["lang"])
     }
 
     @Test
