@@ -64,6 +64,8 @@ data class Sep06InfoResponse(
  * @property feeFixed Fixed fee charged for the operation
  * @property feePercent Percentage fee charged for the operation
  * @property fields Custom fields required for the deposit transaction (deprecated, use SEP-12)
+ * @property fundingMethods Methods available to transfer funds to the anchor, such as `WIRE` or `ACH`.
+ *     One of them is the [Sep06DepositRequest.fundingMethod] of a deposit.
  */
 @Serializable
 data class Sep06DepositAsset(
@@ -87,7 +89,10 @@ data class Sep06DepositAsset(
 
     @Deprecated("Use SEP-12 for KYC information")
     @SerialName("fields")
-    val fields: Map<String, Sep06Field>? = null
+    val fields: Map<String, Sep06Field>? = null,
+
+    @SerialName("funding_methods")
+    val fundingMethods: List<String>? = null
 )
 
 /**
@@ -96,21 +101,27 @@ data class Sep06DepositAsset(
  * Used when the anchor supports deposit operations that include asset exchange
  * via SEP-38 quotes as part of the transaction flow.
  *
- * @property enabled Whether SEP-6 deposit-exchange for this asset is supported
+ * @property enabled Whether SEP-6 deposit-exchange for this asset is supported. False also when the anchor does
+ *     not send it.
  * @property authenticationRequired Whether client must be authenticated before accessing the endpoint
  * @property fields Custom fields required for the deposit-exchange transaction (deprecated, use SEP-12)
+ * @property fundingMethods Methods available to transfer funds to the anchor, such as `WIRE` or `ACH`.
+ *     One of them is the [Sep06DepositExchangeRequest.fundingMethod] of a deposit.
  */
 @Serializable
 data class Sep06DepositExchangeAsset(
     @SerialName("enabled")
-    val enabled: Boolean,
+    val enabled: Boolean = false,
 
     @SerialName("authentication_required")
     val authenticationRequired: Boolean? = null,
 
     @Deprecated("Use SEP-12 for KYC information")
     @SerialName("fields")
-    val fields: Map<String, Sep06Field>? = null
+    val fields: Map<String, Sep06Field>? = null,
+
+    @SerialName("funding_methods")
+    val fundingMethods: List<String>? = null
 )
 
 /**
@@ -127,6 +138,8 @@ data class Sep06DepositExchangeAsset(
  * @property feeFixed Fixed fee charged for the operation
  * @property feePercent Percentage fee charged for the operation
  * @property types Map of supported withdrawal types (e.g., bank_account, crypto) with their required fields
+ * @property fundingMethods Methods available to receive funds from the anchor, such as `SEPA` or `cash`.
+ *     One of them is the [Sep06WithdrawRequest.fundingMethod] of a withdrawal.
  */
 @Serializable
 data class Sep06WithdrawAsset(
@@ -149,7 +162,10 @@ data class Sep06WithdrawAsset(
     val feePercent: String? = null,
 
     @SerialName("types")
-    val types: Map<String, Sep06WithdrawType>? = null
+    val types: Map<String, Sep06WithdrawType>? = null,
+
+    @SerialName("funding_methods")
+    val fundingMethods: List<String>? = null
 )
 
 /**
@@ -171,20 +187,26 @@ data class Sep06WithdrawType(
  * Used when the anchor supports withdrawal operations that include asset exchange
  * via SEP-38 quotes as part of the transaction flow.
  *
- * @property enabled Whether SEP-6 withdrawal-exchange for this asset is supported
+ * @property enabled Whether SEP-6 withdrawal-exchange for this asset is supported. False also when the anchor does
+ *     not send it.
  * @property authenticationRequired Whether client must be authenticated before accessing the endpoint
  * @property types Map of supported withdrawal types with their required fields
+ * @property fundingMethods Methods available to receive funds from the anchor, such as `SEPA` or `cash`.
+ *     One of them is the [Sep06WithdrawExchangeRequest.fundingMethod] of a withdrawal.
  */
 @Serializable
 data class Sep06WithdrawExchangeAsset(
     @SerialName("enabled")
-    val enabled: Boolean,
+    val enabled: Boolean = false,
 
     @SerialName("authentication_required")
     val authenticationRequired: Boolean? = null,
 
     @SerialName("types")
-    val types: Map<String, Sep06WithdrawType>? = null
+    val types: Map<String, Sep06WithdrawType>? = null,
+
+    @SerialName("funding_methods")
+    val fundingMethods: List<String>? = null
 )
 
 /**

@@ -13,6 +13,8 @@ import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.*
 
 class Sep24ServiceTest {
@@ -1035,6 +1037,62 @@ class Sep24ServiceTest {
         assertNull(tx.claimableBalanceId)
 
         assertTrue(requestParamsVerified, "Request parameters should be correct")
+    }
+
+    private suspend fun feeDetailsOfTransaction(feeDetailsJson: String): Sep24FeeDetails? {
+        val mockClient = createMockClient(
+            responseContent = """
+                {
+                    "transaction": {
+                        "id": "$transactionId",
+                        "kind": "withdrawal",
+                        "status": "completed",
+                        "started_at": "2021-04-30T07:00:00Z",
+                        "fee_details": $feeDetailsJson
+                    }
+                }
+            """.trimIndent(),
+            expectedPath = "/transaction"
+        )
+        return Sep24Service(serviceAddress, mockClient)
+            .transaction(Sep24TransactionRequest(jwt = jwtToken, id = transactionId))
+            .transaction.feeDetails
+    }
+
+    @Test
+    fun testTransactionFeeListUnderBothNames() = runTest {
+        val feeList = """
+            [
+                {"name": "ACH fee", "amount": "3.00"},
+                {"name": "Service fee", "description": "Fee of the anchor", "amount": "5.42"}
+            ]
+        """.trimIndent()
+        val expected = Sep24FeeDetails(
+            total = "8.42",
+            asset = "iso4217:USD",
+            breakdown = listOf(
+                Sep24FeeDetail(name = "ACH fee", amount = "3.00"),
+                Sep24FeeDetail(name = "Service fee", amount = "5.42", description = "Fee of the anchor")
+            )
+        )
+
+        // SEP-24 names the list `breakdown`, the Anchor Platform `details`.
+        for (name in listOf("breakdown", "details")) {
+            assertEquals(
+                expected,
+                feeDetailsOfTransaction("""{"total": "8.42", "asset": "iso4217:USD", "$name": $feeList}"""),
+                name
+            )
+        }
+        assertEquals(setOf("total", "asset", "breakdown"), Json.encodeToJsonElement(expected).jsonObject.keys)
+    }
+
+    @Test
+    fun testTransactionWithoutFeeList() = runTest {
+        assertEquals(
+            Sep24FeeDetails(total = "8.42", asset = "iso4217:USD", breakdown = null),
+            feeDetailsOfTransaction("""{"total": "8.42", "asset": "iso4217:USD"}""")
+        )
     }
 
     @Test
