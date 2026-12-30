@@ -123,16 +123,42 @@ import kotlinx.serialization.json.jsonPrimitive
  * @property tomlData The parsed stellar.toml data for the issuer's domain
  * @property regulatedAssets List of regulated assets discovered from the stellar.toml
  * @property network The Stellar network this service operates on
- * @property horizonServer The Horizon server instance used for account queries
+ * @property withHorizonServer Runs a block with the Horizon server used for account queries
  */
-class Sep08Service(
+class Sep08Service private constructor(
     val tomlData: StellarToml,
     val regulatedAssets: List<RegulatedAsset>,
     private val network: Network,
-    private val horizonServer: HorizonServer,
-    private val httpClient: HttpClient? = null,
-    private val httpRequestHeaders: Map<String, String>? = null
+    private val httpClient: HttpClient?,
+    private val httpRequestHeaders: Map<String, String>?,
+    private val withHorizonServer: suspend (block: suspend (HorizonServer) -> Boolean) -> Boolean
 ) {
+    /**
+     * Creates a Sep08Service that uses [horizonServer] for account queries and leaves it open.
+     *
+     * @param tomlData The parsed stellar.toml data for the issuer's domain
+     * @param regulatedAssets List of regulated assets discovered from the stellar.toml
+     * @param network The Stellar network this service operates on
+     * @param horizonServer The Horizon server instance used for account queries
+     * @param httpClient Optional custom HTTP client for testing
+     * @param httpRequestHeaders Optional custom headers for requests
+     */
+    constructor(
+        tomlData: StellarToml,
+        regulatedAssets: List<RegulatedAsset>,
+        network: Network,
+        horizonServer: HorizonServer,
+        httpClient: HttpClient? = null,
+        httpRequestHeaders: Map<String, String>? = null
+    ) : this(
+        tomlData = tomlData,
+        regulatedAssets = regulatedAssets,
+        network = network,
+        httpClient = httpClient,
+        httpRequestHeaders = httpRequestHeaders,
+        withHorizonServer = { block -> block(horizonServer) }
+    )
+
     /**
      * JSON configuration for parsing server responses.
      */
@@ -227,7 +253,8 @@ class Sep08Service(
                 }
             }
 
-            val horizonServer = HorizonServer(resolvedHorizonUrl)
+            // An invalid URL fails here rather than in the first account query
+            Url(resolvedHorizonUrl)
 
             // Extract regulated assets from currencies
             val regulatedAssets = tomlData.currencies
@@ -251,9 +278,13 @@ class Sep08Service(
                 tomlData = tomlData,
                 regulatedAssets = regulatedAssets,
                 network = resolvedNetwork,
-                horizonServer = horizonServer,
                 httpClient = httpClient,
-                httpRequestHeaders = httpRequestHeaders
+                httpRequestHeaders = httpRequestHeaders,
+                withHorizonServer = { block ->
+                    HorizonServer.createDefaultHttpClient().use { client ->
+                        block(HorizonServer(resolvedHorizonUrl, client, client))
+                    }
+                }
             )
         }
     }
@@ -282,9 +313,9 @@ class Sep08Service(
      * }
      * ```
      */
-    suspend fun authorizationRequired(asset: RegulatedAsset): Boolean {
+    suspend fun authorizationRequired(asset: RegulatedAsset): Boolean = withHorizonServer { horizonServer ->
         val account = horizonServer.accounts().account(asset.issuer)
-        return account.flags.authRequired && account.flags.authRevocable
+        account.flags.authRequired && account.flags.authRevocable
     }
 
     /**

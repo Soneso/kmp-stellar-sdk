@@ -169,10 +169,11 @@ internal data class RpcReply(val body: String, val status: HttpStatusCode = Http
  * shows the extra method in [methods].
  *
  * [server] builds a new client over the same script each time, because the code under test may
- * close a server it created.
+ * close a server it created. [clients] holds them in order.
  */
 internal class ScriptedRpc(private val script: List<RpcReply>) {
     val methods = mutableListOf<String>()
+    val clients = mutableListOf<HttpClient>()
 
     constructor(vararg bodies: String) : this(bodies.map { RpcReply(it) })
 
@@ -206,6 +207,7 @@ internal class ScriptedRpc(private val script: List<RpcReply>) {
                 json(Json { ignoreUnknownKeys = true; isLenient = true; encodeDefaults = false })
             }
         }
+        clients += client
         return SorobanServer(url, client)
     }
 

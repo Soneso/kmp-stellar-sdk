@@ -28,6 +28,7 @@ import io.ktor.client.request.forms.FormDataContent
 import io.ktor.http.*
 import io.ktor.http.content.TextContent
 import io.ktor.serialization.kotlinx.json.*
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -3538,6 +3539,43 @@ class WebAuthForContractsTest {
                 recorder.assertSubmittedUnsigned(1, case.sentLedger)
                 recorder.assertSubmittedSigned(2, case.sentLedger, domainSigner)
             }
+        }
+    }
+
+    @Test
+    fun testJwtTokenLeavesTheClientOfTheAppOpen() = runTest {
+        val challengeXdr = buildValidChallenge(
+            clientAccountId = CLIENT_CONTRACT_ID,
+            homeDomain = DOMAIN,
+            webAuthDomain = "auth.example.stellar.org",
+            webAuthDomainAccount = SERVER_ACCOUNT_ID,
+            nonce = "test_nonce_${nonceCounter++}"
+        )
+        val challenge = """{"authorization_entries": "$challengeXdr"}"""
+        suspend fun login(httpClient: HttpClient) = WebAuthForContracts(
+            authEndpoint = AUTH_SERVER,
+            webAuthContractId = WEB_AUTH_CONTRACT_ID,
+            serverSigningKey = SERVER_ACCOUNT_ID,
+            serverHomeDomain = DOMAIN,
+            network = Network.TESTNET,
+            httpClient = httpClient
+        ).jwtToken(
+            clientAccountId = CLIENT_CONTRACT_ID,
+            signers = listOf(KeyPair.random()),
+            signatureExpirationLedger = 1000000L
+        )
+
+        createMockClient(challenge, tokenResponse = """{"token": "$SUCCESS_JWT_TOKEN"}""").use { appClient ->
+            assertEquals(SUCCESS_JWT_TOKEN, login(appClient).token)
+            assertTrue(appClient.isActive)
+        }
+        createMockClient(challenge, challengeStatusCode = HttpStatusCode.BadRequest).use { appClient ->
+            assertFailsWith<Sep45ChallengeRequestException> { login(appClient) }
+            assertTrue(appClient.isActive)
+        }
+        createMockClient(challenge, tokenStatusCode = HttpStatusCode.Unauthorized).use { appClient ->
+            assertFailsWith<Sep45TokenSubmissionException> { login(appClient) }
+            assertTrue(appClient.isActive)
         }
     }
 }

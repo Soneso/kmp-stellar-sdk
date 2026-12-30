@@ -5,6 +5,9 @@
 package com.soneso.stellar.sdk.unitTests.sep.sep08
 
 import com.soneso.stellar.sdk.Network
+import com.soneso.stellar.sdk.horizon.HorizonServer
+import com.soneso.stellar.sdk.horizon.exceptions.BadRequestException
+import com.soneso.stellar.sdk.sep.sep01.StellarToml
 import com.soneso.stellar.sdk.sep.sep08.*
 import com.soneso.stellar.sdk.sep.sep08.exceptions.*
 import io.ktor.client.*
@@ -14,6 +17,7 @@ import io.ktor.client.request.HttpRequestData
 import io.ktor.http.*
 import io.ktor.http.content.*
 import io.ktor.serialization.kotlinx.json.*
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlin.test.*
@@ -296,6 +300,17 @@ class Sep08ServiceTest {
 
         assertNotNull(service)
         assertEquals(1, service.regulatedAssets.size)
+    }
+
+    @Test
+    fun testFromDomainRefusesAnInvalidHorizonUrl() = runTest {
+        assertFailsWith<URLParserException> {
+            Sep08Service.fromDomain(
+                domain = "goat.io",
+                horizonUrl = "https://horizon.example.com:port",
+                httpClient = createTomlMockClient(regulatedToml)
+            )
+        }
     }
 
     @Test
@@ -1175,13 +1190,14 @@ class Sep08ServiceTest {
 
     private fun createHorizonMockClient(
         accountJson: String,
+        status: HttpStatusCode = HttpStatusCode.OK,
         onRequest: ((HttpRequestData) -> Unit)? = null
     ): HttpClient {
         val mockEngine = MockEngine { request ->
             onRequest?.invoke(request)
             respond(
                 content = accountJson,
-                status = HttpStatusCode.OK,
+                status = status,
                 headers = headersOf(HttpHeaders.ContentType, "application/json")
             )
         }
@@ -1252,6 +1268,28 @@ class Sep08ServiceTest {
         )
 
         assertFalse(service.authorizationRequired(asset))
+    }
+
+    @Test
+    fun testAuthorizationRequiredLeavesTheHorizonServerOfTheAppOpen() = runTest {
+        val asset = RegulatedAsset("GOAT", issuerAccountId, "https://goat.io/tx_approve")
+        val found = createHorizonMockClient(issuerAccountJson(authRequired = true, authRevocable = true))
+        val missing = createHorizonMockClient("""{"status": 404}""", HttpStatusCode.NotFound)
+        fun service(client: HttpClient) = Sep08Service(
+            tomlData = StellarToml.parse(regulatedToml),
+            regulatedAssets = emptyList(),
+            network = Network.TESTNET,
+            horizonServer = HorizonServer("https://horizon-testnet.stellar.org", client, client)
+        )
+
+        found.use { client ->
+            assertTrue(service(client).authorizationRequired(asset))
+            assertTrue(client.isActive)
+        }
+        missing.use { client ->
+            assertFailsWith<BadRequestException> { service(client).authorizationRequired(asset) }
+            assertTrue(client.isActive)
+        }
     }
 
     // ========== RegulatedAsset Tests ==========

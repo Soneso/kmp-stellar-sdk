@@ -16,6 +16,7 @@ import io.ktor.client.engine.mock.*
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlin.test.*
@@ -874,5 +875,31 @@ class WebAuthJwtTokenTest {
         )
 
         assertEquals(sampleJwt, token.token)
+    }
+
+    @Test
+    fun testJwtTokenLeavesTheClientOfTheAppOpen() = runTest {
+        val clientKeyPair = KeyPair.random()
+        val challengeXdr = createValidChallengeXdr(clientKeyPair, testServerSecretSeed, testHomeDomain)
+        suspend fun login(httpClient: HttpClient) = WebAuth(
+            authEndpoint = testAuthEndpoint,
+            network = network,
+            serverSigningKey = KeyPair.fromSecretSeed(testServerSecretSeed).getAccountId(),
+            serverHomeDomain = testHomeDomain,
+            httpClient = httpClient
+        ).jwtToken(clientAccountId = clientKeyPair.getAccountId(), signers = listOf(clientKeyPair))
+
+        createMockClientForJwtToken(challengeXdr).use { appClient ->
+            assertEquals(sampleJwt, login(appClient).token)
+            assertTrue(appClient.isActive)
+        }
+        createMockClientForJwtToken(challengeXdr, getChallengeStatusCode = HttpStatusCode.BadRequest).use { appClient ->
+            assertFailsWith<ChallengeRequestException> { login(appClient) }
+            assertTrue(appClient.isActive)
+        }
+        createMockClientForJwtToken(challengeXdr, postTokenStatusCode = HttpStatusCode.Unauthorized).use { appClient ->
+            assertFailsWith<TokenSubmissionException> { login(appClient) }
+            assertTrue(appClient.isActive)
+        }
     }
 }

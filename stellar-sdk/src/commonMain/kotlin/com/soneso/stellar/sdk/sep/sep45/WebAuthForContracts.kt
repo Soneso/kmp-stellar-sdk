@@ -17,6 +17,7 @@ import com.soneso.stellar.sdk.readErrorBodyOrFallback
 import com.soneso.stellar.sdk.requireAddressCredentials
 import com.soneso.stellar.sdk.withUpdatedAddressCredentials
 import com.soneso.stellar.sdk.rpc.SorobanServer
+import com.soneso.stellar.sdk.sep.common.useHttpClient
 import com.soneso.stellar.sdk.sep.sep01.StellarToml
 import com.soneso.stellar.sdk.sep.sep45.exceptions.*
 import com.soneso.stellar.sdk.xdr.*
@@ -167,14 +168,6 @@ class WebAuthForContracts(
      * If false, uses application/json.
      */
     var useFormUrlEncoded: Boolean = true
-
-    /**
-     * HTTP client for authentication requests: the injected client, or
-     * [createDefaultHttpClient] when none is given.
-     */
-    private val client: HttpClient by lazy {
-        httpClient ?: createDefaultHttpClient()
-    }
 
     /**
      * The RPC URL for ledger queries: [sorobanRpcUrl], or the default server on testnet. Null when
@@ -537,6 +530,17 @@ class WebAuthForContracts(
             clientDomain?.let { parameters.append("client_domain", it) }
         }.buildString()
 
+        return useHttpClient(httpClient, ::createDefaultHttpClient) { client -> requestChallenge(client, url) }
+    }
+
+    /**
+     * Sends the challenge request to [url] with [client] and parses the response.
+     *
+     * @throws Sep45ChallengeRequestException If the request fails
+     * @throws Sep45TimeoutException If the request times out (HTTP 504)
+     * @throws Sep45UnknownResponseException If the server answers with an unexpected status
+     */
+    private suspend fun requestChallenge(client: HttpClient, url: String): Sep45ChallengeResponse {
         val response: HttpResponse = try {
             client.get(url) {
                 httpRequestHeaders?.forEach { (key, headerValue) ->
@@ -916,6 +920,17 @@ class WebAuthForContracts(
     ): Sep45AuthToken {
         val base64Xdr = encodeAuthorizationEntries(signedEntries)
 
+        return useHttpClient(httpClient, ::createDefaultHttpClient) { client -> submitEntries(client, base64Xdr) }
+    }
+
+    /**
+     * Sends the signed entries [base64Xdr] to the authentication endpoint with [client] and parses the token.
+     *
+     * @throws Sep45TokenSubmissionException If submission fails
+     * @throws Sep45TimeoutException If the request times out (HTTP 504)
+     * @throws Sep45UnknownResponseException If the server answers with an unexpected status
+     */
+    private suspend fun submitEntries(client: HttpClient, base64Xdr: String): Sep45AuthToken {
         // The token submission is not idempotent: the server consumes the challenge
         // nonce on the first attempt, so an automatically retried POST cannot succeed
         // and would replace the original error with an "invalid nonce" rejection.
