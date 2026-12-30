@@ -8,7 +8,8 @@ package com.soneso.stellar.sdk.sep.sep10.exceptions
  * Exception thrown when a web_auth_domain operation has an invalid value.
  *
  * SEP-10 Security Requirement: If a "web_auth_domain" ManageData operation is present,
- * its value MUST match the host part of the authentication endpoint URL.
+ * its value MUST match the host part of the authentication endpoint URL. When the URL writes a
+ * port, the host followed by that port is accepted too.
  *
  * The web_auth_domain operation provides additional protection against URL confusion attacks:
  * - It explicitly declares which domain is performing the authentication
@@ -18,6 +19,8 @@ package com.soneso.stellar.sdk.sep.sep10.exceptions
  * Example:
  * - If WEB_AUTH_ENDPOINT is "https://api.example.com/auth"
  * - Then web_auth_domain value MUST be "api.example.com"
+ * - If WEB_AUTH_ENDPOINT is "http://localhost:8080/auth"
+ * - Then web_auth_domain value MUST be "localhost" or "localhost:8080"
  *
  * Attack scenario prevented:
  * Without this check, a compromised or malicious server could serve challenges

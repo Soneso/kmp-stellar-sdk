@@ -278,7 +278,8 @@ fun interface ClientDomainSigningDelegate {
  * @property authEndpoint The authentication endpoint URL (from stellar.toml WEB_AUTH_ENDPOINT)
  * @property network The Stellar network (Network.PUBLIC or Network.TESTNET)
  * @property serverSigningKey The server's public signing key (from stellar.toml SIGNING_KEY)
- * @property serverHomeDomain The home domain of the server (used in challenge validation)
+ * @property serverHomeDomain The home domain of the server (sent in the challenge request and used in
+ *   challenge validation)
  * @property gracePeriodSeconds Grace period for time bounds validation (default: 300 seconds)
  * @property clientDomainSigningDelegate Optional delegate for external client domain signing
  */
@@ -499,7 +500,10 @@ class WebAuth(
      * @param clientAccountId Stellar account ID to authenticate (G... or M... address)
      * @param signers List of keypairs to sign the challenge (must include all required signers)
      * @param memo Optional ID memo for sub-account identification (used with G... addresses)
-     * @param homeDomain Optional home domain for multi-domain authentication servers
+     * @param homeDomain Home domain to send as `home_domain`. Normally left out: the SDK then sends
+     *   [serverHomeDomain], the domain of this [WebAuth]. To log in at another domain, create a [WebAuth]
+     *   for that domain, because its signing key comes from its own stellar.toml. An answer for any
+     *   domain other than [serverHomeDomain] fails with [InvalidHomeDomainException]
      * @param clientDomain Optional client domain for domain verification
      * @param clientDomainKeyPair Optional keypair for local client domain signing (from client domain's stellar.toml SIGNING_KEY)
      * @param clientDomainSigningDelegate Optional delegate for external client domain signing (HSM, custody, etc.)
@@ -616,7 +620,7 @@ class WebAuth(
      *
      * HTTP Request:
      * ```
-     * GET {authEndpoint}?account={clientAccountId}[&memo={memo}][&home_domain={homeDomain}][&client_domain={clientDomain}]
+     * GET {authEndpoint}?account={clientAccountId}[&memo={memo}]&home_domain={homeDomain}[&client_domain={clientDomain}]
      * ```
      *
      * Example - Basic challenge request:
@@ -646,7 +650,11 @@ class WebAuth(
      *
      * @param clientAccountId Stellar account ID to authenticate (G... or M... address)
      * @param memo Optional ID memo for sub-account identification
-     * @param homeDomain Optional home domain for multi-domain servers
+     * @param homeDomain Home domain to send as `home_domain`. Normally left out: the SDK then sends
+     *   [serverHomeDomain], the domain of this [WebAuth]. To log in at another domain, create a [WebAuth]
+     *   for that domain, because its signing key comes from its own stellar.toml. An answer for any
+     *   domain other than [serverHomeDomain] fails with [InvalidHomeDomainException] when the
+     *   challenge is validated
      * @param clientDomain Optional client domain for domain verification
      * @return ChallengeResponse containing challenge transaction XDR
      * @throws ChallengeRequestException If the request fails or returns an error
@@ -662,7 +670,7 @@ class WebAuth(
         validateChallengeRequest(clientAccountId, memo)
 
         // 2. Build URL with query parameters
-        val url = buildChallengeUrl(clientAccountId, memo, homeDomain, clientDomain)
+        val url = buildChallengeUrl(clientAccountId, memo, homeDomain ?: serverHomeDomain, clientDomain)
 
         // 3. Make HTTP GET request
         val response: HttpResponse = try {
@@ -789,14 +797,14 @@ class WebAuth(
     private fun buildChallengeUrl(
         clientAccountId: String,
         memo: Long?,
-        homeDomain: String?,
+        homeDomain: String,
         clientDomain: String?
     ): String {
         // Use Ktor's URL builder for proper encoding
         return URLBuilder(authEndpoint).apply {
             parameters.append("account", clientAccountId)
             memo?.let { parameters.append("memo", it.toString()) }
-            homeDomain?.let { parameters.append("home_domain", it) }
+            parameters.append("home_domain", homeDomain)
             clientDomain?.let { parameters.append("client_domain", it) }
         }.buildString()
     }
@@ -817,7 +825,8 @@ class WebAuth(
      * 7. First operation source must be client account
      * 8. First operation key must be "{serverHomeDomain} auth"
      * 9. Client domain operation source must match (if present)
-     * 10. Web auth domain value must match endpoint host (if present)
+     * 10. Web auth domain value must be the endpoint host, or its host and port when the endpoint URL
+     *     writes a port (if present)
      * 11. Time bounds must be set and current time must be within bounds
      * 12. Transaction must have exactly 1 signature (server's)
      * 13. Server signature must be valid
@@ -956,7 +965,8 @@ class WebAuth(
      * - First operation source must match client account
      * - First operation key must be "{serverHomeDomain} auth"
      * - Client domain operation source must match (if present)
-     * - Web auth domain value must match endpoint host (if present)
+     * - Web auth domain value must be the endpoint host, or its host and port when the endpoint URL
+     *   writes a port (if present)
      */
     private fun validateOperations(
         operations: List<OperationXdr>,
@@ -1013,18 +1023,24 @@ class WebAuth(
                         }
                     }
                     "web_auth_domain" -> {
-                        // Check #10: Web auth domain value must match endpoint host
+                        // Check #10: Web auth domain value must be the endpoint host, with or
+                        // without the port the endpoint URL writes. SEP-10 does not say whether
+                        // the value includes the port.
                         val dataValue = manageDataOp.dataValue
                             ?: throw InvalidWebAuthDomainException(authEndpoint, "")
 
                         val webAuthDomain = dataValue.value.decodeToString()
-                        val endpointHost = try {
-                            Url(authEndpoint).host
+                        val endpointUrl = try {
+                            Url(authEndpoint)
                         } catch (e: Exception) {
                             throw InvalidWebAuthDomainException(authEndpoint, webAuthDomain)
                         }
 
-                        if (webAuthDomain != endpointHost) {
+                        val endpointHost = endpointUrl.host
+                        val endpointPort = endpointUrl.specifiedPort
+                        val isHostWithPort =
+                            endpointPort != DEFAULT_PORT && webAuthDomain == "$endpointHost:$endpointPort"
+                        if (webAuthDomain != endpointHost && !isHostWithPort) {
                             throw InvalidWebAuthDomainException(endpointHost, webAuthDomain)
                         }
                     }

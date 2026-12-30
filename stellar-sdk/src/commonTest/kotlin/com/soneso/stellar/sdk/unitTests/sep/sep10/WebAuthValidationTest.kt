@@ -1112,4 +1112,62 @@ class WebAuthValidationTest {
             expectedMemo = memo
         )
     }
+
+    private suspend fun validateWebAuthDomain(authEndpoint: String, webAuthDomain: String) {
+        val clientKeyPair = KeyPair.random()
+        val challengeXdr = createValidChallengeXdr(
+            clientKeyPair = clientKeyPair,
+            includeWebAuthDomain = true,
+            webAuthDomainValue = webAuthDomain
+        )
+        WebAuth(
+            authEndpoint = authEndpoint,
+            network = network,
+            serverSigningKey = KeyPair.fromSecretSeed(testServerSecretSeed).getAccountId(),
+            serverHomeDomain = testHomeDomain
+        ).validateChallenge(challengeXdr = challengeXdr, clientAccountId = clientKeyPair.getAccountId())
+    }
+
+    @Test
+    fun testValidationAcceptsWebAuthDomainWithPortOfEndpoint() = runTest {
+        val accepted = listOf(
+            "http://localhost:8080/auth" to "localhost:8080",
+            "https://auth.example.com:443/auth" to "auth.example.com:443",
+            "http://auth.example.com:80/auth" to "auth.example.com:80",
+            "https://auth.example.com:80/auth" to "auth.example.com:80"
+        )
+        for ((endpoint, webAuthDomain) in accepted) {
+            validateWebAuthDomain(endpoint, webAuthDomain)
+        }
+    }
+
+    @Test
+    fun testValidationAcceptsWebAuthDomainWithoutPort() = runTest {
+        for (endpoint in listOf("http://localhost:8080/auth", "http://localhost:80/auth", "http://localhost/auth")) {
+            validateWebAuthDomain(endpoint, "localhost")
+        }
+    }
+
+    @Test
+    fun testValidationRejectsOtherWebAuthDomains() = runTest {
+        val rejected = listOf(
+            "http://localhost:8080/auth" to "localhost:9090",
+            "http://localhost:8080/auth" to "other.example.com:8080",
+            "http://localhost:8080/auth" to "other.example.com",
+            "http://localhost:8080/auth" to "8080",
+            "http://localhost:8080/auth" to ":8080",
+            "http://localhost:8080/auth" to "localhost:",
+            "http://localhost:8080/auth" to "localhost:80",
+            "http://localhost:8080/auth" to "localhost:08080",
+            "http://localhost:8080/auth" to "http://localhost:8080",
+            "https://auth.example.com/auth" to "auth.example.com:443",
+            "https://auth.example.com/auth" to "auth.example.com:0",
+            "http://auth.example.com/auth" to "auth.example.com:80"
+        )
+        for ((endpoint, webAuthDomain) in rejected) {
+            assertFailsWith<InvalidWebAuthDomainException>("$webAuthDomain at $endpoint") {
+                validateWebAuthDomain(endpoint, webAuthDomain)
+            }
+        }
+    }
 }
