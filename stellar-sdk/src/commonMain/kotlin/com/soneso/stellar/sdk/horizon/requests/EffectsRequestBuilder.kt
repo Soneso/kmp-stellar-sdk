@@ -68,12 +68,12 @@ class EffectsRequestBuilder(
     /**
      * Builds request to `GET /liquidity_pools/{poolId}/effects`
      *
-     * @param liquidityPoolId Liquidity pool for which to get effects
+     * @param liquidityPoolId Liquidity pool for which to get effects, in hexadecimal or as an `L...` address
      * @return Current [EffectsRequestBuilder] instance
      * @see [Effects for Liquidity Pool](https://developers.stellar.org/api/resources/liquiditypools/effects/)
      */
     fun forLiquidityPool(liquidityPoolId: String): EffectsRequestBuilder {
-        setSegments("liquidity_pools", liquidityPoolId, "effects")
+        setSegments("liquidity_pools", horizonLiquidityPoolId(liquidityPoolId), "effects")
         return this
     }
 

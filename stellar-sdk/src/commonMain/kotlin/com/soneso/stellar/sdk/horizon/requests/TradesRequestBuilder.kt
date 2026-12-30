@@ -56,12 +56,12 @@ class TradesRequestBuilder(
     /**
      * Returns trades for a specific liquidity pool.
      *
-     * @param liquidityPoolId Liquidity pool ID to filter trades by
+     * @param liquidityPoolId Liquidity pool ID to filter trades by, in hexadecimal or as an `L...` address
      * @return This request builder instance
      * @see <a href="https://developers.stellar.org/api/resources/liquiditypools/trades/">Trades for Liquidity Pool</a>
      */
     fun forLiquidityPool(liquidityPoolId: String): TradesRequestBuilder {
-        setSegments("liquidity_pools", liquidityPoolId, "trades")
+        setSegments("liquidity_pools", horizonLiquidityPoolId(liquidityPoolId), "trades")
         return this
     }
 

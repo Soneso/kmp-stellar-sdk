@@ -87,12 +87,12 @@ class TransactionsRequestBuilder(
      * Builds request to GET /liquidity_pools/{liquidity_pool_id}/transactions
      * Returns all transactions for a specific liquidity pool.
      *
-     * @param liquidityPoolId Liquidity pool ID for which to get transactions
+     * @param liquidityPoolId Liquidity pool ID for which to get transactions, in hexadecimal or as an `L...` address
      * @return This request builder instance
      * @see <a href="https://developers.stellar.org/api/resources/liquiditypools/transactions/">Transactions for Liquidity Pool</a>
      */
     fun forLiquidityPool(liquidityPoolId: String): TransactionsRequestBuilder {
-        setSegments("liquidity_pools", liquidityPoolId, "transactions")
+        setSegments("liquidity_pools", horizonLiquidityPoolId(liquidityPoolId), "transactions")
         return this
     }
 

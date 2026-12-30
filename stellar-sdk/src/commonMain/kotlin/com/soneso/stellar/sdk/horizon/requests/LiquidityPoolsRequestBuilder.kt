@@ -50,7 +50,7 @@ class LiquidityPoolsRequestBuilder(
     /**
      * Requests a specific liquidity pool by ID.
      *
-     * @param liquidityPoolId The liquidity pool ID to fetch
+     * @param liquidityPoolId The liquidity pool ID to fetch, in hexadecimal or as an `L...` address
      * @return The liquidity pool response
      * @throws NetworkException All the exceptions below are subclasses of NetworkException
      * @throws BadRequestException If the request fails due to a bad request (4xx)
@@ -63,7 +63,7 @@ class LiquidityPoolsRequestBuilder(
      * @see <a href="https://developers.stellar.org/api/resources/liquiditypools/single/">Liquidity Pool Details</a>
      */
     suspend fun liquidityPool(liquidityPoolId: String): LiquidityPoolResponse {
-        setSegments("liquidity_pools", liquidityPoolId)
+        setSegments("liquidity_pools", horizonLiquidityPoolId(liquidityPoolId))
         return executeGetRequest(buildUrl())
     }
 

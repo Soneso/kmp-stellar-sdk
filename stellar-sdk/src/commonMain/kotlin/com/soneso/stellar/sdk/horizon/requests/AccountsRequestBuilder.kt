@@ -89,7 +89,7 @@ class AccountsRequestBuilder(
     /**
      * Returns all accounts who have trustlines to the specified liquidity pool.
      *
-     * @param liquidityPoolId Liquidity Pool ID
+     * @param liquidityPoolId Liquidity Pool ID, in hexadecimal or as an `L...` address
      * @return This request builder instance
      * @throws IllegalArgumentException If asset, signer, or sponsor parameters are already set
      * @see <a href="https://developers.stellar.org/api/resources/accounts/list/">Accounts</a>
@@ -104,7 +104,7 @@ class AccountsRequestBuilder(
         require(uriBuilder.parameters[SPONSOR_PARAMETER_NAME] == null) {
             "cannot set both sponsor and liquidity_pool"
         }
-        uriBuilder.parameters[LIQUIDITY_POOL_PARAMETER_NAME] = liquidityPoolId
+        uriBuilder.parameters[LIQUIDITY_POOL_PARAMETER_NAME] = horizonLiquidityPoolId(liquidityPoolId)
         return this
     }
 
