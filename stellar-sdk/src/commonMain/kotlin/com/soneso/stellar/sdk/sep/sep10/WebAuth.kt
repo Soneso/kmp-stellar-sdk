@@ -14,6 +14,7 @@ import com.soneso.stellar.sdk.Transaction
 import com.soneso.stellar.sdk.DecoratedSignature
 import com.soneso.stellar.sdk.isFatal
 import com.soneso.stellar.sdk.readErrorBodyOrFallback
+import com.soneso.stellar.sdk.sep.common.useHttpClient
 import com.soneso.stellar.sdk.sep.sep01.StellarToml
 import com.soneso.stellar.sdk.sep.sep10.exceptions.*
 import com.soneso.stellar.sdk.xdr.*
@@ -293,14 +294,6 @@ class WebAuth(
     private val httpRequestHeaders: Map<String, String>? = null,
     val clientDomainSigningDelegate: ClientDomainSigningDelegate? = null
 ) {
-
-    /**
-     * HTTP client for authentication requests: the injected client, or
-     * [createDefaultHttpClient] when none is given.
-     */
-    private val client: HttpClient by lazy {
-        httpClient ?: createDefaultHttpClient()
-    }
 
     companion object {
         /**
@@ -666,7 +659,16 @@ class WebAuth(
         // 2. Build URL with query parameters
         val url = buildChallengeUrl(clientAccountId, memo, homeDomain ?: serverHomeDomain, clientDomain)
 
-        // 3. Make HTTP GET request
+        // 3. Send the request and handle the response
+        return useHttpClient(httpClient, ::createDefaultHttpClient) { client -> requestChallenge(client, url) }
+    }
+
+    /**
+     * Sends the challenge request to [url] with [client] and parses the response.
+     *
+     * @throws ChallengeRequestException If the request fails or the server returns an error
+     */
+    private suspend fun requestChallenge(client: HttpClient, url: String): ChallengeResponse {
         val response: HttpResponse = try {
             client.get(url) {
                 // Add custom headers if provided
@@ -686,7 +688,6 @@ class WebAuth(
             )
         }
 
-        // 4. Handle HTTP status codes
         return when (response.status.value) {
             200 -> {
                 // Parse successful response
@@ -1349,7 +1350,16 @@ class WebAuth(
         // 2. Create request body
         val requestBody = TokenSubmissionRequest(transaction = signedChallengeXdr)
 
-        // 3. Make HTTP POST request
+        // 3. Send the request and handle the response
+        return useHttpClient(httpClient, ::createDefaultHttpClient) { client -> submitChallenge(client, requestBody) }
+    }
+
+    /**
+     * Sends [requestBody] to the authentication endpoint with [client] and parses the token.
+     *
+     * @throws TokenSubmissionException If submission fails or server returns an error
+     */
+    private suspend fun submitChallenge(client: HttpClient, requestBody: TokenSubmissionRequest): AuthToken {
         // The signed challenge is single-use: an automatically retried POST after a
         // server error can be rejected as a replay and would mask the original error,
         // so per-request retries are disabled. Retrying requires a new challenge round.
@@ -1374,7 +1384,6 @@ class WebAuth(
             )
         }
 
-        // 4. Handle HTTP response
         return when (response.status.value) {
             200 -> {
                 // Parse successful response

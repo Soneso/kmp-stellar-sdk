@@ -694,13 +694,13 @@ class ContractClient private constructor(
             network: Network
         ): ContractClient {
             requireContractStrKey(contractId, "The contract to load")
-            val server = sorobanServerFor(rpcUrl)
-            return forContractInternal(contractId, rpcUrl, network, server)
+            return forContractInternal(contractId, rpcUrl, network, sorobanServerFor(rpcUrl))
         }
 
         /**
          * [forContract] with the server that loads the spec supplied by the caller, the seam
-         * through which unit tests inject a mocked server.
+         * through which unit tests inject a mocked server. The server is closed when the spec
+         * is loaded or cannot be loaded; the returned client has a server of its own.
          */
         internal suspend fun forContractInternal(
             contractId: String,
@@ -709,17 +709,19 @@ class ContractClient private constructor(
             server: SorobanServer
         ): ContractClient {
             val contractSpec = try {
-                val contractInfo = server.loadContractInfoForContractId(contractId)
-                if (contractInfo?.specEntries?.isNotEmpty() == true) {
-                    ContractSpec(contractInfo.specEntries)
-                } else if (contractInfo == null && isStellarAssetContract(contractId, server)) {
-                    ContractSpec(SACClient.specEntries())
-                } else {
-                    // forContract guarantees a usable spec; an empty spec entry set is a load failure.
-                    throw IllegalStateException(
-                        "Contract spec not found for contract $contractId. " +
-                        "Ensure the contract is deployed and has a valid spec."
-                    )
+                server.use { rpc ->
+                    val contractInfo = rpc.loadContractInfoForContractId(contractId)
+                    if (contractInfo?.specEntries?.isNotEmpty() == true) {
+                        ContractSpec(contractInfo.specEntries)
+                    } else if (contractInfo == null && isStellarAssetContract(contractId, rpc)) {
+                        ContractSpec(SACClient.specEntries())
+                    } else {
+                        // forContract guarantees a usable spec; an empty spec entry set is a load failure.
+                        throw IllegalStateException(
+                            "Contract spec not found for contract $contractId. " +
+                            "Ensure the contract is deployed and has a valid spec."
+                        )
+                    }
                 }
             } catch (e: IllegalStateException) {
                 throw e
@@ -1022,16 +1024,18 @@ class ContractClient private constructor(
             val wasmHash = hexStringToByteArray(wasmId)
 
             // Deploy contract
-            val contractId = deployContractInternal(
-                wasmHash = wasmHash,
-                constructorParams = constructorArgs,
-                source = source,
-                signer = signer,
-                network = network,
-                rpcUrl = rpcUrl,
-                salt = salt,
-                server = sorobanServerFor(rpcUrl)
-            )
+            val contractId = sorobanServerFor(rpcUrl).use { rpc ->
+                deployContractInternal(
+                    wasmHash = wasmHash,
+                    constructorParams = constructorArgs,
+                    source = source,
+                    signer = signer,
+                    network = network,
+                    rpcUrl = rpcUrl,
+                    salt = salt,
+                    server = rpc
+                )
+            }
 
             return clientForDeployedContract(contractId, rpcUrl, network, contractInfo, loadSpec)
         }
@@ -1263,9 +1267,7 @@ class ContractClient private constructor(
             signer: KeyPair,
             network: Network,
             rpcUrl: String
-        ): String {
-            val server = sorobanServerFor(rpcUrl)
-
+        ): String = sorobanServerFor(rpcUrl).use { server ->
             val account = server.getAccount(source)
 
             val uploadFunction = HostFunctionXdr.Wasm(wasmBytes)
@@ -1301,11 +1303,9 @@ class ContractClient private constructor(
 
             requireSuccessfulTransaction("WASM upload transaction", sendResponse.hash, rpcResponse)
 
-            val wasmId = rpcResponse.getWasmId()
+            // Already in hex format
+            rpcResponse.getWasmId()
                 ?: throw IllegalStateException("Failed to extract WASM ID from transaction response")
-
-            // Return the hex string directly (already in hex format from getWasmId())
-            return wasmId
         }
 
         /**
@@ -1363,16 +1363,18 @@ class ContractClient private constructor(
             val wasmHash = hexStringToByteArray(wasmId)
 
             // Deploy contract
-            val contractId = deployContractInternal(
-                wasmHash = wasmHash,
-                constructorParams = constructorXdr,
-                source = source,
-                signer = signer,
-                network = network,
-                rpcUrl = rpcUrl,
-                salt = salt,
-                server = sorobanServerFor(rpcUrl)
-            )
+            val contractId = sorobanServerFor(rpcUrl).use { rpc ->
+                deployContractInternal(
+                    wasmHash = wasmHash,
+                    constructorParams = constructorXdr,
+                    source = source,
+                    signer = signer,
+                    network = network,
+                    rpcUrl = rpcUrl,
+                    salt = salt,
+                    server = rpc
+                )
+            }
 
             return clientForDeployedContract(contractId, rpcUrl, network, contractInfo, loadSpec)
         }
