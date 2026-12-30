@@ -383,7 +383,7 @@ class StellarConfig private constructor(
         fun publicNet() = StellarConfig(
             horizon = HorizonServer("https://horizon.stellar.org"),
             network = Network.PUBLIC,
-            rpcServer = SorobanServer("https://rpc.stellar.org")
+            rpcServer = SorobanServer("https://...") // the RPC server of your provider
         )
     }
 }
