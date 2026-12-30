@@ -2,9 +2,9 @@ package com.soneso.stellar.sdk.unitTests.horizon.requests
 
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.horizon.HorizonServer
-import com.soneso.stellar.sdk.horizon.requests.sseRequest
-import com.soneso.stellar.sdk.horizon.responses.Response
+import com.soneso.stellar.sdk.horizon.requests.openSseConnection
 import com.soneso.stellar.sdk.unitTests.FirstRequestCapture
+import com.soneso.stellar.sdk.unitTests.RequestCapturedException
 import com.soneso.stellar.sdk.unitTests.assertSdkClientIdentification
 import io.ktor.client.*
 import io.ktor.client.engine.mock.*
@@ -12,25 +12,21 @@ import io.ktor.client.plugins.*
 import io.ktor.client.request.*
 import io.ktor.http.*
 import io.ktor.utils.io.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.test.runTest
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
+import kotlinx.coroutines.withContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.fail
+import kotlin.time.Duration.Companion.seconds
 
 /**
- * Tests for the request the native `sseRequest` implementation sends.
- *
- * The HTTP clients are Ktor `MockEngine` clients with `HttpTimeout` installed, which
- * `sseRequest` requires because it configures per-request timeouts. The mock response body is
- * empty, so the stream ends after the request and `sseRequest` returns.
+ * Tests for the request the native [openSseConnection] sends.
  */
 class SSEStreamNativeTest {
-
-    @Serializable
-    private data class StreamedRecord(@SerialName("id") val id: String) : Response()
 
     private val streamUrl = Url("https://horizon.example.org/transactions")
 
@@ -64,15 +60,11 @@ class SSEStreamNativeTest {
     }
 
     private suspend fun captureStreamRequest(client: HttpClient, requests: List<HttpRequestData>): HttpRequestData {
-        sseRequest(
-            httpClient = client,
-            url = streamUrl,
-            lastEventId = null,
-            serializer = StreamedRecord.serializer(),
-            onEvent = { _, _ -> },
-            onFailure = { error, _ -> fail("Unexpected stream failure: $error") },
-            onClose = {}
-        )
+        // The mock engine answers in real time, which the virtual time of runTest does not wait for.
+        withContext(Dispatchers.Default) {
+            openSseConnection(this, client, streamUrl, lastEventId = null, responseTimeout = 30.seconds)
+            coroutineContext.cancelChildren()
+        }
 
         assertEquals(1, requests.size, "Exactly one request expected")
         return requests[0]
@@ -123,15 +115,11 @@ class SSEStreamNativeTest {
         val client = HorizonServer.createDefaultHttpClient()
         val capture = FirstRequestCapture(client)
         try {
-            sseRequest(
-                httpClient = client,
-                url = streamUrl,
-                lastEventId = null,
-                serializer = StreamedRecord.serializer(),
-                onEvent = { _, _ -> },
-                onFailure = { _, _ -> },
-                onClose = {}
-            )
+            assertFailsWith<RequestCapturedException> {
+                withContext(Dispatchers.Default) {
+                    openSseConnection(this, client, streamUrl, lastEventId = null, responseTimeout = 30.seconds)
+                }
+            }
 
             assertSdkClientIdentification(capture.request ?: fail("No request reached the send pipeline"))
         } finally {
@@ -139,3 +127,5 @@ class SSEStreamNativeTest {
         }
     }
 }
+
+internal actual suspend fun withoutEventSource(block: suspend () -> Unit) = block()

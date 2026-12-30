@@ -31,14 +31,13 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 /**
- * Tests for [SSEStream] against the JVM `sseRequest` implementation.
+ * Tests for [SSEStream] through its public factory on the JVM.
  *
- * The stream runs its monitor and connection coroutines on [kotlinx.coroutines.Dispatchers.Default]
- * with real `delay`s, so these tests wait on wall-clock time instead of using `runTest`'s virtual
- * time. The HTTP client is a Ktor `MockEngine` with `HttpTimeout` installed, which `sseRequest`
- * requires because it configures per-request timeouts.
+ * Such a stream runs on [kotlinx.coroutines.Dispatchers.Default] with real `delay`s, so these tests
+ * wait on wall-clock time instead of using `runTest`'s virtual time.
  */
 class SSEStreamTest {
 
@@ -122,15 +121,19 @@ class SSEStreamTest {
         return stream
     }
 
-    /** MockEngine that replays [bodies] in order, repeating the last one for further requests. */
+    /**
+     * MockEngine that answers with [bodies] in order and with an empty body afterwards. Every
+     * connection stays open after its body until the stream ends it.
+     */
     private fun engineServing(vararg bodies: String): Pair<MockEngine, CopyOnWriteArrayList<HttpRequestData>> {
         val requests = CopyOnWriteArrayList<HttpRequestData>()
         val index = AtomicInteger(0)
         val engine = MockEngine { request ->
             requests.add(request)
-            val body = bodies[minOf(index.getAndIncrement(), bodies.size - 1)]
+            val channel = ByteChannel(autoFlush = true)
+            channel.writeStringUtf8(bodies.getOrElse(index.getAndIncrement()) { "" })
             respond(
-                content = ByteReadChannel(body),
+                content = channel,
                 status = HttpStatusCode.OK,
                 headers = headersOf(HttpHeaders.ContentType, "text/event-stream")
             )
@@ -147,8 +150,8 @@ class SSEStreamTest {
         startStream(engine, listener)
 
         awaitUntil(description = "two events delivered") { listener.events.size >= 2 }
-        assertContentEquals(listOf("a", "b"), listener.events.take(2).map { it.id })
-        assertContentEquals(listOf("first", "second"), listener.events.take(2).map { it.value })
+        assertContentEquals(listOf("a", "b"), listener.events.map { it.id })
+        assertContentEquals(listOf("first", "second"), listener.events.map { it.value })
         assertTrue(listener.failures.isEmpty(), "No failure expected, got ${listener.failures}")
     }
 
@@ -219,8 +222,8 @@ class SSEStreamTest {
 
     @Test
     fun testReconnectResumesFromLastEventIdAndCursor() {
-        val first = sseEvent("55", record("a", "77", "x"))
-        val (engine, requests) = engineServing(first, "")
+        val first = sseEvent("55", record("a", "77", "x")) + CLOSE
+        val (engine, requests) = engineServing(first)
         val listener = RecordingListener()
 
         startStream(engine, listener)
@@ -394,8 +397,51 @@ class SSEStreamTest {
         assertEquals(
             requestsAtClose,
             requests.size,
-            "close() stops the monitor, so no reconnect is attempted despite the short reconnect timeout"
+            "No reconnect is attempted after close() despite the short reconnect timeout"
         )
+    }
+
+    @Test
+    fun testExceptionOfOnFailureLeavesTheStreamUncaughtAndIsNotReportedAgain() {
+        // runTest throws an exception that no coroutine has caught, so this holds on the JVM only,
+        // where the test result is not a promise.
+        for (answer in listOf(refuses(HttpStatusCode.NotFound), staysOpen("data: unreadable\n\n" + records(1)))) {
+            var log = emptyList<String>()
+            val uncaught = assertFailsWith<UnsupportedOperationException> {
+                streamTest(answer) {
+                    log = this.log
+                    afterFailure = { throw UnsupportedOperationException("app") }
+                    start()
+                    pass(200.seconds)
+                }
+            }
+            assertEquals("app", uncaught.message)
+            assertEquals(1, log.count { " request " in it }, "The stream has ended: $log")
+            assertEquals(1, log.count { " failure " in it }, "One report: $log")
+            assertEquals(2, log.size, "$log")
+        }
+    }
+
+    @Test
+    fun testVirtualMachineErrorEndsTheStreamUncaughtWithoutAReport() {
+        val breaks: StreamAnswer = { throw StackOverflowError("vm") }
+        val ends = listOf(
+            breaks to listOf("0 request cursor=null id=null"),
+            staysOpen(records(1, 2)) to listOf("0 request cursor=null id=null", "0 r1")
+        )
+        for ((answer, expected) in ends) {
+            var log = emptyList<String>()
+            val uncaught = assertFailsWith<StackOverflowError> {
+                streamTest(answer) {
+                    log = this.log
+                    afterEvent = { throw StackOverflowError("vm") }
+                    start()
+                    pass(200.seconds)
+                }
+            }
+            assertEquals("vm", uncaught.message)
+            assertEquals(expected, log)
+        }
     }
 
     @Test
@@ -464,7 +510,7 @@ class SSEStreamTest {
 
     @Test
     fun testReconnectTargetsTheSameEndpointAsTheInitialConnect() {
-        val (engine, requests) = engineServing(sseEvent("1", record("a", "1", "x")), "")
+        val (engine, requests) = engineServing(sseEvent("1", record("a", "1", "x")) + CLOSE)
         val client = sseClient(engine)
         val listener = RecordingListener()
 
@@ -529,3 +575,5 @@ class SSEStreamTest {
         private val CLAIMABLE_BALANCE_SPELLINGS = ClaimableBalanceVectors.spellings
     }
 }
+
+internal actual suspend fun withoutEventSource(block: suspend () -> Unit) = block()

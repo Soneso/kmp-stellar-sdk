@@ -153,12 +153,12 @@ abstract class RequestBuilder(
 
     /**
      * Creates a Server-Sent Events (SSE) stream for this request.
-     * The stream will automatically reconnect on connection loss and resume from the last received event.
+     * The stream will automatically reconnect on connection loss and resume after the last received record.
      *
      * @param T The type of response objects expected from the stream
      * @param serializer The serializer for deserializing event data
      * @param listener The event listener for handling incoming events and failures
-     * @param reconnectTimeout Optional custom reconnection timeout (default: 15 seconds)
+     * @param reconnectTimeout The time a connection may stay without data before it is replaced (default: 75 seconds)
      * @return An SSEStream instance that can be closed to stop streaming
      *
      * @see SSEStream

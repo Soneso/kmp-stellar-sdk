@@ -1,271 +1,195 @@
 package com.soneso.stellar.sdk.horizon.requests
 
-import com.soneso.stellar.sdk.currentTimeMillis
+import com.soneso.stellar.sdk.HttpTimeouts
+import com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException
+import com.soneso.stellar.sdk.horizon.exceptions.NetworkException
 import com.soneso.stellar.sdk.horizon.responses.Pageable
 import com.soneso.stellar.sdk.horizon.responses.Response
-import com.soneso.stellar.sdk.isFatal
+import com.soneso.stellar.sdk.isFatalPlatformError
 import io.ktor.client.*
+import io.ktor.client.plugins.*
+import io.ktor.client.request.*
+import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.InternalAPI
 import io.ktor.utils.io.readUTF8Line
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
 import kotlin.concurrent.Volatile
-import kotlin.coroutines.coroutineContext
 import kotlin.time.Duration
-import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 /**
  * Manages a Server-Sent Events (SSE) stream from a Horizon API endpoint.
- * Provides automatic reconnection, cursor management, and event delivery.
  *
- * This class handles:
- * - Auto-reconnect with configurable timeout
- * - Cursor tracking to resume from the last received event
- * - Event filtering (ignoring "hello" and "byebye" messages)
- * - Thread-safe lifecycle management
- * - Proper resource cleanup
+ * The stream runs until [close] is called and reconnects by itself:
+ * - Horizon ends every connection after a number of records or about 55 seconds. The stream then
+ *   connects again at once and goes on after the last received record.
+ * - A connection that fails is reported once to [EventListener.onFailure]. The next attempt follows
+ *   after 3, 6, 12, 24 and then every 30 seconds, or, outside the browser, after the `Retry-After`
+ *   of the server when that is longer. A received record sets the delay back to 3 seconds.
+ *
+ * An app that wants a new stream, for example with another cursor, closes the old one first: a
+ * stream that is not closed keeps delivering events beside the new one.
+ *
+ * Close the streams before the [com.soneso.stellar.sdk.horizon.HorizonServer] or the HTTP client
+ * they were created from. A stream whose client is closed ends without a report, but a stream in
+ * the browser does not use that client and goes on.
  *
  * @param T The type of response objects expected from the stream
- * @property reconnectTimeout Duration to wait before attempting reconnection (default: 15 seconds)
+ * @property reconnectTimeout The time a connection may stay without data before it is replaced, and
+ *   the time the server has to answer a request (default: 75 seconds, above the 55 seconds after
+ *   which Horizon ends a connection)
  */
 class SSEStream<T : Response> internal constructor(
     private val httpClient: HttpClient,
     private val requestBuilder: RequestBuilder,
     private val serializer: KSerializer<T>,
     private val listener: EventListener<T>,
-    val reconnectTimeout: Duration = DEFAULT_RECONNECT_TIMEOUT
+    val reconnectTimeout: Duration = DEFAULT_RECONNECT_TIMEOUT,
+    dispatcher: CoroutineDispatcher = Dispatchers.Default
 ) {
-    @Volatile
-    private var isStopped = false
-
-    @Volatile
-    private var isClosed = true
-
-    @Volatile
-    private var latestEventTime = 0L
-
     @Volatile
     private var lastEventIdValue: String? = null
 
-    @Volatile
-    private var currentListenerId = 0L
+    /** Failed attempts since the last received record or regular close by the server. */
+    private var failedAttempts = 0
 
-    private var streamJob: Job? = null
-    private var monitorJob: Job? = null
-    private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    private val scope = CoroutineScope(dispatcher + SupervisorJob())
 
     /**
-     * Returns the paging token (cursor) of the last received event.
+     * Returns the paging token (cursor) of the last received record.
      * This can be used to resume streaming from a specific point.
      *
-     * @return The last event ID (paging token), or null if no events have been received
+     * A record that could not be read and was reported to [EventListener.onFailure] counts as
+     * received: a stream that starts from this token does not deliver it again.
+     *
+     * @return The last event ID (paging token), or null if no record with an ID has been received
      */
     val lastPagingToken: String?
         get() = lastEventIdValue
 
     init {
-        start()
+        scope.launch { keepConnected() }
     }
 
-    /**
-     * Starts the SSE stream monitoring and connection management.
-     * This method is called automatically by the constructor.
-     */
-    private fun start() {
-        if (isStopped) {
-            throw IllegalStateException("Stream has already been stopped")
-        }
-
-        // Start monitoring job that checks connection health
-        monitorJob = scope.launch {
-            while (isActive && !isStopped) {
-                val currentTime = currentTimeMillis()
-                val timeSinceLastEvent = currentTime - latestEventTime
-
-                if (timeSinceLastEvent > reconnectTimeout.inWholeMilliseconds) {
-                    latestEventTime = currentTime
-                    if (!isClosed) {
-                        isClosed = true
-                    }
-                }
-
-                if (isClosed && !isStopped) {
-                    isClosed = false
-                    restart()
-                }
-
-                delay(MONITOR_INTERVAL)
-            }
+    /** Runs one attempt after the other until the stream is closed. */
+    private suspend fun keepConnected() {
+        while (true) {
+            val failure = runAttempt() ?: continue
+            failedAttempts++
+            val refusal = failure as? HttpResponseException
+            reportFailure(failure, refusal?.status?.value)
+            delay(reconnectDelay(failedAttempts, refusal?.retryAfter))
         }
     }
 
     /**
-     * Restarts the SSE connection.
-     * Cancels the current stream and creates a new one with the latest cursor.
-     */
-    private fun restart() {
-        // Cancel existing stream
-        streamJob?.cancel()
-
-        // Increment listener ID to ignore events from old connections
-        currentListenerId++
-        val newListenerId = currentListenerId
-
-        // Start new stream
-        streamJob = scope.launch {
-            try {
-                doStreamRequest(newListenerId)
-            } catch (e: CancellationException) {
-                // Expected when closing
-            } catch (e: Throwable) {
-                // Throwable rather than Exception: on Kotlin/JS the HTTP engine reports
-                // connectivity failures as kotlin.Error, which would otherwise escape the
-                // stream coroutine instead of being reported and triggering a reconnect.
-                if (isFatal(e)) throw e
-                if (!isStopped && newListenerId == currentListenerId) {
-                    listener.onFailure(e, null)
-                    // Mark as closed to trigger reconnect
-                    if (!isClosed) {
-                        isClosed = true
-                    }
-                }
-            }
-        }
-    }
-
-    /**
-     * Platform-specific SSE request implementation.
-     * This method is expected to be implemented by platform-specific code.
+     * Runs one connection and delivers its records.
      *
-     * @param listenerId The unique ID for this listener instance
+     * @return The failure that ended the connection, or null after a regular end
      */
-    private suspend fun doStreamRequest(listenerId: Long) {
-        val url = requestBuilder.buildUrl()
-        sseRequest(
-            httpClient = httpClient,
-            url = url,
-            lastEventId = lastEventIdValue,
-            serializer = serializer,
-            onEvent = { eventId, data ->
-                handleEvent(listenerId, eventId, data)
-            },
-            onFailure = { error, statusCode ->
-                handleFailure(listenerId, error, statusCode)
-            },
-            onClose = {
-                handleClose(listenerId)
+    private suspend fun runAttempt(): Throwable? {
+        var failure: Throwable? = null
+        connectionRecords()
+            // Holds failures of the connection only: an exception that leaves deliver() passes through.
+            .catch { error ->
+                val clientClosed = error is CancellationException && !httpClient.isActive
+                if (clientClosed || isFatalPlatformError(error)) throw error
+                failure = error
             }
-        )
+            .collect { record -> deliver(record) }
+        return failure
     }
 
     /**
-     * Handles an incoming SSE event.
-     *
-     * @param listenerId The listener ID that received the event
-     * @param eventId The event ID from the SSE stream
-     * @param data The event data as a string
+     * The records of one new connection. The flow completes when the connection ends regularly, by
+     * the `close` event of the server or after [reconnectTimeout] without an event, and throws when
+     * the connection fails.
      */
-    private fun handleEvent(listenerId: Long, eventId: String?, data: String) {
-        if (isStopped || listenerId != currentListenerId) {
+    private fun connectionRecords(): Flow<ServerSentEvent> = flow {
+        coroutineScope {
+            val connection = openSseConnection(
+                scope = this,
+                httpClient = httpClient,
+                url = requestBuilder.buildUrl(),
+                lastEventId = lastEventIdValue,
+                responseTimeout = reconnectTimeout
+            )
+            while (true) {
+                val event = withTimeoutOrNull(reconnectTimeout) { connection.nextEvent() } ?: break
+                when (event.type) {
+                    OPEN_EVENT -> continue
+                    CLOSE_EVENT -> {
+                        failedAttempts = 0
+                        break
+                    }
+                    ERROR_EVENT -> throw NetworkException(message = event.data)
+                    else -> emit(event)
+                }
+            }
+            coroutineContext.cancelChildren()
+        }
+    }
+
+    /**
+     * Counts [event] as received and hands its record to the listener. A record that cannot be read
+     * and an exception of [EventListener.onEvent] go to [EventListener.onFailure].
+     */
+    private suspend fun deliver(event: ServerSentEvent) {
+        // Control messages that arrive without their event name.
+        if (event.data == "\"hello\"" || event.data == "\"byebye\"") {
             return
         }
 
-        // Update timestamp
-        latestEventTime = currentTimeMillis()
+        val decoded = runCatching { deserializeJson(event.data, serializer) }
+            .onFailure { if (isFatalPlatformError(it)) throw it }
 
-        // Ignore system messages
-        if (data == "\"hello\"" || data == "\"byebye\"") {
-            return
-        }
+        // A record that a closed stream does not deliver does not count as received.
+        currentCoroutineContext().ensureActive()
+        failedAttempts = 0
+        event.id?.let { lastEventIdValue = it }
 
         try {
-            // Deserialize the event
-            val event = deserializeJson(data, serializer)
-
-            // Update cursor if this is a pageable response
-            if (event is Pageable) {
-                requestBuilder.cursor(event.pagingToken)
+            // The cursor of the URL serves the browser, which cannot send the Last-Event-ID header.
+            event.id?.let { requestBuilder.cursor(it) }
+            val record = decoded.getOrThrow()
+            if (record is Pageable) {
+                requestBuilder.cursor(record.pagingToken)
             }
-
-            // Store last event ID
-            if (eventId != null) {
-                lastEventIdValue = eventId
-            }
-
-            // Deliver event to listener
-            listener.onEvent(event)
-        } catch (e: Exception) {
-            listener.onFailure(e, null)
+            listener.onEvent(record)
+        } catch (e: Throwable) {
+            // A CancellationException here comes from the code of the app and does not cancel the stream.
+            if (isFatalPlatformError(e)) throw e
+            reportFailure(e, null)
         }
     }
 
-    /**
-     * Handles a stream failure.
-     *
-     * @param listenerId The listener ID that encountered the failure
-     * @param error The error that occurred
-     * @param statusCode The HTTP status code, if available
-     */
-    private fun handleFailure(listenerId: Long, error: Throwable, statusCode: Int?) {
-        if (isStopped || listenerId != currentListenerId) {
-            return
-        }
-
-        // A fatal failure (coroutine cancellation, platform-fatal error) must never be
-        // reclassified as a reconnectable network error or delivered as a stream failure;
-        // let it propagate.
-        if (isFatal(error)) throw error
-
-        // Network errors should trigger reconnect, not failure callback
-        if (isNetworkError(error)) {
-            if (!isClosed) {
-                isClosed = true
-            }
-        } else {
-            listener.onFailure(error, statusCode)
-        }
+    /** Hands [error] to the listener unless the stream has been closed. */
+    private suspend fun reportFailure(error: Throwable, responseCode: Int?) {
+        currentCoroutineContext().ensureActive()
+        listener.onFailure(error, responseCode)
     }
 
     /**
-     * Handles stream closure.
-     *
-     * @param listenerId The listener ID for the closed stream
-     */
-    private fun handleClose(listenerId: Long) {
-        if (isStopped || listenerId != currentListenerId) {
-            return
-        }
-        if (!isClosed) {
-            isClosed = true
-        }
-    }
-
-    /**
-     * Closes the SSE stream and releases all resources.
-     * After calling this method, the stream cannot be restarted.
+     * Closes the SSE stream: its connection is closed, and no event or failure is delivered and no
+     * request is sent afterwards. A listener call that is running on another thread completes.
+     * The HTTP client stays open. After calling this method, the stream cannot be restarted.
      */
     fun close() {
-        if (!isStopped) {
-            isStopped = true
-            streamJob?.cancel()
-            monitorJob?.cancel()
-            scope.cancel()
-        }
+        scope.cancel()
     }
 
     companion object {
         /**
-         * Default timeout before attempting to reconnect (15 seconds).
+         * Default time a connection may stay without data before it is replaced (75 seconds).
          */
-        val DEFAULT_RECONNECT_TIMEOUT: Duration = 15.seconds
-
-        /**
-         * Interval for checking connection health (200 milliseconds).
-         */
-        private val MONITOR_INTERVAL: Duration = 200.milliseconds
+        val DEFAULT_RECONNECT_TIMEOUT: Duration = 75.seconds
 
         /**
          * Creates and starts a new SSE stream.
@@ -275,7 +199,7 @@ class SSEStream<T : Response> internal constructor(
          * @param requestBuilder The request builder containing URL and parameters
          * @param serializer The serializer for deserializing event data
          * @param listener The event listener for callbacks
-         * @param reconnectTimeout Optional custom reconnect timeout
+         * @param reconnectTimeout The time a connection may stay without data before it is replaced
          * @return A new SSEStream instance
          */
         fun <T : Response> create(
@@ -290,87 +214,174 @@ class SSEStream<T : Response> internal constructor(
     }
 }
 
+/** Name of the event Horizon sends when a connection opens. */
+internal const val OPEN_EVENT = "open"
+
+/** Name of the event Horizon sends before it ends a connection regularly. */
+internal const val CLOSE_EVENT = "close"
+
+/** Name of the event with which Horizon stops an open connection; its data is plain text. */
+internal const val ERROR_EVENT = "error"
+
+/** Delays in seconds before the attempts that follow failed ones; the last one repeats. */
+private val RECONNECT_DELAYS_SECONDS = listOf(3, 6, 12, 24, 30)
+
 /**
- * Platform-specific SSE request implementation.
- * Expected to be implemented by each platform.
+ * Returns the delay before the next attempt after [failedAttempts] failed ones in a row, one or
+ * more. [retryAfter] is the delay the server asked for, if any, and counts when it is longer.
  */
-internal expect suspend fun <T : Response> sseRequest(
+internal fun reconnectDelay(failedAttempts: Int, retryAfter: Duration?): Duration {
+    val delay = RECONNECT_DELAYS_SECONDS.getOrElse(failedAttempts - 1) { RECONNECT_DELAYS_SECONDS.last() }.seconds
+    return maxOf(delay, retryAfter ?: Duration.ZERO)
+}
+
+/**
+ * One complete event of an SSE connection.
+ *
+ * @property type The event name, or null for an event without one
+ * @property id The last event ID the server has sent on this connection, or null if there is none
+ * @property data The data lines of the event, joined by line breaks
+ */
+internal class ServerSentEvent(val type: String?, val id: String?, val data: String)
+
+/** An SSE connection the server has accepted. */
+internal interface SseConnection {
+    /**
+     * Suspends until the next event is complete and returns it. Throws the cause when the
+     * connection breaks and [ConnectionErrorException] when it ends.
+     */
+    suspend fun nextEvent(): ServerSentEvent
+}
+
+/**
+ * Opens an SSE connection to [url] that lives until [scope] completes or its children are
+ * cancelled. Suspends until the server has accepted the request.
+ *
+ * @throws HttpResponseException If the server answers with a status outside 200 to 299
+ * @throws ConnectionErrorException If the server does not answer within [responseTimeout]
+ */
+internal expect suspend fun openSseConnection(
+    scope: CoroutineScope,
     httpClient: HttpClient,
     url: Url,
     lastEventId: String?,
-    serializer: KSerializer<T>,
-    onEvent: (eventId: String?, data: String) -> Unit,
-    onFailure: (error: Throwable, statusCode: Int?) -> Unit,
-    onClose: () -> Unit
-)
+    responseTimeout: Duration
+): SseConnection
 
 /**
- * Reads Server-Sent Events from [channel] line by line and passes the id and data of each
- * complete event to [onEvent]; a read error goes to [onFailure] with [statusCode]. The JVM and
- * native [sseRequest] call it, the JS one receives its events from the browser `EventSource`.
+ * Opens an SSE connection through [httpClient], as [openSseConnection] describes. When the client
+ * is closed, [scope] is cancelled.
+ *
+ * The client identification headers `X-Client-Name` and `X-Client-Version` come from the
+ * client's `DefaultRequest` configuration, as for every other Horizon request.
  */
-internal suspend fun parseSSEStream(
-    channel: ByteReadChannel,
-    onEvent: (eventId: String?, data: String) -> Unit,
-    onFailure: (error: Throwable, statusCode: Int?) -> Unit,
-    statusCode: Int
-) {
-    var currentEventId: String? = null
-    var currentData = StringBuilder()
+internal suspend fun openKtorSseConnection(
+    scope: CoroutineScope,
+    httpClient: HttpClient,
+    url: Url,
+    lastEventId: String?,
+    responseTimeout: Duration
+): SseConnection {
+    val clientClosed = httpClient.coroutineContext.job.invokeOnCompletion {
+        scope.cancel("The HTTP client of the stream is closed")
+    }
+    scope.coroutineContext.job.invokeOnCompletion { clientClosed.dispose() }
 
-    try {
-        while (!channel.isClosedForRead) {
-            coroutineContext.ensureActive()
-
-            // Yield to allow other coroutines to run (important for event processing)
-            yield()
-
-            val line = try {
-                channel.readUTF8Line() ?: break
-            } catch (e: Exception) {
-                if (coroutineContext.isActive) {
-                    onFailure(e, statusCode)
-                }
-                break
+    val answer = CompletableDeferred<HttpResponse>()
+    scope.launch {
+        try {
+            httpClient.prepareGet(url) { configureSseRequest(lastEventId) }.execute { response ->
+                answer.complete(response)
+                // The response can be read until this block ends.
+                awaitCancellation()
             }
+        } catch (e: Throwable) {
+            answer.completeExceptionally(e)
+        }
+    }
 
-            when {
-                line.isEmpty() -> {
-                    // Empty line signals end of event
-                    if (currentData.isNotEmpty()) {
-                        val data = currentData.toString().trimEnd()
-                        onEvent(currentEventId, data)
-                        currentData = StringBuilder()
-                        // Yield after processing event to allow listeners to react
-                        yield()
-                    }
-                }
-                line.startsWith(":") -> {
-                    // Comment line, ignore
-                    continue
-                }
-                line.startsWith("id:") -> {
-                    currentEventId = line.substring(3).trim()
-                }
-                line.startsWith("data:") -> {
-                    if (currentData.isNotEmpty()) {
-                        currentData.append('\n')
-                    }
-                    currentData.append(line.substring(5).trimStart())
-                }
-                line.startsWith("event:") -> {
-                    // Event type field - we ignore this for now
-                    continue
-                }
-                line.startsWith("retry:") -> {
-                    // Retry field - we ignore this as we have our own reconnection logic
-                    continue
-                }
+    val response = answer.awaitAnswer(responseTimeout)
+    if (!response.status.isSuccess()) {
+        val body = withTimeoutOrNull(responseTimeout) {
+            try {
+                response.bodyAsText()
+            } catch (e: Throwable) {
+                if (isFatalPlatformError(e)) throw e
+                // The status is reported without the body, unless this coroutine itself is cancelled.
+                currentCoroutineContext().ensureActive()
+                null
             }
         }
-    } catch (e: Exception) {
-        if (coroutineContext.isActive) {
-            onFailure(e, statusCode)
+        val retryAfter = response.headers[HttpHeaders.RetryAfter]?.toLongOrNull()?.seconds
+        throw HttpResponseException(response.status, body.orEmpty(), retryAfter)
+    }
+    // bodyAsChannel() copies the body in a coroutine of the client, and the job of a closed client
+    // does not complete while one of its coroutines runs.
+    @OptIn(InternalAPI::class)
+    return SseChannelReader(response.rawContent)
+}
+
+/** Sets the headers of a stream request and takes the limits off that would end a quiet connection. */
+private fun HttpRequestBuilder.configureSseRequest(lastEventId: String?) {
+    headers {
+        append(HttpHeaders.Accept, "text/event-stream")
+        append(HttpHeaders.CacheControl, "no-cache")
+        if (lastEventId != null) {
+            append("Last-Event-ID", lastEventId)
+        }
+    }
+    timeout {
+        // Null means the timeout the client is configured with.
+        requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
+        connectTimeoutMillis = HttpTimeouts.SSE_CONNECT_TIMEOUT_MS
+        socketTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
+    }
+    // The stream reports and repeats a failed attempt itself, and it needs the refused response.
+    retry { noRetry() }
+    expectSuccess = false
+}
+
+/**
+ * Waits for the answer of the server to a stream request.
+ *
+ * @throws ConnectionErrorException If it does not arrive within [timeout]
+ */
+internal suspend fun <T : Any> Deferred<T>.awaitAnswer(timeout: Duration): T =
+    withTimeoutOrNull(timeout) { await() }
+        ?: throw ConnectionErrorException(message = "No response to the stream request within $timeout")
+
+/** Reads the events of an SSE response body from [channel]. */
+internal class SseChannelReader(private val channel: ByteReadChannel) : SseConnection {
+    private var lastEventId: String? = null
+
+    override suspend fun nextEvent(): ServerSentEvent {
+        // Reading buffered lines does not suspend, so a long body would neither notice a
+        // cancellation nor let other coroutines run on a single-threaded platform.
+        yield()
+
+        var type: String? = null
+        val data = StringBuilder()
+        while (true) {
+            // A broken channel can end like a complete one and tells its cause only here.
+            val line = channel.readUTF8Line() ?: throw channel.closedCause
+                ?: ConnectionErrorException(message = "The connection ended without a close event")
+            when {
+                line.isEmpty() -> {
+                    if (data.isNotEmpty()) {
+                        return ServerSentEvent(type, lastEventId, data.toString().trimEnd())
+                    }
+                    type = null
+                }
+                line.startsWith("id:") -> lastEventId = line.removePrefix("id:").trim().ifEmpty { null }
+                line.startsWith("event:") -> type = line.removePrefix("event:").trim()
+                line.startsWith("data:") -> {
+                    if (data.isNotEmpty()) {
+                        data.append('\n')
+                    }
+                    data.append(line.removePrefix("data:").trimStart())
+                }
+                // Comments and the retry field have no effect: the stream has delays of its own.
+            }
         }
     }
 }
@@ -391,14 +402,12 @@ internal fun <T> deserializeJson(json: String, serializer: KSerializer<T>): T {
 }
 
 /**
- * Platform-specific network error detection.
- */
-internal expect fun isNetworkError(error: Throwable): Boolean
-
-/**
  * Reports an SSE response whose status is outside 200 to 299, with the response [body].
+ *
+ * @property retryAfter The delay the server asked for with a `Retry-After` in seconds
  */
-internal class HttpResponseException(
+private class HttpResponseException(
     val status: HttpStatusCode,
-    val body: String
+    body: String,
+    val retryAfter: Duration?
 ) : Exception("HTTP ${status.value}: $body")
