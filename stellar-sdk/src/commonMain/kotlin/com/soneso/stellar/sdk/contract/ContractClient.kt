@@ -4,6 +4,7 @@ import com.soneso.stellar.sdk.*
 import com.soneso.stellar.sdk.contract.exception.ContractClientSimulationException
 import com.soneso.stellar.sdk.contract.exception.SendTransactionFailedException
 import com.soneso.stellar.sdk.rpc.SorobanServer
+import com.soneso.stellar.sdk.rpc.responses.GetTransactionResponse
 import com.soneso.stellar.sdk.rpc.responses.GetTransactionStatus
 import com.soneso.stellar.sdk.rpc.responses.SendTransactionResponse
 import com.soneso.stellar.sdk.rpc.responses.SendTransactionStatus
@@ -46,7 +47,7 @@ import com.soneso.stellar.sdk.xdr.*
  *
  * ```kotlin
  * // Build transaction for manual control before signing
- * val tx = client.buildInvoke(
+ * val tx = client.buildInvoke<SCValXdr>(
  *     functionName = "transfer",
  *     arguments = mapOf(
  *         "from" to fromAccount,
@@ -57,12 +58,11 @@ import com.soneso.stellar.sdk.xdr.*
  *     signer = keypair
  * )
  *
- * // Customize transaction
- * tx.raw?.addMemo(Memo.text("Payment"))
- *
  * // Sign and submit
  * tx.signAndSubmit(keypair)
  * ```
+ *
+ * [AssembledTransaction.raw] shows how to change the transaction before it is simulated.
  *
  * ## Result Parsing
  *
@@ -187,7 +187,7 @@ class ContractClient private constructor(
      * **Advanced API ([buildInvoke])**:
      * - Automatic argument conversion: Map<String, Any?> → XDR
      * - Manual transaction control: Returns [AssembledTransaction]
-     * - Allows customization (memos, preconditions) before signing
+     * - Allows customization (preconditions) before the simulation
      *
      * @param functionName The contract function to invoke
      * @param arguments Function arguments as Map<String, Any> (native Kotlin types)
@@ -306,7 +306,7 @@ class ContractClient private constructor(
      * // Alice wants to swap Token A for Bob's Token B
      * val client = ContractClient.forContract(swapContractId, rpcUrl, network)
      *
-     * val tx = client.buildInvoke(
+     * val tx = client.buildInvoke<SCValXdr>(
      *     functionName = "swap",
      *     arguments = mapOf(
      *         "a" to aliceAddress,
@@ -318,7 +318,7 @@ class ContractClient private constructor(
      *         "amount_b" to 5000,
      *         "min_a_for_b" to 950
      *     ),
-     *     source = aliceKeypair.accountId,
+     *     source = aliceKeypair.getAccountId(),
      *     signer = aliceKeypair
      * )
      *
@@ -335,21 +335,17 @@ class ContractClient private constructor(
      *
      * ## Other Use Cases
      *
-     * - **Adding memos**: Attach metadata like invoice numbers or payment references
-     * - **Custom time bounds**: Set specific transaction validity windows
+     * - **Custom timeout**: Set how long the transaction is valid
      * - **Simulation inspection**: Review resource costs and footprint before committing
      * - **Custom preconditions**: Add ledger bounds or minimum sequence number
      *
-     * ```kotlin
-     * // Example: Adding a memo
-     * val tx = client.buildInvoke("transfer", transferArgs, source, signer)
-     * tx.raw?.addMemo(Memo.text("Invoice #12345"))
-     * tx.signAndSubmit(signer)
+     * The timeout and preconditions are set through [AssembledTransaction.raw].
      *
+     * ```kotlin
      * // Example: Inspecting simulation results
-     * val tx = client.buildInvoke("complexCall", args, source, signer)
+     * val tx = client.buildInvoke<SCValXdr>("complexCall", args, source, signer)
      * val simData = tx.getSimulationData()
-     * if (simData.transactionData.resourceFee < maxAcceptableFee) {
+     * if (simData.transactionData.resourceFee.value < maxAcceptableFee) {
      *     tx.signAndSubmit(signer)
      * }
      * ```
@@ -406,7 +402,7 @@ class ContractClient private constructor(
      * supplied as [SCValXdr] values that the caller has already encoded, so no
      * [ContractSpec] is required and the method works on clients created via
      * [forContractWithoutSpec]. It is the primary entry point for generated bindings that
-     * need transaction control (multi-signature workflows, memos, custom preconditions).
+     * need transaction control (multi-signature workflows, custom preconditions).
      *
      * The transaction is built and, when [ClientOptions.simulate] is set, simulated; the
      * returned [AssembledTransaction] is not signed or submitted. This mirrors the Map-based
@@ -1303,9 +1299,7 @@ class ContractClient private constructor(
                 sleepStrategy = { 3000L }
             )
 
-            if (rpcResponse.status != GetTransactionStatus.SUCCESS) {
-                throw IllegalStateException("WASM upload transaction failed with status: ${rpcResponse.status}")
-            }
+            requireSuccessfulTransaction("WASM upload transaction", sendResponse.hash, rpcResponse)
 
             val wasmId = rpcResponse.getWasmId()
                 ?: throw IllegalStateException("Failed to extract WASM ID from transaction response")
@@ -1491,9 +1485,7 @@ class ContractClient private constructor(
                 sleepStrategy = { 3000L }
             )
 
-            if (rpcResponse.status != GetTransactionStatus.SUCCESS) {
-                throw IllegalStateException("Contract deployment transaction failed with status: ${rpcResponse.status}")
-            }
+            requireSuccessfulTransaction("Contract deployment transaction", sendResponse.hash, rpcResponse)
 
             return rpcResponse.getCreatedContractId()
                 ?: throw IllegalStateException("Failed to extract contract ID from transaction response")
@@ -1559,15 +1551,46 @@ class ContractClient private constructor(
          * its parsed form when the network supplied one, and any diagnostic events,
          * sharing its failure report with [AssembledTransaction.signAndSubmit].
          *
+         * @param sendResponse The answer of the RPC server to the send
+         * @param assembledTransaction The transaction the exception carries; null for an upload
+         *   or a deployment, which has none
          * @throws SendTransactionFailedException when the status is neither PENDING nor DUPLICATE
          */
-        internal fun requirePollableSend(sendResponse: SendTransactionResponse) {
+        internal fun requirePollableSend(
+            sendResponse: SendTransactionResponse,
+            assembledTransaction: AssembledTransaction<*>? = null
+        ) {
             if (sendResponse.status == SendTransactionStatus.PENDING ||
                 sendResponse.status == SendTransactionStatus.DUPLICATE
             ) {
                 return
             }
-            throw SendTransactionFailedException(SendTransactionFailedException.describe(sendResponse))
+            throw SendTransactionFailedException(
+                SendTransactionFailedException.describe(sendResponse),
+                assembledTransaction
+            )
+        }
+
+        /**
+         * Requires the last status the RPC server reported for an upload or a deployment to be
+         * a success.
+         *
+         * @param description What the failure message calls the transaction
+         * @param hash The hash the RPC server returned when the transaction was sent, because a
+         *   [response] can come without one
+         * @param response The last answer of the polling
+         * @throws IllegalStateException when the status is not SUCCESS, naming the status, the
+         *   hash and, when the network supplied one, the result XDR
+         */
+        internal fun requireSuccessfulTransaction(
+            description: String,
+            hash: String,
+            response: GetTransactionResponse
+        ) {
+            check(response.status == GetTransactionStatus.SUCCESS) {
+                val result = response.resultXdr?.let { ", result XDR: $it" }.orEmpty()
+                "$description failed with status: ${response.status}, hash: $hash$result"
+            }
         }
 
         /**
