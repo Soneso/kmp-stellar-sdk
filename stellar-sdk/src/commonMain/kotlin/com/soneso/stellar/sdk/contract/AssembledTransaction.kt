@@ -123,23 +123,23 @@ class AssembledTransaction<T> internal constructor(
     ) : this(server, submitTimeout, transactionSigner, parseResultXdrFn, transactionBuilder, useUpgradedAuth, readOnly = false)
 
     /**
-     * The TransactionBuilder before simulation.
+     * The builder of the transaction.
      *
-     * You can modify this before calling simulate() if you set simulate=false
-     * in the ContractClient.invoke() call.
+     * [simulate] builds the transaction that is signed and submitted, so a change made here
+     * reaches it only when [simulate] runs afterwards. To simulate once, build the call with
+     * [ClientOptions.simulate] set to false:
      *
-     * Example:
      * ```kotlin
-     * val tx = client.invoke<T>(
-     *     functionName = "method",
-     *     parameters = params,
-     *     source = account,
+     * val tx = client.buildInvoke<SCValXdr>(
+     *     functionName = "transfer",
+     *     arguments = arguments,
+     *     source = accountId,
      *     signer = keypair,
-     *     parseResultXdrFn = parser,
-     *     simulate = false // Don't auto-simulate
+     *     options = ClientOptions(keypair, contractId, network, rpcUrl, simulate = false)
      * )
-     * tx.raw?.addMemo(Memo.text("Hello!"))
+     * tx.raw?.setTimeout(60)
      * tx.simulate()
+     * tx.signAndSubmit(keypair)
      * ```
      */
     var raw: TransactionBuilder? = transactionBuilder
@@ -250,6 +250,8 @@ class AssembledTransaction<T> internal constructor(
     /**
      * Signs the transaction.
      *
+     * Every signer adds a signature. Signing again with the same key adds none.
+     *
      * @param transactionSigner The KeyPair to sign with (or null to use constructor signer)
      * @param force Whether to sign even if this is a read call (default false)
      * @return This AssembledTransaction for chaining
@@ -300,8 +302,13 @@ class AssembledTransaction<T> internal constructor(
             )
         }
 
-        builtTransaction!!.sign(signer)
-        signed = builtTransaction  // Set signed property
+        // The network refuses a transaction that carries the same signature twice.
+        val transaction = builtTransaction!!
+        val signature = signer.signDecorated(transaction.hash())
+        if (signature !in transaction.signatures) {
+            transaction.signatures.add(signature)
+        }
+        signed = transaction
         return this
     }
 
@@ -732,6 +739,9 @@ class AssembledTransaction<T> internal constructor(
      * Sends the transaction and polls for completion. Parses the result using
      * parseResultXdrFn if provided.
      *
+     * A further call sends the signed transaction again when the last send was answered with
+     * [SendTransactionStatus.TRY_AGAIN_LATER]. After every other answer it only polls.
+     *
      * @return The parsed result (or raw SCValXdr if parseResultXdrFn is null)
      * @throws IllegalStateException before any request if a read-only client built this
      *   transaction, also when [builtTransaction] was signed directly
@@ -809,7 +819,9 @@ class AssembledTransaction<T> internal constructor(
      * Restores the contract footprint.
      *
      * Called automatically by [simulate] when restore=true and footprint needs restoration.
-     * Can also be called manually if you want to restore before simulation.
+     * To call it manually, first run [simulate] with restore=false: the restore uses the
+     * restorePreamble of that [simulation].
+     * The restore transaction offers the base fee of this transaction plus its own resource fee.
      *
      * @throws IllegalStateException before any request if a read-only client built this transaction
      * @throws TransactionFailedException if restoration transaction failed
@@ -831,7 +843,7 @@ class AssembledTransaction<T> internal constructor(
             sourceAccount = transactionBuilder.sourceAccount,
             network = transactionBuilder.network
         )
-            .setBaseFee(100L)
+            .setBaseFee(transactionBuilder.baseFee!!)
             .addOperation(RestoreFootprintOperation())
             .setSorobanData(
                 SorobanDataBuilder(simulation!!.restorePreamble!!.transactionData).build()
@@ -870,15 +882,13 @@ class AssembledTransaction<T> internal constructor(
             throw NotYetSimulatedException("Transaction has not yet been simulated.", this)
         }
 
-        // Send transaction
-        if (sendTransactionResponse == null) {
-            sendTransactionResponse = server.sendTransaction(builtTransaction!!)
-            if (sendTransactionResponse!!.status != SendTransactionStatus.PENDING) {
-                throw SendTransactionFailedException(
-                    SendTransactionFailedException.describe(sendTransactionResponse!!),
-                    this
-                )
-            }
+        // The network never took a transaction it answered with TRY_AGAIN_LATER. After an ERROR the
+        // hash is polled, because an earlier send whose answer was lost can have reached a ledger.
+        val lastSend = sendTransactionResponse
+        if (lastSend == null || lastSend.status == SendTransactionStatus.TRY_AGAIN_LATER) {
+            val sendResponse = server.sendTransaction(builtTransaction!!)
+            sendTransactionResponse = sendResponse
+            ContractClient.requirePollableSend(sendResponse, this)
         }
 
         // Poll for result with exponential backoff
@@ -905,9 +915,9 @@ class AssembledTransaction<T> internal constructor(
         return when (getTransactionResponse!!.status) {
             GetTransactionStatus.SUCCESS -> getTransactionResponse!!
             GetTransactionStatus.NOT_FOUND -> throw TransactionStillPendingException(
-                "Waited $submitTimeout seconds for transaction to complete, but it did not. " +
-                "Returning anyway. You can call result() to await the result later " +
-                "or check the status of the transaction manually.",
+                "Waited $submitTimeout seconds for transaction $txHash to complete, but it did not. " +
+                "Returning anyway. Check its status on the network. " +
+                "For a contract call, you can also call submit() again to go on waiting.",
                 this
             )
             GetTransactionStatus.FAILED -> throw TransactionFailedException(

@@ -14,6 +14,7 @@ import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.StrKey
 import com.soneso.stellar.sdk.contract.ContractClient
 import com.soneso.stellar.sdk.contract.SorobanContractParserException
+import com.soneso.stellar.sdk.contract.SorobanServerFactory
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.util.TestResourceUtil
@@ -52,6 +53,7 @@ import io.ktor.utils.io.ByteReadChannel
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -64,7 +66,7 @@ import kotlin.test.assertTrue
 
 /**
  * Tests for [ContractClient.deployFromExternalRef], the external-ref create
- * operation builder and [Address.deriveContractId].
+ * operation builder, [Address.deriveContractId] and a failed [ContractClient.install].
  *
  * The deploy flow resolves the CAP-85 external reference before the transaction
  * is built and loads the contract spec from the resolved wasm code entry. All
@@ -73,6 +75,14 @@ import kotlin.test.assertTrue
  * function it carries.
  */
 class ContractClientExternalRefDeployTest {
+
+    private companion object {
+        /** The hash the mocked RPC server returns when a transaction is sent. */
+        const val SENT_HASH = "3389e9f0f1a7c19f0e9b8a1e9d2b3c4d5e6f70819293a4b5c6d7e8f901020304"
+
+        /** The TransactionResult XDR of a transaction whose operation failed. */
+        const val FAILED_RESULT_XDR = "AAAAAAAAAGT/////AAAAAQAAAAAAAAAY/////gAAAAA="
+    }
 
     private val ownerContractId = "CDCYWK73YTYFJZZSJ5V7EDFNHYBG4QN3VUNG2IGD27KJDDPNCZKBCBXK"
     private val executableTag = "token-v1"
@@ -168,14 +178,14 @@ class ContractClientExternalRefDeployTest {
                     else simulateResultJson(Scv.toVoid())
                 "\"sendTransaction\"" in body ->
                     if (sendHashMissing) """{ "status": "PENDING", "latestLedger": 14245 }"""
-                    else """{ "status": "PENDING", "hash": "3389e9f0f1a7c19f0e9b8a1e9d2b3c4d5e6f70819293a4b5c6d7e8f901020304", "latestLedger": 14245 }"""
+                    else """{ "status": "PENDING", "hash": "$SENT_HASH", "latestLedger": 14245 }"""
                 "\"getTransaction\"" in body -> {
                     getTxCalls += 1
                     when {
                         getTxNotFoundFirst && getTxCalls == 1 ->
                             """{ "status": "NOT_FOUND", "latestLedger": 14245 }"""
                         getTxStatus != "SUCCESS" ->
-                            """{ "status": "$getTxStatus", "latestLedger": 14246 }"""
+                            """{ "status": "$getTxStatus", "latestLedger": 14246, "resultXdr": "$FAILED_RESULT_XDR" }"""
                         else -> """
                             {
                               "status": "SUCCESS",
@@ -535,7 +545,27 @@ class ContractClientExternalRefDeployTest {
             signer.getAccountId(), mutableListOf(), getTxStatus = "FAILED")
 
         val e = assertFailsWith<IllegalStateException> { deployWithMockServer(server, signer) }
-        assertTrue(e.message!!.contains("failed with status"), "unexpected message: ${e.message}")
+        assertEquals(
+            "Contract deployment transaction failed with status: FAILED, hash: $SENT_HASH, result XDR: $FAILED_RESULT_XDR",
+            e.message
+        )
+    }
+
+    @Test
+    fun testInstallThrowsWhenTransactionFails() = runTest {
+        val signer = KeyPair.random()
+        val server = externalRefDeployMockServer(
+            signer.getAccountId(), mutableListOf(), getTxStatus = "FAILED")
+
+        val e = assertFailsWith<IllegalStateException> {
+            withContext(SorobanServerFactory { server }) {
+                ContractClient.install(helloWasm, signer.getAccountId(), signer, Network.TESTNET, MOCK_RPC_SERVER_URL)
+            }
+        }
+        assertEquals(
+            "WASM upload transaction failed with status: FAILED, hash: $SENT_HASH, result XDR: $FAILED_RESULT_XDR",
+            e.message
+        )
     }
 
     @Test

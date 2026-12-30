@@ -5,6 +5,7 @@ import com.soneso.stellar.sdk.*
 import com.soneso.stellar.sdk.contract.*
 import com.soneso.stellar.sdk.contract.exception.*
 import com.soneso.stellar.sdk.rpc.SorobanServer
+import com.soneso.stellar.sdk.rpc.responses.SendTransactionStatus
 import com.soneso.stellar.sdk.scval.Scv
 import com.soneso.stellar.sdk.xdr.*
 import io.ktor.client.HttpClient
@@ -24,6 +25,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.test.runTest
 import kotlinx.io.IOException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * Unit tests for AssembledTransaction.
@@ -48,6 +51,9 @@ class AssembledTransactionTest {
         const val AUTH_ACCOUNT = "GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H"
         val NETWORK = Network.TESTNET
         const val RPC_URL = "https://soroban-testnet.stellar.org"
+
+        /** The hash the mocked RPC server returns when a transaction is sent. */
+        const val SENT_HASH = "abababababababababababababababababababababababababababababababab"
     }
 
     private lateinit var keypair: KeyPair
@@ -746,18 +752,19 @@ class AssembledTransactionTest {
     /** A simulate() success payload that also carries a restorePreamble. */
     private fun simulateWithRestoreResultJson(
         returnValue: SCValXdr,
-        authEntries: List<SorobanAuthorizationEntryXdr>
+        authEntries: List<SorobanAuthorizationEntryXdr>,
+        restoreResourceFee: Long = 100L
     ): String {
         val authArray = authEntries.joinToString(",") { "\"${it.toXdrBase64()}\"" }
         val txData = minimalSorobanData().toXdrBase64()
         val returnXdr = returnValue.toXdrBase64()
-        val restoreTxData = minimalSorobanData().toXdrBase64()
+        val restoreTxData = minimalSorobanData().copy(resourceFee = Int64Xdr(restoreResourceFee)).toXdrBase64()
         return """
             {
               "transactionData": "$txData",
               "minResourceFee": "100",
               "results": [ { "auth": [ $authArray ], "xdr": "$returnXdr" } ],
-              "restorePreamble": { "transactionData": "$restoreTxData", "minResourceFee": "100" },
+              "restorePreamble": { "transactionData": "$restoreTxData", "minResourceFee": "$restoreResourceFee" },
               "latestLedger": 14245
             }
         """.trimIndent()
@@ -1194,24 +1201,35 @@ class AssembledTransactionTest {
      * JSON-RPC method, consumed from the front of each list in call order. Needed for flows
      * that invoke the same method more than once with different results within a single
      * public API call, such as automatic footprint restoration (which simulates the outer
-     * transaction, the restore transaction, and then the outer transaction again).
+     * transaction, the restore transaction, and then the outer transaction again). Each
+     * envelope sent is added to [sentEnvelopes], each hash polled to [polledHashes].
      */
     private fun sequencedJsonMockServer(
         sourceAccount: String = MOCK_RPC_SOURCE_ACCOUNT,
         simulateResultJsons: List<String> = emptyList(),
         sendTransactionResultJsons: List<String> = emptyList(),
-        getTransactionResultJsons: List<String> = emptyList()
+        getTransactionResultJsons: List<String> = emptyList(),
+        sentEnvelopes: MutableList<String> = mutableListOf(),
+        polledHashes: MutableList<String> = mutableListOf()
     ): SorobanServer {
         var simulateIndex = 0
         var sendIndex = 0
         var getIndex = 0
         val engine = MockEngine { request ->
             val body = request.body.toByteArray().decodeToString()
+            fun parameter(name: String) = Json.parseToJsonElement(body).jsonObject
+                .getValue("params").jsonObject.getValue(name).jsonPrimitive.content
             val resultJson = when {
                 "\"getLedgerEntries\"" in body -> ledgerEntriesResultJson(sourceAccount)
                 "\"simulateTransaction\"" in body -> simulateResultJsons[simulateIndex++]
-                "\"sendTransaction\"" in body -> sendTransactionResultJsons[sendIndex++]
-                "\"getTransaction\"" in body -> getTransactionResultJsons[getIndex++]
+                "\"sendTransaction\"" in body -> {
+                    sentEnvelopes += parameter("transaction")
+                    sendTransactionResultJsons[sendIndex++]
+                }
+                "\"getTransaction\"" in body -> {
+                    polledHashes += parameter("hash")
+                    getTransactionResultJsons[getIndex++]
+                }
                 else -> error("unrouted JSON-RPC request in sequencedJsonMockServer: $body")
             }
             respond(
@@ -1366,6 +1384,49 @@ class AssembledTransactionTest {
             assertNotNull(assembled.builtTransaction)
             assertNull(assembled.simulation!!.restorePreamble)
         }
+    }
+
+    /**
+     * The restore transaction that simulate() sends for a call whose simulation asks for a
+     * restore with a resource fee of 40,000 stroops, while the simulation of the restore itself
+     * returns 50,000. [configure] changes the builder of the call through
+     * [AssembledTransaction.raw] before the simulation.
+     */
+    private suspend fun sentRestore(builder: TransactionBuilder, configure: TransactionBuilder.() -> Unit = {}): Transaction {
+        keypair = KeyPair.fromSecretSeed(SECRET_SEED)
+        val authEntries = listOf(writeAuthEntry())
+        val txHash = "3389e9f0f1a7c19f0e9b8a1e9d2b3c4d5e6f70819293a4b5c6d7e8f901020304"
+        val sentEnvelopes = mutableListOf<String>()
+        sequencedJsonMockServer(
+            simulateResultJsons = listOf(
+                simulateWithRestoreResultJson(Scv.toVoid(), authEntries, restoreResourceFee = 40_000L),
+                simulateResultJson(Scv.toVoid(), minResourceFee = 50_000L),
+                simulateResultJson(Scv.toVoid(), authEntries)
+            ),
+            sendTransactionResultJsons = listOf("""{ "status": "PENDING", "hash": "$txHash", "latestLedger": 14245 }"""),
+            getTransactionResultJsons = listOf("""{ "status": "SUCCESS", "txHash": "$txHash", "latestLedger": 14246 }"""),
+            sentEnvelopes = sentEnvelopes
+        ).use { server ->
+            val assembled = AssembledTransaction<SCValXdr>(
+                server = server,
+                submitTimeout = 30,
+                transactionSigner = keypair,
+                parseResultXdrFn = null,
+                transactionBuilder = builder
+            )
+            assembled.raw!!.configure()
+            assembled.simulate(restore = true)
+        }
+        val restore = Transaction.fromEnvelopeXdr(sentEnvelopes.single(), NETWORK)
+        assertIs<RestoreFootprintOperation>(restore.operations.single())
+        return restore
+    }
+
+    @Test
+    fun testRestoreOffersTheBaseFeeOfTheCall() = runTest {
+        assertEquals(50_100L, sentRestore(mockBuilder()).fee)
+        assertEquals(51_000L, sentRestore(mockBuilder().setBaseFee(1000L)).fee)
+        assertEquals(51_000L, sentRestore(mockBuilder()) { setBaseFee(1000L) }.fee)
     }
 
     // ==================== signAuthEntries: operation-type guard and mixed credential arms ====================
@@ -1832,6 +1893,142 @@ class AssembledTransactionTest {
         }
     }
 
+    /**
+     * Passes a signed call to [check] with the envelopes sent and the hashes polled so far. The
+     * server answers one send after the other with [sendStatuses] and reports the transaction as
+     * a success with the value 42 at the first poll.
+     */
+    private suspend fun withSendStatuses(
+        vararg sendStatuses: String,
+        check: suspend (assembled: AssembledTransaction<UInt>, sent: List<String>, polled: List<String>) -> Unit
+    ) {
+        val sentEnvelopes = mutableListOf<String>()
+        val polledHashes = mutableListOf<String>()
+        sequencedJsonMockServer(
+            simulateResultJsons = listOf(simulateResultJson(Scv.toVoid(), listOf(writeAuthEntry()))),
+            sendTransactionResultJsons = sendStatuses.map {
+                """{ "status": "$it", "hash": "$SENT_HASH", "latestLedger": 14245 }"""
+            },
+            getTransactionResultJsons = listOf(
+                """{ "status": "SUCCESS", "txHash": "$SENT_HASH", "latestLedger": 14246,
+                "resultMetaXdr": "${successResultMetaBase64(Scv.toUint32(42u))}" }"""
+            ),
+            sentEnvelopes = sentEnvelopes,
+            polledHashes = polledHashes
+        ).use { server ->
+            val assembled = AssembledTransaction(
+                server = server,
+                submitTimeout = 30,
+                transactionSigner = KeyPair.random(),
+                parseResultXdrFn = { Scv.fromUint32(it) },
+                transactionBuilder = mockBuilder()
+            )
+            assembled.simulate()
+            assembled.sign()
+            check(assembled, sentEnvelopes, polledHashes)
+        }
+    }
+
+    @Test
+    fun testSubmitAfterTryAgainLaterSendsTheSameTransactionAgain() = runTest {
+        withSendStatuses("TRY_AGAIN_LATER", "PENDING") { assembled, sent, polled ->
+            val refused = assertFailsWith<SendTransactionFailedException> { assembled.submit() }
+            assertSame(assembled, refused.assembledTransaction)
+            assertEquals(emptyList(), polled)
+
+            assertEquals(42u, assembled.submit())
+            assertEquals(listOf(sent.first(), sent.first()), sent)
+            assertEquals(listOf(SENT_HASH), polled)
+            assertEquals(SendTransactionStatus.PENDING, assembled.sendTransactionResponse?.status)
+        }
+    }
+
+    @Test
+    fun testSignAndSubmitAfterTryAgainLaterKeepsOneSignature() = runTest {
+        withSendStatuses("TRY_AGAIN_LATER", "PENDING") { assembled, sent, _ ->
+            assertFailsWith<SendTransactionFailedException> { assembled.submit() }
+
+            assertEquals(42u, assembled.signAndSubmit())
+            assertEquals(listOf(sent.first(), sent.first()), sent)
+            assertEquals(1, Transaction.fromEnvelopeXdr(sent.last(), NETWORK).signatures.size)
+        }
+    }
+
+    @Test
+    fun testTwoSignersLeaveTwoSignatures() = runTest {
+        val signers = List(2) { KeyPair.random() }
+        rawJsonMockServer(simulateResultJson = simulateResultJson(Scv.toVoid(), listOf(writeAuthEntry()))).use { server ->
+            val assembled = AssembledTransaction<SCValXdr>(
+                server = server,
+                submitTimeout = 30,
+                transactionSigner = null,
+                parseResultXdrFn = null,
+                transactionBuilder = mockBuilder()
+            )
+            assembled.simulate()
+            for (signer in signers) assembled.sign(signer)
+
+            val hash = assembled.builtTransaction!!.hash()
+            assertEquals(signers.map { it.signDecorated(hash) }, assembled.signed!!.signatures)
+        }
+    }
+
+    @Test
+    fun testSubmitAfterAnErrorPollsWithoutAnotherSend() = runTest {
+        withSendStatuses("ERROR") { assembled, sent, polled ->
+            assertFailsWith<SendTransactionFailedException> { assembled.submit() }
+
+            assertEquals(42u, assembled.submit())
+            assertEquals(1, sent.size)
+            assertEquals(listOf(SENT_HASH), polled)
+        }
+    }
+
+    @Test
+    fun testSubmitPollsADuplicate() = runTest {
+        withSendStatuses("DUPLICATE") { assembled, sent, polled ->
+            assertEquals(42u, assembled.submit())
+            assertEquals(1, sent.size)
+            assertEquals(listOf(SENT_HASH), polled)
+        }
+    }
+
+    // ==================== raw ====================
+
+    @Test
+    fun testAChangeThroughRawReachesTheTransactionOfTheNextSimulation() = runTest {
+        val signer = KeyPair.random()
+        val sentEnvelopes = mutableListOf<String>()
+        sequencedJsonMockServer(
+            simulateResultJsons = listOf(simulateResultJson(Scv.toVoid(), listOf(writeAuthEntry()))),
+            sendTransactionResultJsons = listOf("""{ "status": "PENDING", "hash": "$SENT_HASH", "latestLedger": 14245 }"""),
+            getTransactionResultJsons = listOf(
+                """{ "status": "SUCCESS", "txHash": "$SENT_HASH", "latestLedger": 14246,
+                "resultMetaXdr": "${successResultMetaBase64(Scv.toVoid())}" }"""
+            ),
+            sentEnvelopes = sentEnvelopes
+        ).use { server ->
+            val client = ContractClient.forSpecEntries(
+                MOCK_RPC_CONTRACT_ID, MOCK_RPC_SERVER_URL, NETWORK, emptyList(), readOnly = false, server = server
+            )
+            val tx = client.buildInvoke<SCValXdr>(
+                functionName = "hello",
+                parameters = emptyList(),
+                source = MOCK_RPC_SOURCE_ACCOUNT,
+                signer = signer,
+                options = ClientOptions(signer, MOCK_RPC_CONTRACT_ID, NETWORK, MOCK_RPC_SERVER_URL, simulate = false)
+            )
+            tx.raw?.setTimeout(60)
+            val before = TransactionBuilder.currentTimeMillis() / 1000L
+            tx.simulate()
+            val after = TransactionBuilder.currentTimeMillis() / 1000L
+            tx.signAndSubmit(signer)
+
+            val sent = Transaction.fromEnvelopeXdr(sentEnvelopes.single(), NETWORK)
+            assertTrue(sent.preconditions.timeBounds!!.maxTime in before + 60..after + 60)
+        }
+    }
+
     // ==================== submitInternal(): getTransaction terminal statuses ====================
 
     private fun MockRequestHandleScope.pollResponse(status: String): HttpResponseData = respond(
@@ -1853,7 +2050,7 @@ class AssembledTransactionTest {
         val signer = KeyPair.random()
         rawJsonMockServer(
             simulateResultJson = simulateResultJson(Scv.toVoid(), listOf(writeAuthEntry())),
-            sendTransactionResultJson = """{"status":"PENDING","hash":"${"ab".repeat(32)}","latestLedger":14245}""",
+            sendTransactionResultJson = """{"status":"PENDING","hash":"$SENT_HASH","latestLedger":14245}""",
             poll = poll
         ).use { server ->
             val assembled = AssembledTransaction(
@@ -1938,16 +2135,28 @@ class AssembledTransactionTest {
     @Test
     fun testSubmitThrowsTransactionStillPendingExceptionWhenPollingTimesOut() = runTest {
         var calls = 0
+        var status = "NOT_FOUND"
         withPollingTransaction(poll = {
             calls++
-            pollResponse("NOT_FOUND")
+            pollResponse(status)
         }) { assembled ->
             val error = withContext(Dispatchers.Default) {
                 assertFailsWith<TransactionStillPendingException> { assembled.submit() }
             }
-            assertTrue(error.message!!.contains("Waited 1 seconds"))
+            assertEquals(
+                "Waited 1 seconds for transaction $SENT_HASH to complete, but it did not. Returning anyway. " +
+                    "Check its status on the network. " +
+                    "For a contract call, you can also call submit() again to go on waiting.",
+                error.message
+            )
             assertSame(assembled, error.assembledTransaction)
             assertTrue(calls >= 2)
+
+            // The advice of the message: a further submit() waits on, without another send.
+            val sendResponse = assembled.sendTransactionResponse
+            status = "SUCCESS"
+            assertEquals(42u, assembled.submit())
+            assertSame(sendResponse, assembled.sendTransactionResponse)
         }
     }
 

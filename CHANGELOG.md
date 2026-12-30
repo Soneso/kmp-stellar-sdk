@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `liquidityPools().liquidityPool` and `forLiquidityPool` of accounts, effects, operations, trades, and transactions also take the `L...` address of a pool and convert it to the hexadecimal ID that Horizon expects. In 1.21.0, a request with the address ended with status 400.
 - `feeDetails.breakdown` of a SEP-24 transaction holds the single fees also when the anchor sends them under the name `details`, as the Anchor Platform does. In 1.21.0, the list was null with these anchors.
 - `Sep06Service.info()` reads an exchange asset without `enabled` and sets the field to false. In 1.21.0, the call failed with a `MissingFieldException`.
+- `submit()` and `signAndSubmit()` of `AssembledTransaction` send the transaction again when the RPC server answered the last send with `TRY_AGAIN_LATER`. In 1.21.0, the second call sent nothing and ended with a `TransactionStillPendingException`. When the server answers `DUPLICATE`, because the network already has the transaction, both wait for its result. In 1.21.0, they threw a `SendTransactionFailedException`.
+- The message of `TransactionStillPendingException` names the hash of the transaction and `submit()`, which goes on waiting. In 1.21.0, it advised to call `result()`, which returns the value of the simulation.
+- The transaction that restores archived data before a contract call offers the `baseFee` your app set. In 1.21.0, it always offered 100 stroops.
+- When the transaction of `ContractClient.install` or `deploy` fails on the ledger, the message names its hash and the result XDR. In 1.21.0, it held only the status.
 - On Node.js and in the browser, `StellarToml` and the requests of the services for SEP-2, SEP-6, SEP-8, SEP-12, SEP-24, SEP-30, SEP-31, and SEP-38 throw a `ConnectionErrorException` when the connection fails. In 1.21.0, they threw a `kotlin.Error`, which `catch (e: Exception)` does not catch.
 
 ## [1.21.0] - 2026-12-22

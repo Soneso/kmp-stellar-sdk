@@ -1248,8 +1248,9 @@ class SACClientTest {
             val from = Address(keyPair.getAccountId())
             val to = Address(MOCK_RPC_CONTRACT_ID)
             val shortWait = options(keyPair).copy(submitTimeout = 3)
-            val expected = "Waited 3 seconds for transaction to complete, but it did not. Returning anyway. You can " +
-                "call result() to await the result later or check the status of the transaction manually."
+            val expected = "Waited 3 seconds for transaction ${SacRpc.TX_HASH} to complete, but it did not. " +
+                "Returning anyway. Check its status on the network. " +
+                "For a contract call, you can also call submit() again to go on waiting."
 
             val submitRpc = SacRpc(keyPair.getAccountId(), listOf(writeSimulation), getTransaction = listOf(transactionNotFound))
             val submitStart = TransactionBuilder.currentTimeMillis()
