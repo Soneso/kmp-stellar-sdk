@@ -971,8 +971,8 @@ class StreamProcessor(private val horizonServer: HorizonServer) {
                 }
 
                 override fun onFailure(error: Throwable?, responseCode: Int?) {
-                    // Handle errors and close flow
-                    close(error)
+                    // The SDK connects again by itself, so the flow stays open
+                    println("Stream error: ${error?.message}")
                 }
             })
 
@@ -1121,7 +1121,7 @@ suspend fun authorizeCustomInvocation(
     )
 
     // Get current ledger sequence from network
-    val server = SorobanServer("https://soroban-rpc.stellar.org:443")
+    val server = SorobanServer("https://...") // the RPC server of your provider
     val currentLedger = server.getLatestLedger().sequence
 
     return Auth.authorizeInvocation(
@@ -1139,45 +1139,28 @@ suspend fun authorizeCustomInvocation(
 
 ### SSE Streaming with Error Recovery
 
-Implement robust streaming with automatic reconnection:
+A stream connects again by itself and goes on after the last event. To go on there after a restart of your app too, store the paging token of each event:
 
 ```kotlin
-class RobustStreamManager(
-    private val horizonServer: HorizonServer,
-    private val reconnectDelay: Duration = 5.seconds
-) {
-    fun streamWithReconnect(
-        account: String,
-        onTransaction: (TransactionResponse) -> Unit
-    ): Job = CoroutineScope(Dispatchers.IO).launch {
-        var cursor = "now"
-
-        while (isActive) {
-            try {
-                horizonServer.transactions()
-                    .forAccount(account)
-                    .cursor(cursor)
-                    .stream(TransactionResponse.serializer(), object : EventListener<TransactionResponse> {
-                        override fun onEvent(transaction: TransactionResponse) {
-                            cursor = transaction.pagingToken
-                            onTransaction(transaction)
-                        }
-
-                        override fun onFailure(
-                            optional: Optional<Throwable>?,
-                            response: Response?
-                        ) {
-                            throw optional?.get() ?: IOException("Stream failed")
-                        }
-                    })
-            } catch (e: Exception) {
-                // Application-specific: Use your logging framework (Logback, SLF4J, etc.)
-                logger.error("Stream error, reconnecting in $reconnectDelay", e)
-                delay(reconnectDelay)
+fun streamTransactions(
+    horizonServer: HorizonServer,
+    account: String,
+    lastPagingToken: String?,
+    onTransaction: (TransactionResponse) -> Unit
+): SSEStream<TransactionResponse> =
+    horizonServer.transactions()
+        .forAccount(account)
+        .cursor(lastPagingToken ?: "now")
+        .stream(TransactionResponse.serializer(), object : EventListener<TransactionResponse> {
+            override fun onEvent(event: TransactionResponse) {
+                onTransaction(event) // Store event.pagingToken with your own data
             }
-        }
-    }
-}
+
+            override fun onFailure(error: Throwable?, responseCode: Int?) {
+                // Leave the stream open, the SDK connects again
+                println("Stream error: ${error?.message}")
+            }
+        })
 ```
 
 ### Multiple Server Failover

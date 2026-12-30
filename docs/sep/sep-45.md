@@ -256,7 +256,7 @@ try {
 ## API Reference
 
 **Main Methods**:
-- `WebAuthForContracts.fromDomain(domain, network)` - Initialize from stellar.toml
+- `WebAuthForContracts.fromDomain(domain, network, sorobanRpcUrl = ...)` - Initialize from stellar.toml. The SDK has a default RPC server only on testnet
 - `webAuth.jwtToken(clientAccountId, signers, ...)` - Complete authentication flow
 - `webAuth.getChallenge(clientAccountId, ...)` - Request challenge (low-level)
 - `webAuth.validateChallenge(authEntries, ...)` - Validate challenge (low-level)

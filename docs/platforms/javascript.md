@@ -20,7 +20,7 @@ import com.soneso.stellar.sdk.*
 
 The JavaScript implementation works in:
 - **Modern Browsers** (Chrome, Firefox, Safari, Edge)
-- **Node.js** (14+)
+- **Node.js** (18+)
 - **React Native** (with additional setup)
 - **Electron** applications
 

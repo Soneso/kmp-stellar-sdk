@@ -192,7 +192,7 @@ response.how?.let { println("Instructions: $it") }
 - `memoType` - Memo type for Stellar payment: "text", "id", or "hash"
 - `memo` - Memo value for Stellar payment
 - `emailAddress` - Email for status updates
-- `fundingMethod` - Method of funding (replaces deprecated `type`)
+- `fundingMethod` - Method of funding, one of the `fundingMethods` in the `info()` response (replaces deprecated `type`)
 - `amount` - Intended deposit amount
 - `countryCode` - ISO 3166-1 alpha-3 country code
 - `claimableBalanceSupported` - Set true to receive deposits as claimable balances
@@ -245,7 +245,7 @@ println("ETA: ${response.eta} seconds")
 - `assetCode` - Asset to withdraw (required)
 - `type` - Withdrawal type: "bank_account", "crypto", "cash", "mobile" (required, deprecated - use `fundingMethod`)
 - `jwt` - SEP-10 authentication token (required)
-- `fundingMethod` - Method of delivery (replaces deprecated `type`)
+- `fundingMethod` - Method of delivery, one of the `fundingMethods` in the `info()` response (replaces deprecated `type`)
 - `dest` - Destination account (bank account, crypto address, etc.)
 - `destExtra` - Additional destination info (routing number, BIC, etc.)
 - `account` - Source Stellar account
@@ -558,6 +558,7 @@ SEP-6 transactions progress through various states before reaching a terminal st
 | `pending_user` | Waiting for user action, check message field |
 | `pending_customer_info_update` | Waiting for KYC update via SEP-12 |
 | `pending_transaction_info_update` | Waiting for transaction info via PATCH |
+| `on_hold` | On hold while the anchor runs additional checks |
 
 ### Terminal States
 
