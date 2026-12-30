@@ -419,9 +419,6 @@ class WebAuth(
                 // Re-throw our own exceptions
                 throw e
             } catch (e: Throwable) {
-                // Throwable rather than Exception: on Kotlin/JS the HTTP engine reports
-                // connectivity failures as kotlin.Error, which must surface as the
-                // documented ChallengeRequestException instead of escaping unwrapped.
                 if (isFatal(e)) throw e
                 // Wrap other exceptions
                 throw ChallengeRequestException(
@@ -565,9 +562,6 @@ class WebAuth(
                     httpRequestHeaders = httpRequestHeaders
                 )
             } catch (e: Throwable) {
-                // Throwable rather than Exception: on Kotlin/JS the HTTP engine reports
-                // connectivity failures as kotlin.Error, which must surface as the
-                // documented GenericChallengeValidationException instead of escaping unwrapped.
                 if (isFatal(e)) throw e
                 throw GenericChallengeValidationException(
                     "Failed to load stellar.toml for client domain $clientDomain: ${e.message}"

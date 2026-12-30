@@ -7,6 +7,7 @@ package com.soneso.stellar.sdk.unitTests.sep.sep10
 import com.soneso.stellar.sdk.sep.sep10.*
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.KeyPair
+import com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException
 import com.soneso.stellar.sdk.sep.sep10.exceptions.ChallengeRequestException
 import com.soneso.stellar.sdk.sep.sep10.exceptions.GenericChallengeValidationException
 import com.soneso.stellar.sdk.sep.sep10.exceptions.NoMemoForMuxedAccountsException
@@ -123,7 +124,8 @@ class WebAuthChallengeTest {
         }
         // The failure is wrapped as ChallengeRequestException, preserving the cause (asserted
         // by type and message, not instance identity, since coroutines copy exceptions).
-        val cause = assertIs<Error>(exception.cause)
+        val connectionError = assertIs<ConnectionErrorException>(exception.cause)
+        val cause = assertIs<Error>(connectionError.cause)
         assertEquals("Fail to fetch", cause.message)
     }
 

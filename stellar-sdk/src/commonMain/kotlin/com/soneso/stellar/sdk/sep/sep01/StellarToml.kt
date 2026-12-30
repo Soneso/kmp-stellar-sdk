@@ -4,7 +4,9 @@
 
 package com.soneso.stellar.sdk.sep.sep01
 
+import com.soneso.stellar.sdk.sep.common.convertConnectionError
 import com.soneso.stellar.sdk.sep.common.createSepDiscoveryClient
+import com.soneso.stellar.sdk.sep.common.useHttpClient
 import io.ktor.client.*
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
@@ -119,21 +121,25 @@ class StellarToml(
         }
 
         private suspend fun fetchToml(
-            client: HttpClient,
+            httpClient: HttpClient?,
             url: String,
             httpRequestHeaders: Map<String, String>?,
             notFoundMessage: String
-        ): String = client.prepareGet(url) {
-            httpRequestHeaders?.forEach { (key, value) -> header(key, value) }
-        }.execute { response ->
-            check(response.status == HttpStatusCode.OK) {
-                "$notFoundMessage, response status code ${response.status.value}"
+        ): String = convertConnectionError {
+            useHttpClient(httpClient, { createSepDiscoveryClient() }) { client ->
+                client.prepareGet(url) {
+                    httpRequestHeaders?.forEach { (key, value) -> header(key, value) }
+                }.execute { response ->
+                    check(response.status == HttpStatusCode.OK) {
+                        "$notFoundMessage, response status code ${response.status.value}"
+                    }
+                    val channel = response.bodyAsChannel()
+                    val body = channel.readBuffer(MAX_TOML_BYTES + 1)
+                    channel.closedCause?.let { throw it }
+                    check(body.size <= MAX_TOML_BYTES) { "TOML file exceeds $MAX_TOML_BYTES bytes" }
+                    (response.charset() ?: Charsets.UTF_8).newDecoder().decode(body)
+                }
             }
-            val channel = response.bodyAsChannel()
-            val body = channel.readBuffer(MAX_TOML_BYTES + 1)
-            channel.closedCause?.let { throw it }
-            check(body.size <= MAX_TOML_BYTES) { "TOML file exceeds $MAX_TOML_BYTES bytes" }
-            (response.charset() ?: Charsets.UTF_8).newDecoder().decode(body)
         }
 
         /**
@@ -201,17 +207,10 @@ class StellarToml(
             httpRequestHeaders: Map<String, String>? = null
         ): StellarToml {
             validateDomain(domain)
-            val client = httpClient ?: createSepDiscoveryClient()
             val scheme = if (isLoopbackDomain(domain)) "http" else "https"
             val url = "$scheme://$domain/.well-known/stellar.toml"
 
-            try {
-                return parse(fetchToml(client, url, httpRequestHeaders, "Stellar toml not found"))
-            } finally {
-                if (httpClient == null) {
-                    client.close()
-                }
-            }
+            return parse(fetchToml(httpClient, url, httpRequestHeaders, "Stellar toml not found"))
         }
 
         /**
@@ -269,16 +268,8 @@ class StellarToml(
             httpClient: HttpClient? = null,
             httpRequestHeaders: Map<String, String>? = null
         ): Currency {
-            val client = httpClient ?: createSepDiscoveryClient()
-
-            try {
-                val body = fetchToml(client, toml, httpRequestHeaders, "Currency toml not found")
-                return parseCurrency(parseTomlTree(body.removePrefix(BYTE_ORDER_MARK)))
-            } finally {
-                if (httpClient == null) {
-                    client.close()
-                }
-            }
+            val body = fetchToml(httpClient, toml, httpRequestHeaders, "Currency toml not found")
+            return parseCurrency(parseTomlTree(body.removePrefix(BYTE_ORDER_MARK)))
         }
 
         /**

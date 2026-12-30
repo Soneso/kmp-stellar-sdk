@@ -4,7 +4,9 @@
 
 package com.soneso.stellar.sdk.sep.sep02
 
+import com.soneso.stellar.sdk.sep.common.convertConnectionError
 import com.soneso.stellar.sdk.sep.common.createSepDiscoveryClient
+import com.soneso.stellar.sdk.sep.common.useHttpClient
 import com.soneso.stellar.sdk.sep.sep01.StellarToml
 import com.soneso.stellar.sdk.sep.sep02.exceptions.Sep02FederationNotFoundException
 import com.soneso.stellar.sdk.sep.sep02.exceptions.Sep02InvalidAddressException
@@ -361,21 +363,20 @@ class FederationService(
      * Otherwise, a temporary client is created with standard timeout settings and closed
      * after the block completes.
      */
-    private suspend fun <T> withHttpClient(block: suspend (HttpClient) -> T): T {
-        val client = httpClient ?: createSepDiscoveryClient {
-            install(ContentNegotiation) {
-                json(json)
-            }
+    private suspend fun <T> withHttpClient(block: suspend (HttpClient) -> T): T =
+        convertConnectionError {
+            useHttpClient(
+                httpClient = httpClient,
+                createClient = {
+                    createSepDiscoveryClient {
+                        install(ContentNegotiation) {
+                            json(json)
+                        }
+                    }
+                },
+                block = block
+            )
         }
-
-        return try {
-            block(client)
-        } finally {
-            if (httpClient == null) {
-                client.close()
-            }
-        }
-    }
 
     /**
      * Builds request headers from custom headers.

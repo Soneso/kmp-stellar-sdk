@@ -311,9 +311,6 @@ class WebAuthForContracts(
                     httpRequestHeaders = httpRequestHeaders
                 )
             } catch (e: Throwable) {
-                // Throwable rather than Exception: on Kotlin/JS the HTTP engine reports
-                // connectivity failures as kotlin.Error, which must surface as the
-                // documented Sep45ChallengeRequestException instead of escaping unwrapped.
                 if (isFatal(e)) throw e
                 throw Sep45ChallengeRequestException(
                     "Failed to fetch stellar.toml from domain $domain",
@@ -455,9 +452,6 @@ class WebAuthForContracts(
                         httpRequestHeaders = httpRequestHeaders
                     )
                 } catch (e: Throwable) {
-                    // Throwable rather than Exception: on Kotlin/JS the HTTP engine reports
-                    // connectivity failures as kotlin.Error, which must surface as the
-                    // documented Sep45ChallengeRequestException instead of escaping unwrapped.
                     if (isFatal(e)) throw e
                     throw Sep45ChallengeRequestException(
                         "Failed to fetch stellar.toml for client domain $clientDomain",

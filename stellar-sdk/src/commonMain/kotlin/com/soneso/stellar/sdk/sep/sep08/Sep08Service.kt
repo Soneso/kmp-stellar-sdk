@@ -7,6 +7,8 @@ package com.soneso.stellar.sdk.sep.sep08
 import com.soneso.stellar.sdk.HttpTimeouts
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.horizon.HorizonServer
+import com.soneso.stellar.sdk.sep.common.convertConnectionError
+import com.soneso.stellar.sdk.sep.common.useHttpClient
 import com.soneso.stellar.sdk.sep.sep01.StellarToml
 import com.soneso.stellar.sdk.sep.sep08.exceptions.Sep08IncompleteInitDataException
 import com.soneso.stellar.sdk.sep.sep08.exceptions.Sep08InvalidActionResponseException
@@ -447,25 +449,24 @@ class Sep08Service(
      * Otherwise, a temporary client is created with standard timeout settings and closed
      * after the block completes.
      */
-    private suspend fun <T> withHttpClient(block: suspend (HttpClient) -> T): T {
-        val client = httpClient ?: HttpClient {
-            install(ContentNegotiation) {
-                json(json)
-            }
-            install(HttpTimeout) {
-                connectTimeoutMillis = HttpTimeouts.CONNECT_TIMEOUT_MS
-                requestTimeoutMillis = HttpTimeouts.REQUEST_TIMEOUT_MS
-            }
+    private suspend fun <T> withHttpClient(block: suspend (HttpClient) -> T): T =
+        convertConnectionError {
+            useHttpClient(
+                httpClient = httpClient,
+                createClient = {
+                    HttpClient {
+                        install(ContentNegotiation) {
+                            json(json)
+                        }
+                        install(HttpTimeout) {
+                            connectTimeoutMillis = HttpTimeouts.CONNECT_TIMEOUT_MS
+                            requestTimeoutMillis = HttpTimeouts.REQUEST_TIMEOUT_MS
+                        }
+                    }
+                },
+                block = block
+            )
         }
-
-        return try {
-            block(client)
-        } finally {
-            if (httpClient == null) {
-                client.close()
-            }
-        }
-    }
 
     /**
      * Builds request headers from custom headers.

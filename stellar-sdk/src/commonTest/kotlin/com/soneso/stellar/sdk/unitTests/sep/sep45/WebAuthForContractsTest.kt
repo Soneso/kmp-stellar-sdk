@@ -1302,7 +1302,7 @@ class WebAuthForContractsTest {
             )
         }
         // The failure is wrapped as Sep45ChallengeRequestException, preserving the message.
-        assertEquals("Fail to fetch", exception.errorMessage)
+        assertEquals("Connection error: Fail to fetch", exception.errorMessage)
     }
 
     @Test

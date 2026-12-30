@@ -5,6 +5,8 @@
 package com.soneso.stellar.sdk.sep.sep12
 
 import com.soneso.stellar.sdk.HttpTimeouts
+import com.soneso.stellar.sdk.sep.common.convertConnectionError
+import com.soneso.stellar.sdk.sep.common.useHttpClient
 import com.soneso.stellar.sdk.sep.sep01.StellarToml
 import com.soneso.stellar.sdk.sep.sep12.exceptions.*
 import io.ktor.client.*
@@ -595,25 +597,24 @@ class KYCService(
     /**
      * Executes a block with an HTTP client, managing lifecycle properly.
      */
-    private suspend fun <T> withHttpClient(block: suspend (HttpClient) -> T): T {
-        val client = httpClient ?: HttpClient {
-            install(ContentNegotiation) {
-                json(json)
-            }
-            install(HttpTimeout) {
-                connectTimeoutMillis = HttpTimeouts.CONNECT_TIMEOUT_MS
-                requestTimeoutMillis = HttpTimeouts.REQUEST_TIMEOUT_MS
-            }
+    private suspend fun <T> withHttpClient(block: suspend (HttpClient) -> T): T =
+        convertConnectionError {
+            useHttpClient(
+                httpClient = httpClient,
+                createClient = {
+                    HttpClient {
+                        install(ContentNegotiation) {
+                            json(json)
+                        }
+                        install(HttpTimeout) {
+                            connectTimeoutMillis = HttpTimeouts.CONNECT_TIMEOUT_MS
+                            requestTimeoutMillis = HttpTimeouts.REQUEST_TIMEOUT_MS
+                        }
+                    }
+                },
+                block = block
+            )
         }
-
-        return try {
-            block(client)
-        } finally {
-            if (httpClient == null) {
-                client.close()
-            }
-        }
-    }
 
     /**
      * Builds a URL with query parameters.
