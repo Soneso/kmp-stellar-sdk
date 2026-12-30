@@ -52,7 +52,8 @@ class TransactionBuilder(
     val sourceAccount: TransactionBuilderAccount,
     val network: Network
 ) {
-    private var baseFee: Long? = null
+    internal var baseFee: Long? = null
+        private set
     private var memo: Memo? = null
     private val operations: MutableList<Operation> = mutableListOf()
     private var preconditions: TransactionPreconditions = TransactionPreconditions()

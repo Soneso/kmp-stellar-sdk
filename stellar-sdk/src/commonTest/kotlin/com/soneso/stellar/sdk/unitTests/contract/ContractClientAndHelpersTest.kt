@@ -5,6 +5,8 @@ import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.contract.*
 import com.soneso.stellar.sdk.contract.exception.ContractSpecException
 import com.soneso.stellar.sdk.contract.exception.SendTransactionFailedException
+import com.soneso.stellar.sdk.rpc.responses.GetTransactionResponse
+import com.soneso.stellar.sdk.rpc.responses.GetTransactionStatus
 import com.soneso.stellar.sdk.rpc.responses.SendTransactionResponse
 import com.soneso.stellar.sdk.rpc.responses.SendTransactionStatus
 import com.soneso.stellar.sdk.scval.Scv
@@ -630,5 +632,20 @@ class ContractClientAndHelpersTest {
         val message = exception.message ?: fail("Exception should carry a message")
         assertTrue(message.contains("Status: ERROR"), "Message should name the status")
         assertTrue(message.contains("Could not parse error XDR"), "Message should report the unparsable XDR")
+    }
+
+    // ==================== requireSuccessfulTransaction ====================
+
+    @Test
+    fun testRequireSuccessfulTransactionNamesTheHashOfATransactionTheNetworkDoesNotKnow() {
+        val hash = "3389e9f0f1a7c19f0e9b8a1e9d2b3c4d5e6f70819293a4b5c6d7e8f901020304"
+        val exception = assertFailsWith<IllegalStateException> {
+            ContractClient.requireSuccessfulTransaction(
+                "WASM upload transaction",
+                hash,
+                GetTransactionResponse(status = GetTransactionStatus.NOT_FOUND)
+            )
+        }
+        assertEquals("WASM upload transaction failed with status: NOT_FOUND, hash: $hash", exception.message)
     }
 }

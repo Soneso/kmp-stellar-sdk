@@ -127,7 +127,8 @@ internal fun ledgerEntriesResultJson(sourceAccount: String = MOCK_RPC_SOURCE_ACC
 
 internal fun simulateResultJson(
     returnValue: SCValXdr,
-    authEntries: List<SorobanAuthorizationEntryXdr> = emptyList()
+    authEntries: List<SorobanAuthorizationEntryXdr> = emptyList(),
+    minResourceFee: Long = 100L
 ): String {
     val authArray = authEntries.joinToString(",") { "\"${it.toXdrBase64()}\"" }
     val txData = minimalSorobanData().toXdrBase64()
@@ -135,7 +136,7 @@ internal fun simulateResultJson(
     return """
         {
           "transactionData": "$txData",
-          "minResourceFee": "100",
+          "minResourceFee": "$minResourceFee",
           "results": [ { "auth": [ $authArray ], "xdr": "$returnXdr" } ],
           "latestLedger": 14245
         }
