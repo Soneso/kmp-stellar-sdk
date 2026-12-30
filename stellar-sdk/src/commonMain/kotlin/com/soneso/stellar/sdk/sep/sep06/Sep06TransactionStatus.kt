@@ -126,7 +126,14 @@ public enum class Sep06TransactionStatus(public val value: String) {
      * Could not complete the transaction because the amount is too large.
      * This is a terminal status and indicates an error condition.
      */
-    TOO_LARGE("too_large");
+    TOO_LARGE("too_large"),
+
+    /**
+     * The deposit/withdrawal is on hold for additional checks after the anchor received the
+     * user's funds, for example a compliance review. Once the checks are cleared, the
+     * transaction follows the regular flow.
+     */
+    ON_HOLD("on_hold");
 
     /**
      * Checks if this status represents a terminal state.
@@ -196,7 +203,8 @@ public enum class Sep06TransactionStatus(public val value: String) {
             PENDING_TRUST,
             PENDING_USER,
             PENDING_CUSTOMER_INFO_UPDATE,
-            PENDING_TRANSACTION_INFO_UPDATE
+            PENDING_TRANSACTION_INFO_UPDATE,
+            ON_HOLD
         )
 
         /**

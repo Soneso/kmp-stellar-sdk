@@ -424,6 +424,7 @@ class Sep06ServiceTest {
         val usdDepositExchange = response.depositExchange!!["USD"]!!
         assertFalse(usdDepositExchange.enabled)
         assertTrue(usdDepositExchange.authenticationRequired!!)
+        assertNull(usdDepositExchange.fundingMethods)
 
         // Verify withdraw assets
         assertNotNull(response.withdraw)
@@ -445,6 +446,7 @@ class Sep06ServiceTest {
         val usdWithdrawExchange = response.withdrawExchange!!["USD"]!!
         assertFalse(usdWithdrawExchange.enabled)
         assertTrue(usdWithdrawExchange.authenticationRequired!!)
+        assertNull(usdWithdrawExchange.fundingMethods)
 
         // Verify fee endpoint
         assertNotNull(response.fee)
@@ -465,6 +467,67 @@ class Sep06ServiceTest {
         assertNotNull(response.features)
         assertTrue(response.features!!.accountCreation)
         assertTrue(response.features!!.claimableBalances)
+    }
+
+    @Test
+    fun testInfoFundingMethods() = runTest {
+        val mockClient = createMockClient(
+            responseContent = """
+                {
+                  "deposit": {
+                    "USD": {
+                      "enabled": true,
+                      "authentication_required": true,
+                      "min_amount": 0.1,
+                      "max_amount": 1000,
+                      "funding_methods": ["SEPA", "SWIFT", "cash"]
+                    },
+                    "ETH": {
+                      "enabled": true,
+                      "authentication_required": false
+                    }
+                  },
+                  "deposit-exchange": {
+                    "USD": {
+                      "authentication_required": true,
+                      "funding_methods": ["SEPA", "SWIFT", "cash"]
+                    }
+                  },
+                  "withdraw": {
+                    "USD": {
+                      "enabled": true,
+                      "authentication_required": true,
+                      "min_amount": 0.1,
+                      "max_amount": 1000,
+                      "funding_methods": ["bank_account", "cash", "crypto", "mobile", "bill_payment"]
+                    },
+                    "ETH": {
+                      "enabled": false
+                    }
+                  },
+                  "withdraw-exchange": {
+                    "USD": {
+                      "authentication_required": true,
+                      "min_amount": 0.1,
+                      "max_amount": 1000,
+                      "funding_methods": ["bank_account", "cash", "crypto", "mobile", "bill_payment"]
+                    }
+                  }
+                }
+            """.trimIndent(),
+            expectedPath = "/info"
+        )
+
+        val info = Sep06Service.fromUrl(serviceAddress, mockClient).info()
+
+        val depositMethods = listOf("SEPA", "SWIFT", "cash")
+        val withdrawMethods = listOf("bank_account", "cash", "crypto", "mobile", "bill_payment")
+        assertEquals(mapOf("USD" to depositMethods, "ETH" to null), info.deposit?.mapValues { it.value.fundingMethods })
+        assertEquals(mapOf<String, List<String>?>("USD" to depositMethods), info.depositExchange?.mapValues { it.value.fundingMethods })
+        assertEquals(mapOf("USD" to withdrawMethods, "ETH" to null), info.withdraw?.mapValues { it.value.fundingMethods })
+        assertEquals(mapOf<String, List<String>?>("USD" to withdrawMethods), info.withdrawExchange?.mapValues { it.value.fundingMethods })
+        assertFalse(info.depositExchange!!.getValue("USD").enabled)
+        assertFalse(info.withdrawExchange!!.getValue("USD").enabled)
     }
 
     @Test
@@ -1181,6 +1244,21 @@ class Sep06ServiceTest {
         assertEquals("iso4217:USD", tx.feeDetails!!.asset)
 
         assertTrue(requestParamsVerified, "Request parameters should be correct")
+    }
+
+    @Test
+    fun testTransactionOnHold() = runTest {
+        val mockClient = createMockClient(
+            responseContent = """{"transaction": {"id": "82fhs729f63dh0v4", "kind": "deposit", "status": "on_hold"}}""",
+            expectedPath = "/transaction"
+        )
+
+        val tx = Sep06Service.fromUrl(serviceAddress, mockClient)
+            .transaction(Sep06TransactionRequest(id = "82fhs729f63dh0v4", jwt = jwtToken))
+            .transaction
+
+        assertEquals(Sep06TransactionStatus.ON_HOLD, tx.getStatusEnum())
+        assertFalse(tx.isTerminal())
     }
 
     @Test

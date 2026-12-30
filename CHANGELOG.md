@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `WebAuthForContracts.fromDomain` takes `sorobanRpcUrl`, the RPC server that a SEP-45 login asks for the latest ledger.
+- `Sep06TransactionStatus.ON_HOLD` is the status of a SEP-6 transfer that the anchor put on hold for additional checks. It counts as pending. In 1.21.0, `getStatusEnum()` returned null for it. A `when` over the status without an `else` branch has to name it.
+- `fundingMethods` of an asset in the answer of `Sep06Service.info()` lists how a user can pay the anchor or be paid, for example `SEPA` or `cash`. Your app sends the chosen one as `fundingMethod` of its request. Swift and Java code that creates one of the four asset classes itself has to pass `fundingMethods` too.
 
 ### Fixed
 - Horizon streams call `onFailure` once for each failed connection and connect again after 3 to 30 seconds. Outside the browser, they wait longer when Horizon asks for it with `Retry-After`. In 1.21.0, a lost connection was not reported. A refused one, such as 429, was repeated about five times a second, and only Android and the JVM reported it. Code that calls `close()` in `onFailure` now ends the stream at the first lost connection; leave the call out.
@@ -22,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SEP-10: a login server can name itself with the port of its URL, for example `localhost:8080`. In 1.21.0, such a login failed with `InvalidWebAuthDomainException`.
 - `StellarToml.fromDomain`, `currencyFromUrl` and `parse` read the first line of a file that starts with a byte order mark, an invisible character that some editors write. In 1.21.0, `fromDomain` and `currencyFromUrl` left this line out on Android and the JVM, and `parse` on every platform, without an error.
 - `liquidityPools().liquidityPool` and `forLiquidityPool` of accounts, effects, operations, trades, and transactions also take the `L...` address of a pool and convert it to the hexadecimal ID that Horizon expects. In 1.21.0, a request with the address ended with status 400.
+- `feeDetails.breakdown` of a SEP-24 transaction holds the single fees also when the anchor sends them under the name `details`, as the Anchor Platform does. In 1.21.0, the list was null with these anchors.
+- `Sep06Service.info()` reads an exchange asset without `enabled` and sets the field to false. In 1.21.0, the call failed with a `MissingFieldException`.
 
 ## [1.21.0] - 2026-12-22
 

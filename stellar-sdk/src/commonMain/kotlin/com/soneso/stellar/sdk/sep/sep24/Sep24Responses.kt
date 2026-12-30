@@ -4,8 +4,10 @@
 
 package com.soneso.stellar.sdk.sep.sep24
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonNames
 
 /**
  * Response from the /info endpoint containing anchor capabilities and supported assets.
@@ -317,8 +319,10 @@ data class Sep24Transaction(
  *
  * @property total Total fee amount
  * @property asset Asset of the fee using Asset Identification Format
- * @property breakdown Optional list of individual fee components
+ * @property breakdown Optional list of individual fee components. SEP-24 names it `breakdown`,
+ *     the Anchor Platform sends it as `details`; both names are read.
  */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class Sep24FeeDetails(
     @SerialName("total")
@@ -328,6 +332,7 @@ data class Sep24FeeDetails(
     val asset: String,
 
     @SerialName("breakdown")
+    @JsonNames("details")
     val breakdown: List<Sep24FeeDetail>? = null
 )
 

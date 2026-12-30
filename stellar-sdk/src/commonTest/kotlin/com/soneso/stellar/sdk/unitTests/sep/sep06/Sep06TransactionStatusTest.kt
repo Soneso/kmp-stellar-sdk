@@ -11,7 +11,7 @@ import kotlin.test.*
 /**
  * Tests for Sep06TransactionStatus enum.
  *
- * Verifies all 17 status values, helper methods (isTerminal, isError, isPending),
+ * Verifies all 18 status values, helper methods (isTerminal, isError, isPending),
  * and fromValue parsing functionality.
  */
 class Sep06TransactionStatusTest {
@@ -20,7 +20,7 @@ class Sep06TransactionStatusTest {
 
     @Test
     fun testAllStatusValuesExist() = runTest {
-        // Verify all 17 SEP-6 status values are defined
+        // Verify all 18 SEP-6 status values are defined
         val expectedStatuses = listOf(
             "incomplete",
             "pending_user_transfer_start",
@@ -38,7 +38,8 @@ class Sep06TransactionStatusTest {
             "error",
             "no_market",
             "too_small",
-            "too_large"
+            "too_large",
+            "on_hold"
         )
 
         expectedStatuses.forEach { statusValue ->
@@ -67,6 +68,7 @@ class Sep06TransactionStatusTest {
         assertEquals("no_market", Sep06TransactionStatus.NO_MARKET.value)
         assertEquals("too_small", Sep06TransactionStatus.TOO_SMALL.value)
         assertEquals("too_large", Sep06TransactionStatus.TOO_LARGE.value)
+        assertEquals("on_hold", Sep06TransactionStatus.ON_HOLD.value)
     }
 
     // ========== fromValue Tests ==========
@@ -90,6 +92,7 @@ class Sep06TransactionStatusTest {
         assertEquals(Sep06TransactionStatus.NO_MARKET, Sep06TransactionStatus.fromValue("no_market"))
         assertEquals(Sep06TransactionStatus.TOO_SMALL, Sep06TransactionStatus.fromValue("too_small"))
         assertEquals(Sep06TransactionStatus.TOO_LARGE, Sep06TransactionStatus.fromValue("too_large"))
+        assertEquals(Sep06TransactionStatus.ON_HOLD, Sep06TransactionStatus.fromValue("on_hold"))
     }
 
     @Test
@@ -127,6 +130,7 @@ class Sep06TransactionStatusTest {
         assertFalse(Sep06TransactionStatus.PENDING_USER.isTerminal())
         assertFalse(Sep06TransactionStatus.PENDING_CUSTOMER_INFO_UPDATE.isTerminal())
         assertFalse(Sep06TransactionStatus.PENDING_TRANSACTION_INFO_UPDATE.isTerminal())
+        assertFalse(Sep06TransactionStatus.ON_HOLD.isTerminal())
     }
 
     @Test
@@ -143,6 +147,7 @@ class Sep06TransactionStatusTest {
         assertFalse(Sep06TransactionStatus.isTerminal("incomplete"))
         assertFalse(Sep06TransactionStatus.isTerminal("pending_user_transfer_start"))
         assertFalse(Sep06TransactionStatus.isTerminal("pending_anchor"))
+        assertFalse(Sep06TransactionStatus.isTerminal("on_hold"))
         assertFalse(Sep06TransactionStatus.isTerminal("unknown_status"))
     }
 
@@ -187,6 +192,7 @@ class Sep06TransactionStatusTest {
         assertFalse(Sep06TransactionStatus.PENDING_USER.isError())
         assertFalse(Sep06TransactionStatus.PENDING_CUSTOMER_INFO_UPDATE.isError())
         assertFalse(Sep06TransactionStatus.PENDING_TRANSACTION_INFO_UPDATE.isError())
+        assertFalse(Sep06TransactionStatus.ON_HOLD.isError())
     }
 
     @Test
@@ -213,6 +219,7 @@ class Sep06TransactionStatusTest {
         assertTrue(Sep06TransactionStatus.PENDING_USER.isPending())
         assertTrue(Sep06TransactionStatus.PENDING_CUSTOMER_INFO_UPDATE.isPending())
         assertTrue(Sep06TransactionStatus.PENDING_TRANSACTION_INFO_UPDATE.isPending())
+        assertTrue(Sep06TransactionStatus.ON_HOLD.isPending())
     }
 
     @Test
@@ -232,7 +239,7 @@ class Sep06TransactionStatusTest {
     fun testPendingStatusesSet() = runTest {
         val pendingStatuses = Sep06TransactionStatus.pendingStatuses
 
-        assertEquals(9, pendingStatuses.size)
+        assertEquals(10, pendingStatuses.size)
         assertTrue(pendingStatuses.contains(Sep06TransactionStatus.PENDING_USER_TRANSFER_START))
         assertTrue(pendingStatuses.contains(Sep06TransactionStatus.PENDING_USER_TRANSFER_COMPLETE))
         assertTrue(pendingStatuses.contains(Sep06TransactionStatus.PENDING_EXTERNAL))
@@ -242,6 +249,7 @@ class Sep06TransactionStatusTest {
         assertTrue(pendingStatuses.contains(Sep06TransactionStatus.PENDING_USER))
         assertTrue(pendingStatuses.contains(Sep06TransactionStatus.PENDING_CUSTOMER_INFO_UPDATE))
         assertTrue(pendingStatuses.contains(Sep06TransactionStatus.PENDING_TRANSACTION_INFO_UPDATE))
+        assertTrue(pendingStatuses.contains(Sep06TransactionStatus.ON_HOLD))
     }
 
     // ========== Status Categories Mutual Exclusivity ==========
