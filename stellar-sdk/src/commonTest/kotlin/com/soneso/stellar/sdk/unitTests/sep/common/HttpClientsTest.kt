@@ -32,6 +32,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -48,6 +49,9 @@ class HttpClientsTest {
     private val serviceUrl = "https://anchor.example.com"
     private val jwt = "test-jwt"
 
+    /** A loopback address without a server. Fetch opens connections to port 2, but blocks port 1. */
+    private val closedPortUrl = "http://127.0.0.1:2"
+
     private fun okClient() = HttpClient(MockEngine { respondOk("answer") })
 
     /** A client that reports a failed connection the way the Kotlin/JS HTTP engine does. */
@@ -61,6 +65,23 @@ class HttpClientsTest {
         }
         assertEquals("Fail to fetch", assertIs<Error>(exception.cause).message)
     }
+
+    /**
+     * Asserts that [request], sent to [closedPortUrl] by a client of the SDK, fails with the
+     * [IOException] of the platform's HTTP engine or, on Kotlin/JS, a [ConnectionErrorException].
+     */
+    private suspend fun assertOwnClientConnectionError(request: suspend () -> Unit) {
+        val exception = assertFailsWith<Exception> { request() }
+        assertTrue(exception is IOException || exception is ConnectionErrorException, "$exception")
+    }
+
+    private fun sep08Service(horizonClient: HttpClient, httpClient: HttpClient?) = Sep08Service(
+        tomlData = StellarToml.parse(""),
+        regulatedAssets = emptyList(),
+        network = Network.TESTNET,
+        horizonServer = HorizonServer("https://horizon.example.com", horizonClient, horizonClient),
+        httpClient = httpClient
+    )
 
     // ==================== useHttpClient ====================
 
@@ -181,13 +202,7 @@ class HttpClientsTest {
     @Test
     fun sep08Service_failedConnection_throwsConnectionErrorException() = runTest {
         assertConnectionError { client ->
-            Sep08Service(
-                tomlData = StellarToml.parse(""),
-                regulatedAssets = emptyList(),
-                network = Network.TESTNET,
-                horizonServer = HorizonServer("https://horizon.example.com", client, client),
-                httpClient = client
-            ).postTransaction(tx = "AAAA", approvalServer = "$serviceUrl/approve")
+            sep08Service(client, client).postTransaction(tx = "AAAA", approvalServer = "$serviceUrl/approve")
         }
     }
 
@@ -216,5 +231,51 @@ class HttpClientsTest {
     @Test
     fun quoteService_failedConnection_throwsConnectionErrorException() = runTest {
         assertConnectionError { client -> QuoteService(serviceUrl, client).info() }
+    }
+
+    // ==================== Requests over a failed connection, without a client of the app ====================
+
+    @Test
+    fun federationService_ownClientFailedConnection_throwsException() = runTest {
+        assertOwnClientConnectionError { FederationService(closedPortUrl).resolveStellarAddress("bob*example.com") }
+    }
+
+    @Test
+    fun sep06Service_ownClientFailedConnection_throwsException() = runTest {
+        assertOwnClientConnectionError { Sep06Service.fromUrl(closedPortUrl).info() }
+    }
+
+    @Test
+    fun sep08Service_ownClientFailedConnection_throwsException() = runTest {
+        okClient().use { horizonClient ->
+            assertOwnClientConnectionError {
+                sep08Service(horizonClient, httpClient = null).postTransaction(tx = "AAAA", approvalServer = closedPortUrl)
+            }
+        }
+    }
+
+    @Test
+    fun kycService_ownClientFailedConnection_throwsException() = runTest {
+        assertOwnClientConnectionError { KYCService(closedPortUrl).getCustomerInfo(GetCustomerInfoRequest(jwt)) }
+    }
+
+    @Test
+    fun sep24Service_ownClientFailedConnection_throwsException() = runTest {
+        assertOwnClientConnectionError { Sep24Service(closedPortUrl).info() }
+    }
+
+    @Test
+    fun sep30Service_ownClientFailedConnection_throwsException() = runTest {
+        assertOwnClientConnectionError { Sep30Service(closedPortUrl).accounts(jwt) }
+    }
+
+    @Test
+    fun sep31Service_ownClientFailedConnection_throwsException() = runTest {
+        assertOwnClientConnectionError { Sep31Service(closedPortUrl).info(jwt) }
+    }
+
+    @Test
+    fun quoteService_ownClientFailedConnection_throwsException() = runTest {
+        assertOwnClientConnectionError { QuoteService(closedPortUrl).info() }
     }
 }
