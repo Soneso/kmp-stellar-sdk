@@ -1,10 +1,12 @@
 package com.soneso.stellar.sdk.unitTests.horizon.requests
 
 import com.soneso.stellar.sdk.horizon.HorizonServer
+import com.soneso.stellar.sdk.horizon.exceptions.BadRequestException
 import com.soneso.stellar.sdk.horizon.requests.*
 import io.ktor.client.*
 import io.ktor.client.engine.mock.*
 import io.ktor.http.*
+import kotlinx.coroutines.test.runTest
 import kotlin.test.*
 
 /**
@@ -533,6 +535,44 @@ class RequestBuilderUrlTest {
         assertTrue(url.contains("USD") && url.contains(issuer))
         
         server.close()
+    }
+
+    /** Checks the URL the server receives for each data entry name against [encodedNames]. */
+    private suspend fun assertDataEntryUrls(encodedNames: Map<String, String>) {
+        val accountId = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7"
+        val urls = mutableListOf<String>()
+        val client = HttpClient(MockEngine { request ->
+            urls += request.url.toString()
+            respond("", HttpStatusCode.NotFound)
+        })
+        val server = HorizonServer(testUrl, client, client)
+        for (name in encodedNames.keys) {
+            assertFailsWith<BadRequestException> { server.accounts().accountData(accountId, name) }
+        }
+        server.close()
+        assertEquals(encodedNames.values.map { "$testUrl/accounts/$accountId/data/$it" }, urls)
+    }
+
+    @Test
+    fun testDataEntryNamesAreEncoded() = runTest {
+        assertDataEntryUrls(
+            mapOf(
+                "a?b" to "a%3Fb",
+                "a#b" to "a%23b",
+                " " to "%20",
+                "a b" to "a%20b",
+                "100%" to "100%25",
+                "%41" to "%2541",
+                "%41!" to "%2541%21",
+                "a[0](x)" to "a%5B0%5D%28x%29",
+                "it's*" to "it%27s%2A"
+            )
+        )
+    }
+
+    @Test
+    fun testDataEntryNamesHorizonFindsUnencodedAreSentAsTheyAre() = runTest {
+        assertDataEntryUrls(listOf("config.v1", "a:b", "a+b", "a&b").associateWith { it })
     }
 
     @Test
