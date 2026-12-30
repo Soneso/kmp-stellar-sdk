@@ -10,6 +10,7 @@ import com.soneso.stellar.sdk.Auth
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.StrKey
+import com.soneso.stellar.sdk.contract.SorobanServerFactory
 import com.soneso.stellar.sdk.requireAddressCredentials
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.rpc.exception.SorobanRpcException
@@ -23,10 +24,12 @@ import io.ktor.client.*
 import io.ktor.client.engine.mock.*
 import io.ktor.client.plugins.HttpRequestRetry
 import io.ktor.client.plugins.contentnegotiation.*
+import io.ktor.client.request.forms.FormDataContent
 import io.ktor.http.*
 import io.ktor.http.content.TextContent
 import io.ktor.serialization.kotlinx.json.*
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.io.encoding.Base64
@@ -54,6 +57,7 @@ class WebAuthForContractsTest {
         private const val SERVER_ACCOUNT_ID = "GBWMCCC3NHSKLAOJDBKKYW7SSH2PFTTNVFKWSGLWGDLEBKLOVP5JLBBP"
         private const val SERVER_SECRET_SEED = "SAWDHXQG6ROJSU4QGCW7NSTYFHPTPIVC2NC7QKVTO7PZCSO2WEBGM54W"
         private const val CLIENT_CONTRACT_ID = "CDZJIDQW5WTPAZ64PGIJGVEIDNK72LL3LKUZWG3G6GWXYQKI2JNIVFNV"
+        private const val RPC_URL = "https://rpc.example.com"
         private const val WEB_AUTH_CONTRACT_ID = "CA7A3N2BB35XMTFPAYWVZEF4TEYXW7DAEWDXJNQGUPR5SWSM2UVZCJM2"
         // JWT token with sub=CDZJIDQW5WTPAZ64PGIJGVEIDNK72LL3LKUZWG3G6GWXYQKI2JNIVFNV, iss=example.stellar.org
         private const val SUCCESS_JWT_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJDRFpKSURRVzVXVFBBWjY0UEdJSkdWRUlETks3MkxMM0xLVVpXRzNHNkdXWFlRS0kySk5JVkZOViIsImlzcyI6ImV4YW1wbGUuc3RlbGxhci5vcmciLCJpYXQiOjE3Mzc3NjAwMDAsImV4cCI6MTczNzc2MzYwMH0.test"
@@ -226,7 +230,8 @@ class WebAuthForContractsTest {
         clientDomainAccount: String? = null,
         signServerEntry: Boolean = true,
         clientSignature: SCValXdr = Scv.toVoid(),
-        clientExpirationLedger: Long = 1000000L
+        clientExpirationLedger: Long = 1000000L,
+        network: Network = Network.TESTNET
     ): String {
         val serverKeyPair = KeyPair.fromSecretSeed(SERVER_SECRET_SEED)
         val entries = mutableListOf<SorobanAuthorizationEntryXdr>()
@@ -251,7 +256,7 @@ class WebAuthForContractsTest {
             expirationLedger = 1000000L
         )
         if (signServerEntry) {
-            serverEntry = signEntry(serverEntry, serverKeyPair)
+            serverEntry = signEntry(serverEntry, serverKeyPair, network)
         }
         entries.add(serverEntry)
 
@@ -351,13 +356,16 @@ class WebAuthForContractsTest {
 
     /**
      * Builds a [SorobanServer] backed by a mock engine that answers getLatestLedger with the
-     * given sequence, or with a JSON-RPC error when [errorMessage] is set.
+     * given sequence, or with a JSON-RPC error when [errorMessage] is set. [onRequest] runs once
+     * per request.
      */
     private fun createMockSorobanServer(
         latestLedgerSequence: Long = 500_000L,
-        errorMessage: String? = null
+        errorMessage: String? = null,
+        onRequest: () -> Unit = {}
     ): SorobanServer {
         val engine = MockEngine {
+            onRequest()
             val body = if (errorMessage != null) {
                 """{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"$errorMessage"}}"""
             } else {
@@ -1720,6 +1728,25 @@ class WebAuthForContractsTest {
         assertEquals("https://auth.example.com/auth", webAuth.authEndpoint)
         assertEquals(WEB_AUTH_CONTRACT_ID, webAuth.webAuthContractId)
         assertEquals(SERVER_ACCOUNT_ID, webAuth.serverSigningKey)
+        assertNull(webAuth.sorobanRpcUrl)
+    }
+
+    @Test
+    fun testFromDomainPassesSorobanRpcUrl() = runTest {
+        val stellarToml = """
+            WEB_AUTH_FOR_CONTRACTS_ENDPOINT="https://auth.example.com/auth"
+            WEB_AUTH_CONTRACT_ID="$WEB_AUTH_CONTRACT_ID"
+            SIGNING_KEY="$SERVER_ACCOUNT_ID"
+        """.trimIndent()
+
+        val webAuth = WebAuthForContracts.fromDomain(
+            domain = "example.com",
+            network = Network.PUBLIC,
+            httpClient = createMockClient(stellarTomlResponse = stellarToml),
+            sorobanRpcUrl = RPC_URL
+        )
+
+        assertEquals(RPC_URL, webAuth.sorobanRpcUrl)
     }
 
     @Test
@@ -2864,7 +2891,35 @@ class WebAuthForContractsTest {
         }
 
         assertEquals(400, exception.statusCode)
-        assertTrue(exception.errorMessage?.contains("account is required") == true)
+        assertEquals("account is required", exception.errorMessage)
+    }
+
+    @Test
+    fun testGetChallengeRefusalReportsErrorStringOrWholeBody() = runTest {
+        val expectedByBody = mapOf(
+            """{"error": "account not allowed"}""" to "account not allowed",
+            """{"error": "a \"quoted\" text", "code": 7}""" to "a \"quoted\" text",
+            """{"error": 42}""" to """{"error": 42}""",
+            """{"error": null}""" to """{"error": null}""",
+            """{"error": {"message": "nested"}}""" to """{"error": {"message": "nested"}}""",
+            """{"message": "no error field"}""" to """{"message": "no error field"}""",
+            """["error"]""" to """["error"]""",
+            """{"error": "account not allowed"""" to """{"error": "account not allowed"""",
+            """{error: "unquoted key"}""" to """{error: "unquoted key"}""",
+            "plain text" to "plain text",
+            "" to ""
+        )
+
+        for (status in listOf(HttpStatusCode.BadRequest, HttpStatusCode.Forbidden)) {
+            for ((body, expected) in expectedByBody) {
+                val exception = assertFailsWith<Sep45ChallengeRequestException> {
+                    webAuthWith(createMockClient(challengeResponse = body, challengeStatusCode = status))
+                        .getChallenge(CLIENT_CONTRACT_ID)
+                }
+                assertEquals(status.value, exception.statusCode)
+                assertEquals(expected, exception.errorMessage, "HTTP ${status.value} with body: $body")
+            }
+        }
     }
 
     @Test
@@ -3037,7 +3092,7 @@ class WebAuthForContractsTest {
             tokenResponse = """{"token": "$SUCCESS_JWT_TOKEN"}"""
         )
 
-        // signers is omitted entirely, so no signature expiration ledger lookup is needed
+        // signers is omitted entirely and the client entry carries a ledger, so none is looked up
         val token = webAuthWith(mockClient).jwtToken(
             clientAccountId = CLIENT_CONTRACT_ID,
             homeDomain = DOMAIN
@@ -3073,7 +3128,7 @@ class WebAuthForContractsTest {
         assertIs<SCValXdr.Vec>(addressCredentialsOf(entry).signature).value?.value?.size ?: 0
 
     @Test
-    fun testSignClientEntryWithoutExpirationLedgerUsesZero() = runTest {
+    fun testSignClientEntryWithoutExpirationLedgerKeepsLedgerOfEntry() = runTest {
         val entry = clientEntryFor("test_nonce_${nonceCounter++}", CLIENT_CONTRACT_ID)
 
         val signed = webAuthWith().signAuthorizationEntries(
@@ -3083,12 +3138,12 @@ class WebAuthForContractsTest {
             signatureExpirationLedger = null
         )
 
-        assertEquals(0u, addressCredentialsOf(signed[0]).signatureExpirationLedger.value)
+        assertEquals(1000000u, addressCredentialsOf(signed[0]).signatureExpirationLedger.value)
         assertEquals(1, signatureCountOf(signed[0]))
     }
 
     @Test
-    fun testSignClientDomainEntryWithKeyPairWithoutExpirationLedgerUsesZero() = runTest {
+    fun testSignClientDomainEntryWithKeyPairWithoutExpirationLedgerKeepsLedgerOfEntry() = runTest {
         val clientDomainKeyPair = KeyPair.random()
         val entry = clientEntryFor("test_nonce_${nonceCounter++}", clientDomainKeyPair.getAccountId())
 
@@ -3100,7 +3155,7 @@ class WebAuthForContractsTest {
             clientDomainKeyPair = clientDomainKeyPair
         )
 
-        assertEquals(0u, addressCredentialsOf(signed[0]).signatureExpirationLedger.value)
+        assertEquals(1000000u, addressCredentialsOf(signed[0]).signatureExpirationLedger.value)
         assertEquals(1, signatureCountOf(signed[0]))
     }
 
@@ -3157,5 +3212,332 @@ class WebAuthForContractsTest {
         // Without a resolved client domain account the entry is passed through unsigned
         assertFalse(delegateInvoked)
         assertEquals(entry, signed[0])
+    }
+
+    @Test
+    fun testSignWithoutSignersReturnsSignedClientEntryUnchanged() = runTest {
+        val entry = signEntry(clientEntryFor("test_nonce_${nonceCounter++}", CLIENT_CONTRACT_ID), KeyPair.random())
+
+        val signed = webAuthWith().signAuthorizationEntries(
+            authEntries = listOf(entry),
+            clientAccountId = CLIENT_CONTRACT_ID,
+            signers = emptyList(),
+            signatureExpirationLedger = 2000L
+        )
+
+        assertEquals(entry.toXdrBase64(), signed.single().toXdrBase64())
+    }
+
+    // ============================================================================
+    // Expiration Ledger and RPC Server Tests
+    // ============================================================================
+
+    private val privateNetwork = Network("Private Network ; December 2026")
+    private val testnetRpcUrl = "https://soroban-testnet.stellar.org"
+    private val derivedLedger = 500_010u
+
+    /**
+     * Runs logins against a mock auth server and records the traffic. Every RPC server the SDK
+     * creates is a mock whose latest ledger is 500,000, or that answers with [rpcError].
+     */
+    private inner class LoginRecorder(
+        val network: Network,
+        val sorobanRpcUrl: String? = null,
+        val clientExpirationLedger: Long = 0L,
+        val rpcError: String? = null
+    ) {
+        val authRequests = mutableListOf<HttpMethod>()
+        val rpcUrls = mutableListOf<String>()
+        var rpcRequests = 0
+        var challengeEntries = emptyList<SorobanAuthorizationEntryXdr>()
+        var submittedEntries = emptyList<SorobanAuthorizationEntryXdr>()
+
+        suspend fun login(
+            signers: List<KeyPair> = emptyList(),
+            signatureExpirationLedger: Long? = null,
+            clientAccountId: String = CLIENT_CONTRACT_ID,
+            clientDomain: String? = null,
+            clientDomainAccount: String? = null,
+            clientDomainKeyPair: KeyPair? = null,
+            clientDomainDelegate: Sep45ClientDomainSigningDelegate? = null
+        ) {
+            val challengeXdr = buildValidChallenge(
+                clientAccountId = CLIENT_CONTRACT_ID,
+                homeDomain = DOMAIN,
+                webAuthDomain = "auth.example.stellar.org",
+                webAuthDomainAccount = SERVER_ACCOUNT_ID,
+                nonce = "test_nonce_${nonceCounter++}",
+                clientDomain = clientDomain,
+                clientDomainAccount = clientDomainAccount,
+                clientExpirationLedger = clientExpirationLedger,
+                network = network
+            )
+            challengeEntries = decodeAuthEntries(challengeXdr)
+
+            val engine = MockEngine { request ->
+                val jsonHeaders = headersOf(HttpHeaders.ContentType, "application/json")
+                if (request.url.encodedPath.endsWith("stellar.toml")) {
+                    respond("""SIGNING_KEY="$clientDomainAccount"""")
+                } else {
+                    authRequests += request.method
+                    if (request.method == HttpMethod.Get) {
+                        respond("""{"authorization_entries": "$challengeXdr"}""", headers = jsonHeaders)
+                    } else {
+                        val form = assertIs<FormDataContent>(request.body).formData
+                        submittedEntries = decodeAuthEntries(assertNotNull(form["authorization_entries"]))
+                        respond("""{"token": "$SUCCESS_JWT_TOKEN"}""", headers = jsonHeaders)
+                    }
+                }
+            }
+            val webAuth = WebAuthForContracts(
+                authEndpoint = AUTH_SERVER,
+                webAuthContractId = WEB_AUTH_CONTRACT_ID,
+                serverSigningKey = SERVER_ACCOUNT_ID,
+                serverHomeDomain = DOMAIN,
+                network = network,
+                httpClient = HttpClient(engine),
+                sorobanRpcUrl = sorobanRpcUrl
+            )
+            val rpcServers = SorobanServerFactory { url ->
+                rpcUrls += url
+                createMockSorobanServer(errorMessage = rpcError, onRequest = { rpcRequests++ })
+            }
+
+            val token = withContext(rpcServers) {
+                webAuth.jwtToken(
+                    clientAccountId = clientAccountId,
+                    signers = signers,
+                    clientDomain = clientDomain,
+                    clientDomainAccountKeyPair = clientDomainKeyPair,
+                    clientDomainSigningDelegate = clientDomainDelegate,
+                    signatureExpirationLedger = signatureExpirationLedger
+                )
+            }
+            assertEquals(SUCCESS_JWT_TOKEN, token.token)
+        }
+
+        fun assertRpcTraffic(vararg urls: String) {
+            assertEquals(urls.toList(), rpcUrls, "RPC servers on $network")
+            assertEquals(urls.size, rpcRequests, "RPC requests on $network")
+        }
+
+        /** Asserts that the entry at [index] was sent as received, except for [ledger]. */
+        fun assertSubmittedUnsigned(index: Int, ledger: UInt) {
+            val received = challengeEntries[index]
+            val expected = received.copy(
+                credentials = SorobanCredentialsXdr.Address(
+                    addressCredentialsOf(received).copy(signatureExpirationLedger = Uint32Xdr(ledger))
+                )
+            )
+            assertEquals(ledger, addressCredentialsOf(submittedEntries[index]).signatureExpirationLedger.value)
+            assertEquals(expected.toXdrBase64(), submittedEntries[index].toXdrBase64())
+        }
+
+        suspend fun assertSubmittedSigned(index: Int, ledger: UInt, signer: KeyPair) {
+            assertEquals(ledger, addressCredentialsOf(submittedEntries[index]).signatureExpirationLedger.value)
+            assertSingleSignatureVerifies(submittedEntries[index], signer, network)
+        }
+
+        fun assertServerEntryUnchanged() =
+            assertEquals(challengeEntries[0].toXdrBase64(), submittedEntries[0].toXdrBase64())
+    }
+
+    @Test
+    fun testSignersWithoutLedgerUseLatestLedgerOfRpcServer() = runTest {
+        val cases = listOf(
+            LoginRecorder(Network.TESTNET) to testnetRpcUrl,
+            LoginRecorder(Network.TESTNET, RPC_URL) to RPC_URL,
+            LoginRecorder(Network.PUBLIC, RPC_URL) to RPC_URL,
+            LoginRecorder(privateNetwork, RPC_URL) to RPC_URL
+        )
+        for ((recorder, rpcUrl) in cases) {
+            val signer = KeyPair.random()
+            recorder.login(signers = listOf(signer))
+
+            recorder.assertRpcTraffic(rpcUrl)
+            recorder.assertServerEntryUnchanged()
+            recorder.assertSubmittedSigned(1, derivedLedger, signer)
+        }
+    }
+
+    @Test
+    fun testSignersWithoutLedgerUseGivenServerOnNetworkWithoutDefault() = runTest {
+        val challengeXdr = buildValidChallenge(
+            clientAccountId = CLIENT_CONTRACT_ID,
+            homeDomain = DOMAIN,
+            webAuthDomain = "auth.example.stellar.org",
+            webAuthDomainAccount = SERVER_ACCOUNT_ID,
+            nonce = "test_nonce_${nonceCounter++}",
+            network = Network.PUBLIC
+        )
+        var submittedEntries = emptyList<SorobanAuthorizationEntryXdr>()
+        val engine = MockEngine { request ->
+            if (request.method == HttpMethod.Get) {
+                respond("""{"authorization_entries": "$challengeXdr"}""")
+            } else {
+                val form = assertIs<FormDataContent>(request.body).formData
+                submittedEntries = decodeAuthEntries(assertNotNull(form["authorization_entries"]))
+                respond("""{"token": "$SUCCESS_JWT_TOKEN"}""")
+            }
+        }
+        var rpcRequests = 0
+        val signer = KeyPair.random()
+
+        createMockSorobanServer(onRequest = { rpcRequests++ }).use { sorobanServer ->
+            val token = WebAuthForContracts.createWithServer(
+                authEndpoint = AUTH_SERVER,
+                webAuthContractId = WEB_AUTH_CONTRACT_ID,
+                serverSigningKey = SERVER_ACCOUNT_ID,
+                serverHomeDomain = DOMAIN,
+                network = Network.PUBLIC,
+                sorobanServer = sorobanServer,
+                httpClient = HttpClient(engine)
+            ).jwtToken(clientAccountId = CLIENT_CONTRACT_ID, signers = listOf(signer))
+            assertEquals(SUCCESS_JWT_TOKEN, token.token)
+        }
+
+        assertEquals(1, rpcRequests)
+        assertEquals(derivedLedger, addressCredentialsOf(submittedEntries[1]).signatureExpirationLedger.value)
+        assertSingleSignatureVerifies(submittedEntries[1], signer, Network.PUBLIC)
+    }
+
+    @Test
+    fun testSignersWithoutLedgerAndRpcServerAreRejectedBeforeAnyRequest() = runTest {
+        for (network in listOf(Network.PUBLIC, privateNetwork)) {
+            val recorder = LoginRecorder(network)
+            val exception = assertFailsWith<IllegalArgumentException> {
+                recorder.login(signers = listOf(KeyPair.random()))
+            }
+
+            assertEquals(
+                "No RPC server is known for the network '${network.networkPassphrase}' to derive the signature " +
+                    "expiration from. Set sorobanRpcUrl or pass signatureExpirationLedger.",
+                exception.message
+            )
+            assertEquals(emptyList(), recorder.authRequests)
+            recorder.assertRpcTraffic()
+        }
+    }
+
+    @Test
+    fun testArgumentChecksPrecedeRpcServerCheck() = runTest {
+        val signers = listOf(KeyPair.random())
+
+        val accountException = assertFailsWith<IllegalArgumentException> {
+            LoginRecorder(Network.PUBLIC).login(signers = signers, clientAccountId = SERVER_ACCOUNT_ID)
+        }
+        assertTrue(accountException.message?.startsWith("clientAccountId must be a contract address") == true)
+
+        assertFailsWith<Sep45MissingClientDomainException> {
+            LoginRecorder(Network.PUBLIC).login(signers = signers, clientDomain = "client.example.com")
+        }
+    }
+
+    @Test
+    fun testSignersWithLedgerNeedNoRpcServer() = runTest {
+        for (network in listOf(Network.TESTNET, Network.PUBLIC, privateNetwork)) {
+            val recorder = LoginRecorder(network)
+            val signer = KeyPair.random()
+            recorder.login(signers = listOf(signer), signatureExpirationLedger = 600_000L)
+
+            recorder.assertRpcTraffic()
+            recorder.assertSubmittedSigned(1, 600_000u, signer)
+        }
+    }
+
+    @Test
+    fun testNoSignersWithLedgerWritesItIntoClientEntry() = runTest {
+        for (network in listOf(Network.TESTNET, Network.PUBLIC, privateNetwork)) {
+            for (receivedLedger in listOf(0L, 1_000_000L)) {
+                val recorder = LoginRecorder(network, clientExpirationLedger = receivedLedger)
+                recorder.login(signatureExpirationLedger = 600_000L)
+
+                recorder.assertRpcTraffic()
+                recorder.assertServerEntryUnchanged()
+                recorder.assertSubmittedUnsigned(1, 600_000u)
+            }
+        }
+    }
+
+    @Test
+    fun testNoSignersWithoutLedgerUseLatestLedgerWhenServerLeftZero() = runTest {
+        val cases = listOf(
+            LoginRecorder(Network.TESTNET) to testnetRpcUrl,
+            LoginRecorder(Network.PUBLIC, RPC_URL) to RPC_URL,
+            LoginRecorder(privateNetwork, RPC_URL) to RPC_URL
+        )
+        for ((recorder, rpcUrl) in cases) {
+            recorder.login()
+
+            recorder.assertRpcTraffic(rpcUrl)
+            recorder.assertServerEntryUnchanged()
+            recorder.assertSubmittedUnsigned(1, derivedLedger)
+        }
+    }
+
+    @Test
+    fun testNoSignersWithoutLedgerKeepLedgerOfServer() = runTest {
+        for (network in listOf(Network.TESTNET, Network.PUBLIC, privateNetwork)) {
+            val recorder = LoginRecorder(network, RPC_URL, clientExpirationLedger = 1_000_000L)
+            recorder.login()
+
+            recorder.assertRpcTraffic()
+            recorder.assertSubmittedUnsigned(1, 1_000_000u)
+        }
+    }
+
+    @Test
+    fun testNoSignersWithoutLedgerAndRpcServerKeepZero() = runTest {
+        for (network in listOf(Network.PUBLIC, privateNetwork)) {
+            val recorder = LoginRecorder(network)
+            recorder.login()
+
+            recorder.assertRpcTraffic()
+            recorder.assertSubmittedUnsigned(1, 0u)
+        }
+    }
+
+    @Test
+    fun testNoSignersRpcErrorFailsLogin() = runTest {
+        val recorder = LoginRecorder(Network.TESTNET, rpcError = "ledger unavailable")
+        val exception = assertFailsWith<SorobanRpcException> { recorder.login() }
+
+        assertEquals(-32603, exception.errorCode)
+        assertEquals(listOf(HttpMethod.Get), recorder.authRequests)
+    }
+
+    @Test
+    fun testNoSignersWithClientDomainUseOneLedgerForBothEntries() = runTest {
+        class Case(val recorder: LoginRecorder, val givenLedger: Long?, val sentLedger: UInt, vararg val rpcUrls: String)
+
+        for (withDelegate in listOf(false, true)) {
+            val cases = listOf(
+                Case(LoginRecorder(Network.TESTNET), null, derivedLedger, testnetRpcUrl),
+                Case(LoginRecorder(Network.PUBLIC, RPC_URL), null, derivedLedger, RPC_URL),
+                Case(LoginRecorder(Network.TESTNET, clientExpirationLedger = 1_000_000L), null, 1_000_000u),
+                Case(LoginRecorder(Network.PUBLIC), 600_000L, 600_000u),
+                Case(LoginRecorder(Network.PUBLIC), null, 0u)
+            )
+            for (case in cases) {
+                val recorder = case.recorder
+                val domainSigner = KeyPair.random()
+                val delegate = Sep45ClientDomainSigningDelegate { entryXdr ->
+                    val received = SorobanAuthorizationEntryXdr.fromXdrBase64(entryXdr)
+                    signEntry(received, domainSigner, recorder.network).toXdrBase64()
+                }
+                recorder.login(
+                    signatureExpirationLedger = case.givenLedger,
+                    clientDomain = "client.example.com",
+                    clientDomainAccount = domainSigner.getAccountId(),
+                    clientDomainKeyPair = domainSigner.takeUnless { withDelegate },
+                    clientDomainDelegate = delegate.takeIf { withDelegate }
+                )
+
+                recorder.assertRpcTraffic(*case.rpcUrls)
+                recorder.assertServerEntryUnchanged()
+                recorder.assertSubmittedUnsigned(1, case.sentLedger)
+                recorder.assertSubmittedSigned(2, case.sentLedger, domainSigner)
+            }
+        }
     }
 }
