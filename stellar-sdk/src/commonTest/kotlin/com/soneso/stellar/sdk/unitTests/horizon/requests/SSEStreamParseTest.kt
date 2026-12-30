@@ -1,9 +1,11 @@
 package com.soneso.stellar.sdk.unitTests.horizon.requests
 
-import com.soneso.stellar.sdk.horizon.requests.parseSSEStream
+import com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException
+import com.soneso.stellar.sdk.horizon.requests.SseChannelReader
 import io.ktor.utils.io.ByteChannel
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.close
+import io.ktor.utils.io.writeStringUtf8
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -12,49 +14,67 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 
-/** Event framing and failure reporting of [parseSSEStream], the parser behind the JVM and native SSE requests. */
+/** Event framing and end of input of [SseChannelReader], which reads the streams of the HTTP client. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class SSEStreamParseTest {
 
-    private val events = mutableListOf<Pair<String?, String>>()
-    private val failures = mutableListOf<Pair<Throwable, Int?>>()
+    private val events = mutableListOf<Triple<String?, String?, String>>()
 
-    private suspend fun parse(channel: ByteReadChannel, onEvent: (String?, String) -> Unit = { id, data -> events.add(id to data) }) =
-        parseSSEStream(channel, onEvent, { error, statusCode -> failures.add(error to statusCode) }, statusCode = 200)
+    /** Reads events until the reader throws. */
+    private suspend fun readAll(channel: ByteReadChannel) {
+        val reader = SseChannelReader(channel)
+        while (true) {
+            val event = reader.nextEvent()
+            events.add(Triple(event.type, event.id, event.data))
+        }
+    }
 
     @Test
     fun testEventsCarryTheLastIdAndTheirJoinedDataLines() = runTest {
-        parse(ByteReadChannel("id: 7\ndata: first\n\n: keepalive\n\nunknown: value\ndata: second\ndata: third\n\n"))
-        assertEquals(listOf<Pair<String?, String>>("7" to "first", "7" to "second\nthird"), events)
-        assertEquals(emptyList(), failures)
+        assertFailsWith<ConnectionErrorException> {
+            readAll(ByteReadChannel("id: 7\ndata: first\n\n: keepalive\n\nunknown: value\ndata: second\ndata: third\n\n"))
+        }
+        assertEquals(listOf<Triple<String?, String?, String>>(Triple(null, "7", "first"), Triple(null, "7", "second\nthird")), events)
     }
 
     @Test
-    fun testReadFailureIsReportedWithTheStatusCode() = runTest {
+    fun testEventNameBelongsToOneEventOnly() = runTest {
+        assertFailsWith<ConnectionErrorException> {
+            readAll(ByteReadChannel("event: open\ndata: a\n\ndata: b\n\nevent: close\n\ndata: c\n\n"))
+        }
+        assertEquals(
+            listOf<Triple<String?, String?, String>>(Triple("open", null, "a"), Triple(null, null, "b"), Triple(null, null, "c")),
+            events
+        )
+    }
+
+    @Test
+    fun testReadFailureIsThrownWithItsCause() = runTest {
         val channel = ByteChannel(autoFlush = true)
-        val parsing = launch { parse(channel) }
-        advanceUntilIdle() // The parser now waits for a line.
         val failure = IOException("SSE body interrupted")
+        val reading = launch {
+            val thrown = assertFailsWith<IOException> { readAll(channel) }
+            assertEquals(failure, generateSequence<Throwable>(thrown) { it.cause }.last())
+        }
+        channel.writeStringUtf8("data: first\n\ndata: cut\n")
+        advanceUntilIdle() // The reader now waits for a line.
         channel.close(failure) // Ktor rethrows it wrapped in ClosedByteChannelException.
-        parsing.join()
-        val reported = failures.map { (error, code) -> generateSequence(error) { it.cause }.last() to code }
-        assertEquals(listOf<Pair<Throwable, Int?>>(failure to 200), reported)
+        reading.join()
+        assertEquals(listOf<Triple<String?, String?, String>>(Triple(null, null, "first")), events)
     }
 
     @Test
-    fun testListenerThatClosesTheStreamEndsTheParseWithoutFailure() = runTest {
-        val input = ByteReadChannel("data: first\n\ndata: second\n\n")
-        launch { parse(input) { id, data -> events.add(id to data); this@launch.cancel() } }.join()
-        assertEquals(listOf<Pair<String?, String>>(null to "first"), events)
-        assertEquals(emptyList(), failures)
-    }
-
-    @Test
-    fun testListenerFailureEndsTheParseAndIsReported() = runTest {
-        val failure = IllegalStateException("listener failed")
-        parse(ByteReadChannel("data: first\n\ndata: second\n\n")) { id, data -> events.add(id to data); throw failure }
-        assertEquals(listOf<Pair<String?, String>>(null to "first"), events)
-        assertEquals(listOf<Pair<Throwable, Int?>>(failure to 200), failures)
+    fun testCancellationEndsTheReadingOfBufferedEvents() = runTest {
+        val reader = SseChannelReader(ByteReadChannel("data: first\n\ndata: second\n\n"))
+        val read = mutableListOf<String>()
+        launch {
+            while (true) {
+                read.add(reader.nextEvent().data)
+                cancel()
+            }
+        }.join()
+        assertEquals(listOf("first"), read)
     }
 }

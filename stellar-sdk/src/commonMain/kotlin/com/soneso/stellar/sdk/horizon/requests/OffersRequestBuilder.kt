@@ -13,6 +13,8 @@ import com.soneso.stellar.sdk.horizon.responses.Page
  * This builder allows you to query offers based on various criteria such as seller, sponsor,
  * or the assets being bought and sold.
  *
+ * Horizon does not stream offers and refuses the request of [stream] with the status 406.
+ *
  * Example usage:
  * ```kotlin
  * val server = HorizonServer("https://horizon.stellar.org")

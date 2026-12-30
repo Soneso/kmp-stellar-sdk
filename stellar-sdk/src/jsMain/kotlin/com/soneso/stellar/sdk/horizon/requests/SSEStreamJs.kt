@@ -1,70 +1,88 @@
 package com.soneso.stellar.sdk.horizon.requests
 
 import com.soneso.stellar.sdk.Util
-import com.soneso.stellar.sdk.horizon.responses.Response
+import com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException
 import io.ktor.client.*
 import io.ktor.http.*
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.serialization.KSerializer
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.job
 import org.w3c.dom.events.Event
+import kotlin.time.Duration
 
 /**
- * JS implementation of SSE request handling.
- * Uses the browser's EventSource API for SSE support.
+ * JS implementation: the browser's `EventSource` where it exists, and the HTTP client where it
+ * does not, as on Node.
  */
-internal actual suspend fun <T : Response> sseRequest(
+internal actual suspend fun openSseConnection(
+    scope: CoroutineScope,
     httpClient: HttpClient,
     url: Url,
     lastEventId: String?,
-    serializer: KSerializer<T>,
-    onEvent: (eventId: String?, data: String) -> Unit,
-    onFailure: (error: Throwable, statusCode: Int?) -> Unit,
-    onClose: () -> Unit
-) {
-    suspendCancellableCoroutine<Unit> { continuation ->
-        val fullUrl = addClientIdentification(url)
+    responseTimeout: Duration
+): SseConnection {
+    if (js("typeof EventSource === 'undefined'") as Boolean) {
+        return openKtorSseConnection(scope, httpClient, url, lastEventId, responseTimeout)
+    }
+    val connection = EventSourceConnection(EventSource(addClientIdentification(url)))
+    scope.coroutineContext.job.invokeOnCompletion { connection.close() }
+    connection.answer.awaitAnswer(responseTimeout)
+    return connection
+}
 
-        // Create EventSource with optional last event ID
-        val eventSource = EventSource(fullUrl)
+/**
+ * The events of the browser's [source].
+ *
+ * The signal that ends the connection closes [source] in the same callback, because the browser
+ * would otherwise connect again by itself.
+ */
+private class EventSourceConnection(private val source: EventSource) : SseConnection {
+    /** Completes when the server has accepted the request. */
+    val answer = CompletableDeferred<Unit>()
 
-        // Handle incoming messages
-        eventSource.onmessage = { event ->
-            try {
-                val messageEvent = event.unsafeCast<MessageEventData>()
-                val data = messageEvent.data as? String
+    private val events = Channel<ServerSentEvent>(Channel.UNLIMITED)
 
-                if (data != null) {
-                    // EventSource automatically handles the "id" field
-                    // The last event ID is available via lastEventId property
-                    val eventId = messageEvent.lastEventId?.takeIf { it.isNotEmpty() }
-                    onEvent(eventId, data)
-                }
-            } catch (e: Exception) {
-                onFailure(e, null)
+    init {
+        // The browser calls onopen for the connection and again for Horizon's event of that name.
+        source.onopen = { event ->
+            answer.complete(Unit)
+            forward(OPEN_EVENT, event)
+        }
+        source.onmessage = { event -> forward(null, event) }
+        source.unsafeCast<NamedEventTarget>().addEventListener(CLOSE_EVENT) { event ->
+            close()
+            forward(CLOSE_EVENT, event)
+        }
+        // The browser calls onerror for a failed connection and for Horizon's event of that name.
+        source.onerror = { event ->
+            close()
+            if (!forward(ERROR_EVENT, event)) {
+                val failure = ConnectionErrorException(message = "The EventSource of the browser reported a connection error")
+                answer.completeExceptionally(failure)
+                events.close(failure)
             }
         }
-
-        // Handle errors
-        eventSource.onerror = { _ ->
-            val error = SSEException("EventSource error")
-            onFailure(error, null)
-            // Don't close here - let the reconnection logic handle it
-        }
-
-        // Handle open
-        eventSource.onopen = { _ ->
-            // Connection opened successfully
-        }
-
-        // Cleanup when coroutine is cancelled
-        continuation.invokeOnCancellation {
-            eventSource.close()
-            onClose()
-        }
-
-        // The coroutine will remain suspended until cancelled
-        // EventSource handles reconnection automatically
     }
+
+    /** Queues [event] when the server sent it. Returns false for an event of the browser, which has no data. */
+    private fun forward(type: String?, event: Event): Boolean {
+        val message = event.unsafeCast<MessageEventData>()
+        val data = message.data as? String ?: return false
+        events.trySend(ServerSentEvent(type, message.lastEventId?.takeIf { it.isNotEmpty() }, data))
+        return true
+    }
+
+    override suspend fun nextEvent(): ServerSentEvent = events.receive()
+
+    fun close() {
+        source.close()
+    }
+}
+
+/** Listener registration of the browser's `EventTarget`, for events that have no handler property. */
+private external interface NamedEventTarget {
+    fun addEventListener(type: String, listener: (Event) -> Unit)
 }
 
 /**
@@ -78,19 +96,6 @@ internal fun addClientIdentification(url: Url): String {
         parameters.append("X-Client-Version", Util.getSdkVersion())
     }.buildString()
 }
-
-/**
- * JS implementation of network error detection.
- */
-internal actual fun isNetworkError(error: Throwable): Boolean {
-    // In JS, most network errors are generic exceptions
-    return error is SSEException || error.message?.contains("network", ignoreCase = true) == true
-}
-
-/**
- * Exception for SSE errors.
- */
-private class SSEException(message: String) : Exception(message)
 
 /**
  * External declaration for browser EventSource API.

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Horizon streams call `onFailure` once for each failed connection and connect again after 3 to 30 seconds. Outside the browser, they wait longer when Horizon asks for it with `Retry-After`. In 1.21.0, a lost connection was not reported. A refused one, such as 429, was repeated about five times a second, and only Android and the JVM reported it. Code that calls `close()` in `onFailure` now ends the stream at the first lost connection; leave the call out.
+- Horizon streams run on Node.js. In 1.21.0, `onFailure` got a `ReferenceError` there.
+- A Horizon stream keeps a connection without new records for 75 seconds, which is longer than Horizon does. In 1.21.0, the default of `reconnectTimeout` was 15 seconds, and a stream that started at `now` could miss a first record between two connections.
+- A Horizon stream reports a record it cannot read once and goes on with the next one. In 1.21.0, each new connection requested the same record again.
+
 ## [1.21.0] - 2026-12-22
 
 Version 1.21.0 affects only apps that use smart accounts, the `com.soneso.stellar.sdk.smartaccount` packages. The [migration guide](docs/migration/1.21.0.md) has the steps for the breaking changes.
