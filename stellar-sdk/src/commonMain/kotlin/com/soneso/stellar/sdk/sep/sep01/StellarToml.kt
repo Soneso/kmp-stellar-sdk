@@ -107,6 +107,7 @@ class StellarToml(
         // https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0001.md
         // js-stellar-sdk src/stellartoml/index.ts: STELLAR_TOML_MAX_SIZE = 100 * 1024.
         private const val MAX_TOML_BYTES = 100 * 1024
+        private const val BYTE_ORDER_MARK = "\uFEFF"
         private val DOMAIN_AUTHORITY = Regex("""(?:[^:/?#@\\\[\]\s]+|\[[0-9a-fA-F:.]+\])(?::([0-9]+))?""")
 
         private fun validateDomain(domain: String) {
@@ -272,7 +273,7 @@ class StellarToml(
 
             try {
                 val body = fetchToml(client, toml, httpRequestHeaders, "Currency toml not found")
-                return parseCurrency(parseTomlTree(body))
+                return parseCurrency(parseTomlTree(body.removePrefix(BYTE_ORDER_MARK)))
             } finally {
                 if (httpClient == null) {
                     client.close()
@@ -285,14 +286,15 @@ class StellarToml(
          *
          * This is the main parsing method that handles TOML content from any source.
          * It automatically applies content safeguards to correct common TOML formatting
-         * errors found in real-world stellar.toml files.
+         * errors found in real-world stellar.toml files. A byte order mark at the start
+         * of the text is dropped.
          *
          * @param toml Raw TOML content string to parse
          * @return StellarToml object containing all parsed sections
          * @throws Exception If the TOML content is invalid and cannot be parsed
          */
         fun parse(toml: String): StellarToml {
-            val safeToml = safeguardTomlContent(toml)
+            val safeToml = safeguardTomlContent(toml.removePrefix(BYTE_ORDER_MARK))
             val parsedToml = parseTomlTree(safeToml)
 
             return StellarToml(

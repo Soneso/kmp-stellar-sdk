@@ -1009,6 +1009,47 @@ class StellarTomlTest {
 
     private val minimalToml = "VERSION=\"2.0.0\"\n"
 
+    // ==================== Byte order mark ====================
+
+    private val byteOrderMark = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
+
+    private fun tomlClientWithByteOrderMark(body: String) = HttpClient(MockEngine {
+        respond(byteOrderMark + body.encodeToByteArray(), headers = headersOf(HttpHeaders.ContentType, "text/plain"))
+    })
+
+    @Test
+    fun byteOrderMark_keepsTheFirstEntry() = runTest {
+        assertEquals("2.0.0", StellarToml.parse("\uFEFF$minimalToml").generalInformation.version)
+        tomlClientWithByteOrderMark(minimalToml).use { client ->
+            assertEquals("2.0.0", StellarToml.fromDomain("anchor.example.org", client).generalInformation.version)
+        }
+    }
+
+    @Test
+    fun byteOrderMark_keepsTheCorrectionOfTheFirstHeader() = runTest {
+        val toml = "[CURRENCIES]\ncode=\"USDC\"\n"
+        assertEquals(listOf("USDC"), StellarToml.parse("\uFEFF$toml").currencies?.map { it.code })
+        tomlClientWithByteOrderMark(toml).use { client ->
+            val stellarToml = StellarToml.fromDomain("anchor.example.org", client)
+            assertEquals(listOf("USDC"), stellarToml.currencies?.map { it.code })
+        }
+    }
+
+    @Test
+    fun byteOrderMark_keepsTheFirstEntryOfALinkedCurrency() = runTest {
+        tomlClientWithByteOrderMark("code=\"USDC\"\ndisplay_decimals=2\n").use { client ->
+            val currency = StellarToml.currencyFromUrl("https://domain.com/.well-known/USDC.toml", client)
+            assertEquals("USDC", currency.code)
+            assertEquals(2, currency.displayDecimals)
+        }
+    }
+
+    @Test
+    fun byteOrderMark_insideAValueStays() {
+        val stellarToml = StellarToml.parse("\uFEFFVERSION=\"\uFEFF2.0\uFEFF.0\"\n")
+        assertEquals("\uFEFF2.0\uFEFF.0", stellarToml.generalInformation.version)
+    }
+
     // ==================== fromDomain (loopback carve-out) ====================
 
     /** Captures the protocol+host+port of the request the mock receives, so tests can
