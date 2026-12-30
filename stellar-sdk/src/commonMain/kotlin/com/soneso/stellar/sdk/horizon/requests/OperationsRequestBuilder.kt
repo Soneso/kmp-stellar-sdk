@@ -102,12 +102,12 @@ class OperationsRequestBuilder(
      * Builds request to GET /liquidity_pools/{liquidity_pool_id}/operations
      * Returns all operations for a specific liquidity pool.
      *
-     * @param liquidityPoolId Liquidity pool ID for which to get operations
+     * @param liquidityPoolId Liquidity pool ID for which to get operations, in hexadecimal or as an `L...` address
      * @return This request builder instance
      * @see <a href="https://developers.stellar.org/api/resources/liquiditypools/operations/">Operations for Liquidity Pool</a>
      */
     fun forLiquidityPool(liquidityPoolId: String): OperationsRequestBuilder {
-        setSegments("liquidity_pools", liquidityPoolId, "operations")
+        setSegments("liquidity_pools", horizonLiquidityPoolId(liquidityPoolId), "operations")
         return this
     }
 

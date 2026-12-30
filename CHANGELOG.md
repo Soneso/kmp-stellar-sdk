@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SEP-10: `WebAuth.jwtToken` logs in at the domain you passed to `WebAuth.fromDomain`, also when the server serves several domains. In 1.21.0, the request named this domain only if you passed it a second time, as `homeDomain`. Without it, such a login could fail with `InvalidHomeDomainException`.
 - SEP-10: a login server can name itself with the port of its URL, for example `localhost:8080`. In 1.21.0, such a login failed with `InvalidWebAuthDomainException`.
 - `StellarToml.fromDomain`, `currencyFromUrl` and `parse` read the first line of a file that starts with a byte order mark, an invisible character that some editors write. In 1.21.0, `fromDomain` and `currencyFromUrl` left this line out on Android and the JVM, and `parse` on every platform, without an error.
+- `liquidityPools().liquidityPool` and `forLiquidityPool` of accounts, effects, operations, trades, and transactions also take the `L...` address of a pool and convert it to the hexadecimal ID that Horizon expects. In 1.21.0, a request with the address ended with status 400.
 
 ## [1.21.0] - 2026-12-22
 

@@ -4,6 +4,8 @@ import io.ktor.client.*
 import io.ktor.client.call.*
 import io.ktor.client.request.*
 import io.ktor.http.*
+import com.soneso.stellar.sdk.StrKey
+import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.horizon.exceptions.*
 import com.soneso.stellar.sdk.horizon.responses.Response
 import com.soneso.stellar.sdk.isFatal
@@ -279,3 +281,17 @@ abstract class RequestBuilder(
         DESC("desc")
     }
 }
+
+/**
+ * Returns the hexadecimal id of the liquidity pool that [liquidityPoolId] names, the only form
+ * Horizon serves a pool under.
+ *
+ * An `L...` address that [StrKey.isValidLiquidityPool] accepts is converted. Every other text is
+ * returned unchanged, so Horizon judges it.
+ */
+internal fun horizonLiquidityPoolId(liquidityPoolId: String): String =
+    if (StrKey.isValidLiquidityPool(liquidityPoolId)) {
+        Util.bytesToHex(StrKey.decodeLiquidityPool(liquidityPoolId))
+    } else {
+        liquidityPoolId
+    }
