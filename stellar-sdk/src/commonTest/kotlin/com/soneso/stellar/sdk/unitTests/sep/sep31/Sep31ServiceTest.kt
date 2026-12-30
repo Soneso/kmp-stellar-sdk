@@ -4,6 +4,7 @@
 
 package com.soneso.stellar.sdk.unitTests.sep.sep31
 
+import com.soneso.stellar.sdk.horizon.exceptions.ConnectionErrorException
 import com.soneso.stellar.sdk.sep.sep31.Sep31PostTransactionsRequest
 import com.soneso.stellar.sdk.sep.sep31.Sep31Service
 import com.soneso.stellar.sdk.sep.sep31.Sep31TransactionResponse
@@ -299,7 +300,8 @@ class Sep31ServiceTest {
         val ex = assertFailsWith<Sep31ConfigurationException> {
             Sep31Service.fromDomain("anchor.example.org", throwingClient)
         }
-        val cause = assertIs<Error>(ex.cause)
+        val connectionError = assertIs<ConnectionErrorException>(ex.cause)
+        val cause = assertIs<Error>(connectionError.cause)
         assertEquals("Fail to fetch", cause.message)
     }
 

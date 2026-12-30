@@ -6,9 +6,11 @@ package com.soneso.stellar.sdk.sep.sep31
 
 import com.soneso.stellar.sdk.HttpTimeouts
 import com.soneso.stellar.sdk.isFatal
+import com.soneso.stellar.sdk.sep.common.convertConnectionError
 import com.soneso.stellar.sdk.sep.common.jsonElementToAny
 import com.soneso.stellar.sdk.sep.common.mapToJsonString
 import com.soneso.stellar.sdk.sep.common.sanitizeAnchorString
+import com.soneso.stellar.sdk.sep.common.useHttpClient
 import com.soneso.stellar.sdk.sep.sep01.StellarToml
 import com.soneso.stellar.sdk.sep.sep31.exceptions.Sep31BadRequestException
 import com.soneso.stellar.sdk.sep.sep31.exceptions.Sep31ConfigurationException
@@ -406,9 +408,6 @@ public class Sep31Service(
                     httpRequestHeaders = httpRequestHeaders,
                 )
             } catch (e: Throwable) {
-                // Throwable rather than Exception: on Kotlin/JS the HTTP engine reports
-                // connectivity failures as kotlin.Error, which must surface as the
-                // documented Sep31ConfigurationException instead of escaping unwrapped.
                 if (isFatal(e)) throw e
                 throw Sep31ConfigurationException(
                     "Failed to load stellar.toml for SEP-31 domain configuration",
@@ -1156,24 +1155,24 @@ public class Sep31Service(
      * client is created with `followRedirects = false`, `ContentNegotiation`, and a
      * 30-second request timeout, and is closed after [block] returns.
      */
-    private suspend fun <T> withHttpClient(block: suspend (HttpClient) -> T): T {
-        val client = httpClient ?: HttpClient {
-            followRedirects = false
-            install(ContentNegotiation) {
-                json(json)
-            }
-            install(HttpTimeout) {
-                connectTimeoutMillis = HttpTimeouts.CONNECT_TIMEOUT_MS
-                requestTimeoutMillis = HttpTimeouts.REQUEST_TIMEOUT_MS
-            }
+    private suspend fun <T> withHttpClient(block: suspend (HttpClient) -> T): T =
+        convertConnectionError {
+            useHttpClient(
+                httpClient = httpClient,
+                createClient = {
+                    HttpClient {
+                        followRedirects = false
+                        install(ContentNegotiation) {
+                            json(json)
+                        }
+                        install(HttpTimeout) {
+                            connectTimeoutMillis = HttpTimeouts.CONNECT_TIMEOUT_MS
+                            requestTimeoutMillis = HttpTimeouts.REQUEST_TIMEOUT_MS
+                        }
+                    }
+                },
+                block = block
+            )
         }
-        return try {
-            block(client)
-        } finally {
-            if (httpClient == null) {
-                client.close()
-            }
-        }
-    }
 
 }
