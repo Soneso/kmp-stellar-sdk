@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The transaction that restores archived data before a contract call offers the `baseFee` your app set. In 1.21.0, it always offered 100 stroops.
 - When the transaction of `ContractClient.install` or `deploy` fails on the ledger, the message names its hash and the result XDR. In 1.21.0, it held only the status.
 - On Node.js and in the browser, `StellarToml` and the requests of the services for SEP-2, SEP-6, SEP-8, SEP-12, SEP-24, SEP-30, SEP-31, and SEP-38 throw a `ConnectionErrorException` when the connection fails. In 1.21.0, they threw a `kotlin.Error`, which `catch (e: Exception)` does not catch.
+- `accountData` finds a data entry whose name holds `?`, `#`, or `%`, or is a single space. In 1.21.0, the app got the value of the entry `a` for the name `a?b` when the account has both, and a name such as `100%` ended with a `URLDecodeException`. Code that encodes the name itself, such as `a%3Fb` for `a?b`, must pass the plain name.
 
 ## [1.21.0] - 2026-12-22
 

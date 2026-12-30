@@ -166,7 +166,12 @@ class AccountsRequestBuilder(
      * @see <a href="https://developers.stellar.org/api/resources/accounts/retrieve-account-data">Account Data</a>
      */
     suspend fun accountData(accountId: String, key: String): com.soneso.stellar.sdk.horizon.responses.AccountDataResponse {
-        setSegments("accounts", accountId, "data", key)
+        // Horizon finds an entry only when the path has the encoding of Go's net/url, which also
+        // encodes the five characters that encodeURLPathPart() leaves as they are.
+        val encodedKey = key.encodeURLPathPart().replace(Regex("[!'()*]")) {
+            "%" + it.value.single().code.toString(16).uppercase()
+        }
+        setSegments("accounts", accountId, "data", encodedKey)
         return executeGetRequest(buildUrl())
     }
 
