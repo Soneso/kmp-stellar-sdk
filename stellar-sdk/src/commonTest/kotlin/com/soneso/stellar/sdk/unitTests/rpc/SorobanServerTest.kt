@@ -740,6 +740,19 @@ class SorobanServerTest {
     }
 
     @Test
+    fun testGetLatestLedger_withoutProtocolVersion_throwsIllegalArgumentException() = runTest {
+        createMockServer("""{"jsonrpc": "2.0", "id": "1", "result": {"id": "ab", "sequence": 1000}}""").use { server ->
+            val exception = assertFailsWith<IllegalArgumentException> {
+                server.getLatestLedger()
+            }
+
+            val message = exception.message.orEmpty()
+            assertTrue(message.startsWith("Failed to parse response for method getLatestLedger:"), message)
+            assertTrue(message.contains("protocolVersion"), message)
+        }
+    }
+
+    @Test
     fun testResponseThatIsNotJson_throwsIllegalArgumentException() = runTest {
         // Given: Server answering with a body that is not JSON at all
         val errorClient = createMockClient("<html><body>502 Bad Gateway</body></html>", HttpStatusCode.OK)

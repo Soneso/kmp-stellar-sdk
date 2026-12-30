@@ -66,7 +66,9 @@ kotlin {
         nodejs {
             testTask {
                 useMocha {
-                    timeout = "600s"  // Increased for integration tests with multiple network calls and delays
+                    // A live test ends at the limit it names. Mocha has to wait longer than the longest one, the
+                    // 90 minutes of the tests that wait for the indexer.
+                    timeout = if (project.hasProperty("excludeIntegrationTests")) "600s" else "6000s"
                 }
             }
         }

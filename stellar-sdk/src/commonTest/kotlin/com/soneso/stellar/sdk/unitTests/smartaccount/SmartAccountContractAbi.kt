@@ -4,7 +4,7 @@ package com.soneso.stellar.sdk.unitTests.smartaccount
  * Smart Account Contract ABI Reference
  *
  * Documents the complete interface for the OpenZeppelin Stellar Smart Account contract,
- * including all functions, types, storage keys, error codes, and constants.
+ * including all functions, types, storage keys, and constants.
  *
  * Source: OpenZeppelin stellar-contracts (packages/accounts/)
  */
@@ -355,122 +355,6 @@ object SmartAccountContractAbi {
                 const val SPENDING_HISTORY = "spending_history"
             }
         }
-    }
-
-    // ========================================================================
-    // Error Codes
-    // ========================================================================
-
-    /**
-     * SmartAccountError codes (3000-3012)
-     *
-     * Errors returned by the smart account contract.
-     */
-    object SmartAccountErrors {
-        /** Context rule with the given ID does not exist. */
-        const val CONTEXT_RULE_NOT_FOUND = 3000
-
-        /** Signer is not part of the context rule. */
-        const val SIGNER_NOT_FOUND = 3001
-
-        /** Policy is not part of the context rule. */
-        const val POLICY_NOT_FOUND = 3002
-
-        /** Signer already exists in the context rule. */
-        const val SIGNER_ALREADY_EXISTS = 3003
-
-        /** Policy already exists in the context rule. */
-        const val POLICY_ALREADY_EXISTS = 3004
-
-        /** Cannot remove the default context rule (id=0). */
-        const val CANNOT_REMOVE_DEFAULT = 3005
-
-        /** The context rule has expired (valid_until exceeded). */
-        const val CONTEXT_RULE_EXPIRED = 3006
-
-        /** No matching context rule found for the authorization context. */
-        const val NO_MATCHING_RULE = 3007
-
-        /** Signature payload fingerprint was already used (replay protection). */
-        const val FINGERPRINT_ALREADY_USED = 3008
-
-        /** Cannot add more signers (MAX_SIGNERS exceeded). */
-        const val TOO_MANY_SIGNERS = 3009
-
-        /** Cannot add more policies (MAX_POLICIES exceeded). */
-        const val TOO_MANY_POLICIES = 3010
-
-        /** A context rule with the same type already exists. */
-        const val DUPLICATE_CONTEXT_RULE_TYPE = 3011
-
-        /** Cannot add more context rules (MAX_CONTEXT_RULES exceeded). */
-        const val TOO_MANY_CONTEXT_RULES = 3012
-    }
-
-    /**
-     * SimpleThresholdError codes (3200-3202)
-     */
-    object SimpleThresholdErrors {
-        /** Threshold cannot be zero. */
-        const val ZERO_THRESHOLD = 3200
-
-        /** Threshold exceeds the number of signers. */
-        const val THRESHOLD_EXCEEDS_SIGNERS = 3201
-
-        /** Not enough valid signatures to meet the threshold. */
-        const val THRESHOLD_NOT_MET = 3202
-    }
-
-    /**
-     * WeightedThresholdError codes (3210-3213)
-     */
-    object WeightedThresholdErrors {
-        /** Threshold cannot be zero. */
-        const val ZERO_THRESHOLD = 3210
-
-        /** A signer weight cannot be zero. */
-        const val ZERO_WEIGHT = 3211
-
-        /** Sum of all weights is less than the threshold (impossible to satisfy). */
-        const val INSUFFICIENT_TOTAL_WEIGHT = 3212
-
-        /** Weighted sum of valid signatures does not meet the threshold. */
-        const val THRESHOLD_NOT_MET = 3213
-    }
-
-    /**
-     * SpendingLimitError codes (3220-3224)
-     */
-    object SpendingLimitErrors {
-        /** Spending limit cannot be zero or negative. */
-        const val INVALID_SPENDING_LIMIT = 3220
-
-        /** Period ledgers cannot be zero. */
-        const val INVALID_PERIOD = 3221
-
-        /** Transaction amount exceeds the remaining spending limit for the period. */
-        const val LIMIT_EXCEEDED = 3222
-
-        /** Could not determine the transfer amount from the authorization context. */
-        const val AMOUNT_NOT_FOUND = 3223
-
-        /** Arithmetic overflow in spending calculation. */
-        const val OVERFLOW = 3224
-    }
-
-    /**
-     * WebAuthnError codes (3110-3118)
-     */
-    object WebAuthnErrors {
-        const val INVALID_CLIENT_DATA_JSON = 3110
-        const val MISSING_CHALLENGE = 3111
-        const val CHALLENGE_MISMATCH = 3112
-        const val MISSING_TYPE = 3113
-        const val INVALID_TYPE = 3114
-        const val MISSING_ORIGIN = 3115
-        const val INVALID_AUTHENTICATOR_DATA = 3116
-        const val USER_NOT_PRESENT = 3117
-        const val SIGNATURE_VERIFICATION_FAILED = 3118
     }
 
     // ========================================================================

@@ -300,69 +300,6 @@ class ContractMethodSignatureTest {
     }
 
     // ========================================================================
-    // Error Code Verification
-    // ========================================================================
-
-    @Test
-    fun testSmartAccountErrorCodes_areInExpectedRange() {
-        // Error codes 3000-3012
-        assertEquals(3000, SmartAccountContractAbi.SmartAccountErrors.CONTEXT_RULE_NOT_FOUND)
-        assertEquals(3001, SmartAccountContractAbi.SmartAccountErrors.SIGNER_NOT_FOUND)
-        assertEquals(3002, SmartAccountContractAbi.SmartAccountErrors.POLICY_NOT_FOUND)
-        assertEquals(3003, SmartAccountContractAbi.SmartAccountErrors.SIGNER_ALREADY_EXISTS)
-        assertEquals(3004, SmartAccountContractAbi.SmartAccountErrors.POLICY_ALREADY_EXISTS)
-        assertEquals(3005, SmartAccountContractAbi.SmartAccountErrors.CANNOT_REMOVE_DEFAULT)
-        assertEquals(3006, SmartAccountContractAbi.SmartAccountErrors.CONTEXT_RULE_EXPIRED)
-        assertEquals(3007, SmartAccountContractAbi.SmartAccountErrors.NO_MATCHING_RULE)
-        assertEquals(3008, SmartAccountContractAbi.SmartAccountErrors.FINGERPRINT_ALREADY_USED)
-        assertEquals(3009, SmartAccountContractAbi.SmartAccountErrors.TOO_MANY_SIGNERS)
-        assertEquals(3010, SmartAccountContractAbi.SmartAccountErrors.TOO_MANY_POLICIES)
-        assertEquals(3011, SmartAccountContractAbi.SmartAccountErrors.DUPLICATE_CONTEXT_RULE_TYPE)
-        assertEquals(3012, SmartAccountContractAbi.SmartAccountErrors.TOO_MANY_CONTEXT_RULES)
-    }
-
-    @Test
-    fun testSimpleThresholdErrorCodes_areInExpectedRange() {
-        // Error codes 3200-3202
-        assertEquals(3200, SmartAccountContractAbi.SimpleThresholdErrors.ZERO_THRESHOLD)
-        assertEquals(3201, SmartAccountContractAbi.SimpleThresholdErrors.THRESHOLD_EXCEEDS_SIGNERS)
-        assertEquals(3202, SmartAccountContractAbi.SimpleThresholdErrors.THRESHOLD_NOT_MET)
-    }
-
-    @Test
-    fun testWeightedThresholdErrorCodes_areInExpectedRange() {
-        // Error codes 3210-3213
-        assertEquals(3210, SmartAccountContractAbi.WeightedThresholdErrors.ZERO_THRESHOLD)
-        assertEquals(3211, SmartAccountContractAbi.WeightedThresholdErrors.ZERO_WEIGHT)
-        assertEquals(3212, SmartAccountContractAbi.WeightedThresholdErrors.INSUFFICIENT_TOTAL_WEIGHT)
-        assertEquals(3213, SmartAccountContractAbi.WeightedThresholdErrors.THRESHOLD_NOT_MET)
-    }
-
-    @Test
-    fun testSpendingLimitErrorCodes_areInExpectedRange() {
-        // Error codes 3220-3224
-        assertEquals(3220, SmartAccountContractAbi.SpendingLimitErrors.INVALID_SPENDING_LIMIT)
-        assertEquals(3221, SmartAccountContractAbi.SpendingLimitErrors.INVALID_PERIOD)
-        assertEquals(3222, SmartAccountContractAbi.SpendingLimitErrors.LIMIT_EXCEEDED)
-        assertEquals(3223, SmartAccountContractAbi.SpendingLimitErrors.AMOUNT_NOT_FOUND)
-        assertEquals(3224, SmartAccountContractAbi.SpendingLimitErrors.OVERFLOW)
-    }
-
-    @Test
-    fun testWebAuthnErrorCodes_areInExpectedRange() {
-        // Error codes 3110-3118
-        assertEquals(3110, SmartAccountContractAbi.WebAuthnErrors.INVALID_CLIENT_DATA_JSON)
-        assertEquals(3111, SmartAccountContractAbi.WebAuthnErrors.MISSING_CHALLENGE)
-        assertEquals(3112, SmartAccountContractAbi.WebAuthnErrors.CHALLENGE_MISMATCH)
-        assertEquals(3113, SmartAccountContractAbi.WebAuthnErrors.MISSING_TYPE)
-        assertEquals(3114, SmartAccountContractAbi.WebAuthnErrors.INVALID_TYPE)
-        assertEquals(3115, SmartAccountContractAbi.WebAuthnErrors.MISSING_ORIGIN)
-        assertEquals(3116, SmartAccountContractAbi.WebAuthnErrors.INVALID_AUTHENTICATOR_DATA)
-        assertEquals(3117, SmartAccountContractAbi.WebAuthnErrors.USER_NOT_PRESENT)
-        assertEquals(3118, SmartAccountContractAbi.WebAuthnErrors.SIGNATURE_VERIFICATION_FAILED)
-    }
-
-    // ========================================================================
     // Constants Verification
     // ========================================================================
 

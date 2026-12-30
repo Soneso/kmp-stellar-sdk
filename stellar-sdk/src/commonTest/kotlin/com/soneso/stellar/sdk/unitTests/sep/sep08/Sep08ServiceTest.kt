@@ -788,10 +788,12 @@ class Sep08ServiceTest {
         var methodVerified = false
         var contentTypeVerified = false
         var urlVerified = false
+        var requestBody = ""
         val mockEngine = MockEngine { request ->
             methodVerified = request.method == HttpMethod.Post
             contentTypeVerified = request.body.contentType?.match(ContentType.Application.Json) == true
             urlVerified = request.url.toString().contains("tx_approve")
+            requestBody = request.body.toByteArray().decodeToString()
             respond(
                 content = successJson,
                 status = HttpStatusCode.OK,
@@ -813,6 +815,7 @@ class Sep08ServiceTest {
         assertTrue(methodVerified, "Request method should be POST")
         assertTrue(contentTypeVerified, "Content-Type should be application/json")
         assertTrue(urlVerified, "Request URL should contain the approval server path")
+        assertEquals(mapOf("tx" to "AAAAAgAAAAA..."), Json.decodeFromString<Map<String, String>>(requestBody))
     }
 
     @Test
@@ -1042,10 +1045,12 @@ class Sep08ServiceTest {
         var methodVerified = false
         var contentTypeVerified = false
         var urlVerified = false
+        var requestBody = ""
         val mockEngine = MockEngine { request ->
             methodVerified = request.method == HttpMethod.Post
             contentTypeVerified = request.body.contentType?.match(ContentType.Application.Json) == true
             urlVerified = request.url.toString().contains("kyc.io/verify")
+            requestBody = request.body.toByteArray().decodeToString()
             respond(
                 content = actionDoneJson,
                 status = HttpStatusCode.OK,
@@ -1059,14 +1064,16 @@ class Sep08ServiceTest {
         }
         val service = createSep08ServiceWithMockClient(mockClient)
 
+        val actionFields = mapOf("email_address" to "user@example.com", "mobile_number" to "+3472829839222")
         service.postAction(
             url = "https://kyc.io/verify",
-            actionFields = mapOf("email_address" to "user@example.com")
+            actionFields = actionFields
         )
 
         assertTrue(methodVerified, "Request method should be POST")
         assertTrue(contentTypeVerified, "Content-Type should be application/json")
         assertTrue(urlVerified, "Request URL should contain the action URL path")
+        assertEquals(actionFields, Json.decodeFromString<Map<String, String>>(requestBody))
     }
 
     @Test

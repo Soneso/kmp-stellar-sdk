@@ -1,1167 +1,547 @@
 package com.soneso.stellar.sdk.integrationTests
 
-import com.soneso.stellar.sdk.*
+import com.soneso.stellar.sdk.Account
+import com.soneso.stellar.sdk.Asset
+import com.soneso.stellar.sdk.AssetTypeCreditAlphaNum4
+import com.soneso.stellar.sdk.AssetTypeNative
+import com.soneso.stellar.sdk.BeginSponsoringFutureReservesOperation
+import com.soneso.stellar.sdk.ChangeTrustOperation
+import com.soneso.stellar.sdk.CreatePassiveSellOfferOperation
+import com.soneso.stellar.sdk.EndSponsoringFutureReservesOperation
+import com.soneso.stellar.sdk.KeyPair
+import com.soneso.stellar.sdk.ManageBuyOfferOperation
+import com.soneso.stellar.sdk.ManageSellOfferOperation
+import com.soneso.stellar.sdk.MuxedAccount
+import com.soneso.stellar.sdk.PathPaymentStrictReceiveOperation
+import com.soneso.stellar.sdk.PathPaymentStrictSendOperation
+import com.soneso.stellar.sdk.PaymentOperation
+import com.soneso.stellar.sdk.Price
 import com.soneso.stellar.sdk.horizon.HorizonServer
-import com.soneso.stellar.sdk.horizon.responses.operations.CreatePassiveSellOfferOperationResponse
-import kotlinx.coroutines.test.runTest
-import kotlin.test.*
+import com.soneso.stellar.sdk.horizon.requests.RequestBuilder
+import com.soneso.stellar.sdk.horizon.responses.OfferResponse
+import com.soneso.stellar.sdk.horizon.responses.OrderBookResponse
+import com.soneso.stellar.sdk.horizon.responses.Page
+import com.soneso.stellar.sdk.horizon.responses.PathResponse
+import com.soneso.stellar.sdk.horizon.responses.TradeAggregationResponse
+import com.soneso.stellar.sdk.horizon.responses.operations.PathPaymentBaseOperationResponse
+import com.soneso.stellar.sdk.horizon.responses.operations.PathPaymentBaseOperationResponse.PathAsset
+import com.soneso.stellar.sdk.horizon.responses.operations.PathPaymentStrictReceiveOperationResponse
+import com.soneso.stellar.sdk.horizon.responses.operations.PathPaymentStrictSendOperationResponse
+import com.soneso.stellar.sdk.horizon.responses.toSdkAsset
+import kotlinx.coroutines.delay
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+import kotlin.test.fail
+import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
-import kotlin.math.round
+import kotlin.time.ExperimentalTime
+import kotlin.time.Instant
+import kotlin.time.TimeSource
+import com.soneso.stellar.sdk.horizon.responses.Asset as AssetFields
+import com.soneso.stellar.sdk.horizon.responses.Price as PriceFraction
 
-/**
- * Comprehensive integration tests for Trading-related operations.
- *
- * These tests verify the SDK's trading operations against a live Stellar testnet.
- * They cover:
- * - ManageBuyOffer operation (create, update, delete)
- * - ManageSellOffer operation (create, update, delete)
- * - CreatePassiveSellOffer operation
- * - Order book queries
- * - Offers queries (by account, by buying/selling asset)
- * - Trades queries (for specific offers)
- * - Price calculations and offer matching
- *
- * ## Trading Operations
- *
- * - **ManageBuyOffer**: Creates/updates/deletes an offer to buy a specific amount of an asset
- * - **ManageSellOffer**: Creates/updates/deletes an offer to sell a specific amount of an asset
- * - **CreatePassiveSellOffer**: Creates a passive sell offer that won't immediately match existing offers
- *
- * ## Test Network
- *
- * All tests use Stellar testnet. To switch to futurenet, change the `testOn` variable.
- *
- * ## Reference
- *
- * Ported from Flutter SDK's `trading_test.dart`
- *
- * @see <a href="https://developers.stellar.org/docs/learn/fundamentals/transactions/list-of-operations#manage-buy-offer">Manage Buy Offer</a>
- * @see <a href="https://developers.stellar.org/docs/learn/fundamentals/transactions/list-of-operations#manage-sell-offer">Manage Sell Offer</a>
- * @see <a href="https://developers.stellar.org/docs/learn/fundamentals/transactions/list-of-operations#create-passive-sell-offer">Create Passive Sell Offer</a>
- */
 class TradingIntegrationTest {
 
-    private val testOn = "testnet" // or "futurenet"
-    private val horizonServer = if (testOn == "testnet") {
-        HorizonServer("https://horizon-testnet.stellar.org")
-    } else {
-        HorizonServer("https://horizon-futurenet.stellar.org")
-    }
-    private val network = if (testOn == "testnet") {
-        Network.TESTNET
-    } else {
-        Network.FUTURENET
+    /** A new [asset], a [seller] who holds 10000 of it and a [buyer] who trusts it. */
+    private class Market(
+        val asset: Asset,
+        val issuer: KeyPair,
+        val seller: KeyPair,
+        val sellerAccount: Account,
+        val buyer: KeyPair
+    )
+
+    private suspend fun createMarket(server: HorizonServer, assetCode: String): Market {
+        val (issuer, seller, buyer) = fundedKeyPairs(3, horizon = server)
+        val asset = Asset.createNonNativeAsset(assetCode, issuer.getAccountId())
+        val sellerAccount = server.loadAccount(seller.getAccountId())
+        submit(
+            server,
+            listOf(
+                ChangeTrustOperation(asset, "10000"),
+                ChangeTrustOperation(asset, "10000").apply { sourceAccount = buyer.getAccountId() },
+                PaymentOperation(seller.getAccountId(), asset, "10000")
+                    .apply { sourceAccount = issuer.getAccountId() }
+            ),
+            source = sellerAccount,
+            signers = listOf(seller, buyer, issuer)
+        )
+        return Market(asset, issuer, seller, sellerAccount, buyer)
     }
 
-    /**
-     * Test manage buy offer operations.
-     *
-     * This test:
-     * 1. Creates issuer and buyer accounts
-     * 2. Creates a custom asset (ASTRO) issued by the issuer account
-     * 3. Establishes trustline from buyer to ASTRO
-     * 4. Creates a buy offer for ASTRO (buying 100 ASTRO at price 0.5 XLM)
-     * 5. Verifies offer appears in account's offers
-     * 6. Verifies offer appears in buying asset query
-     * 7. Verifies order book shows the correct offer details
-     * 8. Updates the buy offer (changing amount and price)
-     * 9. Verifies updated offer has correct values
-     * 10. Deletes the offer by setting amount to 0
-     * 11. Verifies offer no longer exists
-     * 12. Verifies operations and effects can be parsed
-     *
-     * ## Trading Terminology
-     *
-     * - **Buy Offer**: Specifies the amount you want to buy (buyAmount) and the price you're willing to pay
-     * - **Price**: For a buy offer, price = selling/buying (e.g., 0.5 means pay 0.5 XLM per ASTRO)
-     * - **Offer Amount**: In a buy offer, the amount is in units of the buying asset
-     * - **Order Book**: The ask side shows sell offers, bid side shows buy offers
-     *
-     * ## Price Calculations
-     *
-     * When creating a buy offer:
-     * - buyAmount = 100 (want to buy 100 ASTRO)
-     * - price = 0.5 (willing to pay 0.5 XLM per ASTRO)
-     * - Total cost = buyAmount * price = 50 XLM
-     * - The offer in the order book will show: amount = sellingAmount = 50 XLM
-     */
+    /** Offers [amount] of [asset] at [price] XLM each. */
+    private fun sellOffer(asset: Asset, amount: String, price: String, offerId: Long = 0) =
+        ManageSellOfferOperation(asset, AssetTypeNative, amount, Price.fromString(price), offerId)
+
+    /** Asks for [amount] of [asset] at up to [price] XLM each. */
+    private fun buyOffer(asset: Asset, amount: String, price: String, offerId: Long = 0) =
+        ManageBuyOfferOperation(AssetTypeNative, asset, amount, Price.fromString(price), offerId)
+
+    /** The fields of an offer that follow from the transaction that wrote it. */
+    private data class OfferFacts(
+        val seller: String,
+        val selling: Asset,
+        val buying: Asset,
+        val amount: String,
+        val priceR: PriceFraction,
+        val price: String,
+        val sponsor: String?,
+        val lastModifiedLedger: Long
+    )
+
+    private fun facts(offer: OfferResponse) = OfferFacts(
+        offer.seller,
+        offer.selling,
+        offer.buying,
+        offer.amount,
+        offer.priceR,
+        offer.price,
+        offer.sponsor,
+        offer.lastModifiedLedger
+    )
+
     @Test
-    fun testManageBuyOffer() = runTest(timeout = 180.seconds) {
-        // Create keypairs for issuer and buyer
-        val issuerKeyPair = KeyPair.random()
-        val buyerKeyPair = KeyPair.random()
-
-        val issuerAccountId = issuerKeyPair.getAccountId()
-        val buyerAccountId = buyerKeyPair.getAccountId()
-
-        // Fund buyer account via FriendBot
-        fundTestAccountAndAwaitVisibility(
-            buyerAccountId,
-            horizon = horizonServer,
-            useFuturenet = testOn != "testnet"
+    fun testOffersAndOrderBook() = horizonTest(5.minutes) { server ->
+        val market = createMarket(server, "IOM")
+        val iom = market.asset
+        val sellerId = market.seller.getAccountId()
+        val buyerId = market.buyer.getAccountId()
+        val issuerId = market.issuer.getAccountId()
+        val creation = submit(
+            server,
+            listOf(
+                sellOffer(iom, "100", "0.5"),
+                CreatePassiveSellOfferOperation(iom, AssetTypeNative, "100", Price.fromString("0.25")),
+                BeginSponsoringFutureReservesOperation(sellerId).apply { sourceAccount = issuerId },
+                sellOffer(iom, "100", "0.4"),
+                EndSponsoringFutureReservesOperation(),
+                buyOffer(iom, "80", "0.125").apply { sourceAccount = buyerId }
+            ),
+            source = market.sellerAccount,
+            signers = listOf(market.seller, market.buyer, market.issuer)
         )
+        readIngested { server.transactions().transaction(creation.hash) }
 
-        // Create issuer account
-        val buyerAccount = horizonServer.accounts().account(buyerAccountId)
-        val createAccountOp = CreateAccountOperation(
-            destination = issuerAccountId,
-            startingBalance = "10"
+        val atHalf = OfferFacts(
+            seller = sellerId,
+            selling = iom,
+            buying = AssetTypeNative,
+            amount = "100.0000000",
+            priceR = PriceFraction(1, 2),
+            price = "0.5000000",
+            sponsor = null,
+            lastModifiedLedger = creation.ledger
         )
-
-        var transaction = TransactionBuilder(
-            sourceAccount = Account(buyerAccountId, buyerAccount.sequenceNumber),
-            network = network
-        )
-            .addOperation(createAccountOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(buyerKeyPair)
-
-        var response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "CreateAccount transaction should succeed")
-
-        realDelay(3000)
-
-        // Create custom asset ASTRO
-        val assetCode = "ASTRO"
-        val astroDollar = AssetTypeCreditAlphaNum12(assetCode, issuerAccountId)
-
-        // Establish trustline from buyer to ASTRO
-        val buyerAccountReloaded = horizonServer.accounts().account(buyerAccountId)
-        val changeTrustOp = ChangeTrustOperation(
-            asset = astroDollar,
-            limit = "10000"
-        )
-
-        transaction = TransactionBuilder(
-            sourceAccount = Account(buyerAccountId, buyerAccountReloaded.sequenceNumber),
-            network = network
-        )
-            .addOperation(changeTrustOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(buyerKeyPair)
-
-        response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "ChangeTrust transaction should succeed")
-
-        realDelay(3000)
-
-        // Create a buy offer: buying 100 ASTRO at price 0.5 XLM per ASTRO
-        val amountBuying = "100"
-        val price = "0.5"
-
-        val buyerAccountReloaded2 = horizonServer.accounts().account(buyerAccountId)
-        val manageBuyOfferOp = ManageBuyOfferOperation(
+        val passive = atHalf.copy(priceR = PriceFraction(1, 4), price = "0.2500000")
+        val sponsored = atHalf.copy(priceR = PriceFraction(2, 5), price = "0.4000000", sponsor = issuerId)
+        // The network keeps a buy offer as the sell offer of the other asset: 80 IOM at 1/8 are 10 XLM at 8/1.
+        val ofBuyer = OfferFacts(
+            seller = buyerId,
             selling = AssetTypeNative,
-            buying = astroDollar,
-            buyAmount = amountBuying,
-            price = Price.fromString(price),
-            offerId = 0  // 0 means create new offer
+            buying = iom,
+            amount = "10.0000000",
+            priceR = PriceFraction(8, 1),
+            price = "8.0000000",
+            sponsor = null,
+            lastModifiedLedger = creation.ledger
         )
 
-        transaction = TransactionBuilder(
-            sourceAccount = Account(buyerAccountId, buyerAccountReloaded2.sequenceNumber),
-            network = network
+        val firstPage = server.offers().forAccount(sellerId).limit(2).execute()
+        assertEquals(listOf(atHalf, passive), firstPage.records.map(::facts))
+        val secondPage = assertNotNull(firstPage.getNextPage<OfferResponse>(server.httpClient))
+        assertEquals(listOf(sponsored), secondPage.records.map(::facts))
+        val thirdPage = assertNotNull(secondPage.getNextPage<OfferResponse>(server.httpClient))
+        assertEquals(emptyList(), thirdPage.records)
+
+        fun iomForXlm() = server.offers().forSellingAsset(iom).forBuyingAsset(AssetTypeNative)
+        assertEquals(listOf(atHalf, passive, sponsored), iomForXlm().execute().records.map(::facts))
+        assertEquals(listOf(sponsored), iomForXlm().forSponsor(issuerId).execute().records.map(::facts))
+        val buyerOffer = server.offers().forSellingAsset(AssetTypeNative).forBuyingAsset(iom).execute().records.single()
+        assertEquals(ofBuyer, facts(buyerOffer))
+
+        val (halfId, passiveId) = firstPage.records.map { it.id.toLong() }
+        val buyerOfferId = buyerOffer.id.toLong()
+        assertEquals(firstPage.records[1], server.offers().offer(passiveId))
+
+        suspend fun orderBook(selling: Asset, buying: Asset) =
+            server.orderBook().sellingAsset(selling).buyingAsset(buying).execute()
+
+        fun row(amount: String, price: String, numerator: Long, denominator: Long) =
+            OrderBookResponse.Row(amount, price, PriceFraction(numerator, denominator))
+
+        val iomFields = AssetFields("credit_alphanum4", "IOM", issuerId)
+        val xlmFields = AssetFields.native()
+        // The amount of a bid is in the asset the bidder pays with.
+        assertEquals(
+            OrderBookResponse(
+                baseAsset = iomFields,
+                counterAsset = xlmFields,
+                asks = listOf(
+                    row("100.0000000", "0.2500000", 1, 4),
+                    row("100.0000000", "0.4000000", 2, 5),
+                    row("100.0000000", "0.5000000", 1, 2)
+                ),
+                bids = listOf(row("10.0000000", "0.1250000", 1, 8))
+            ),
+            orderBook(iom, AssetTypeNative)
         )
-            .addOperation(manageBuyOfferOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
 
-        transaction.sign(buyerKeyPair)
-
-        response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "ManageBuyOffer create transaction should succeed")
-
-        realDelay(3000)
-
-        // Verify offer appears in account's offers
-        var offersPage = horizonServer.offers().forAccount(buyerAccountId).execute()
-        assertEquals(1, offersPage.records.size, "Should have 1 offer")
-
-        var offer = offersPage.records.first()
-        assertEquals(astroDollar, offer.buying, "Should be buying ASTRO")
-        assertEquals(AssetTypeNative, offer.selling, "Should be selling native XLM")
-
-        // Calculate and verify offer details
-        // For a buy offer with buyAmount=100 and price=0.5:
-        // - The offer amount (selling amount) = buyAmount * price = 50 XLM
-        // - The offer price (in order book) = 1/price = 2.0 (how much ASTRO per XLM)
-        val offerAmount = offer.amount.toDouble()
-        val offerPrice = offer.price.toDouble()
-        val buyingAmount = amountBuying.toDouble()
-
-        // Verify that offerAmount * offerPrice rounds to buyingAmount
-        assertTrue(round(offerAmount * offerPrice) == buyingAmount,
-            "Offer amount * price should equal buying amount: ${round(offerAmount * offerPrice)} != $buyingAmount")
-
-        assertEquals(buyerAccountId, offer.seller, "Seller should be buyer account")
-
-        val offerId = offer.id
-
-        // Verify offer appears in buying asset query
-        offersPage = horizonServer.offers().forBuyingAsset(astroDollar).execute()
-        assertTrue(offersPage.records.size >= 1, "Should have at least 1 offer buying ASTRO")
-
-        var offerFound = false
-        for (o in offersPage.records) {
-            if (o.id == offerId) {
-                offerFound = true
-                break
-            }
+        val change = submit(
+            server,
+            listOf(
+                sellOffer(iom, "200", "0.3", halfId),
+                sellOffer(iom, "50", "0.25", passiveId),
+                buyOffer(iom, "160", "0.125", buyerOfferId).apply { sourceAccount = buyerId }
+            ),
+            source = market.sellerAccount,
+            signers = listOf(market.seller, market.buyer)
+        )
+        val atThreeTenths = atHalf.copy(
+            amount = "200.0000000",
+            priceR = PriceFraction(3, 10),
+            price = "0.3000000",
+            lastModifiedLedger = change.ledger
+        )
+        for ((id, expected) in listOf(
+            halfId to atThreeTenths,
+            passiveId to passive.copy(amount = "50.0000000", lastModifiedLedger = change.ledger),
+            buyerOfferId to ofBuyer.copy(amount = "20.0000000", lastModifiedLedger = change.ledger)
+        )) {
+            val offer = readIngested(change.ledger, { it.lastModifiedLedger }) { server.offers().offer(id) }
+            assertEquals(id.toString(), offer.id)
+            assertEquals(expected, facts(offer))
         }
-        assertTrue(offerFound, "Offer should appear in buying asset query")
-
-        // Verify order book
-        var orderBook = horizonServer.orderBook()
-            .buyingAsset(astroDollar)
-            .sellingAsset(AssetTypeNative)
-            .execute()
-
-        assertTrue(orderBook.asks.isNotEmpty(), "Order book should have asks")
-        val askAmount = orderBook.asks.first().amount.toDouble()
-        val askPrice = orderBook.asks.first().price.toDouble()
-
-        assertTrue(round(askAmount * askPrice) == buyingAmount,
-            "Order book ask: amount * price should equal buying amount")
-
-        // Verify base and counter assets in order book
-        val base = orderBook.base
-        val counter = orderBook.counter
-
-        assertTrue(base is AssetTypeNative, "Base should be native")
-        assertTrue(counter is AssetTypeCreditAlphaNum12, "Counter should be AlphaNum12")
-
-        val counter12 = counter as AssetTypeCreditAlphaNum12
-        assertEquals(assetCode, counter12.code, "Counter asset code should be ASTRO")
-        assertEquals(issuerAccountId, counter12.issuer, "Counter asset issuer should match")
-
-        // Check reverse order book (ASTRO/XLM instead of XLM/ASTRO)
-        orderBook = horizonServer.orderBook()
-            .buyingAsset(AssetTypeNative)
-            .sellingAsset(astroDollar)
-            .execute()
-
-        assertTrue(orderBook.bids.isNotEmpty(), "Reverse order book should have bids")
-        val bidAmount = orderBook.bids.first().amount.toDouble()
-        val bidPrice = orderBook.bids.first().price.toDouble()
-
-        // In reverse order book, the calculation should yield 25
-        // (this is how the Stellar order book inversion works)
-        assertTrue(round(bidAmount * bidPrice) == 25.0,
-            "Reverse order book: amount * price should equal 25")
-
-        // Update offer: change amount to 150 and price to 0.3
-        val amountBuying2 = "150"
-        val price2 = "0.3"
-
-        val buyerAccountReloaded3 = horizonServer.accounts().account(buyerAccountId)
-        val updateBuyOfferOp = ManageBuyOfferOperation(
-            selling = AssetTypeNative,
-            buying = astroDollar,
-            buyAmount = amountBuying2,
-            price = Price.fromString(price2),
-            offerId = offerId.toLong()  // Existing offer ID to update
+        assertEquals(
+            OrderBookResponse(
+                baseAsset = iomFields,
+                counterAsset = xlmFields,
+                asks = listOf(
+                    row("50.0000000", "0.2500000", 1, 4),
+                    row("200.0000000", "0.3000000", 3, 10),
+                    row("100.0000000", "0.4000000", 2, 5)
+                ),
+                bids = listOf(row("20.0000000", "0.1250000", 1, 8))
+            ),
+            orderBook(iom, AssetTypeNative)
+        )
+        assertEquals(
+            OrderBookResponse(
+                baseAsset = xlmFields,
+                counterAsset = iomFields,
+                asks = listOf(row("20.0000000", "8.0000000", 8, 1)),
+                bids = listOf(
+                    row("50.0000000", "4.0000000", 4, 1),
+                    row("200.0000000", "3.3333333", 10, 3),
+                    row("100.0000000", "2.5000000", 5, 2)
+                )
+            ),
+            orderBook(AssetTypeNative, iom)
         )
 
-        transaction = TransactionBuilder(
-            sourceAccount = Account(buyerAccountId, buyerAccountReloaded3.sequenceNumber),
-            network = network
+        // An amount of 0 deletes an offer.
+        val deletion = submit(
+            server,
+            listOf(
+                sellOffer(iom, "0", "0.25", passiveId),
+                buyOffer(iom, "0", "0.125", buyerOfferId).apply { sourceAccount = buyerId }
+            ),
+            source = market.sellerAccount,
+            signers = listOf(market.seller, market.buyer)
         )
-            .addOperation(updateBuyOfferOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(buyerKeyPair)
-
-        response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "ManageBuyOffer update transaction should succeed")
-
-        realDelay(3000)
-
-        // Verify updated offer
-        offersPage = horizonServer.offers().forAccount(buyerAccountId).execute()
-        assertEquals(1, offersPage.records.size, "Should still have 1 offer")
-
-        offer = offersPage.records.first()
-        assertEquals(astroDollar, offer.buying, "Should still be buying ASTRO")
-        assertEquals(AssetTypeNative, offer.selling, "Should still be selling XLM")
-
-        val offerAmount2 = offer.amount.toDouble()
-        val offerPrice2 = offer.price.toDouble()
-        val buyingAmount2 = amountBuying2.toDouble()
-
-        assertTrue(round(offerAmount2 * offerPrice2) == buyingAmount2,
-            "Updated offer: amount * price should equal new buying amount")
-
-        assertEquals(buyerAccountId, offer.seller, "Seller should still be buyer account")
-
-        // Verify updated order book
-        orderBook = horizonServer.orderBook()
-            .buyingAsset(astroDollar)
-            .sellingAsset(AssetTypeNative)
-            .execute()
-
-        assertTrue(orderBook.asks.isNotEmpty(), "Order book should still have asks")
-        val askAmount2 = orderBook.asks.first().amount.toDouble()
-        val askPrice2 = orderBook.asks.first().price.toDouble()
-
-        assertTrue(round(askAmount2 * askPrice2) == buyingAmount2,
-            "Updated order book: amount * price should equal new buying amount")
-
-        val base2 = orderBook.base
-        val counter2 = orderBook.counter
-
-        assertTrue(base2 is AssetTypeNative, "Base should still be native")
-        assertTrue(counter2 is AssetTypeCreditAlphaNum12, "Counter should still be AlphaNum12")
-
-        val counter12_2 = counter2 as AssetTypeCreditAlphaNum12
-        assertEquals(assetCode, counter12_2.code, "Counter asset code should still be ASTRO")
-        assertEquals(issuerAccountId, counter12_2.issuer, "Counter asset issuer should still match")
-
-        // Delete offer: set amount to 0
-        val amountBuying3 = "0"
-
-        val buyerAccountReloaded4 = horizonServer.accounts().account(buyerAccountId)
-        val deleteBuyOfferOp = ManageBuyOfferOperation(
-            selling = AssetTypeNative,
-            buying = astroDollar,
-            buyAmount = amountBuying3,
-            price = Price.fromString(price2),
-            offerId = offerId.toLong()
+        readAccount(server, sellerId, deletion.ledger)
+        assertNotFound { server.offers().offer(passiveId) }
+        assertNotFound { server.offers().offer(buyerOfferId) }
+        assertEquals(
+            listOf(atThreeTenths, sponsored),
+            server.offers().forAccount(sellerId).execute().records.map(::facts)
         )
-
-        transaction = TransactionBuilder(
-            sourceAccount = Account(buyerAccountId, buyerAccountReloaded4.sequenceNumber),
-            network = network
+        assertEquals(
+            OrderBookResponse(
+                baseAsset = iomFields,
+                counterAsset = xlmFields,
+                asks = listOf(row("200.0000000", "0.3000000", 3, 10), row("100.0000000", "0.4000000", 2, 5)),
+                bids = emptyList()
+            ),
+            orderBook(iom, AssetTypeNative)
         )
-            .addOperation(deleteBuyOfferOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(buyerKeyPair)
-
-        response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "ManageBuyOffer delete transaction should succeed")
-
-        realDelay(3000)
-
-        // Verify offer no longer exists
-        offersPage = horizonServer.offers().forAccount(buyerAccountId).execute()
-        assertTrue(offersPage.records.isEmpty(), "Should have no offers after deletion")
-
-        // Verify order book is empty
-        orderBook = horizonServer.orderBook()
-            .buyingAsset(astroDollar)
-            .sellingAsset(AssetTypeNative)
-            .execute()
-
-        assertEquals(0, orderBook.asks.size, "Order book asks should be empty")
-        assertEquals(0, orderBook.bids.size, "Order book bids should be empty")
-
-        // Verify operations and effects can be parsed
-        val operationsPage = horizonServer.operations().forAccount(buyerAccountId).execute()
-        assertTrue(operationsPage.records.isNotEmpty(), "Should have operations")
-
-        val effectsPage = horizonServer.effects().forAccount(buyerAccountId).execute()
-        assertTrue(effectsPage.records.isNotEmpty(), "Should have effects")
     }
 
-    /**
-     * Test manage sell offer operations.
-     *
-     * This test:
-     * 1. Creates issuer and seller accounts
-     * 2. Creates a custom asset (MOON) issued by the issuer account
-     * 3. Establishes trustline from seller to MOON
-     * 4. Sends MOON tokens from issuer to seller (so seller has tokens to sell)
-     * 5. Creates a sell offer for MOON (selling 100 MOON at price 0.5 XLM per MOON)
-     * 6. Verifies offer appears in account's offers with correct details
-     * 7. Verifies offer appears in selling asset query
-     * 8. Verifies order book shows the correct offer details
-     * 9. Updates the sell offer (changing amount and price)
-     * 10. Verifies updated offer has correct values
-     * 11. Deletes the offer by setting amount to 0
-     * 12. Verifies offer no longer exists
-     *
-     * ## Trading Terminology
-     *
-     * - **Sell Offer**: Specifies the amount you want to sell and the price you want to receive
-     * - **Price**: For a sell offer, price = buying/selling (e.g., 0.5 means receive 0.5 XLM per MOON)
-     * - **Offer Amount**: In a sell offer, the amount is in units of the selling asset
-     * - **Order Book**: The ask side shows sell offers, bid side shows buy offers
-     */
+    @OptIn(ExperimentalTime::class)
     @Test
-    fun testManageSellOffer() = runTest(timeout = 180.seconds) {
-        // Create keypairs for issuer and seller
-        val issuerKeyPair = KeyPair.random()
-        val sellerKeyPair = KeyPair.random()
-
-        val issuerAccountId = issuerKeyPair.getAccountId()
-        val sellerAccountId = sellerKeyPair.getAccountId()
-
-        // Fund seller account via FriendBot
-        fundTestAccountAndAwaitVisibility(
-            sellerAccountId,
-            horizon = horizonServer,
-            useFuturenet = testOn != "testnet"
+    fun testTradesAndAggregation() = horizonTest(5.minutes) { server ->
+        val market = createMarket(server, "SONESO")
+        val soneso = market.asset
+        val sellerId = market.seller.getAccountId()
+        val buyerId = market.buyer.getAccountId()
+        val issuerId = market.issuer.getAccountId()
+        val creation = submit(
+            server,
+            listOf(sellOffer(soneso, "100", "0.25"), sellOffer(soneso, "100", "0.4")),
+            source = market.sellerAccount,
+            signers = listOf(market.seller)
         )
+        readIngested { server.transactions().transaction(creation.hash) }
+        val (quarterId, twoFifthsId) = server.offers().forAccount(sellerId).execute().records.map { it.id.toLong() }
 
-        // Create issuer account
-        val sellerAccount = horizonServer.accounts().account(sellerAccountId)
-        val createAccountOp = CreateAccountOperation(
-            destination = issuerAccountId,
-            startingBalance = "10"
+        val purchase = submit(
+            server,
+            listOf(buyOffer(soneso, "150", "0.5")),
+            source = server.loadAccount(buyerId),
+            signers = listOf(market.buyer)
         )
+        readIngested { server.transactions().transaction(purchase.hash) }
 
-        var transaction = TransactionBuilder(
-            sourceAccount = Account(sellerAccountId, sellerAccount.sequenceNumber),
-            network = network
-        )
-            .addOperation(createAccountOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(sellerKeyPair)
-
-        var response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "CreateAccount transaction should succeed")
-
-        realDelay(3000)
-
-        // Get issuer account
-        val issuerAccount = horizonServer.accounts().account(issuerAccountId)
-
-        // Create custom asset MOON
-        val assetCode = "MOON"
-        val moonDollar = AssetTypeCreditAlphaNum4(assetCode, issuerAccountId)
-
-        // Establish trustline from seller to MOON
-        val sellerAccountReloaded = horizonServer.accounts().account(sellerAccountId)
-        val changeTrustOp = ChangeTrustOperation(
-            asset = moonDollar,
-            limit = "10000"
-        )
-
-        transaction = TransactionBuilder(
-            sourceAccount = Account(sellerAccountId, sellerAccountReloaded.sequenceNumber),
-            network = network
-        )
-            .addOperation(changeTrustOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(sellerKeyPair)
-
-        response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "ChangeTrust transaction should succeed")
-
-        realDelay(3000)
-
-        // Send MOON tokens from issuer to seller
-        val issuerAccountReloaded = horizonServer.accounts().account(issuerAccountId)
-        val paymentOp = PaymentOperation(
-            destination = sellerAccountId,
-            asset = moonDollar,
-            amount = "2000"
-        )
-
-        transaction = TransactionBuilder(
-            sourceAccount = Account(issuerAccountId, issuerAccountReloaded.sequenceNumber),
-            network = network
-        )
-            .addOperation(paymentOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(issuerKeyPair)
-
-        response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "Payment transaction should succeed")
-
-        realDelay(3000)
-
-        // Create a sell offer: selling 100 MOON at price 0.5 XLM per MOON
-        val amountSelling = "100"
-        val price = "0.5"
-
-        val sellerAccountReloaded2 = horizonServer.accounts().account(sellerAccountId)
-        val manageSellOfferOp = ManageSellOfferOperation(
-            selling = moonDollar,
-            buying = AssetTypeNative,
-            amount = amountSelling,
-            price = Price.fromString(price),
-            offerId = 0  // 0 means create new offer
-        )
-
-        transaction = TransactionBuilder(
-            sourceAccount = Account(sellerAccountId, sellerAccountReloaded2.sequenceNumber),
-            network = network
-        )
-            .addOperation(manageSellOfferOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(sellerKeyPair)
-
-        response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "ManageSellOffer create transaction should succeed")
-
-        realDelay(3000)
-
-        // Verify offer appears in account's offers
-        var offersPage = horizonServer.offers().forAccount(sellerAccountId).execute()
-        assertEquals(1, offersPage.records.size, "Should have 1 offer")
-
-        var offer = offersPage.records.first()
-        assertEquals(AssetTypeNative, offer.buying, "Should be buying native XLM")
-        assertEquals(moonDollar, offer.selling, "Should be selling MOON")
-
-        // For a sell offer, the offer amount equals the selling amount
-        val offerAmount = offer.amount.toDouble()
-        val sellingAmount = amountSelling.toDouble()
-        assertEquals(offerAmount, sellingAmount, "Offer amount should equal selling amount")
-
-        // For a sell offer, the offer price equals the input price
-        val offerPrice = offer.price.toDouble()
-        val sellingPrice = price.toDouble()
-        assertEquals(offerPrice, sellingPrice, "Offer price should equal input price")
-
-        assertEquals(sellerAccountId, offer.seller, "Seller should be seller account")
-
-        val offerId = offer.id
-
-        // Verify offer appears in selling asset query
-        offersPage = horizonServer.offers().forSellingAsset(moonDollar).execute()
-        assertTrue(offersPage.records.size >= 1, "Should have at least 1 offer selling MOON")
-
-        var offerFound = false
-        for (o in offersPage.records) {
-            if (o.id == offerId) {
-                offerFound = true
-                break
-            }
+        // The first operation of a transaction has the ID after that of the transaction.
+        val operationId = purchase.pagingToken.toLong() + 1
+        val tradeIds = listOf("$operationId-0", "$operationId-1")
+        val trades = server.trades()
+            .forBaseAsset("credit_alphanum12", "SONESO", issuerId)
+            .forCounterAsset("native")
+            .order(RequestBuilder.Order.ASC)
+            .execute()
+            .records
+        assertEquals(tradeIds, trades.map { it.id })
+        for (trade in trades) {
+            assertEquals("orderbook", trade.tradeType)
+            assertTrue(trade.baseIsSeller)
         }
-        assertTrue(offerFound, "Offer should appear in selling asset query")
-
-        // Verify order book
-        var orderBook = horizonServer.orderBook()
-            .buyingAsset(AssetTypeNative)
-            .sellingAsset(moonDollar)
-            .execute()
-
-        assertTrue(orderBook.asks.isNotEmpty(), "Order book should have asks")
-        val askAmount = orderBook.asks.first().amount.toDouble()
-        assertEquals(askAmount, sellingAmount, "Order book ask amount should equal selling amount")
-
-        val askPrice = orderBook.asks.first().price.toDouble()
-        assertEquals(askPrice, sellingPrice, "Order book ask price should equal selling price")
-
-        // Verify base and counter assets in order book
-        val base = orderBook.base
-        val counter = orderBook.counter
-
-        assertTrue(counter is AssetTypeNative, "Counter should be native")
-        assertTrue(base is AssetTypeCreditAlphaNum4, "Base should be AlphaNum4")
-
-        val base4 = base as AssetTypeCreditAlphaNum4
-        assertEquals(assetCode, base4.code, "Base asset code should be MOON")
-        assertEquals(issuerAccountId, base4.issuer, "Base asset issuer should match")
-
-        // Check reverse order book (XLM/MOON instead of MOON/XLM)
-        orderBook = horizonServer.orderBook()
-            .buyingAsset(moonDollar)
-            .sellingAsset(AssetTypeNative)
-            .execute()
-
-        assertTrue(orderBook.bids.isNotEmpty(), "Reverse order book should have bids")
-        val bidAmount = orderBook.bids.first().amount.toDouble()
-        val bidPrice = orderBook.bids.first().price.toDouble()
-
-        // In reverse order book, the calculation should yield 200
-        assertTrue(round(bidAmount * bidPrice) == 200.0,
-            "Reverse order book: amount * price should equal 200")
-
-        // Update offer: change amount to 150 and price to 0.3
-        val amountSelling2 = "150"
-        val price2 = "0.3"
-
-        val sellerAccountReloaded3 = horizonServer.accounts().account(sellerAccountId)
-        val updateSellOfferOp = ManageSellOfferOperation(
-            selling = moonDollar,
-            buying = AssetTypeNative,
-            amount = amountSelling2,
-            price = Price.fromString(price2),
-            offerId = offerId.toLong()
+        // The purchase takes the cheapest offer first, each at the price of the offer.
+        assertEquals(listOf(PriceFraction(1, 4), PriceFraction(2, 5)), trades.map { it.price })
+        val bought = TradeSide(buyerId, syntheticOfferId(operationId), null, "25.0000000", AssetTypeNative)
+        assertEquals(
+            listOf(
+                TradeSide(sellerId, quarterId, null, "100.0000000", soneso) to bought,
+                TradeSide(sellerId, twoFifthsId, null, "50.0000000", soneso) to bought.copy(amount = "20.0000000")
+            ),
+            trades.map(::sellerAndBuyer)
         )
 
-        transaction = TransactionBuilder(
-            sourceAccount = Account(sellerAccountId, sellerAccountReloaded3.sequenceNumber),
-            network = network
+        val byBuyer = server.trades().forAccount(buyerId).order(RequestBuilder.Order.ASC).execute()
+        assertEquals(tradeIds, byBuyer.records.map { it.id })
+        val byOffer = server.trades().forOfferId(quarterId).execute()
+        assertEquals(listOf(tradeIds[0]), byOffer.records.map { it.id })
+
+        val day = 1.days.inWholeMilliseconds
+        val dayStart = Instant.parse(purchase.createdAt).toEpochMilliseconds() / day * day
+        val aggregations = server.tradeAggregations(
+            baseAssetType = "credit_alphanum12",
+            baseAssetCode = "SONESO",
+            baseAssetIssuer = issuerId,
+            counterAssetType = "native",
+            counterAssetCode = null,
+            counterAssetIssuer = null,
+            startTime = dayStart,
+            endTime = dayStart + day,
+            resolution = day
+        ).execute()
+        assertEquals(
+            TradeAggregationResponse(
+                timestamp = dayStart,
+                tradeCount = 2,
+                baseVolume = "150.0000000",
+                counterVolume = "45.0000000",
+                // Weighted by volume: 45 XLM for 150 SONESO.
+                avg = "0.3000000",
+                high = "0.4000000",
+                highR = PriceFraction(2, 5),
+                low = "0.2500000",
+                lowR = PriceFraction(1, 4),
+                open = "0.2500000",
+                openR = PriceFraction(1, 4),
+                close = "0.4000000",
+                closeR = PriceFraction(2, 5)
+            ),
+            aggregations.records.single()
         )
-            .addOperation(updateSellOfferOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(sellerKeyPair)
-
-        response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "ManageSellOffer update transaction should succeed")
-
-        realDelay(3000)
-
-        // Verify updated offer
-        offersPage = horizonServer.offers().forAccount(sellerAccountId).execute()
-        assertEquals(1, offersPage.records.size, "Should still have 1 offer")
-
-        offer = offersPage.records.first()
-        assertEquals(AssetTypeNative, offer.buying, "Should still be buying XLM")
-        assertEquals(moonDollar, offer.selling, "Should still be selling MOON")
-
-        val offerAmount2 = offer.amount.toDouble()
-        val sellingAmount2 = amountSelling2.toDouble()
-        assertEquals(offerAmount2, sellingAmount2, "Updated offer amount should equal new selling amount")
-
-        val offerPrice2 = offer.price.toDouble()
-        val sellingPrice2 = price2.toDouble()
-        assertEquals(offerPrice2, sellingPrice2, "Updated offer price should equal new price")
-
-        assertEquals(sellerAccountId, offer.seller, "Seller should still be seller account")
-
-        // Delete offer: set amount to 0
-        val amountSelling3 = "0"
-
-        val sellerAccountReloaded4 = horizonServer.accounts().account(sellerAccountId)
-        val deleteSellOfferOp = ManageSellOfferOperation(
-            selling = moonDollar,
-            buying = AssetTypeNative,
-            amount = amountSelling3,
-            price = Price.fromString(price2),
-            offerId = offerId.toLong()
-        )
-
-        transaction = TransactionBuilder(
-            sourceAccount = Account(sellerAccountId, sellerAccountReloaded4.sequenceNumber),
-            network = network
-        )
-            .addOperation(deleteSellOfferOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(sellerKeyPair)
-
-        response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "ManageSellOffer delete transaction should succeed")
-
-        realDelay(3000)
-
-        // Verify offer no longer exists
-        offersPage = horizonServer.offers().forAccount(sellerAccountId).execute()
-        assertEquals(0, offersPage.records.size, "Should have no offers after deletion")
     }
 
     /**
-     * Test create passive sell offer operation.
-     *
-     * This test:
-     * 1. Creates issuer and seller accounts
-     * 2. Creates a custom asset (MARS) issued by the issuer account
-     * 3. Establishes trustline from seller to MARS
-     * 4. Sends MARS tokens from issuer to seller
-     * 5. Creates a passive sell offer for MARS
-     * 6. Verifies offer appears in account's offers with correct details
-     * 7. Updates the offer using ManageSellOffer (passive offers can be updated as regular offers)
-     * 8. Verifies updated offer has correct values
-     * 9. Deletes the offer using ManageSellOffer with amount = 0
-     * 10. Verifies offer no longer exists
-     *
-     * ## Passive Sell Offers
-     *
-     * A passive sell offer is an offer that won't immediately match existing offers at the same price.
-     * It waits passively in the order book until another offer matches it. This prevents creating
-     * circular trading paths.
-     *
-     * Key differences from regular sell offers:
-     * - CreatePassiveSellOffer: Creates passive offers only (no offer ID parameter)
-     * - Once created, passive offers can be updated/deleted using ManageSellOffer
-     * - Passive offers have the same structure as regular offers in queries
+     * Repeats [search] until it finds a path, for at most 15 seconds. Horizon searches an order book that it
+     * keeps in memory and updates on its own, so a search can miss offers that Horizon already serves.
      */
-    @Test
-    fun testCreatePassiveSellOffer() = runTest(timeout = 180.seconds) {
-        // Create keypairs for issuer and seller
-        val issuerKeyPair = KeyPair.random()
-        val sellerKeyPair = KeyPair.random()
-
-        val issuerAccountId = issuerKeyPair.getAccountId()
-        val sellerAccountId = sellerKeyPair.getAccountId()
-
-        // Fund seller account via FriendBot
-        fundTestAccountAndAwaitVisibility(
-            sellerAccountId,
-            horizon = horizonServer,
-            useFuturenet = testOn != "testnet"
-        )
-
-        // Create issuer account
-        val sellerAccount = horizonServer.accounts().account(sellerAccountId)
-        val createAccountOp = CreateAccountOperation(
-            destination = issuerAccountId,
-            startingBalance = "10"
-        )
-
-        var transaction = TransactionBuilder(
-            sourceAccount = Account(sellerAccountId, sellerAccount.sequenceNumber),
-            network = network
-        )
-            .addOperation(createAccountOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(sellerKeyPair)
-
-        var response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "CreateAccount transaction should succeed")
-
-        realDelay(3000)
-
-        // Get issuer account
-        val issuerAccount = horizonServer.accounts().account(issuerAccountId)
-
-        // Create custom asset MARS
-        val marsDollar = AssetTypeCreditAlphaNum4("MARS", issuerAccountId)
-
-        // Establish trustline from seller to MARS
-        val sellerAccountReloaded = horizonServer.accounts().account(sellerAccountId)
-        val changeTrustOp = ChangeTrustOperation(
-            asset = marsDollar,
-            limit = "10000"
-        )
-
-        transaction = TransactionBuilder(
-            sourceAccount = Account(sellerAccountId, sellerAccountReloaded.sequenceNumber),
-            network = network
-        )
-            .addOperation(changeTrustOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(sellerKeyPair)
-
-        response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "ChangeTrust transaction should succeed")
-
-        realDelay(3000)
-
-        // Send MARS tokens from issuer to seller
-        val issuerAccountReloaded = horizonServer.accounts().account(issuerAccountId)
-        val paymentOp = PaymentOperation(
-            destination = sellerAccountId,
-            asset = marsDollar,
-            amount = "2000"
-        )
-
-        transaction = TransactionBuilder(
-            sourceAccount = Account(issuerAccountId, issuerAccountReloaded.sequenceNumber),
-            network = network
-        )
-            .addOperation(paymentOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(issuerKeyPair)
-
-        response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "Payment transaction should succeed")
-
-        realDelay(3000)
-
-        // Create a passive sell offer: selling 100 MARS at price 0.5 XLM per MARS
-        val amountSelling = "100"
-        val price = "0.5"
-
-        val sellerAccountReloaded2 = horizonServer.accounts().account(sellerAccountId)
-        val createPassiveSellOfferOp = CreatePassiveSellOfferOperation(
-            selling = marsDollar,
-            buying = AssetTypeNative,
-            amount = amountSelling,
-            price = Price.fromString(price)
-        )
-
-        transaction = TransactionBuilder(
-            sourceAccount = Account(sellerAccountId, sellerAccountReloaded2.sequenceNumber),
-            network = network
-        )
-            .addOperation(createPassiveSellOfferOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(sellerKeyPair)
-
-        response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "CreatePassiveSellOffer transaction should succeed")
-
-        realDelay(3000)
-
-        val operation = horizonServer.operations().forTransaction(response.hash).execute().records.single()
-        assertIs<CreatePassiveSellOfferOperationResponse>(operation)
-        assertEquals("100.0000000", operation.amount)
-        assertEquals("0.5000000", operation.price)
-        assertEquals("MARS", operation.sellingAssetCode)
-        assertEquals(issuerAccountId, operation.sellingAssetIssuer)
-        assertEquals("native", operation.buyingAssetType)
-        assertTrue(operation.transactionSuccessful)
-
-        // Verify offer appears in account's offers
-        var offersPage = horizonServer.offers().forAccount(sellerAccountId).execute()
-        assertEquals(1, offersPage.records.size, "Should have 1 offer")
-
-        var offer = offersPage.records.first()
-        assertEquals(AssetTypeNative, offer.buying, "Should be buying native XLM")
-        assertEquals(marsDollar, offer.selling, "Should be selling MARS")
-
-        // For a passive sell offer, the details are the same as regular sell offer
-        val offerAmount = offer.amount.toDouble()
-        val sellingAmount = amountSelling.toDouble()
-        assertEquals(offerAmount, sellingAmount, "Offer amount should equal selling amount")
-
-        val offerPrice = offer.price.toDouble()
-        val sellingPrice = price.toDouble()
-        assertEquals(offerPrice, sellingPrice, "Offer price should equal input price")
-
-        assertEquals(sellerAccountId, offer.seller, "Seller should be seller account")
-
-        val offerId = offer.id
-
-        // Update offer using ManageSellOffer: change amount to 150 and price to 0.3
-        val amountSelling2 = "150"
-        val price2 = "0.3"
-
-        val sellerAccountReloaded3 = horizonServer.accounts().account(sellerAccountId)
-        val manageSellOfferOp = ManageSellOfferOperation(
-            selling = marsDollar,
-            buying = AssetTypeNative,
-            amount = amountSelling2,
-            price = Price.fromString(price2),
-            offerId = offerId.toLong()
-        )
-
-        transaction = TransactionBuilder(
-            sourceAccount = Account(sellerAccountId, sellerAccountReloaded3.sequenceNumber),
-            network = network
-        )
-            .addOperation(manageSellOfferOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(sellerKeyPair)
-
-        response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "ManageSellOffer update transaction should succeed")
-
-        realDelay(3000)
-
-        // Verify updated offer
-        offersPage = horizonServer.offers().forAccount(sellerAccountId).execute()
-        assertEquals(1, offersPage.records.size, "Should still have 1 offer")
-
-        offer = offersPage.records.first()
-        assertEquals(AssetTypeNative, offer.buying, "Should still be buying XLM")
-        assertEquals(marsDollar, offer.selling, "Should still be selling MARS")
-
-        val offerAmount2 = offer.amount.toDouble()
-        val sellingAmount2 = amountSelling2.toDouble()
-        assertEquals(offerAmount2, sellingAmount2, "Updated offer amount should equal new selling amount")
-
-        val offerPrice2 = offer.price.toDouble()
-        val sellingPrice2 = price2.toDouble()
-        assertEquals(offerPrice2, sellingPrice2, "Updated offer price should equal new price")
-
-        assertEquals(sellerAccountId, offer.seller, "Seller should still be seller account")
-
-        // Delete offer using ManageSellOffer: set amount to 0
-        val amountSelling3 = "0"
-
-        val sellerAccountReloaded4 = horizonServer.accounts().account(sellerAccountId)
-        val deleteSellOfferOp = ManageSellOfferOperation(
-            selling = marsDollar,
-            buying = AssetTypeNative,
-            amount = amountSelling3,
-            price = Price.fromString(price2),
-            offerId = offerId.toLong()
-        )
-
-        transaction = TransactionBuilder(
-            sourceAccount = Account(sellerAccountId, sellerAccountReloaded4.sequenceNumber),
-            network = network
-        )
-            .addOperation(deleteSellOfferOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(sellerKeyPair)
-
-        response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "ManageSellOffer delete transaction should succeed")
-
-        realDelay(3000)
-
-        // Verify offer no longer exists
-        offersPage = horizonServer.offers().forAccount(sellerAccountId).execute()
-        assertEquals(0, offersPage.records.size, "Should have no offers after deletion")
+    private suspend fun awaitPaths(search: suspend () -> Page<PathResponse>): List<PathResponse> {
+        val limit = 15.seconds
+        val start = TimeSource.Monotonic.markNow()
+        while (true) {
+            val paths = search().records
+            if (paths.isNotEmpty()) return paths
+            if (start.elapsedNow() > limit) fail("Horizon found no path within $limit")
+            delay(1.seconds)
+        }
     }
 
-    /**
-     * Test offer trades endpoint.
-     *
-     * This test verifies that the `/offers/{offer_id}/trades` endpoint is properly implemented
-     * and can fetch trades for a specific offer.
-     *
-     * This test:
-     * 1. Creates issuer, seller, and buyer accounts
-     * 2. Creates a custom asset (TRD) issued by the issuer account
-     * 3. Establishes trustlines from seller and buyer to TRD
-     * 4. Sends TRD tokens from issuer to seller
-     * 5. Seller creates a sell offer for TRD
-     * 6. Gets the offer ID
-     * 7. Buyer creates a buy offer that matches the sell offer (creating a trade)
-     * 8. Queries the trades endpoint for the specific offer ID
-     * 9. Verifies the response structure and that trades can be retrieved
-     *
-     * ## Trades Endpoint
-     *
-     * The `/offers/{offer_id}/trades` endpoint returns all trades that involved a specific offer.
-     * This is useful for tracking the execution history of an offer.
-     *
-     * Note: Trades only occur when offers match. The test creates matching offers to ensure
-     * at least one trade is executed.
-     */
     @Test
-    fun testOfferTradesEndpoint() = runTest(timeout = 300.seconds) {
-        // Create keypairs for issuer, seller, and buyer
-        val issuerKeyPair = KeyPair.random()
-        val sellerKeyPair = KeyPair.random()
-        val buyerKeyPair = KeyPair.random()
-
-        val issuerAccountId = issuerKeyPair.getAccountId()
-        val sellerAccountId = sellerKeyPair.getAccountId()
-        val buyerAccountId = buyerKeyPair.getAccountId()
-
-        // Fund seller and buyer accounts via FriendBot
-        fundTestAccountAndAwaitVisibility(
-            sellerAccountId,
-            horizon = horizonServer,
-            useFuturenet = testOn != "testnet"
-        )
-        fundTestAccountAndAwaitVisibility(
-            buyerAccountId,
-            horizon = horizonServer,
-            useFuturenet = testOn != "testnet"
-        )
-
-        // Create issuer account
-        val sellerAccount = horizonServer.accounts().account(sellerAccountId)
-        val createAccountOp = CreateAccountOperation(
-            destination = issuerAccountId,
-            startingBalance = "10"
+    fun testPathPayments() = horizonTest(7.minutes) { server ->
+        val (iomIssuer, eurIssuer, maker) = fundedKeyPairs(3, horizon = server)
+        val iomIssuerId = iomIssuer.getAccountId()
+        val eurIssuerId = eurIssuer.getAccountId()
+        val makerId = maker.getAccountId()
+        val iom = AssetTypeCreditAlphaNum4("IOM", iomIssuerId)
+        val mid = AssetTypeCreditAlphaNum4("MID", iomIssuerId)
+        val eur = AssetTypeCreditAlphaNum4("EUR", eurIssuerId)
+        submit(
+            server,
+            listOf(
+                ChangeTrustOperation(iom, "1000"),
+                ChangeTrustOperation(mid, "1000"),
+                ChangeTrustOperation(eur, "1000"),
+                PaymentOperation(makerId, mid, "100").apply { sourceAccount = iomIssuerId },
+                PaymentOperation(makerId, eur, "1000").apply { sourceAccount = eurIssuerId },
+                ManageSellOfferOperation(AssetTypeNative, iom, "100", Price.fromString("1")),
+                ManageSellOfferOperation(eur, AssetTypeNative, "500", Price.fromString("0.5")),
+                ManageSellOfferOperation(mid, iom, "100", Price.fromString("1")),
+                ManageSellOfferOperation(eur, mid, "500", Price.fromString("0.4"))
+            ),
+            source = server.loadAccount(makerId),
+            signers = listOf(maker, iomIssuer, eurIssuer)
         )
 
-        var transaction = TransactionBuilder(
-            sourceAccount = Account(sellerAccountId, sellerAccount.sequenceNumber),
-            network = network
+        // Funding after the offers gives the order book of the path search time to take them in.
+        val (sender, receiver) = fundedKeyPairs(2, horizon = server)
+        val senderId = sender.getAccountId()
+        val receiverId = receiver.getAccountId()
+        val senderAccount = server.loadAccount(senderId)
+        val preparation = submit(
+            server,
+            listOf(
+                ChangeTrustOperation(iom, "1000"),
+                ChangeTrustOperation(eur, "1000").apply { sourceAccount = receiverId },
+                PaymentOperation(senderId, iom, "100").apply { sourceAccount = iomIssuerId }
+            ),
+            source = senderAccount,
+            signers = listOf(sender, receiver, iomIssuer)
         )
-            .addOperation(createAccountOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
+        readIngested { server.transactions().transaction(preparation.hash) }
 
-        transaction.sign(sellerKeyPair)
-
-        var response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "CreateAccount transaction should succeed")
-
-        realDelay(3000)
-
-        val issuerAccount = horizonServer.accounts().account(issuerAccountId)
-
-        // Create custom asset TRD
-        val assetCode = "TRD"
-        val tradeAsset = AssetTypeCreditAlphaNum4(assetCode, issuerAccountId)
-
-        // Seller establishes trustline
-        val sellerAccountReloaded = horizonServer.accounts().account(sellerAccountId)
-        val changeTrustOp = ChangeTrustOperation(
-            asset = tradeAsset,
-            limit = "10000"
-        )
-
-        transaction = TransactionBuilder(
-            sourceAccount = Account(sellerAccountId, sellerAccountReloaded.sequenceNumber),
-            network = network
-        )
-            .addOperation(changeTrustOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(sellerKeyPair)
-
-        response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "Seller ChangeTrust transaction should succeed")
-
-        realDelay(3000)
-
-        // Buyer establishes trustline
-        val buyerAccount = horizonServer.accounts().account(buyerAccountId)
-        val changeTrustOp2 = ChangeTrustOperation(
-            asset = tradeAsset,
-            limit = "10000"
+        val iomFields = AssetFields("credit_alphanum4", "IOM", iomIssuerId)
+        val midFields = AssetFields("credit_alphanum4", "MID", iomIssuerId)
+        val eurFields = AssetFields("credit_alphanum4", "EUR", eurIssuerId)
+        val xlmFields = AssetFields.native()
+        fun path(
+            sourceAmount: String,
+            source: AssetFields,
+            destinationAmount: String,
+            destination: AssetFields,
+            vararg through: AssetFields
+        ) = PathResponse(
+            destinationAmount = destinationAmount,
+            destinationAssetType = destination.assetType,
+            destinationAssetCode = destination.assetCode,
+            destinationAssetIssuer = destination.assetIssuer,
+            sourceAmount = sourceAmount,
+            sourceAssetType = source.assetType,
+            sourceAssetCode = source.assetCode,
+            sourceAssetIssuer = source.assetIssuer,
+            path = through.toList()
         )
 
-        transaction = TransactionBuilder(
-            sourceAccount = Account(buyerAccountId, buyerAccount.sequenceNumber),
-            network = network
+        // 10 IOM buy 10 XLM or 10 MID. A EUR costs 0.5 XLM or 0.4 MID, so they give 20 or 25 EUR, and 20 EUR
+        // cost 10 or 8 IOM.
+        val sendThroughMid = path("10.0000000", iomFields, "25.0000000", eurFields, midFields)
+        val sendThroughXlm = path("10.0000000", iomFields, "20.0000000", eurFields, xlmFields)
+        val receiveThroughMid = path("8.0000000", iomFields, "20.0000000", eurFields, midFields)
+        val receiveThroughXlm = path("10.0000000", iomFields, "20.0000000", eurFields, xlmFields)
+        fun send() = server.strictSendPaths().sourceAsset("credit_alphanum4", "IOM", iomIssuerId).sourceAmount("10")
+        fun receive() =
+            server.strictReceivePaths().destinationAsset("credit_alphanum4", "EUR", eurIssuerId).destinationAmount("20")
+
+        // Horizon always lists the best path between two assets. The one through XLM is there only if the search
+        // came to it first, and Horizon's internal order of the assets decides that.
+        val toEur =
+            awaitPaths { send().destinationAssets(listOf(Triple("credit_alphanum4", "EUR", eurIssuerId))).execute() }
+        assertEquals(listOf(sendThroughMid), toEur - sendThroughXlm)
+        val fromIom =
+            awaitPaths { receive().sourceAssets(listOf(Triple("credit_alphanum4", "IOM", iomIssuerId))).execute() }
+        assertEquals(listOf(receiveThroughMid), fromIom - receiveThroughXlm)
+        // An account stands for all assets it holds or trusts, XLM among them.
+        val toReceiver = awaitPaths { send().destinationAccount(receiverId).execute() }
+        assertEquals(
+            listOf(path("10.0000000", iomFields, "10.0000000", xlmFields), sendThroughMid),
+            (toReceiver - sendThroughXlm).sortedBy { it.path.size }
         )
-            .addOperation(changeTrustOp2)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(buyerKeyPair)
-
-        response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "Buyer ChangeTrust transaction should succeed")
-
-        realDelay(3000)
-
-        // Issuer sends asset to seller
-        val issuerAccountReloaded = horizonServer.accounts().account(issuerAccountId)
-        val paymentOp = PaymentOperation(
-            destination = sellerAccountId,
-            asset = tradeAsset,
-            amount = "2000"
-        )
-
-        transaction = TransactionBuilder(
-            sourceAccount = Account(issuerAccountId, issuerAccountReloaded.sequenceNumber),
-            network = network
-        )
-            .addOperation(paymentOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(issuerKeyPair)
-
-        response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "Payment transaction should succeed")
-
-        realDelay(3000)
-
-        // Seller creates sell offer
-        val amountSelling = "100"
-        val price = "0.5"
-
-        val sellerAccountReloaded2 = horizonServer.accounts().account(sellerAccountId)
-        val manageSellOfferOp = ManageSellOfferOperation(
-            selling = tradeAsset,
-            buying = AssetTypeNative,
-            amount = amountSelling,
-            price = Price.fromString(price),
-            offerId = 0
+        val fromSender = awaitPaths { receive().sourceAccount(senderId).execute() }
+        assertEquals(
+            listOf(path("10.0000000", xlmFields, "20.0000000", eurFields), receiveThroughMid),
+            (fromSender - receiveThroughXlm).sortedBy { it.path.size }
         )
 
-        transaction = TransactionBuilder(
-            sourceAccount = Account(sellerAccountId, sellerAccountReloaded2.sequenceNumber),
-            network = network
+        val muxedSender = MuxedAccount(senderId, 1234567890UL)
+        val muxedReceiver = MuxedAccount(receiverId, 9919191919UL)
+        val foundPath = (fromIom - receiveThroughXlm).single().path.map { it.toSdkAsset() }
+        val transaction = submit(
+            server,
+            listOf(
+                PathPaymentStrictSendOperation(iom, "10", muxedReceiver.address, eur, "19", listOf(AssetTypeNative))
+                    .apply { sourceAccount = muxedSender.address },
+                PathPaymentStrictReceiveOperation(iom, "11", muxedReceiver.address, eur, "20", foundPath)
+                    .apply { sourceAccount = muxedSender.address }
+            ),
+            source = senderAccount,
+            signers = listOf(sender)
         )
-            .addOperation(manageSellOfferOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
+        for ((accountId, asset, balance) in listOf(
+            Triple(senderId, iom, "82.0000000"),
+            Triple(receiverId, eur, "40.0000000")
+        )) {
+            assertEquals(balance, readTrustline(server, accountId, asset, transaction.ledger).balance)
+        }
 
-        transaction.sign(sellerKeyPair)
-
-        response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "ManageSellOffer create transaction should succeed")
-
-        realDelay(3000)
-
-        // Get the offer ID
-        val offersPage = horizonServer.offers().forAccount(sellerAccountId).execute()
-        assertTrue(offersPage.records.isNotEmpty(), "Seller should have at least one offer")
-
-        val offer = offersPage.records.first()
-        val offerId = offer.id
-
-        // Buyer creates a buy offer to match the sell offer (this will create a trade)
-        val amountBuying = "50"
-
-        val buyerAccountReloaded = horizonServer.accounts().account(buyerAccountId)
-        val manageBuyOfferOp = ManageBuyOfferOperation(
-            selling = AssetTypeNative,
-            buying = tradeAsset,
-            buyAmount = amountBuying,
-            price = Price.fromString(price),
-            offerId = 0
-        )
-
-        transaction = TransactionBuilder(
-            sourceAccount = Account(buyerAccountId, buyerAccountReloaded.sequenceNumber),
-            network = network
-        )
-            .addOperation(manageBuyOfferOp)
-            .setTimeout(TransactionPreconditions.TIMEOUT_INFINITE)
-            .setBaseFee(AbstractTransaction.MIN_BASE_FEE)
-            .build()
-
-        transaction.sign(buyerKeyPair)
-
-        response = horizonServer.submitTransaction(transaction.toEnvelopeXdrBase64())
-        assertTrue(response.successful, "ManageBuyOffer transaction should succeed")
-
-        realDelay(3000)
-
-        // Now test the /offers/{offer_id}/trades endpoint
-        val tradesPage = horizonServer.trades()
-            .forOfferId(offerId.toLong())
-            .limit(10)
+        val payments = server.operations()
+            .forTransaction(transaction.hash)
+            .order(RequestBuilder.Order.ASC)
             .execute()
-
-        // Verify that we can fetch trades for this offer
-        // The trades list might be empty if the offers didn't match, or contain trades if they did
-        assertNotNull(tradesPage, "Trades page should not be null")
-        assertNotNull(tradesPage.records, "Trades records should not be null")
-
-        println("Trades for offer $offerId: ${tradesPage.records.size}")
-
-        // If there are trades, verify their structure
-        if (tradesPage.records.isNotEmpty()) {
-            val trade = tradesPage.records.first()
-            assertNotNull(trade.id, "Trade ID should not be null")
-            assertTrue(
-                trade.baseAccount != null || trade.counterAccount != null,
-                "Trade should have at least one account"
+            .records
+            .map { assertIs<PathPaymentBaseOperationResponse>(it) }
+        assertEquals(2, payments.size)
+        for (payment in payments) {
+            assertEquals(senderId, payment.from)
+            assertEquals(muxedSender.address, payment.fromMuxed)
+            assertEquals("1234567890", payment.fromMuxedId)
+            assertEquals(receiverId, payment.to)
+            assertEquals(muxedReceiver.address, payment.toMuxed)
+            assertEquals("9919191919", payment.toMuxedId)
+            assertEquals(
+                iomFields,
+                AssetFields(payment.sourceAssetType, payment.sourceAssetCode, payment.sourceAssetIssuer)
             )
-            println("Trade found: ${trade.id}")
+            assertEquals(eurFields, AssetFields(payment.assetType, payment.assetCode, payment.assetIssuer))
+            assertEquals("20.0000000", payment.amount)
         }
+        with(assertIs<PathPaymentStrictSendOperationResponse>(payments[0])) {
+            assertEquals("10.0000000", sourceAmount)
+            assertEquals("19.0000000", destinationMin)
+            assertEquals(listOf(PathAsset("native")), path)
+        }
+        with(assertIs<PathPaymentStrictReceiveOperationResponse>(payments[1])) {
+            assertEquals("8.0000000", sourceAmount)
+            assertEquals("11.0000000", sourceMax)
+            assertEquals(listOf(PathAsset("credit_alphanum4", "MID", iomIssuerId)), path)
+        }
+
+        val (xlmForIom, eurForXlm, midForIom, eurForMid) =
+            server.offers().forAccount(makerId).execute().records.map { it.id.toLong() }
+        val (sendId, receiveId) = payments.map { it.id.toLong() }
+        val trades = server.trades().forAccount(makerId).order(RequestBuilder.Order.ASC).execute().records
+        assertEquals(
+            listOf("$sendId-0", "$sendId-1", "$receiveId-0", "$receiveId-1"),
+            trades.map { it.id }
+        )
+        fun sold(offerId: Long, amount: String, asset: Asset) = TradeSide(makerId, offerId, null, amount, asset)
+        fun paid(operationId: Long, amount: String, asset: Asset) =
+            TradeSide(senderId, syntheticOfferId(operationId), null, amount, asset)
+        // The network lists the trades of a path payment in the order of the path.
+        assertEquals(
+            listOf(
+                sold(xlmForIom, "10.0000000", AssetTypeNative) to paid(sendId, "10.0000000", iom),
+                sold(eurForXlm, "20.0000000", eur) to paid(sendId, "10.0000000", AssetTypeNative),
+                sold(midForIom, "8.0000000", mid) to paid(receiveId, "8.0000000", iom),
+                sold(eurForMid, "20.0000000", eur) to paid(receiveId, "8.0000000", mid)
+            ),
+            trades.map(::sellerAndBuyer)
+        )
     }
 }

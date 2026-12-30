@@ -1585,22 +1585,29 @@ class WalletOperationsValidationTest {
 
     @Test
     fun testCreateWallet_deployBuildFailure_marksCredentialFailed() = runTest {
-        // Simulation is the first network step of a shared-deployer build. An RPC-less
-        // server fails it, and the credential is marked FAILED so deployPendingCredential can retry.
-        val provider = registeringProvider()
-        val kit = mockKit(buildNoRpcMockServer(), provider)
-
-        val exception = assertFailsWith<TransactionException.SimulationFailed> {
-            kit.walletOperations.createWallet()
-        }
-        assertTrue(
-            exception.message.contains("Failed to simulate deployment transaction"),
-            "the build failure must name the failing step; got: ${exception.message}"
+        // A build first simulates with the shared deployer, and first reads the account of a
+        // deployer set in the config. An RPC-less server fails either step, and the credential
+        // is marked FAILED so deployPendingCredential can retry.
+        val cases = listOf(
+            Triple(null, TransactionException.SimulationFailed::class, "Failed to simulate deployment transaction"),
+            Triple(KeyPair.random(), TransactionException.SubmissionFailed::class, "Failed to fetch deployer account")
         )
+        for ((deployer, exceptionClass, failingStep) in cases) {
+            val kit = mockKit(buildNoRpcMockServer(), registeringProvider(), deployer)
 
-        val stored = assertNotNull(kit.credentialManager.getCredential(credentialIdB64))
-        assertEquals(CredentialDeploymentStatus.FAILED, stored.deploymentStatus)
-        assertNotNull(stored.deploymentError, "the failure reason must be recorded on the credential")
+            val exception = assertFailsWith(exceptionClass) {
+                kit.walletOperations.createWallet()
+            }
+            assertTrue(
+                exception.message.contains(failingStep),
+                "the build failure must name the failing step; got: ${exception.message}"
+            )
+
+            val stored = assertNotNull(kit.credentialManager.getCredential(credentialIdB64), failingStep)
+            assertEquals(CredentialDeploymentStatus.FAILED, stored.deploymentStatus, failingStep)
+            assertNotNull(stored.deploymentError, "the failure reason must be recorded on the credential")
+            kit.close()
+        }
     }
 
     @Test
@@ -2849,6 +2856,40 @@ class WalletOperationsValidationTest {
         assertEquals(record, kit.getStorage().get(credentialIdB64))
         assertFalse(kit.isConnected)
         kit.close()
+    }
+
+    /**
+     * Connects with [options] beside an approved record and a stored session, and checks that one
+     * passkey assertion opens the wallet of the record and that a session with a later expiry is stored.
+     */
+    private suspend fun assertPromptReplacesSession(options: OZWalletOperations.ConnectWalletOptions, expired: Boolean) {
+        val (world, creation) = connectWorld()
+        val provider = authenticatingProvider()
+        val kit = connectKit(world, provider)
+        kit.getStorage().save(approvedRecord(creation.contractId))
+        val previous = saveSessionFor(kit, creation.contractId, expired)
+
+        val result = assertIs<ConnectWalletResult.Connected>(kit.walletOperations.connectWallet(options))
+
+        assertEquals(credentialIdB64, result.credentialId)
+        assertEquals(creation.contractId, result.contractId)
+        assertFalse(result.restoredFromSession)
+        assertEquals(1, provider.authenticateCallCount)
+        val session = assertNotNull(kit.getStorage().getSession())
+        assertTrue(session.expiresAt > previous.expiresAt, "expiry ${session.expiresAt} after ${previous.expiresAt}")
+        kit.close()
+    }
+
+    @Test
+    fun testConnectPasskey_promptWithAnExpiredSession_asksForAnAssertion() = runTest {
+        assertPromptReplacesSession(OZWalletOperations.ConnectWalletOptions(prompt = true), expired = true)
+    }
+
+    @Test
+    fun testConnectPasskey_freshWithAValidSession_asksForAnAssertion_alsoWithPrompt() = runTest {
+        for (prompt in listOf(false, true)) {
+            assertPromptReplacesSession(OZWalletOperations.ConnectWalletOptions(prompt = prompt, fresh = true), expired = false)
+        }
     }
 
     @Test

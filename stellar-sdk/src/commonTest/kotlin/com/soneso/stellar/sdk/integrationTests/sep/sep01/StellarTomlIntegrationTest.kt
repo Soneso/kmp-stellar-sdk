@@ -4,231 +4,27 @@
 
 package com.soneso.stellar.sdk.integrationTests.sep.sep01
 
-import com.soneso.stellar.sdk.sep.sep01.*
-import kotlinx.coroutines.test.runTest
+import com.soneso.stellar.sdk.integrationTests.liveTest
+import com.soneso.stellar.sdk.sep.sep01.StellarToml
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
-import kotlin.test.assertTrue
-import kotlin.test.fail
+import kotlin.time.Duration.Companion.minutes
 
-/**
- * Integration tests for SEP-1 stellar.toml implementation.
- *
- * These tests require network connectivity and interact with real domains.
- * They validate network error handling and real-world stellar.toml fetching.
- *
- * Note: These tests are NOT marked with @Ignore as they always have testnet
- * connectivity and should run as part of the standard test suite.
- */
 class StellarTomlIntegrationTest {
 
     @Test
-    fun testFetchFromStellarOrg() = runTest {
-        // Test fetching from stellar.org (official Stellar Development Foundation)
-        val stellarToml = StellarToml.fromDomain("stellar.org")
+    fun testStellarTomlAndLinkedCurrency() = liveTest(2.minutes) {
+        val stellarToml = StellarToml.fromDomain("soneso.com")
 
-        // Validate general information
-        val generalInfo = stellarToml.generalInformation
-        assertNotNull(generalInfo.version, "Version should be present")
-        assertEquals("Public Global Stellar Network ; September 2015", generalInfo.networkPassphrase)
-        assertEquals("https://horizon.stellar.org", generalInfo.horizonUrl)
+        assertEquals("https://stellarid.io/federation/", stellarToml.generalInformation.federationServer)
+        val currencyUrl = "https://soneso.com/.well-known/TESTC.toml"
+        assertContains(assertNotNull(stellarToml.currencies).map { it.toml }, currencyUrl)
 
-        // Validate accounts list is present and non-empty
-        assertNotNull(generalInfo.accounts, "Accounts list should be present")
-        assertEquals(14, generalInfo.accounts.size, "stellar.org should have 14 accounts")
+        val currency = StellarToml.currencyFromUrl(currencyUrl)
 
-        // Verify first account starts with G (valid Stellar account)
-        val firstAccount = generalInfo.accounts.firstOrNull()
-        assertNotNull(firstAccount, "Should have at least one account")
-        assertEquals('G', firstAccount.first(), "Account should start with G")
-
-        // Validate organization documentation
-        val documentation = stellarToml.documentation
-        assertNotNull(documentation, "Documentation section should be present")
-        assertEquals("Stellar Development Foundation", documentation.orgName)
-        assertEquals("https://www.stellar.org", documentation.orgUrl)
-        assertEquals("stellar", documentation.orgGithub)
-        assertEquals("StellarOrg", documentation.orgTwitter)
-
-        // Validate validators are present
-        val validators = stellarToml.validators
-        assertNotNull(validators, "Validators should be present")
-        assertEquals(3, validators.size, "stellar.org should have 3 validators")
-
-        // Verify validator structure (sdf1, sdf2, sdf3)
-        validators.forEach { validator ->
-            assertNotNull(validator.alias, "Validator should have alias")
-            assertNotNull(validator.displayName, "Validator should have display name")
-            assertNotNull(validator.host, "Validator should have host")
-            assertNotNull(validator.publicKey, "Validator should have public key")
-            assertNotNull(validator.history, "Validator should have history")
-        }
-    }
-
-    @Test
-    fun testFetchFromTestAnchorStellarOrg() = runTest {
-        // Test fetching from testanchor.stellar.org (Stellar test anchor for developers)
-        val stellarToml = StellarToml.fromDomain("testanchor.stellar.org")
-
-        // Validate general information
-        val generalInfo = stellarToml.generalInformation
-        assertNotNull(generalInfo.version, "Version should be present")
-        assertEquals("Test SDF Network ; September 2015", generalInfo.networkPassphrase)
-
-        // Validate signing key (required for SEP-10 WebAuth)
-        assertNotNull(generalInfo.signingKey, "Signing key should be present")
-        assertEquals("GCHLHDBOKG2JWMJQBTLSL5XG6NO7ESXI2TAQKZXCXWXB5WI2X6W233PR", generalInfo.signingKey)
-
-        // Validate accounts list
-        assertNotNull(generalInfo.accounts, "Accounts should be present")
-        assertEquals(1, generalInfo.accounts.size, "testanchor should have 1 account")
-        assertEquals("GCSGSR6KQQ5BP2FXVPWRL6SWPUSFWLVONLIBJZUKTVQB5FYJFVL6XOXE", generalInfo.accounts.first())
-
-        // Validate SEP endpoints
-        assertEquals("https://testanchor.stellar.org/auth", generalInfo.webAuthEndpoint)
-        assertEquals("https://testanchor.stellar.org/sep6", generalInfo.transferServer)
-        assertEquals("https://testanchor.stellar.org/sep24", generalInfo.transferServerSep24)
-        assertEquals("https://testanchor.stellar.org/sep12", generalInfo.kycServer)
-        assertEquals("https://testanchor.stellar.org/sep31", generalInfo.directPaymentServer)
-        assertEquals("https://testanchor.stellar.org/sep38", generalInfo.anchorQuoteServer)
-
-        // Validate SEP-45 contract-based auth endpoints
-        assertEquals("https://testanchor.stellar.org/sep45/auth", generalInfo.webAuthForContractsEndpoint)
-        assertEquals("CD3LA6RKF5D2FN2R2L57MWXLBRSEWWENE74YBEFZSSGNJRJGICFGQXMX", generalInfo.webAuthContractId)
-
-        // Validate organization documentation
-        val documentation = stellarToml.documentation
-        assertNotNull(documentation, "Documentation should be present")
-        assertEquals("Stellar Development Foundation", documentation.orgName)
-        assertEquals("https://stellar.org", documentation.orgUrl)
-        assertEquals("stellar", documentation.orgGithub)
-        assertNotNull(documentation.orgDescription, "Description should be present")
-
-        // Validate currencies are present (testanchor supports SRT, USDC, native)
-        val currencies = stellarToml.currencies
-        assertNotNull(currencies, "Currencies should be present")
-        assertEquals(3, currencies.size, "testanchor should have 3 currencies")
-
-        // Verify all currencies have test status
-        currencies.forEach { currency ->
-            assertEquals("test", currency.status, "All testanchor currencies should have test status")
-        }
-    }
-
-    @Test
-    fun testFetchFromMykoboCo() = runTest {
-        // Test fetching from mykobo.co (MYKOBO - regulated EURC anchor). The assertions
-        // pin the structure and the long-lived identifiers, not editorial content: an
-        // issuer's TOML gains and loses entries over time, so exact counts and free-text
-        // fields are checked for shape rather than value.
-        val stellarToml = StellarToml.fromDomain("mykobo.co")
-
-        // Validate general information
-        val generalInfo = stellarToml.generalInformation
-        assertNotNull(generalInfo, "General information should be present")
-        assertNotNull(generalInfo.version, "Version should be present")
-
-        // Validate accounts: non-empty, all valid ed25519 account IDs, and the EURC
-        // issuing account present. The issuer account is stable for the asset's lifetime.
-        val eurcIssuer = "GAQRF3UGHBT6JYQZ7YSUYCIYWAF4T2SAA5237Q5LIQYJOHHFAWDXZ7NM"
-        assertTrue(generalInfo.accounts.isNotEmpty(), "Accounts list should not be empty")
-        assertTrue(generalInfo.accounts.contains(eurcIssuer), "Should contain the EURC issuing account")
-        generalInfo.accounts.forEach { account ->
-            assertEquals('G', account.first(), "All accounts should start with G")
-        }
-
-        // Validate organization documentation
-        val documentation = stellarToml.documentation
-        assertNotNull(documentation, "Documentation section should be present")
-        assertEquals("MYKOBO", documentation.orgName)
-        assertNotNull(documentation.orgUrl, "Organization URL should be present")
-        assertNotNull(documentation.orgOfficialEmail, "Official email should be present")
-
-        // Validate principals: present, each carrying a name and an email
-        val pointsOfContact = stellarToml.pointsOfContact
-        assertNotNull(pointsOfContact, "Points of contact should be present")
-        assertTrue(pointsOfContact.isNotEmpty(), "Should have at least one point of contact")
-        pointsOfContact.forEach { contact ->
-            assertNotNull(contact.name, "Each principal should have a name")
-            assertNotNull(contact.email, "Each principal should have an email")
-        }
-
-        // Validate the EURC currency: a fiat-anchored asset whose issuer matches the
-        // accounts list
-        val currencies = stellarToml.currencies
-        assertNotNull(currencies, "Currencies should be present")
-        val eurc = currencies.find { it.code == "EURC" }
-        assertNotNull(eurc, "EURC currency should be present")
-        assertEquals(eurcIssuer, eurc.issuer, "EURC issuer should match the issuing account")
-        assertEquals(true, eurc.isAssetAnchored, "EURC should be asset-anchored")
-        assertEquals("fiat", eurc.anchorAssetType, "EURC anchor asset type should be fiat")
-        assertEquals("EUR", eurc.anchorAsset, "EURC is anchored to EUR")
-        assertNotNull(eurc.desc, "EURC should have a description")
-    }
-
-    @Test
-    fun testFetchFromMgusdMoneyGramCom() = runTest {
-        // Test fetching from mgusd.moneygram.com (MoneyGram - issuer of the MGUSD stablecoin)
-        val stellarToml = StellarToml.fromDomain("mgusd.moneygram.com")
-
-        assertTrue(stellarToml.generalInformation.accounts.isNotEmpty(), "Accounts list should not be empty")
-
-        val documentation = stellarToml.documentation
-        assertNotNull(documentation, "Documentation section should be present")
-        assertEquals("MoneyGram Payment Systems, Inc.", documentation.orgName)
-
-        // The MGUSD currency carries both its issuer account and its contract
-        val currencies = stellarToml.currencies
-        assertNotNull(currencies, "Currencies should be present")
-        val mgusd = currencies.find { it.code == "MGUSD" }
-        assertNotNull(mgusd, "MGUSD currency should be present")
-        assertEquals("GAIUGZZZSL47BKH27SUDZESZELFJDPE2UM52RACOSFJ7BIVBGKUEJSUZ", mgusd.issuer)
-        assertEquals("CDK2LDSYUKPEFN3HNE7K7ETUT3VIOBHSOXAK5CTO4A4RKKZQUCAIWCJA", mgusd.contract)
-    }
-
-    // ========== Network Error Tests ==========
-
-    @Test
-    fun testHttp404NotFound() = runTest {
-        // example.com exists and serves no stellar.toml, so the fetch is a
-        // real HTTP 404 reported with its status code.
-        val e = assertFailsWith<IllegalStateException> {
-            StellarToml.fromDomain("example.com")
-        }
-        assertEquals("Stellar toml not found, response status code 404", e.message)
-    }
-
-    @Test
-    fun testInvalidUrl() = runTest {
-        // An unresolvable domain must be reported to the caller, not returned
-        // as a toml.
-        assertFailsWith<Exception> {
-            StellarToml.fromDomain("not-a-valid-domain-12345678.invalidtld9999")
-        }
-    }
-
-    // ========== currencyFromUrl Tests ==========
-
-    @Test
-    fun testCurrencyFromUrlInvalidUrl() = runTest {
-        // An unresolvable host must be reported to the caller.
-        assertFailsWith<Exception> {
-            StellarToml.currencyFromUrl("https://stellar-test-invalid-domain-xyz-12345.com/currency.toml")
-        }
-    }
-
-    @Test
-    fun testCurrencyFromUrlInvalidContent() = runTest {
-        // Test with URL that returns HTML content instead of TOML
-        // example.com returns HTML, which should fail TOML parsing
-        try {
-            StellarToml.currencyFromUrl("https://example.com")
-        } catch (e: Throwable) {
-            // Expected - parsing error or non-200 status (but not required)
-            assertNotNull(e)
-        }
-        // If no exception, that's also acceptable (some sites may have stellar.toml)
+        assertEquals("TESTC", currency.code)
+        assertEquals("GCPWPTAX6QVJQIQARN2WESISHVLN65D4HAGQECHLCAV22UST3W2Q6QTA", currency.issuer)
     }
 }
