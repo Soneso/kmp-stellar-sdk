@@ -896,4 +896,33 @@ class WebAuthChallengeTest {
 
         assertEquals("CustomValue", capturedCustomHeader)
     }
+
+    @Test
+    fun testGetChallengeAlwaysSendsHomeDomain() = runTest {
+        val urls = mutableListOf<String>()
+        val webAuth = WebAuth(
+            authEndpoint = testAuthEndpoint,
+            network = Network.TESTNET,
+            serverSigningKey = testServerKey,
+            serverHomeDomain = testHomeDomain,
+            httpClient = HttpClient(MockEngine { request ->
+                urls += request.url.toString()
+                respond("""{"transaction": "$sampleChallengeXdr"}""")
+            })
+        )
+
+        webAuth.getChallenge(clientAccountId = validAccountId)
+        webAuth.getChallenge(clientAccountId = validAccountId, homeDomain = "custom.stellar.org")
+        webAuth.getChallenge(clientAccountId = validAccountId, memo = 7, clientDomain = "wallet.example.com")
+
+        assertEquals(
+            listOf(
+                "$testAuthEndpoint?account=$validAccountId&home_domain=testanchor.stellar.org",
+                "$testAuthEndpoint?account=$validAccountId&home_domain=custom.stellar.org",
+                "$testAuthEndpoint?account=$validAccountId&memo=7&home_domain=testanchor.stellar.org" +
+                    "&client_domain=wallet.example.com"
+            ),
+            urls
+        )
+    }
 }

@@ -8,6 +8,7 @@ import com.soneso.stellar.sdk.sep.sep10.*
 import com.soneso.stellar.sdk.*
 import com.soneso.stellar.sdk.sep.sep10.exceptions.ChallengeRequestException
 import com.soneso.stellar.sdk.sep.sep10.exceptions.GenericChallengeValidationException
+import com.soneso.stellar.sdk.sep.sep10.exceptions.InvalidHomeDomainException
 import com.soneso.stellar.sdk.sep.sep10.exceptions.InvalidSignatureException
 import com.soneso.stellar.sdk.sep.sep10.exceptions.TokenSubmissionException
 import io.ktor.client.*
@@ -48,6 +49,7 @@ class WebAuthJwtTokenTest {
         memo: Long? = null,
         includeClientDomain: Boolean = false,
         includeWebAuthDomain: Boolean = false,
+        webAuthDomain: String = "testanchor.stellar.org",
         clientDomainOpSource: String? = null,
         txSourceAccountId: String? = null
     ): String {
@@ -94,7 +96,7 @@ class WebAuthJwtTokenTest {
         if (includeWebAuthDomain) {
             val webAuthDomainOp = ManageDataOperation(
                 name = "web_auth_domain",
-                value = "testanchor.stellar.org".encodeToByteArray()
+                value = webAuthDomain.encodeToByteArray()
             )
             webAuthDomainOp.sourceAccount = serverKeyPair.getAccountId()
             builder.addOperation(webAuthDomainOp)
@@ -787,5 +789,90 @@ class WebAuthJwtTokenTest {
             exception.message?.contains("SIGNING_KEY") != true,
             "A load failure must not be described as a missing SIGNING_KEY, got: ${exception.message}"
         )
+    }
+
+    /**
+     * Mock of a server for [defaultDomain] and other domains: it answers for the domain that
+     * `home_domain` names, and for [defaultDomain] when the request names none.
+     */
+    private fun createMultiDomainClient(
+        clientKeyPair: KeyPair,
+        defaultDomain: String,
+        challengeUrls: MutableList<Url>
+    ): HttpClient = HttpClient(MockEngine { request ->
+        val content = if (request.method == HttpMethod.Get) {
+            challengeUrls += request.url
+            val challengeXdr = createValidChallengeXdr(
+                clientKeyPair = clientKeyPair,
+                serverSecretSeed = testServerSecretSeed,
+                homeDomain = request.url.parameters["home_domain"] ?: defaultDomain
+            )
+            """{"transaction": "$challengeXdr"}"""
+        } else {
+            """{"token": "$sampleJwt"}"""
+        }
+        respond(content, headers = headersOf(HttpHeaders.ContentType, "application/json"))
+    }) {
+        install(ContentNegotiation) { json() }
+    }
+
+    @Test
+    fun testJwtTokenAtServerWithSeveralDomains() = runTest {
+        val clientKeyPair = KeyPair.random()
+        val accountId = clientKeyPair.getAccountId()
+        val challengeUrls = mutableListOf<Url>()
+        val webAuth = WebAuth(
+            authEndpoint = testAuthEndpoint,
+            network = network,
+            serverSigningKey = KeyPair.fromSecretSeed(testServerSecretSeed).getAccountId(),
+            serverHomeDomain = "second.example.com",
+            httpClient = createMultiDomainClient(clientKeyPair, "first.example.com", challengeUrls)
+        )
+
+        val token = webAuth.jwtToken(clientAccountId = accountId, signers = listOf(clientKeyPair))
+        assertEquals(sampleJwt, token.token)
+
+        // The signing key of a WebAuth belongs to its own domain, so an answer for another one is refused.
+        assertFailsWith<InvalidHomeDomainException> {
+            webAuth.jwtToken(
+                clientAccountId = accountId,
+                signers = listOf(clientKeyPair),
+                homeDomain = "third.example.com"
+            )
+        }
+
+        assertEquals(
+            listOf(
+                "$testAuthEndpoint?account=$accountId&home_domain=second.example.com",
+                "$testAuthEndpoint?account=$accountId&home_domain=third.example.com"
+            ),
+            challengeUrls.map { it.toString() }
+        )
+    }
+
+    @Test
+    fun testJwtTokenAtLocalServerWithPort() = runTest {
+        val clientKeyPair = KeyPair.random()
+        val challengeXdr = createValidChallengeXdr(
+            clientKeyPair = clientKeyPair,
+            serverSecretSeed = testServerSecretSeed,
+            homeDomain = "localhost:8080",
+            includeWebAuthDomain = true,
+            webAuthDomain = "localhost:8080"
+        )
+        val webAuth = WebAuth(
+            authEndpoint = "http://localhost:8080/auth",
+            network = network,
+            serverSigningKey = KeyPair.fromSecretSeed(testServerSecretSeed).getAccountId(),
+            serverHomeDomain = "localhost:8080",
+            httpClient = createMockClientForJwtToken(challengeXdr = challengeXdr)
+        )
+
+        val token = webAuth.jwtToken(
+            clientAccountId = clientKeyPair.getAccountId(),
+            signers = listOf(clientKeyPair)
+        )
+
+        assertEquals(sampleJwt, token.token)
     }
 }

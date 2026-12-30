@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A SEP-45 login with signers for which your app sets neither `sorobanRpcUrl` nor `signatureExpirationLedger` throws an `IllegalArgumentException` that says so, except on testnet, where the SDK has a default server. In 1.21.0, the SDK asked `https://soroban.stellar.org` on the public network, a website, and the login failed without naming the cause.
 - A SEP-45 login with an empty list of signers uses the `signatureExpirationLedger` that your app passes. If your app passes none and the anchor sets 0, the SDK takes the ledger from the RPC server, if it has one. In 1.21.0, the 0 stayed, so the login counted as expired.
 - When the anchor refuses the challenge request with status 400 or 403, `Sep45ChallengeRequestException.errorMessage` is the text of its JSON error, for example `account not allowed`. In 1.21.0, it was the whole JSON.
+- SEP-10: `WebAuth.jwtToken` logs in at the domain you passed to `WebAuth.fromDomain`, also when the server serves several domains. In 1.21.0, the request named this domain only if you passed it a second time, as `homeDomain`. Without it, such a login could fail with `InvalidHomeDomainException`.
+- SEP-10: a login server can name itself with the port of its URL, for example `localhost:8080`. In 1.21.0, such a login failed with `InvalidWebAuthDomainException`.
 
 ## [1.21.0] - 2026-12-22
 
