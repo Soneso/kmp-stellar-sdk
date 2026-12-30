@@ -6,8 +6,8 @@ import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.coroutineContext
 
 /**
- * Coroutine context element that supplies the servers [ContractClient] creates for its
- * deployment and loading calls. Without it, each call creates `SorobanServer(rpcUrl)`.
+ * Coroutine context element that supplies the servers [sorobanServerFor] returns. Without it,
+ * each call creates `SorobanServer(rpcUrl)`.
  */
 internal class SorobanServerFactory(
     val create: (rpcUrl: String) -> SorobanServer

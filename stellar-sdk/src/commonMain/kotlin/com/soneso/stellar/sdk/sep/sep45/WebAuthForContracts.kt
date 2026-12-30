@@ -11,8 +11,10 @@ import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.StrKey
 import com.soneso.stellar.sdk.Util
 import com.soneso.stellar.sdk.addressCredentials
+import com.soneso.stellar.sdk.contract.sorobanServerFor
 import com.soneso.stellar.sdk.isFatal
 import com.soneso.stellar.sdk.readErrorBodyOrFallback
+import com.soneso.stellar.sdk.requireAddressCredentials
 import com.soneso.stellar.sdk.withUpdatedAddressCredentials
 import com.soneso.stellar.sdk.rpc.SorobanServer
 import com.soneso.stellar.sdk.sep.sep01.StellarToml
@@ -26,7 +28,10 @@ import io.ktor.client.request.forms.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -60,8 +65,12 @@ import kotlin.io.encoding.ExperimentalEncodingApi
  *
  * **High-Level API (Recommended for most use cases):**
  * ```kotlin
- * // Initialize from domain's stellar.toml
- * val webAuth = WebAuthForContracts.fromDomain("example.com", Network.PUBLIC)
+ * // Initialize from domain's stellar.toml. Only testnet has a default RPC server.
+ * val webAuth = WebAuthForContracts.fromDomain(
+ *     domain = "example.com",
+ *     network = Network.PUBLIC,
+ *     sorobanRpcUrl = "https://rpc.example.com"
+ * )
  *
  * // One-line authentication
  * val authToken = webAuth.jwtToken(
@@ -112,6 +121,12 @@ import kotlin.io.encoding.ExperimentalEncodingApi
  * )
  * ```
  *
+ * ## Signature Expiration
+ *
+ * The network refuses an authorization entry whose expiration ledger has passed, also an entry
+ * without a signature. [jwtToken] takes the ledger from its `signatureExpirationLedger`
+ * parameter or derives it from the latest ledger of the RPC server at [sorobanRpcUrl].
+ *
  * ## Security Considerations
  *
  * - Always validate the challenge before signing (done automatically in jwtToken())
@@ -133,7 +148,9 @@ import kotlin.io.encoding.ExperimentalEncodingApi
  * @property serverSigningKey The server's public signing key (from stellar.toml SIGNING_KEY, G... address)
  * @property serverHomeDomain The home domain of the server (used in challenge validation)
  * @property network The Stellar network (Network.PUBLIC or Network.TESTNET)
- * @property sorobanRpcUrl Optional Soroban RPC URL for ledger queries (defaults based on network)
+ * @property sorobanRpcUrl Soroban RPC URL that [jwtToken] asks for the latest ledger. When null, testnet
+ *   uses `https://soroban-testnet.stellar.org`; every other network has no default, and a login with
+ *   signers then needs a `signatureExpirationLedger`.
  */
 class WebAuthForContracts(
     val authEndpoint: String,
@@ -160,15 +177,11 @@ class WebAuthForContracts(
     }
 
     /**
-     * The effective Soroban RPC URL, defaulting based on network if not provided.
+     * The RPC URL for ledger queries: [sorobanRpcUrl], or the default server on testnet. Null when
+     * the network has no default server.
      */
-    private val effectiveSorobanRpcUrl: String by lazy {
-        sorobanRpcUrl ?: when (network.networkPassphrase) {
-            Network.TESTNET.networkPassphrase -> "https://soroban-testnet.stellar.org"
-            Network.PUBLIC.networkPassphrase -> "https://soroban.stellar.org"
-            else -> "https://soroban-testnet.stellar.org"
-        }
-    }
+    private val effectiveSorobanRpcUrl: String? =
+        sorobanRpcUrl ?: DEFAULT_TESTNET_RPC_URL.takeIf { network == Network.TESTNET }
 
     /**
      * RPC client supplied by [createWithServer]. When set, ledger queries use it instead of
@@ -198,6 +211,10 @@ class WebAuthForContracts(
 
     companion object {
         private const val WEB_AUTH_VERIFY_FUNCTION = "web_auth_verify"
+        private const val DEFAULT_TESTNET_RPC_URL = "https://soroban-testnet.stellar.org"
+
+        /** Ledgers a derived signature expiration lies after the latest ledger, about 50 to 60 seconds. */
+        private const val EXPIRATION_LEDGER_OFFSET = 10
 
         /**
          * JSON configuration for parsing server responses.
@@ -273,6 +290,8 @@ class WebAuthForContracts(
          * @param network The Stellar network (Network.PUBLIC or Network.TESTNET)
          * @param httpClient Optional custom HTTP client for testing or proxy configuration
          * @param httpRequestHeaders Optional custom HTTP headers to include in requests
+         * @param sorobanRpcUrl Soroban RPC URL that [jwtToken] asks for the latest ledger. Only testnet
+         *   has a default; see [WebAuthForContracts.sorobanRpcUrl].
          * @return WebAuthForContracts instance configured from the domain's stellar.toml
          * @throws Sep45NoEndpointException If WEB_AUTH_FOR_CONTRACTS_ENDPOINT is missing from stellar.toml
          * @throws Sep45NoContractIdException If WEB_AUTH_CONTRACT_ID is missing from stellar.toml
@@ -282,7 +301,8 @@ class WebAuthForContracts(
             domain: String,
             network: Network,
             httpClient: HttpClient? = null,
-            httpRequestHeaders: Map<String, String>? = null
+            httpRequestHeaders: Map<String, String>? = null,
+            sorobanRpcUrl: String? = null
         ): WebAuthForContracts {
             val stellarToml = try {
                 StellarToml.fromDomain(
@@ -317,7 +337,8 @@ class WebAuthForContracts(
                 serverHomeDomain = domain,
                 network = network,
                 httpClient = httpClient,
-                httpRequestHeaders = httpRequestHeaders
+                httpRequestHeaders = httpRequestHeaders,
+                sorobanRpcUrl = sorobanRpcUrl
             )
         }
     }
@@ -344,15 +365,21 @@ class WebAuthForContracts(
      * @param clientDomain Optional client domain for verification
      * @param clientDomainAccountKeyPair Optional keypair for local client domain signing
      * @param clientDomainSigningDelegate Optional delegate for remote client domain signing
-     * @param signatureExpirationLedger Optional expiration ledger for signatures. If null and
-     *                                   signers are provided, automatically set to current ledger + 10
-     *                                   (approximately 50-60 seconds).
+     * @param signatureExpirationLedger Optional expiration ledger. It is written into the client entry,
+     *                                   also when there are no signers, and into the client domain
+     *                                   entry. If null, the RPC server is asked and the current
+     *                                   ledger + 10 (approximately 50-60 seconds) is used: always
+     *                                   with signers, and without signers only when the server left
+     *                                   the client entry at ledger 0 and an RPC server is known (see
+     *                                   [sorobanRpcUrl]). Otherwise the entries keep their ledger.
      * @return Sep45AuthToken containing JWT token and parsed claims
      * @throws Sep45ChallengeRequestException If challenge request fails
      * @throws Sep45ChallengeValidationException If challenge validation fails
      * @throws Sep45TokenSubmissionException If token submission fails
      * @throws Sep45MissingClientDomainException If client domain signing parameters are misconfigured
-     * @throws IllegalArgumentException If clientAccountId is not a contract address
+     * @throws IllegalArgumentException If clientAccountId is not a contract address, or if signers are
+     *   given without signatureExpirationLedger while [sorobanRpcUrl] is not set and the network has no
+     *   default RPC server
      */
     suspend fun jwtToken(
         clientAccountId: String,
@@ -381,6 +408,12 @@ class WebAuthForContracts(
                 "When clientDomain is specified, either clientDomainAccountKeyPair or " +
                         "clientDomainSigningDelegate must be provided for signing."
             )
+        }
+
+        val hasRpcServer = providedSorobanServer != null || effectiveSorobanRpcUrl != null
+        require(signers.isEmpty() || signatureExpirationLedger != null || hasRpcServer) {
+            "No RPC server is known for the network '${network.networkPassphrase}' to derive the signature " +
+                    "expiration from. Set sorobanRpcUrl or pass signatureExpirationLedger."
         }
 
         val effectiveHomeDomain = homeDomain ?: serverHomeDomain
@@ -448,26 +481,30 @@ class WebAuthForContracts(
             clientDomainAccountId = clientDomainAccountId
         )
 
-        // Step 6: Get signature expiration ledger if needed
-        val effectiveExpirationLedger = if (signers.isNotEmpty() && signatureExpirationLedger == null) {
-            val provided = providedSorobanServer
-            val sorobanServer = provided ?: SorobanServer(effectiveSorobanRpcUrl)
-            try {
-                val latestLedger = sorobanServer.getLatestLedger()
-                latestLedger.sequence + 10
-            } finally {
-                // Only a client created here is closed here; a provided one is caller-owned.
-                if (provided == null) {
-                    sorobanServer.close()
+        // Step 6: Resolve the expiration ledger
+        val clientEntryWithoutLedger = authEntries.any {
+            credentialsOf(it, clientAccountId)?.signatureExpirationLedger?.value == 0u
+        }
+        val effectiveExpirationLedger = signatureExpirationLedger
+            ?: if (signers.isNotEmpty() || clientEntryWithoutLedger) deriveExpirationLedger() else null
+
+        // signAuthorizationEntries passes the client entry through when there are no signers,
+        // but the network checks the expiration of an unsigned entry too.
+        val entriesToSign = if (signers.isEmpty() && effectiveExpirationLedger != null) {
+            authEntries.map { entry ->
+                if (credentialsOf(entry, clientAccountId) != null) {
+                    withExpirationLedger(entry, effectiveExpirationLedger)
+                } else {
+                    entry
                 }
             }
         } else {
-            signatureExpirationLedger
+            authEntries
         }
 
         // Step 7: Sign authorization entries
         val signedEntries = signAuthorizationEntries(
-            authEntries = authEntries,
+            authEntries = entriesToSign,
             clientAccountId = clientAccountId,
             signers = signers,
             signatureExpirationLedger = effectiveExpirationLedger,
@@ -551,7 +588,7 @@ class WebAuthForContracts(
                 throw Sep45ChallengeRequestException(
                     "Bad request",
                     statusCode = 400,
-                    errorMessage = errorBody
+                    errorMessage = errorTextOf(errorBody)
                 )
             }
             403 -> {
@@ -559,7 +596,7 @@ class WebAuthForContracts(
                 throw Sep45ChallengeRequestException(
                     "Forbidden",
                     statusCode = 403,
-                    errorMessage = errorBody
+                    errorMessage = errorTextOf(errorBody)
                 )
             }
             404 -> {
@@ -781,10 +818,14 @@ class WebAuthForContracts(
     /**
      * Signs the authorization entries for the client account.
      *
+     * Sends no request to an RPC server. Without [signers] the client entry is returned unchanged,
+     * because it may already carry a signature that commits to its expiration ledger.
+     *
      * @param authEntries Entries to sign
      * @param clientAccountId Client contract account
      * @param signers Keypairs to sign with
-     * @param signatureExpirationLedger Expiration ledger for signatures
+     * @param signatureExpirationLedger Expiration ledger for the entries signed here. If null, each
+     *   entry keeps its own.
      * @param clientDomainKeyPair Optional client domain keypair for local signing
      * @param clientDomainAccountId Optional client domain account ID (for delegate signing)
      * @param clientDomainSigningDelegate Optional delegate for remote signing
@@ -809,6 +850,8 @@ class WebAuthForContracts(
             val addressCredentials = entry.credentials.addressCredentials()
             if (addressCredentials != null) {
                 val credentialsAddressStr = scAddressToString(addressCredentials.address)
+                val expirationLedger = signatureExpirationLedger
+                    ?: addressCredentials.signatureExpirationLedger.value.toLong()
 
                 // Sign client entry
                 if (credentialsAddressStr == clientAccountId) {
@@ -818,7 +861,7 @@ class WebAuthForContracts(
                         signedEntry = Auth.authorizeEntry(
                             entry = signedEntry,
                             signer = signer,
-                            validUntilLedgerSeq = signatureExpirationLedger ?: 0L,
+                            validUntilLedgerSeq = expirationLedger,
                             network = network
                         )
                     }
@@ -831,7 +874,7 @@ class WebAuthForContracts(
                     val signedEntry = Auth.authorizeEntry(
                         entry = entry,
                         signer = clientDomainKeyPair,
-                        validUntilLedgerSeq = signatureExpirationLedger ?: 0L,
+                        validUntilLedgerSeq = expirationLedger,
                         network = network
                     )
                     signedEntries.add(signedEntry)
@@ -843,18 +886,8 @@ class WebAuthForContracts(
                     clientDomainAccountId != null &&
                     credentialsAddressStr == clientDomainAccountId
                 ) {
-                    // Update expiration ledger before sending to delegate, preserving
-                    // the credential arm (ADDRESS, ADDRESS_V2, or ADDRESS_WITH_DELEGATES).
-                    val entryWithExpiration = if (signatureExpirationLedger != null) {
-                        val updatedCredentials = addressCredentials.copy(
-                            signatureExpirationLedger = Uint32Xdr(signatureExpirationLedger.toUInt())
-                        )
-                        entry.copy(
-                            credentials = entry.credentials.withUpdatedAddressCredentials(updatedCredentials)
-                        )
-                    } else {
-                        entry
-                    }
+                    // The signature commits to the expiration ledger, so the delegate gets it set.
+                    val entryWithExpiration = withExpirationLedger(entry, expirationLedger)
 
                     // Convert to base64 XDR
                     val entryXdr = entryToBase64(entryWithExpiration)
@@ -1036,6 +1069,58 @@ class WebAuthForContracts(
     // ============================================================================
     // Private Helper Methods
     // ============================================================================
+
+    /**
+     * Returns the latest ledger of the RPC server plus [EXPIRATION_LEDGER_OFFSET], or null when no
+     * RPC server is known.
+     */
+    private suspend fun deriveExpirationLedger(): Long? {
+        val provided = providedSorobanServer
+        val sorobanServer = provided
+            ?: effectiveSorobanRpcUrl?.let { sorobanServerFor(it) }
+            ?: return null
+        return try {
+            sorobanServer.getLatestLedger().sequence + EXPIRATION_LEDGER_OFFSET
+        } finally {
+            // Only a client created here is closed here; a provided one is caller-owned.
+            if (provided == null) {
+                sorobanServer.close()
+            }
+        }
+    }
+
+    /**
+     * Returns the address credentials of [entry] when they belong to [address], else null.
+     */
+    private fun credentialsOf(entry: SorobanAuthorizationEntryXdr, address: String): SorobanAddressCredentialsXdr? =
+        entry.credentials.addressCredentials()?.takeIf { scAddressToString(it.address) == address }
+
+    /**
+     * Returns a copy of [entry] with [expirationLedger] in its address credentials, preserving the
+     * credential arm (ADDRESS, ADDRESS_V2, or ADDRESS_WITH_DELEGATES).
+     */
+    private fun withExpirationLedger(
+        entry: SorobanAuthorizationEntryXdr,
+        expirationLedger: Long
+    ): SorobanAuthorizationEntryXdr {
+        val updatedCredentials = entry.credentials.requireAddressCredentials().copy(
+            signatureExpirationLedger = Uint32Xdr(expirationLedger.toUInt())
+        )
+        return entry.copy(credentials = entry.credentials.withUpdatedAddressCredentials(updatedCredentials))
+    }
+
+    /**
+     * Returns the text of `error` when [body] is a JSON object whose `error` is a string, else
+     * [body]. Parses strictly, so a body that only resembles JSON is returned as it is.
+     */
+    private fun errorTextOf(body: String): String {
+        val error = try {
+            (Json.parseToJsonElement(body) as? JsonObject)?.get("error") as? JsonPrimitive
+        } catch (e: SerializationException) {
+            null
+        }
+        return error?.takeIf { it.isString }?.content ?: body
+    }
 
     /**
      * Extracts the arguments map from contract function args.

@@ -7,11 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `WebAuthForContracts.fromDomain` takes `sorobanRpcUrl`, the RPC server that a SEP-45 login asks for the latest ledger.
+
 ### Fixed
 - Horizon streams call `onFailure` once for each failed connection and connect again after 3 to 30 seconds. Outside the browser, they wait longer when Horizon asks for it with `Retry-After`. In 1.21.0, a lost connection was not reported. A refused one, such as 429, was repeated about five times a second, and only Android and the JVM reported it. Code that calls `close()` in `onFailure` now ends the stream at the first lost connection; leave the call out.
 - Horizon streams run on Node.js. In 1.21.0, `onFailure` got a `ReferenceError` there.
 - A Horizon stream keeps a connection without new records for 75 seconds, which is longer than Horizon does. In 1.21.0, the default of `reconnectTimeout` was 15 seconds, and a stream that started at `now` could miss a first record between two connections.
 - A Horizon stream reports a record it cannot read once and goes on with the next one. In 1.21.0, each new connection requested the same record again.
+- A SEP-45 login with signers for which your app sets neither `sorobanRpcUrl` nor `signatureExpirationLedger` throws an `IllegalArgumentException` that says so, except on testnet, where the SDK has a default server. In 1.21.0, the SDK asked `https://soroban.stellar.org` on the public network, a website, and the login failed without naming the cause.
+- A SEP-45 login with an empty list of signers uses the `signatureExpirationLedger` that your app passes. If your app passes none and the anchor sets 0, the SDK takes the ledger from the RPC server, if it has one. In 1.21.0, the 0 stayed, so the login counted as expired.
+- When the anchor refuses the challenge request with status 400 or 403, `Sep45ChallengeRequestException.errorMessage` is the text of its JSON error, for example `account not allowed`. In 1.21.0, it was the whole JSON.
 
 ## [1.21.0] - 2026-12-22
 

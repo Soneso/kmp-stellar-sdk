@@ -20,7 +20,7 @@ package com.soneso.stellar.sdk.sep.sep45.exceptions
  * Example - Catch all SEP-45 errors:
  * ```kotlin
  * try {
- *     val webAuth = WebAuthForContracts.fromDomain("example.com", Network.PUBLIC)
+ *     val webAuth = WebAuthForContracts.fromDomain("example.com", Network.TESTNET)
  *     val token = webAuth.jwtToken(contractAccountId, signers)
  * } catch (e: Sep45Exception) {
  *     // Handle any SEP-45 authentication error

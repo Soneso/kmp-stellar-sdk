@@ -31,7 +31,7 @@ package com.soneso.stellar.sdk.sep.sep45.exceptions
  * Example - Handle network mismatch:
  * ```kotlin
  * try {
- *     val webAuth = WebAuthForContracts.fromDomain("example.com", Network.PUBLIC)
+ *     val webAuth = WebAuthForContracts.fromDomain("example.com", Network.TESTNET)
  *     val token = webAuth.jwtToken(contractId, signers)
  * } catch (e: Sep45InvalidNetworkPassphraseException) {
  *     logger.error("Network passphrase mismatch!")
