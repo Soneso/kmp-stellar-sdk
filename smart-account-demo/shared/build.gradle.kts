@@ -92,7 +92,7 @@ kotlin {
                 // Ktor + kotlinx.serialization. Versions track the stellar-sdk.
                 // ============================================================
                 implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
-                implementation("io.ktor:ktor-client-core:3.3.3")
+                implementation("io.ktor:ktor-client-core:3.3.5")
             }
         }
 
@@ -100,7 +100,7 @@ kotlin {
             dependencies {
                 implementation(kotlin("test"))
                 implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
-                implementation("io.ktor:ktor-client-mock:3.3.3")
+                implementation("io.ktor:ktor-client-mock:3.3.5")
             }
         }
 
@@ -113,7 +113,7 @@ kotlin {
                 implementation("androidx.appcompat:appcompat:1.6.1")
 
                 // Ktor engine for the coordination client on Android.
-                implementation("io.ktor:ktor-client-cio:3.3.3")
+                implementation("io.ktor:ktor-client-cio:3.3.5")
 
                 // Reown (WalletConnect v2) for external wallet connection via Freighter Mobile.
                 // Required by ReownConnector which implements WalletConnector for Android.
@@ -131,7 +131,7 @@ kotlin {
             dependsOn(commonMain)
             dependencies {
                 // Ktor engine for the coordination client on iOS.
-                implementation("io.ktor:ktor-client-darwin:3.3.3")
+                implementation("io.ktor:ktor-client-darwin:3.3.5")
             }
         }
 
@@ -154,7 +154,7 @@ kotlin {
             dependsOn(commonMain)
             dependencies {
                 // Ktor engine for the coordination client on macOS.
-                implementation("io.ktor:ktor-client-darwin:3.3.3")
+                implementation("io.ktor:ktor-client-darwin:3.3.5")
             }
         }
 
@@ -176,7 +176,7 @@ kotlin {
                 implementation(npm("@stellar/freighter-api", "6.0.1"))
 
                 // Ktor engine for the coordination client on the web.
-                implementation("io.ktor:ktor-client-js:3.3.3")
+                implementation("io.ktor:ktor-client-js:3.3.5")
             }
         }
     }
@@ -195,8 +195,8 @@ dependencies {
             add(configuration, "com.fasterxml.jackson.core:jackson-core:2.18.12")
             add(configuration, "com.fasterxml.jackson.core:jackson-databind:2.18.12")
             // GHSA-574f-3g2m-x479, GHSA-p93r-85wp-75v3, GHSA-c3fc-8qff-9hwx, GHSA-9pwp-9qqc-pr26
-            // and GHSA-qp49-qgx5-5m26; Reown brings 1.78.1. 1.85.2 is the version the SDK uses.
-            add(configuration, "org.bouncycastle:bcprov-jdk18on:1.85.2")
+            // and GHSA-qp49-qgx5-5m26; Reown brings 1.78.1. 1.87 is the version the SDK uses.
+            add(configuration, "org.bouncycastle:bcprov-jdk18on:1.87")
         }
         // GHSA-269g-pwp5-87pp; Reown brings 4.12 through spongycastle prov.
         add("androidMainImplementation", "junit:junit:4.13.2")
