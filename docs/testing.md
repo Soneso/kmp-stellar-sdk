@@ -38,8 +38,8 @@ Both categories run by default in local and IDE environments. In CI, integration
 # Unit tests only
 ./gradlew :stellar-sdk:jsNodeTest -PexcludeIntegrationTests
 
-# Specific test class
-./gradlew :stellar-sdk:jsNodeTest --tests "KeyPairTest"
+# Specific test class: full name, followed by .*
+./gradlew :stellar-sdk:jsNodeTest --tests "com.soneso.stellar.sdk.unitTests.KeyPairTest.*"
 ```
 
 ### JavaScript (Browser)
@@ -53,8 +53,8 @@ Requires Chrome installed. The Gradle build handles Karma configuration and WASM
 # Unit tests only
 ./gradlew :stellar-sdk:jsBrowserTest -PexcludeIntegrationTests
 
-# Specific test class
-./gradlew :stellar-sdk:jsBrowserTest --tests "KeyPairTest"
+# Specific test class: full name, followed by .*
+./gradlew :stellar-sdk:jsBrowserTest --tests "com.soneso.stellar.sdk.unitTests.KeyPairTest.*"
 ```
 
 ### Native (macOS)
@@ -81,21 +81,17 @@ Requires Chrome installed. The Gradle build handles Karma configuration and WASM
 
 ## Integration Tests
 
-Integration tests run against the live Stellar Testnet. Test accounts are automatically funded via Friendbot. Requires connectivity to `https://soroban-testnet.stellar.org`.
+Integration tests run against the live services of the Stellar testnet. Friendbot funds their accounts.
 
 ```bash
 # Run a specific integration test class
-./gradlew :stellar-sdk:jvmTest --tests "*SorobanIntegrationTest"
+./gradlew :stellar-sdk:jvmTest --rerun --tests "*PaymentsIntegrationTest"
 
 # Exclude integration tests (used in CI)
 ./gradlew :stellar-sdk:jvmTest -PexcludeIntegrationTests
 ```
 
-### Timing and Delays
-
-Integration tests use `realDelay()` instead of `delay()` for wait operations. This is necessary because `runTest` uses a virtual time scheduler that skips `delay()` calls. On platforms with fully async I/O (JS Node, JS Browser), this would cause polling loops to fire too fast without real wall-clock delays.
-
-The `realDelay()` function (in `integrationTests/TestUtils.kt`) delegates to `platformDelay()`, which uses platform-native timing: `Thread.sleep` on JVM, `setTimeout` on JS, and `kotlinx.coroutines.delay` with `Dispatchers.Default` on Native.
+The [guide to the integration tests](https://github.com/Soneso/kmp-stellar-sdk/blob/main/stellar-sdk/src/commonTest/kotlin/com/soneso/stellar/sdk/integrationTests/INTEGRATION_TESTS_README.md) names the commands for each platform, the services that the tests need, and the rules for a new test.
 
 ## Code Coverage
 

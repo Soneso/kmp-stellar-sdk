@@ -29,7 +29,7 @@ updates:
       - dependency-name: "com.reown:*"
       # The SDK and smart-account-demo/shared stay on Ktor 3.3.5: Ktor 3.5.2 depends on Kotlin
       # 2.3.21, and the SDK does not compile with it under Kotlin 2.2.21. The JVM demo services
-      # build with Ktor 3.6.1. A patch update of the Ktor 3.6 line in one demo module also
+      # build with Ktor 3.6.3. A patch update of the Ktor 3.6 line in one demo module also
       # rewrites the 3.3.5 pins of the same artifacts in every other module, so the patch-only
       # rule does not hold the SDK on 3.3.
       # The rule suppresses version and security update pull requests for all io.ktor artifacts.

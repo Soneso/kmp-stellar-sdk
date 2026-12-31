@@ -39,7 +39,7 @@ Add the SDK as a Maven dependency (recommended for most projects):
 ```kotlin
 // In your module's build.gradle.kts
 dependencies {
-    implementation("com.soneso.stellar:stellar-sdk:1.21.0")
+    implementation("com.soneso.stellar:stellar-sdk:1.22.0")
 }
 ```
 
@@ -51,7 +51,7 @@ includeBuild("/path/to/kmp-stellar-sdk")
 
 // In your module's build.gradle.kts
 dependencies {
-    implementation("com.soneso.stellar:stellar-sdk:1.21.0")
+    implementation("com.soneso.stellar:stellar-sdk:1.22.0")
 }
 ```
 
@@ -125,7 +125,7 @@ targets: [
 
 ```kotlin
 dependencies {
-    implementation("com.soneso.stellar:stellar-sdk:1.21.0")
+    implementation("com.soneso.stellar:stellar-sdk:1.22.0")
 }
 ```
 
@@ -390,8 +390,8 @@ import com.soneso.stellar.sdk.rpc.SorobanServer
 // Connect to testnet
 val sorobanTestnet = SorobanServer("https://soroban-testnet.stellar.org")
 
-// Connect to mainnet
-val sorobanMainnet = SorobanServer("https://soroban.stellar.org")
+// Connect to mainnet with the RPC server of your provider
+val sorobanMainnet = SorobanServer("https://...")
 
 // Get network health
 val health = sorobanTestnet.getHealth()

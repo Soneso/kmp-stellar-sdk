@@ -154,7 +154,7 @@ suspend fun jwtToken(
     clientAccountId: String,               // G... or M... account address
     signers: List<KeyPair>,                // must include private keys
     memo: Long? = null,                    // ID memo for shared accounts (G... only)
-    homeDomain: String? = null,            // override home domain when server serves multiple
+    homeDomain: String? = null,            // leave out: the SDK sends the domain of fromDomain
     clientDomain: String? = null,          // wallet domain for client attribution
     clientDomainKeyPair: KeyPair? = null,  // wallet signing keypair (if local)
     clientDomainSigningDelegate: ClientDomainSigningDelegate? = null // callback for remote signing
@@ -497,27 +497,26 @@ webAuth.jwtToken(accountId, listOf(keyPair),
 
 ## Multiple Home Domains
 
-When an anchor's auth server handles multiple home domains, use `homeDomain` to specify which domain the challenge should be issued for.
+When a login server handles several home domains, create the `WebAuth` for the domain you want to log in at. The SDK sends this domain to the server:
 
 ```kotlin
 import com.soneso.stellar.sdk.KeyPair
 import com.soneso.stellar.sdk.Network
 import com.soneso.stellar.sdk.sep.sep10.WebAuth
-val userSecretSeed = "SCZANGBA5YHTNYVVV4C3U252E2B6P6F5T3U6MM63WBSBZATAQI3EBTQ4"
 
-suspend fun authenticateMultiDomain() {
-    val webAuth = WebAuth.fromDomain("testanchor.stellar.org", Network.TESTNET)
-    val userKeyPair = KeyPair.fromSecretSeed(userSecretSeed)
+suspend fun authenticateAtDomain(userKeyPair: KeyPair) {
+    val webAuth = WebAuth.fromDomain("other-domain.com", Network.PUBLIC)
 
     val authToken = webAuth.jwtToken(
         clientAccountId = userKeyPair.getAccountId(),
-        signers = listOf(userKeyPair),
-        homeDomain = "other-domain.com"
+        signers = listOf(userKeyPair)
     )
 
     println("JWT: ${authToken.token}")
 }
 ```
+
+Do not pass another domain as `homeDomain`: the login then fails, because the signing key of each domain comes from its own stellar.toml.
 
 ---
 
@@ -996,7 +995,7 @@ val webAuth = WebAuth.fromDomain("testanchor.stellar.org", Network.TESTNET)
 // WRONG: KeyPair.fromAccountId() has no private key and cannot sign
 val publicOnly = KeyPair.fromAccountId(accountId)
 webAuth.jwtToken(accountId, listOf(publicOnly))
-// -> server rejects (TokenSubmissionException)
+// -> IllegalStateException while signing, before the signed challenge is sent
 
 // CORRECT: KeyPair.fromSecretSeed() includes the private key
 val fullKeyPair = KeyPair.fromSecretSeed(secretSeed) // suspend function

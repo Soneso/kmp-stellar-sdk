@@ -139,8 +139,9 @@ suspend fun info(language: String? = null, jwt: String? = null): Sep06InfoRespon
 | `minAmount` | `String?` | Minimum deposit amount |
 | `maxAmount` | `String?` | Maximum deposit amount |
 | `fields` | `Map<String, Sep06Field>?` | Deprecated: required fields |
+| `fundingMethods` | `List<String>?` | Ways to pay the anchor, such as `WIRE`; one of them is the `fundingMethod` of the request |
 
-`Sep06DepositExchangeAsset` has `enabled`, `authenticationRequired`, and `fields` only (no fee/amount fields).
+`Sep06DepositExchangeAsset` has `enabled`, `authenticationRequired`, `fields`, and `fundingMethods` only (no fee/amount fields).
 
 ### Sep06WithdrawAsset fields
 
@@ -153,8 +154,9 @@ suspend fun info(language: String? = null, jwt: String? = null): Sep06InfoRespon
 | `minAmount` | `String?` | Minimum withdrawal amount |
 | `maxAmount` | `String?` | Maximum withdrawal amount |
 | `types` | `Map<String, Sep06WithdrawType>?` | Withdrawal methods with their required fields |
+| `fundingMethods` | `List<String>?` | Ways to be paid by the anchor, such as `SEPA`; one of them is the `fundingMethod` of the request |
 
-`Sep06WithdrawExchangeAsset` has `enabled`, `authenticationRequired`, and `types` only (no fee/amount fields).
+`Sep06WithdrawExchangeAsset` has `enabled`, `authenticationRequired`, `types`, and `fundingMethods` only (no fee/amount fields).
 
 ### Sep06WithdrawType fields
 
@@ -934,6 +936,7 @@ tx.claimableBalanceId      // String? -- Claimable Balance ID if deposit used cl
 | `pending_user` | `PENDING_USER` | Anchor waiting for user action (check message) |
 | `pending_customer_info_update` | `PENDING_CUSTOMER_INFO_UPDATE` | Anchor needs more KYC info via SEP-12 |
 | `pending_transaction_info_update` | `PENDING_TRANSACTION_INFO_UPDATE` | Anchor needs more transaction info -- PATCH |
+| `on_hold` | `ON_HOLD` | On hold while the anchor runs additional checks |
 | `completed` | `COMPLETED` | Successfully completed (terminal) |
 | `refunded` | `REFUNDED` | Refunded to user (terminal) |
 | `expired` | `EXPIRED` | Timed out without completion (terminal) |
@@ -962,7 +965,7 @@ Sep06TransactionStatus.isTerminal("error")  // true
 // Pre-defined sets
 Sep06TransactionStatus.terminalStatuses  // COMPLETED, REFUNDED, EXPIRED, ERROR, NO_MARKET, TOO_SMALL, TOO_LARGE
 Sep06TransactionStatus.errorStatuses     // ERROR, NO_MARKET, TOO_SMALL, TOO_LARGE
-Sep06TransactionStatus.pendingStatuses   // all PENDING_* statuses
+Sep06TransactionStatus.pendingStatuses   // all PENDING_* statuses and ON_HOLD
 ```
 
 ### Kinds (Sep06TransactionKind enum)

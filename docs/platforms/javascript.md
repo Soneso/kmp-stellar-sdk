@@ -20,7 +20,7 @@ import com.soneso.stellar.sdk.*
 
 The JavaScript implementation works in:
 - **Modern Browsers** (Chrome, Firefox, Safari, Edge)
-- **Node.js** (14+)
+- **Node.js** (18+)
 - **React Native** (with additional setup)
 - **Electron** applications
 
@@ -52,7 +52,7 @@ kotlin {
     sourceSets {
         val jsMain by getting {
             dependencies {
-                implementation("com.soneso.stellar:stellar-sdk:1.21.0")
+                implementation("com.soneso.stellar:stellar-sdk:1.22.0")
 
                 // Optional: UI frameworks
                 implementation("org.jetbrains.kotlinx:kotlinx-html:0.9.1")

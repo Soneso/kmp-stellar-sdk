@@ -1,10 +1,10 @@
 # SEP-0005 (Key Derivation Methods for Stellar Keys) Compatibility Matrix
 
-**Generated:** 2026-12-22 16:16:17
+**Generated:** 2026-12-31 19:39:15
 
 **SEP Version:** N/A  
 **SEP Status:** Final  
-**SDK Version:** 1.21.0  
+**SDK Version:** 1.22.0  
 **SEP URL:** https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0005.md
 
 ## SEP Summary

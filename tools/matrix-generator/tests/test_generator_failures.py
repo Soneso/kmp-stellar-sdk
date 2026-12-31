@@ -19,6 +19,7 @@ import run_analysis
 import run_horizon_analysis
 from github_fetcher import GitHubFetchError, SourceFileNotFoundError, fetch_rpc_jsonrpc_source
 from rpc_parser import RPCMethodExtractor
+from sdk_analyzer import KmpSDKAnalyzer
 
 enter_context = support.enter_context
 
@@ -129,6 +130,18 @@ class GoStellarSdkRefTest(unittest.TestCase):
         ) as make_request:
             self.assertEqual(github_fetcher._resolve_go_stellar_sdk_ref("v28.0.1"), "v0.7.2")
         make_request.assert_called_once_with(GO_MOD_URL)
+
+
+class HorizonEndpointExtractionTest(unittest.TestCase):
+
+    def test_a_keyword_counts_in_any_letter_case(self) -> None:
+        for argument in ("key", "encodedKey"):
+            with self.subTest(argument=argument):
+                source = f'setSegments("accounts", accountId, "data", {argument})'
+                self.assertEqual(
+                    KmpSDKAnalyzer()._extract_endpoints_from_builder(source, "AccountsRequestBuilder"),
+                    ["/accounts/{account_id}/data/{key}"],
+                )
 
 
 class HorizonReleaseTest(unittest.TestCase):

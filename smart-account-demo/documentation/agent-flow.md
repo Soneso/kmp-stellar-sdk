@@ -33,8 +33,8 @@ or simulator entitlement setup is needed.
 - A JDK that can run Gradle 9.0 (JDK 17 or newer). Both new modules emit **JVM 17
   bytecode** (`jvmTarget = JVM_17`) to match the `:stellar-sdk` JVM variant; the
   toolchain JDK that runs the build may be newer.
-- The repo's Gradle wrapper (Gradle 9.0) and Kotlin 2.2.20 / Compose
-  Multiplatform 1.9.1, both pinned by the build. Use `./gradlew` so the wrapper
+- The repo's Gradle wrapper (Gradle 9.9.4) and Kotlin 2.2.21 / Compose
+  Multiplatform 1.9.3, both pinned by the build. Use `./gradlew` so the wrapper
   version is honoured.
 - Node and npm on `PATH` for the web app: `:webApp:viteDev` runs `npx vite dev`.
 - **No SDK override is needed.** This is the `sa-improvements` branch, which

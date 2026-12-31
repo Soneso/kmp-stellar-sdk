@@ -25,7 +25,7 @@ import com.soneso.stellar.sdk.horizon.responses.operations.*
 
 ## Overview
 
-Horizon supports real-time updates via Server-Sent Events (SSE). The SDK wraps SSE connections in the `SSEStream` class, which manages connection lifecycle, automatic reconnection with a configurable timeout (default 15 seconds), and cursor tracking. Events are delivered through the `EventListener<T>` callback interface.
+Horizon supports real-time updates via Server-Sent Events (SSE). The `SSEStream` class manages the connection and delivers the events through the `EventListener<T>` callback interface.
 
 ## Basic Streaming Pattern
 
@@ -80,10 +80,11 @@ All resources follow the same pattern: `server.<resource>()[.forAccount(id)].cur
 | `server.operations()` | `OperationResponse.serializer()` | `OperationResponse` | Yes |
 | `server.payments()` | `OperationResponse.serializer()` | `OperationResponse` (type-check subclasses) | Yes |
 | `server.effects()` | `EffectResponse.serializer()` | `EffectResponse` | Yes |
-| `server.offers()` | `OfferResponse.serializer()` | `OfferResponse` | Yes (via `forSeller()` or `forAccount()`) |
 | `server.trades()` | `TradeResponse.serializer()` | `TradeResponse` | Yes |
 
-**Not streamable:** `server.orderBook()` -- the order book endpoint does not support cursor pagination or streaming. Calling `cursor()` on `OrderBookRequestBuilder` throws `UnsupportedOperationException`.
+**Not streamable:** `server.offers()` -- Horizon refuses the stream with status 406.
+
+**Order book:** `server.orderBook()` streams without a cursor. Leave out `cursor()`, which throws `UnsupportedOperationException` for the order book.
 
 ### Stream Transactions (network-wide and per-account)
 
@@ -242,19 +243,17 @@ fun stopPaymentStream() {
 }
 ```
 
-The `SSEStream` tracks the cursor internally via `lastPagingToken`. When the stream auto-reconnects, it uses the latest cursor automatically -- you do not need to manually manage the cursor for reconnection purposes. However, persisting the cursor externally is still recommended for crash recovery across app restarts.
+The `SSEStream` tracks the cursor internally via `lastPagingToken`. When the stream auto-reconnects, it goes on after the last event it delivered. However, persisting the cursor externally is still recommended for crash recovery across app restarts.
 
 ## Reconnection Behavior
 
-The `SSEStream` handles reconnection automatically through a monitor coroutine:
+The `SSEStream` reconnects by itself:
 
-1. A monitor job checks connection health every 200ms.
-2. If no event is received within the `reconnectTimeout` (default: 15 seconds), the connection is considered stale and a new SSE request is created.
-3. On network errors (IOException, SocketException), the stream marks itself as closed and the monitor triggers reconnection.
-4. On reconnect, the `Last-Event-ID` header is sent for server-side cursor tracking.
-5. System messages (`"hello"` and `"byebye"`) are filtered out automatically.
+- A connection that fails calls `onFailure` once. The SDK connects again after 3 seconds, and after up to 30 seconds when the failure goes on. If Horizon asks for a longer wait with the `Retry-After` header, the SDK keeps to it. In a browser, this header does not reach the SDK, which then waits at most 30 seconds.
+- Horizon ends every connection after about 55 seconds or a number of events. The SDK then connects again at once and does not call `onFailure`.
+- A new connection goes on after the last event. Until a stream from `now` has delivered its first event, each new connection starts at the current moment again and can miss an event that arrives in between. If you must not miss one, start from a stored paging token.
 
-You do not need to implement manual reconnection. The SDK reconnects transparently.
+Do not close the stream in `onFailure`: a closed stream does not come back.
 
 ### Custom Reconnect Timeout
 
@@ -276,7 +275,7 @@ val stream: SSEStream<TransactionResponse> = server.transactions()
                 println("Error: ${error?.message}")
             }
         },
-        reconnectTimeout = 30.seconds // default is 15.seconds (SSEStream.DEFAULT_RECONNECT_TIMEOUT)
+        reconnectTimeout = 120.seconds // replace a connection after 120 seconds without data, default 75 seconds
     )
 ```
 
@@ -284,9 +283,9 @@ val stream: SSEStream<TransactionResponse> = server.transactions()
 
 Stream errors are delivered through the `onFailure` callback. Common errors:
 
-- **HTTP errors** -- non-2xx status from Horizon (responseCode is set, error contains the HTTP body)
-- **Parse errors** -- malformed event data (stream auto-reconnects)
-- **Network errors** -- transient connection failures (auto-reconnected by the monitor)
+- **HTTP errors** -- non-2xx status from Horizon (`responseCode` is set, except in the browser; the error message contains the HTTP body; the SDK connects again)
+- **Parse errors** -- a record that the SDK cannot read (`onFailure` gets the error once, and the stream goes on with the next record)
+- **Network errors** -- no connection (`responseCode` is null, the SDK connects again)
 
 ```kotlin
 import com.soneso.stellar.sdk.horizon.responses.operations.OperationResponse
@@ -311,7 +310,7 @@ val stream: SSEStream<OperationResponse> = server.payments()
                 } else {
                     println("Stream error: ${error?.message}")
                 }
-                // Network errors trigger auto-reconnect -- no manual action needed
+                // The SDK connects again by itself -- no manual action needed
             }
         }
     )
@@ -355,7 +354,7 @@ class PaymentViewModel(private val accountId: String) : ViewModel() {
                         }
                     }
                     override fun onFailure(error: Throwable?, responseCode: Int?) {
-                        // Log error; stream auto-reconnects for network issues
+                        // Log the error; the SDK connects again by itself
                     }
                 }
             )

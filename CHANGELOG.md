@@ -7,37 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.22.0] - 2026-12-31
+
 ### Added
-- `WebAuthForContracts.fromDomain` takes `sorobanRpcUrl`, the RPC server that a SEP-45 login asks for the latest ledger.
-- `Sep06TransactionStatus.ON_HOLD` is the status of a SEP-6 transfer that the anchor put on hold for additional checks. It counts as pending. In 1.21.0, `getStatusEnum()` returned null for it. A `when` over the status without an `else` branch has to name it.
-- `fundingMethods` of an asset in the answer of `Sep06Service.info()` lists how a user can pay the anchor or be paid, for example `SEPA` or `cash`. Your app sends the chosen one as `fundingMethod` of its request. Swift and Java code that creates one of the four asset classes itself has to pass `fundingMethods` too.
+- The assets from `Sep06Service.info()` have `fundingMethods`, the ways a user can pay the anchor or be paid, for example `SEPA` or `cash`. Send the chosen one as `fundingMethod` of the deposit or withdrawal request; a withdrawal still requires `type` too.
+
+### Changed
+- Breaking: `Sep06TransactionStatus` has the value `ON_HOLD` for a transfer that the anchor holds for additional checks; it counts as pending. An exhaustive `when` over the status needs a branch for it. In 1.21.0, `getStatusEnum()` returned null for this status.
+- Breaking: `WebAuthForContracts.fromDomain` has the new parameter `sorobanRpcUrl`, the RPC server that a SEP-45 login asks for the latest ledger. Swift and Java code has to pass it: the URL of your RPC server, or `nil` or `null` on testnet, where the SDK has a default server, and for logins that pass `signatureExpirationLedger`. Kotlin source compiles unchanged; for a login with signers outside testnet, see Fixed. Recompile JVM libraries compiled against 1.21.0.
 
 ### Fixed
-- Horizon streams call `onFailure` once for each failed connection and connect again after 3 to 30 seconds. Outside the browser, they wait longer when Horizon asks for it with `Retry-After`. In 1.21.0, a lost connection was not reported. A refused one, such as 429, was repeated about five times a second, and only Android and the JVM reported it. Code that calls `close()` in `onFailure` now ends the stream at the first lost connection; leave the call out.
+- When a connection of a Horizon stream fails, `onFailure` is called once, and the next attempt follows after 3 seconds or more. The stream reconnects by itself, so do not open a new one in `onFailure`. In 1.21.0, some failures were not reported, and a request that Horizon refused with status 429 was repeated almost at once.
+- The default `reconnectTimeout` of a Horizon stream is 75 seconds. Horizon ends a connection without new records after about 55 seconds, so if your app sets its own value, keep it longer than that. In 1.21.0, the default was 15 seconds, and a stream that started at `now` could miss a first record between two connections.
+- A Horizon stream reports a record that it cannot read once, in `onFailure`, and goes on with the next one. In 1.21.0, it could request the same record again after each reconnect.
 - Horizon streams run on Node.js. In 1.21.0, `onFailure` got a `ReferenceError` there.
-- A Horizon stream keeps a connection without new records for 75 seconds, which is longer than Horizon does. In 1.21.0, the default of `reconnectTimeout` was 15 seconds, and a stream that started at `now` could miss a first record between two connections.
-- A Horizon stream reports a record it cannot read once and goes on with the next one. In 1.21.0, each new connection requested the same record again.
-- A SEP-45 login with signers for which your app sets neither `sorobanRpcUrl` nor `signatureExpirationLedger` throws an `IllegalArgumentException` that says so, except on testnet, where the SDK has a default server. In 1.21.0, the SDK asked `https://soroban.stellar.org` on the public network, a website, and the login failed without naming the cause.
-- A SEP-45 login with an empty list of signers uses the `signatureExpirationLedger` that your app passes. If your app passes none and the anchor sets 0, the SDK takes the ledger from the RPC server, if it has one. In 1.21.0, the 0 stayed, so the login counted as expired.
-- When the anchor refuses the challenge request with status 400 or 403, `Sep45ChallengeRequestException.errorMessage` is the text of its JSON error, for example `account not allowed`. In 1.21.0, it was the whole JSON.
-- SEP-10: `WebAuth.jwtToken` logs in at the domain you passed to `WebAuth.fromDomain`, also when the server serves several domains. In 1.21.0, the request named this domain only if you passed it a second time, as `homeDomain`. Without it, such a login could fail with `InvalidHomeDomainException`.
-- SEP-10: a login server can name itself with the port of its URL, for example `localhost:8080`. In 1.21.0, such a login failed with `InvalidWebAuthDomainException`.
-- `StellarToml.fromDomain`, `currencyFromUrl` and `parse` read the first line of a file that starts with a byte order mark, an invisible character that some editors write. In 1.21.0, `fromDomain` and `currencyFromUrl` left this line out on Android and the JVM, and `parse` on every platform, without an error.
-- `liquidityPools().liquidityPool` and `forLiquidityPool` of accounts, effects, operations, trades, and transactions also take the `L...` address of a pool and convert it to the hexadecimal ID that Horizon expects. In 1.21.0, a request with the address ended with status 400.
-- `feeDetails.breakdown` of a SEP-24 transaction holds the single fees also when the anchor sends them under the name `details`, as the Anchor Platform does. In 1.21.0, the list was null with these anchors.
+- `liquidityPools().liquidityPool` and `forLiquidityPool` of the Horizon requests also take the `L...` address of a pool. In 1.21.0, Horizon answered such a request with status 400.
+- `accounts().accountData` finds an entry whose name contains `?`, `#`, or `%`. In 1.21.0, the call could fail or return another entry. Code that encodes the name itself, such as `my%20key` for `my key`, has to pass the plain name.
+- `StellarToml` reads the first line of a file that starts with a byte order mark. In 1.21.0, this line could be missing, without an error.
 - `Sep06Service.info()` reads an exchange asset without `enabled` and sets the field to false. In 1.21.0, the call failed with a `MissingFieldException`.
-- `submit()` and `signAndSubmit()` of `AssembledTransaction` send the transaction again when the RPC server answered the last send with `TRY_AGAIN_LATER`. In 1.21.0, the second call sent nothing and ended with a `TransactionStillPendingException`. When the server answers `DUPLICATE`, because the network already has the transaction, both wait for its result. In 1.21.0, they threw a `SendTransactionFailedException`.
-- The message of `TransactionStillPendingException` names the hash of the transaction and `submit()`, which goes on waiting. In 1.21.0, it advised to call `result()`, which returns the value of the simulation.
-- The transaction that restores archived data before a contract call offers the `baseFee` your app set. In 1.21.0, it always offered 100 stroops.
-- When the transaction of `ContractClient.install` or `deploy` fails on the ledger, the message names its hash and the result XDR. In 1.21.0, it held only the status.
-- On Node.js and in the browser, `StellarToml` and the requests of the services for SEP-2, SEP-6, SEP-8, SEP-12, SEP-24, SEP-30, SEP-31, and SEP-38 throw a `ConnectionErrorException` when the connection fails. In 1.21.0, they threw a `kotlin.Error`, which `catch (e: Exception)` does not catch.
-- `accountData` finds a data entry whose name holds `?`, `#`, or `%`, or is a single space. In 1.21.0, the app got the value of the entry `a` for the name `a?b` when the account has both, and a name such as `100%` ended with a `URLDecodeException`. Code that encodes the name itself, such as `a%3Fb` for `a?b`, must pass the plain name.
-- The SDK closes the HTTP clients that it creates for a login with `WebAuth` or `WebAuthForContracts`, for `ContractClient.install`, `deploy`, `deployFromWasmId`, and `forContract`, and for a `Sep08Service` from `fromDomain`, when the call ends. In 1.21.0, they stayed open, so the open files of a server could grow with each login or deployment. A client that your app passes in stays open, and so does a returned `ContractClient` until you call `close()`.
-- JVM and Android: an upload over a slow connection, for example the photo of an ID with SEP-12, waits without using the CPU. In 1.21.0, one CPU core stayed busy while the network took no more data. The fix comes with Ktor 3.3.5.
+- SEP-10: when a login server serves several domains, `WebAuth.jwtToken` logs in at the one you passed to `WebAuth.fromDomain`. In 1.21.0, such a login could fail with an `InvalidHomeDomainException`, unless you also passed `homeDomain`.
+- SEP-10: a login server can name itself with the port of its URL, for example `localhost:8080`. In 1.21.0, such a login failed with an `InvalidWebAuthDomainException`.
+- `feeDetails.breakdown` of a SEP-24 transaction also holds the fees that an anchor sends as `details`, as the Anchor Platform does. In 1.21.0, it was null for them.
+- A SEP-45 login with signers, but without `sorobanRpcUrl` and `signatureExpirationLedger`, throws an `IllegalArgumentException`, except on testnet. Pass one of the two. In 1.21.0, such a login failed on the public network without naming the cause, and used the ledger of testnet on other networks.
+- A SEP-45 login with an empty list of signers uses the `signatureExpirationLedger` you pass. If you pass none and the anchor sends 0, the SDK calculates it from the latest ledger of the RPC server. Outside testnet, set `sorobanRpcUrl` for this case. In 1.21.0, the login counted as expired.
+- When an anchor refuses the challenge request of a SEP-45 login, `Sep45ChallengeRequestException.errorMessage` is the text of its JSON error, for example `account not allowed`. In 1.21.0, it was the whole JSON; code that parses it has to use the text.
+- After a `SendTransactionFailedException` with the status `TRY_AGAIN_LATER`, a further call of `submit()` or `signAndSubmit()` of `AssembledTransaction` sends the transaction again. In 1.21.0, it sent nothing and ended with a `TransactionStillPendingException`.
+- `submit()` and `signAndSubmit()` of `AssembledTransaction` wait for the result when the RPC server answers `DUPLICATE`. In 1.21.0, they threw a `SendTransactionFailedException`.
+- The message of `TransactionStillPendingException` names the hash of the transaction and tells you to call `submit()` to go on waiting. In 1.21.0, it advised `result()`, which returns the value of the simulation.
+- `AssembledTransaction.sign` adds one signature for each key, also when `signAndSubmit` follows with the same key. In 1.21.0, it added two, and the network refused the transaction.
+- The transaction that restores archived data before a contract call offers the `baseFee` your app set in `ClientOptions`. In 1.21.0, it always offered 100 stroops.
+- When the transaction of `ContractClient.install` or of one of its deploy methods fails, the error message names its hash and the result XDR. In 1.21.0, it named only the status.
+- On Node.js and in the browser, `StellarToml` and the services for SEP-2, SEP-6, SEP-8, SEP-12, SEP-24, SEP-30, SEP-31, and SEP-38 throw a `ConnectionErrorException` when the connection fails. In 1.21.0, they threw a `kotlin.Error`; code that catches `Error` has to catch `Exception`.
+- The SDK closes the HTTP clients that it creates for a SEP-10 or SEP-45 login, to load or deploy a contract with `ContractClient`, and for a `Sep08Service` from `fromDomain`. In 1.21.0, they stayed open, so the open files of a server could grow. Clients that you pass in, and a returned `ContractClient`, stay open until you close them.
+- JVM and Android: an upload over a slow connection waits without using the CPU. In 1.21.0, one CPU core stayed busy during the wait. The fix comes with Ktor 3.3.5, which the SDK brings.
 - On the JVM, Android, iOS, and macOS, a `Cookie` header that your app passes in `httpRequestHeaders` stays with its host. In 1.21.0, it was also sent to another host when the server redirected the request there.
 
 ### Security
-- JVM and Android: Bouncy Castle `bcprov-jdk18on` moves from 1.85.2 to 1.87, which fixes in this module CVE-2026-17508, CVE-2026-18036, CVE-2026-18040, CVE-2026-71891, CVE-2026-103605, CVE-2026-103612, CVE-2026-103613, CVE-2026-103614, and CVE-2026-103616. The SDK's own calls do not reach the affected code. Apps that resolve Bouncy Castle through the SDK get the fixed version. Version 1.87 no longer has some old post-quantum packages, for example `org.bouncycastle.pqc.crypto.lms`.
+- JVM and Android: Bouncy Castle `bcprov-jdk18on` moves from 1.85.2 to 1.87, which fixes CVE-2026-17508, CVE-2026-18036, CVE-2026-18040, CVE-2026-71891, CVE-2026-103605, CVE-2026-103612, CVE-2026-103613, CVE-2026-103614, and CVE-2026-103616. The SDK's own calls do not reach the affected code. Version 1.87 no longer has some old post-quantum packages, for example `org.bouncycastle.pqc.crypto.lms`.
 
 ## [1.21.0] - 2026-12-22
 

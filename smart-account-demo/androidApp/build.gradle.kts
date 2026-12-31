@@ -53,10 +53,13 @@ dependencies {
     // Reown 1.6.12 brings library versions with published advisories into the app. Each
     // constraint raises one library to a patched release; remove it once Reown ships one itself.
     constraints {
-        // Dependabot alerts 46, 53 to 56, 59, 69 to 75 and 77, all fixed in 2.18.11; Reown brings
-        // 2.14.2 through web3j crypto.
-        implementation("com.fasterxml.jackson.core:jackson-core:2.18.13")
-        implementation("com.fasterxml.jackson.core:jackson-databind:2.18.13")
+        // Dependabot alerts 46, 53 to 56, 59, 69 to 75 and 77, fixed in 2.18.11, and
+        // GHSA-wvjw-39xc-4jxc and GHSA-qfgh-52x5-cx93, fixed in 2.21.10; Reown brings 2.14.2
+        // through web3j crypto.
+        implementation("com.fasterxml.jackson.core:jackson-core:2.21.10")
+        implementation("com.fasterxml.jackson.core:jackson-databind:2.21.10")
+        // GHSA-fppq-m55h-c9hc and seven more, all fixed in 0.9.13; Reown sign brings 0.9.11.
+        implementation("org.msgpack:msgpack-core:0.9.15")
         // GHSA-574f-3g2m-x479, GHSA-p93r-85wp-75v3, GHSA-c3fc-8qff-9hwx, GHSA-9pwp-9qqc-pr26 and
         // GHSA-qp49-qgx5-5m26; Reown brings 1.78.1. 1.87 is the version the SDK uses.
         implementation("org.bouncycastle:bcprov-jdk18on:1.87")

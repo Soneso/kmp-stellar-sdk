@@ -89,6 +89,7 @@ suspend fun fromDomain(
     network: Network,
     httpClient: HttpClient? = null,
     httpRequestHeaders: Map<String, String>? = null,
+    sorobanRpcUrl: String? = null, // default only on testnet
 ): WebAuthForContracts
 ```
 
@@ -119,7 +120,7 @@ class WebAuthForContracts(
     val network: Network,
     private val httpClient: HttpClient? = null,
     private val httpRequestHeaders: Map<String, String>? = null,
-    val sorobanRpcUrl: String? = null // defaults to soroban-testnet.stellar.org / soroban.stellar.org
+    val sorobanRpcUrl: String? = null // default only on testnet
 )
 ```
 
@@ -147,18 +148,14 @@ WebAuthForContracts(
 )
 ```
 
-### Custom Soroban RPC URL
+### RPC Server
 
-By default the SDK uses `https://soroban-testnet.stellar.org` (testnet) or
-`https://soroban.stellar.org` (pubnet). Pass `sorobanRpcUrl` to override.
+The SDK asks an RPC server for the latest ledger to set the expiration of the signatures. On testnet, the SDK has a default server. On other networks, pass the RPC server of your provider, or pass `signatureExpirationLedger` to `jwtToken()`:
 
 ```kotlin
-val webAuth = WebAuthForContracts(
-    authEndpoint = "https://auth.anchor.example.com/sep45",
-    webAuthContractId = webAuthContractId,
-    serverSigningKey = serverSigningKey,
-    serverHomeDomain = "anchor.example.com",
-    network = Network.TESTNET,
+val webAuth = WebAuthForContracts.fromDomain(
+    domain = "anchor.example.com",
+    network = Network.PUBLIC,
     sorobanRpcUrl = "https://my-rpc.example.com",
 )
 ```
@@ -220,7 +217,7 @@ val authToken2 = webAuth.jwtToken(
 )
 ```
 
-**Signature expiration:** When signers are provided and `signatureExpirationLedger` is `null`, the SDK calls `SorobanServer.getLatestLedger()` and sets expiration to `sequence + 10` (~50-60 seconds). If the signers list is empty, this Soroban RPC call is skipped entirely.
+**Signature expiration:** For a login with signers and without `signatureExpirationLedger`, the SDK sets the expiration to the latest ledger of the RPC server plus 10 (about 50 to 60 seconds). Outside testnet, such a login needs `signatureExpirationLedger` or `sorobanRpcUrl`. Without both, it throws `IllegalArgumentException` before the first request.
 
 ---
 
@@ -235,7 +232,7 @@ import com.soneso.stellar.sdk.sep.sep45.WebAuthForContracts
 
 val webAuth = WebAuthForContracts.fromDomain("anchor.example.com", Network.TESTNET)
 
-// Empty signers list -- no signatures added, no Soroban RPC call made
+// Empty signers list -- no signatures added
 val authToken = webAuth.jwtToken(
     clientAccountId = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
     signers = emptyList(),
@@ -350,7 +347,7 @@ When `clientDomain` is provided, you must supply either `clientDomainAccountKeyP
 
 ```kotlin
 val contractId = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
-val webAuth = WebAuth.fromDomain("testanchor.stellar.org", Network.TESTNET)
+val webAuth = WebAuthForContracts.fromDomain("testanchor.stellar.org", Network.TESTNET)
 // contractId, signer, walletKeyPair, webAuth: from the previous steps of this flow
 // WRONG: clientDomain provided without either signing means -- throws Sep45MissingClientDomainException
 webAuth.jwtToken(
@@ -375,7 +372,7 @@ You also cannot provide both at the same time:
 
 ```kotlin
 val contractId = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
-val webAuth = WebAuth.fromDomain("testanchor.stellar.org", Network.TESTNET)
+val webAuth = WebAuthForContracts.fromDomain("testanchor.stellar.org", Network.TESTNET)
 // WRONG: both clientDomainAccountKeyPair and clientDomainSigningDelegate -- throws Sep45MissingClientDomainException
 webAuth.jwtToken(
     clientAccountId = contractId,
@@ -495,7 +492,7 @@ By default the SDK submits signed challenges as `application/x-www-form-urlencod
 To switch to JSON, set the public field:
 
 ```kotlin
-val webAuth = WebAuth.fromDomain("testanchor.stellar.org", Network.TESTNET)
+val webAuth = WebAuthForContracts.fromDomain("testanchor.stellar.org", Network.TESTNET)
 // Default: form-urlencoded (useFormUrlEncoded = true)
 webAuth.useFormUrlEncoded = true
 
@@ -517,7 +514,7 @@ Returned by `getChallenge()`. Contains the authorization entries to decode, vali
 | `networkPassphrase` | `String?` | Optional -- server's network passphrase for validation |
 
 ```kotlin
-val webAuth = WebAuth.fromDomain("testanchor.stellar.org", Network.TESTNET)
+val webAuth = WebAuthForContracts.fromDomain("testanchor.stellar.org", Network.TESTNET)
 val challengeResponse = webAuth.getChallenge(contractId)
 val xdr = challengeResponse.authorizationEntries  // may be null
 val passphrase = challengeResponse.networkPassphrase  // may be null
@@ -555,7 +552,7 @@ Returned by `jwtToken()` and `sendSignedChallenge()`. Parses the JWT token and e
 
 ```kotlin
 val contractId = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
-val webAuth = WebAuth.fromDomain("testanchor.stellar.org", Network.TESTNET)
+val webAuth = WebAuthForContracts.fromDomain("testanchor.stellar.org", Network.TESTNET)
 val authToken = webAuth.jwtToken(contractId, listOf(signer))
 
 // Access parsed claims
@@ -607,7 +604,8 @@ try {
 
 } catch (e: IllegalArgumentException) {
     // Bad parameters: non-C... clientAccountId, invalid constructor args
-    // (wrong prefixes, bad URL, blank domain)
+    // (wrong prefixes, bad URL, blank domain), or a login with signers that has
+    // neither an RPC server nor signatureExpirationLedger
     println("Invalid arguments: $e")
 
 } catch (e: Sep45NoEndpointException) {
@@ -697,7 +695,7 @@ try {
     println("Server timeout -- retry later")
 
 } catch (e: Sep45UnknownResponseException) {
-    // Unexpected HTTP status (not 200, 400, or 504)
+    // Any other HTTP status, for example 500
     // e.code: Int; e.body: String
     println("Unexpected response (HTTP ${e.code}): ${e.body}")
 
@@ -768,7 +766,7 @@ Sep45Exception (base -- extends Exception)
 **WRONG: passing a G... or M... address to jwtToken()**
 
 ```kotlin
-val webAuth = WebAuth.fromDomain("testanchor.stellar.org", Network.TESTNET)
+val webAuth = WebAuthForContracts.fromDomain("testanchor.stellar.org", Network.TESTNET)
 // WRONG: jwtToken() requires a C... contract address -- throws IllegalArgumentException
 webAuth.jwtToken("GBWMCCC3NHSKLAOJDBKKYW7SSH2PFTTNVFKWSGLWGDLEBKLOVP5JLBBP", listOf(signer))
 
@@ -780,12 +778,12 @@ webAuth.jwtToken("CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC", lis
 
 ```kotlin
 val accountId = "GDAT5HWTGIU4TSSZ4752OUC4SABDLTLZFRPZUJ3D6LKBNEPA7V2CIG54"
-val webAuth = WebAuth.fromDomain("testanchor.stellar.org", Network.TESTNET)
+val webAuth = WebAuthForContracts.fromDomain("testanchor.stellar.org", Network.TESTNET)
 val contractId = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
 // WRONG: KeyPair.fromAccountId() has no private key and cannot sign
 val publicOnly = KeyPair.fromAccountId(accountId)
 webAuth.jwtToken(contractId, listOf(publicOnly))
-// -> server rejects (Sep45TokenSubmissionException)
+// -> IllegalStateException while signing, before the signed challenge is sent
 
 // CORRECT: KeyPair.fromSecretSeed() includes the private key
 val signer = KeyPair.fromSecretSeed(secretSeed)
@@ -819,8 +817,11 @@ val webAuth = WebAuthForContracts(
     serverSigningKey = signingKey,
     serverHomeDomain = domain,
     network = Network.PUBLIC,
+    sorobanRpcUrl = "https://my-rpc.example.com",
 )
 // -> Sep45InvalidServerSignatureException or Sep45InvalidNetworkPassphraseException
+// Without sorobanRpcUrl and signatureExpirationLedger, jwtToken with signers throws
+// IllegalArgumentException before the first request.
 
 // CORRECT: match the network to the anchor's actual network
 val webAuthCorrect = WebAuthForContracts(
@@ -850,22 +851,17 @@ WebAuthForContracts(
 )
 ```
 
-**WRONG: using fromDomain() then assigning a mock httpClient**
+**WRONG: calling fromDomain() without your mock client**
 
-`fromDomain()` uses its own `HttpClient` for the stellar.toml fetch. After `fromDomain()` returns, the internal client is already set. For testing, always construct `WebAuthForContracts` manually and pass the mock via the `httpClient` parameter.
+`WebAuthForContracts` takes its client when it is created. `fromDomain()` also uses the client you pass to read the stellar.toml.
 
 ```kotlin
-val domain = "testanchor.stellar.org"
-// WRONG: fromDomain() uses real network for stellar.toml -- mock arrives too late
+// WRONG: every request goes to the network
 val webAuth = WebAuthForContracts.fromDomain("anchor.example.com", Network.TESTNET)
-// no way to inject mock after construction
 
-// CORRECT: construct manually for full mock control
-val webAuth = WebAuthForContracts(
-    authEndpoint = authServer,
-    webAuthContractId = webAuthContractId,
-    serverSigningKey = serverAccountId,
-    serverHomeDomain = domain,
+// CORRECT: the mock answers for stellar.toml, the challenge, and the token
+val webAuth = WebAuthForContracts.fromDomain(
+    domain = "anchor.example.com",
     network = Network.TESTNET,
     httpClient = mockClient,
 )
@@ -911,7 +907,7 @@ println(e.body)   // String: raw response body
 
 ```kotlin
 val contractId = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
-val webAuth = WebAuth.fromDomain("testanchor.stellar.org", Network.TESTNET)
+val webAuth = WebAuthForContracts.fromDomain("testanchor.stellar.org", Network.TESTNET)
 // contractId, signer, webAuth: from the previous steps of this flow
 // WRONG: jwtToken() returns Sep45AuthToken, not String
 val token: String = webAuth.jwtToken(contractId, listOf(signer))
@@ -949,7 +945,7 @@ suspend fun authenticate() {
 | Extra stellar.toml key | `WEB_AUTH_CONTRACT_ID` | -- |
 | Challenge format | Array of `SorobanAuthorizationEntryXdr` (XDR) | Stellar transaction envelope (XDR) |
 | Main class | `WebAuthForContracts` | `WebAuth` |
-| Return type | `Sep45AuthToken` | JWT `String` |
+| Return type | `Sep45AuthToken` | `AuthToken` |
 | Challenge response field | `authorization_entries` | `transaction` |
 | Client domain signing | `Sep45ClientDomainSigningDelegate` (base64 entry XDR) | Callback with base64 transaction XDR |
 | Memo support | No | Yes (G... accounts only) |

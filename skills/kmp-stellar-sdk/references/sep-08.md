@@ -685,7 +685,7 @@ try {
 
 | Exception | Thrown by | Trigger |
 |---|---|---|
-| `Sep08IncompleteInitDataException` | `fromDomain()`, constructor | `stellar.toml` missing `NETWORK_PASSPHRASE`, or custom network with no resolvable Horizon URL |
+| `Sep08IncompleteInitDataException` | `fromDomain()` | `stellar.toml` missing `NETWORK_PASSPHRASE`, or custom network with no resolvable Horizon URL |
 | `Sep08InvalidTransactionResponseException` | `postTransaction()` | HTTP code other than 200 (or 400 with `"rejected"` status); malformed JSON; missing required fields; unknown `status` value |
 | `Sep08InvalidActionResponseException` | `postAction()` | Non-200 HTTP response; malformed JSON; missing required fields; unknown `result` value |
 | `Sep08Exception` | (base class) | Parent of all SEP-08 exceptions |

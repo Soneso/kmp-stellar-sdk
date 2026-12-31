@@ -481,7 +481,7 @@ class KmpSDKAnalyzer:
                 if segment.startswith('"') or segment.startswith("'"):
                     # String literal - use as-is
                     path_parts.append(segment_clean)
-                elif any(keyword in segment for keyword in ['.toString()', 'account', 'ledger', 'transaction',
+                elif any(keyword.lower() in segment.lower() for keyword in ['.toString()', 'account', 'ledger', 'transaction',
                                                             'operation', 'claimable', 'liquidity', 'offer', 'pool',
                                                             'key', 'data']):
                     # Variable reference - create placeholder
