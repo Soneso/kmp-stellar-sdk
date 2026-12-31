@@ -33,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Node.js and in the browser, `StellarToml` and the requests of the services for SEP-2, SEP-6, SEP-8, SEP-12, SEP-24, SEP-30, SEP-31, and SEP-38 throw a `ConnectionErrorException` when the connection fails. In 1.21.0, they threw a `kotlin.Error`, which `catch (e: Exception)` does not catch.
 - `accountData` finds a data entry whose name holds `?`, `#`, or `%`, or is a single space. In 1.21.0, the app got the value of the entry `a` for the name `a?b` when the account has both, and a name such as `100%` ended with a `URLDecodeException`. Code that encodes the name itself, such as `a%3Fb` for `a?b`, must pass the plain name.
 - The SDK closes the HTTP clients that it creates for a login with `WebAuth` or `WebAuthForContracts`, for `ContractClient.install`, `deploy`, `deployFromWasmId`, and `forContract`, and for a `Sep08Service` from `fromDomain`, when the call ends. In 1.21.0, they stayed open, so the open files of a server could grow with each login or deployment. A client that your app passes in stays open, and so does a returned `ContractClient` until you call `close()`.
+- JVM and Android: an upload over a slow connection, for example the photo of an ID with SEP-12, waits without using the CPU. In 1.21.0, one CPU core stayed busy while the network took no more data. The fix comes with Ktor 3.3.5.
+- On the JVM, Android, iOS, and macOS, a `Cookie` header that your app passes in `httpRequestHeaders` stays with its host. In 1.21.0, it was also sent to another host when the server redirected the request there.
+
+### Security
+- JVM and Android: Bouncy Castle `bcprov-jdk18on` moves from 1.85.2 to 1.87, which fixes in this module CVE-2026-17508, CVE-2026-18036, CVE-2026-18040, CVE-2026-71891, CVE-2026-103605, CVE-2026-103612, CVE-2026-103613, CVE-2026-103614, and CVE-2026-103616. The SDK's own calls do not reach the affected code. Apps that resolve Bouncy Castle through the SDK get the fixed version. Version 1.87 no longer has some old post-quantum packages, for example `org.bouncycastle.pqc.crypto.lms`.
 
 ## [1.21.0] - 2026-12-22
 

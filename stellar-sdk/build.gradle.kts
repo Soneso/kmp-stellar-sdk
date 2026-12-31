@@ -192,9 +192,9 @@ kotlin {
                 api("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
                 implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
                 implementation("org.jetbrains.kotlinx:kotlinx-datetime:0.7.1")
-                implementation("io.ktor:ktor-client-core:3.3.3")
-                implementation("io.ktor:ktor-client-content-negotiation:3.3.3")
-                implementation("io.ktor:ktor-serialization-kotlinx-json:3.3.3")
+                implementation("io.ktor:ktor-client-core:3.3.5")
+                implementation("io.ktor:ktor-client-content-negotiation:3.3.5")
+                implementation("io.ktor:ktor-serialization-kotlinx-json:3.3.5")
                 // BigInteger support for multiplatform. Exposed via `api` because the
                 // SDK's public surface (e.g. Scv.toInt128) and generated contract bindings
                 // return com.ionspin.kotlin.bignum.integer.BigInteger.
@@ -206,14 +206,14 @@ kotlin {
             dependencies {
                 implementation(kotlin("test"))
                 implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
-                implementation("io.ktor:ktor-client-mock:3.3.3")
+                implementation("io.ktor:ktor-client-mock:3.3.5")
             }
         }
 
         val jvmMain = getByName("jvmMain") {
             dependencies {
-                implementation("io.ktor:ktor-client-cio:3.3.3")
-                implementation("org.bouncycastle:bcprov-jdk18on:1.85.2")
+                implementation("io.ktor:ktor-client-cio:3.3.5")
+                implementation("org.bouncycastle:bcprov-jdk18on:1.87")
             }
         }
 
@@ -257,7 +257,7 @@ kotlin {
 
         getByName("jsMain") {
             dependencies {
-                implementation("io.ktor:ktor-client-js:3.3.3")
+                implementation("io.ktor:ktor-client-js:3.3.5")
                 // Use libsodium-wrappers-sumo instead of standard build
                 // The sumo build includes all functions including crypto_hash_sha256
                 // which is needed for SHA-256 hashing (used in contract deployment)
@@ -286,7 +286,7 @@ kotlin {
         val iosMain = create("iosMain") {
             dependsOn(nativeMain)
             dependencies {
-                implementation("io.ktor:ktor-client-darwin:3.3.3")
+                implementation("io.ktor:ktor-client-darwin:3.3.5")
             }
         }
 
@@ -307,7 +307,7 @@ kotlin {
         val macosMain = create("macosMain") {
             dependsOn(nativeMain)
             dependencies {
-                implementation("io.ktor:ktor-client-darwin:3.3.3")
+                implementation("io.ktor:ktor-client-darwin:3.3.5")
             }
         }
 
