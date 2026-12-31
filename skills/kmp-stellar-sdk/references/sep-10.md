@@ -995,7 +995,7 @@ val webAuth = WebAuth.fromDomain("testanchor.stellar.org", Network.TESTNET)
 // WRONG: KeyPair.fromAccountId() has no private key and cannot sign
 val publicOnly = KeyPair.fromAccountId(accountId)
 webAuth.jwtToken(accountId, listOf(publicOnly))
-// -> server rejects (TokenSubmissionException)
+// -> IllegalStateException while signing, before the signed challenge is sent
 
 // CORRECT: KeyPair.fromSecretSeed() includes the private key
 val fullKeyPair = KeyPair.fromSecretSeed(secretSeed) // suspend function

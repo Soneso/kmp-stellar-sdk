@@ -283,7 +283,7 @@ val stream: SSEStream<TransactionResponse> = server.transactions()
 
 Stream errors are delivered through the `onFailure` callback. Common errors:
 
-- **HTTP errors** -- non-2xx status from Horizon (responseCode is set, error contains the HTTP body)
+- **HTTP errors** -- non-2xx status from Horizon (`responseCode` is set, except in the browser; the error message contains the HTTP body; the SDK connects again)
 - **Parse errors** -- a record that the SDK cannot read (`onFailure` gets the error once, and the stream goes on with the next record)
 - **Network errors** -- no connection (`responseCode` is null, the SDK connects again)
 
@@ -310,7 +310,7 @@ val stream: SSEStream<OperationResponse> = server.payments()
                 } else {
                     println("Stream error: ${error?.message}")
                 }
-                // Network errors trigger auto-reconnect -- no manual action needed
+                // The SDK connects again by itself -- no manual action needed
             }
         }
     )
@@ -354,7 +354,7 @@ class PaymentViewModel(private val accountId: String) : ViewModel() {
                         }
                     }
                     override fun onFailure(error: Throwable?, responseCode: Int?) {
-                        // Log error; stream auto-reconnects for network issues
+                        // Log the error; the SDK connects again by itself
                     }
                 }
             )

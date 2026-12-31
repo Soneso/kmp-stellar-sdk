@@ -347,7 +347,7 @@ When `clientDomain` is provided, you must supply either `clientDomainAccountKeyP
 
 ```kotlin
 val contractId = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
-val webAuth = WebAuth.fromDomain("testanchor.stellar.org", Network.TESTNET)
+val webAuth = WebAuthForContracts.fromDomain("testanchor.stellar.org", Network.TESTNET)
 // contractId, signer, walletKeyPair, webAuth: from the previous steps of this flow
 // WRONG: clientDomain provided without either signing means -- throws Sep45MissingClientDomainException
 webAuth.jwtToken(
@@ -372,7 +372,7 @@ You also cannot provide both at the same time:
 
 ```kotlin
 val contractId = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
-val webAuth = WebAuth.fromDomain("testanchor.stellar.org", Network.TESTNET)
+val webAuth = WebAuthForContracts.fromDomain("testanchor.stellar.org", Network.TESTNET)
 // WRONG: both clientDomainAccountKeyPair and clientDomainSigningDelegate -- throws Sep45MissingClientDomainException
 webAuth.jwtToken(
     clientAccountId = contractId,
@@ -492,7 +492,7 @@ By default the SDK submits signed challenges as `application/x-www-form-urlencod
 To switch to JSON, set the public field:
 
 ```kotlin
-val webAuth = WebAuth.fromDomain("testanchor.stellar.org", Network.TESTNET)
+val webAuth = WebAuthForContracts.fromDomain("testanchor.stellar.org", Network.TESTNET)
 // Default: form-urlencoded (useFormUrlEncoded = true)
 webAuth.useFormUrlEncoded = true
 
@@ -514,7 +514,7 @@ Returned by `getChallenge()`. Contains the authorization entries to decode, vali
 | `networkPassphrase` | `String?` | Optional -- server's network passphrase for validation |
 
 ```kotlin
-val webAuth = WebAuth.fromDomain("testanchor.stellar.org", Network.TESTNET)
+val webAuth = WebAuthForContracts.fromDomain("testanchor.stellar.org", Network.TESTNET)
 val challengeResponse = webAuth.getChallenge(contractId)
 val xdr = challengeResponse.authorizationEntries  // may be null
 val passphrase = challengeResponse.networkPassphrase  // may be null
@@ -552,7 +552,7 @@ Returned by `jwtToken()` and `sendSignedChallenge()`. Parses the JWT token and e
 
 ```kotlin
 val contractId = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
-val webAuth = WebAuth.fromDomain("testanchor.stellar.org", Network.TESTNET)
+val webAuth = WebAuthForContracts.fromDomain("testanchor.stellar.org", Network.TESTNET)
 val authToken = webAuth.jwtToken(contractId, listOf(signer))
 
 // Access parsed claims
@@ -695,7 +695,7 @@ try {
     println("Server timeout -- retry later")
 
 } catch (e: Sep45UnknownResponseException) {
-    // Unexpected HTTP status (not 200, 400, or 504)
+    // Any other HTTP status, for example 500
     // e.code: Int; e.body: String
     println("Unexpected response (HTTP ${e.code}): ${e.body}")
 
@@ -766,7 +766,7 @@ Sep45Exception (base -- extends Exception)
 **WRONG: passing a G... or M... address to jwtToken()**
 
 ```kotlin
-val webAuth = WebAuth.fromDomain("testanchor.stellar.org", Network.TESTNET)
+val webAuth = WebAuthForContracts.fromDomain("testanchor.stellar.org", Network.TESTNET)
 // WRONG: jwtToken() requires a C... contract address -- throws IllegalArgumentException
 webAuth.jwtToken("GBWMCCC3NHSKLAOJDBKKYW7SSH2PFTTNVFKWSGLWGDLEBKLOVP5JLBBP", listOf(signer))
 
@@ -778,12 +778,12 @@ webAuth.jwtToken("CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC", lis
 
 ```kotlin
 val accountId = "GDAT5HWTGIU4TSSZ4752OUC4SABDLTLZFRPZUJ3D6LKBNEPA7V2CIG54"
-val webAuth = WebAuth.fromDomain("testanchor.stellar.org", Network.TESTNET)
+val webAuth = WebAuthForContracts.fromDomain("testanchor.stellar.org", Network.TESTNET)
 val contractId = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
 // WRONG: KeyPair.fromAccountId() has no private key and cannot sign
 val publicOnly = KeyPair.fromAccountId(accountId)
 webAuth.jwtToken(contractId, listOf(publicOnly))
-// -> server rejects (Sep45TokenSubmissionException)
+// -> IllegalStateException while signing, before the signed challenge is sent
 
 // CORRECT: KeyPair.fromSecretSeed() includes the private key
 val signer = KeyPair.fromSecretSeed(secretSeed)
@@ -820,6 +820,8 @@ val webAuth = WebAuthForContracts(
     sorobanRpcUrl = "https://my-rpc.example.com",
 )
 // -> Sep45InvalidServerSignatureException or Sep45InvalidNetworkPassphraseException
+// Without sorobanRpcUrl and signatureExpirationLedger, jwtToken with signers throws
+// IllegalArgumentException before the first request.
 
 // CORRECT: match the network to the anchor's actual network
 val webAuthCorrect = WebAuthForContracts(
@@ -905,7 +907,7 @@ println(e.body)   // String: raw response body
 
 ```kotlin
 val contractId = "CC4DZNN2TPLUOAIRBI3CY7TGRFFCCW6GNVVRRQ3QIIBY6TM6M2RVMBMC"
-val webAuth = WebAuth.fromDomain("testanchor.stellar.org", Network.TESTNET)
+val webAuth = WebAuthForContracts.fromDomain("testanchor.stellar.org", Network.TESTNET)
 // contractId, signer, webAuth: from the previous steps of this flow
 // WRONG: jwtToken() returns Sep45AuthToken, not String
 val token: String = webAuth.jwtToken(contractId, listOf(signer))
@@ -943,7 +945,7 @@ suspend fun authenticate() {
 | Extra stellar.toml key | `WEB_AUTH_CONTRACT_ID` | -- |
 | Challenge format | Array of `SorobanAuthorizationEntryXdr` (XDR) | Stellar transaction envelope (XDR) |
 | Main class | `WebAuthForContracts` | `WebAuth` |
-| Return type | `Sep45AuthToken` | JWT `String` |
+| Return type | `Sep45AuthToken` | `AuthToken` |
 | Challenge response field | `authorization_entries` | `transaction` |
 | Client domain signing | `Sep45ClientDomainSigningDelegate` (base64 entry XDR) | Callback with base64 transaction XDR |
 | Memo support | No | Yes (G... accounts only) |
