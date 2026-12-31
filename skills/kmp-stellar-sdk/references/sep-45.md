@@ -89,6 +89,7 @@ suspend fun fromDomain(
     network: Network,
     httpClient: HttpClient? = null,
     httpRequestHeaders: Map<String, String>? = null,
+    sorobanRpcUrl: String? = null, // default only on testnet
 ): WebAuthForContracts
 ```
 
@@ -119,7 +120,7 @@ class WebAuthForContracts(
     val network: Network,
     private val httpClient: HttpClient? = null,
     private val httpRequestHeaders: Map<String, String>? = null,
-    val sorobanRpcUrl: String? = null // defaults to soroban-testnet.stellar.org / soroban.stellar.org
+    val sorobanRpcUrl: String? = null // default only on testnet
 )
 ```
 
@@ -147,18 +148,14 @@ WebAuthForContracts(
 )
 ```
 
-### Custom Soroban RPC URL
+### RPC Server
 
-By default the SDK uses `https://soroban-testnet.stellar.org` (testnet) or
-`https://soroban.stellar.org` (pubnet). Pass `sorobanRpcUrl` to override.
+The SDK asks an RPC server for the latest ledger to set the expiration of the signatures. On testnet, the SDK has a default server. On other networks, pass the RPC server of your provider, or pass `signatureExpirationLedger` to `jwtToken()`:
 
 ```kotlin
-val webAuth = WebAuthForContracts(
-    authEndpoint = "https://auth.anchor.example.com/sep45",
-    webAuthContractId = webAuthContractId,
-    serverSigningKey = serverSigningKey,
-    serverHomeDomain = "anchor.example.com",
-    network = Network.TESTNET,
+val webAuth = WebAuthForContracts.fromDomain(
+    domain = "anchor.example.com",
+    network = Network.PUBLIC,
     sorobanRpcUrl = "https://my-rpc.example.com",
 )
 ```
@@ -220,7 +217,7 @@ val authToken2 = webAuth.jwtToken(
 )
 ```
 
-**Signature expiration:** When signers are provided and `signatureExpirationLedger` is `null`, the SDK calls `SorobanServer.getLatestLedger()` and sets expiration to `sequence + 10` (~50-60 seconds). If the signers list is empty, this Soroban RPC call is skipped entirely.
+**Signature expiration:** For a login with signers and without `signatureExpirationLedger`, the SDK sets the expiration to the latest ledger of the RPC server plus 10 (about 50 to 60 seconds). Outside testnet, such a login needs `signatureExpirationLedger` or `sorobanRpcUrl`. Without both, it throws `IllegalArgumentException` before the first request.
 
 ---
 
@@ -235,7 +232,7 @@ import com.soneso.stellar.sdk.sep.sep45.WebAuthForContracts
 
 val webAuth = WebAuthForContracts.fromDomain("anchor.example.com", Network.TESTNET)
 
-// Empty signers list -- no signatures added, no Soroban RPC call made
+// Empty signers list -- no signatures added
 val authToken = webAuth.jwtToken(
     clientAccountId = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
     signers = emptyList(),
@@ -607,7 +604,8 @@ try {
 
 } catch (e: IllegalArgumentException) {
     // Bad parameters: non-C... clientAccountId, invalid constructor args
-    // (wrong prefixes, bad URL, blank domain)
+    // (wrong prefixes, bad URL, blank domain), or a login with signers that has
+    // neither an RPC server nor signatureExpirationLedger
     println("Invalid arguments: $e")
 
 } catch (e: Sep45NoEndpointException) {
@@ -819,6 +817,7 @@ val webAuth = WebAuthForContracts(
     serverSigningKey = signingKey,
     serverHomeDomain = domain,
     network = Network.PUBLIC,
+    sorobanRpcUrl = "https://my-rpc.example.com",
 )
 // -> Sep45InvalidServerSignatureException or Sep45InvalidNetworkPassphraseException
 
@@ -850,22 +849,17 @@ WebAuthForContracts(
 )
 ```
 
-**WRONG: using fromDomain() then assigning a mock httpClient**
+**WRONG: calling fromDomain() without your mock client**
 
-`fromDomain()` uses its own `HttpClient` for the stellar.toml fetch. After `fromDomain()` returns, the internal client is already set. For testing, always construct `WebAuthForContracts` manually and pass the mock via the `httpClient` parameter.
+`WebAuthForContracts` takes its client when it is created. `fromDomain()` also uses the client you pass to read the stellar.toml.
 
 ```kotlin
-val domain = "testanchor.stellar.org"
-// WRONG: fromDomain() uses real network for stellar.toml -- mock arrives too late
+// WRONG: every request goes to the network
 val webAuth = WebAuthForContracts.fromDomain("anchor.example.com", Network.TESTNET)
-// no way to inject mock after construction
 
-// CORRECT: construct manually for full mock control
-val webAuth = WebAuthForContracts(
-    authEndpoint = authServer,
-    webAuthContractId = webAuthContractId,
-    serverSigningKey = serverAccountId,
-    serverHomeDomain = domain,
+// CORRECT: the mock answers for stellar.toml, the challenge, and the token
+val webAuth = WebAuthForContracts.fromDomain(
+    domain = "anchor.example.com",
     network = Network.TESTNET,
     httpClient = mockClient,
 )

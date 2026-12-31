@@ -390,8 +390,8 @@ import com.soneso.stellar.sdk.rpc.SorobanServer
 // Connect to testnet
 val sorobanTestnet = SorobanServer("https://soroban-testnet.stellar.org")
 
-// Connect to mainnet
-val sorobanMainnet = SorobanServer("https://soroban.stellar.org")
+// Connect to mainnet with the RPC server of your provider
+val sorobanMainnet = SorobanServer("https://...")
 
 // Get network health
 val health = sorobanTestnet.getHealth()

@@ -393,12 +393,12 @@ contract (`C...`) addresses. A muxed address throws `IllegalArgumentException`
 with the message `Muxed account (M...) and muxed contract (W...) addresses are not valid Soroban auth addresses: ` followed by the address,
 and `attachDelegates` names `delegate addresses` in place of `auth addresses`.
 
-**Adding memos or custom preconditions via buildInvoke:**
+**Changing the transaction before the simulation:**
+
+`raw` is the builder of the transaction. A change reaches the transaction only when `simulate()` runs afterwards, so build the call with `simulate = false`:
 
 ```kotlin
-// client, fromAccount, toAccount: from the previous steps of this flow
-val account = Account("GDAT5HWTGIU4TSSZ4752OUC4SABDLTLZFRPZUJ3D6LKBNEPA7V2CIG54", 1L)
-val keyPair = KeyPair.fromSecretSeed("SCZANGBA5YHTNYVVV4C3U252E2B6P6F5T3U6MM63WBSBZATAQI3EBTQ4")
+// client, keyPair, contractId, network, rpcUrl, fromAccount, toAccount: from the previous steps
 val tx = client.buildInvoke<SCValXdr>(
     functionName = "transfer",
     arguments = mapOf(
@@ -406,16 +406,16 @@ val tx = client.buildInvoke<SCValXdr>(
         "to" to toAccount,
         "amount" to 1000
     ),
-    source = account,
-    signer = keyPair
+    source = keyPair.getAccountId(),
+    signer = keyPair,
+    options = ClientOptions(keyPair, contractId, network, rpcUrl, simulate = false)
 )
-
-// Customize before signing (raw is the TransactionBuilder before simulation)
-// tx.raw?.addMemo(Memo.text("Invoice #12345"))
-
-// Sign and submit
+tx.raw?.setTimeout(60) // valid for 60 seconds
+tx.simulate()
 tx.signAndSubmit(keyPair)
 ```
+
+Do not add a memo: the network refuses it on a contract call.
 
 ### Generated Contract Bindings
 
